@@ -16,16 +16,21 @@
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
 #include <holoscan/memory/memory_buffer.hpp>
 
 #include "channel/channel_payload_limits.hpp"
 #include "compiler/channel_payload_contracts.hpp"
+#include "compiler/descriptor_tensor_coverage.hpp"
 #include "compiler/detail/checked_arithmetic.hpp"
 #include "compiler/execution_plan_contracts.hpp"
 #include "compiler/execution_plan_identity.hpp"
 #include "compiler/physical_plan_lowering_internal.hpp"
 #include "compiler/snapshot_lookup.hpp"
+#include "compiler/tensor_layout_summary.hpp"
 #include "compiler/tensor_provider_compatibility.hpp"
+#include "core/tensor_boundary_representation.hpp"
+#include "core/tensor_port_evidence.hpp"
 
 namespace holoscan::detail {
 namespace {
@@ -39,22 +44,19 @@ constexpr std::string_view kLocalEnumCrossProcessUnsupported{
     "CHANNEL_LOCAL_ENUM_CROSS_PROCESS_UNSUPPORTED"};
 constexpr std::uint32_t kCrossProcessTensorMaxRank = 8U;
 
-[[nodiscard]] std::string dtype_summary(const std::optional<DLDataType>& dtype) {
-  if (!dtype) {
-    return "any";
-  }
-  return std::to_string(dtype->code) + ":" + std::to_string(dtype->bits) + ":" +
-         std::to_string(dtype->lanes);
-}
-
-[[nodiscard]] std::string layout_summary(const std::optional<TensorRepresentation>& layout) {
-  if (!layout) {
-    return "memory=any,dtype=any,rank=any";
-  }
-  const std::string memory =
-      layout->memory_kind ? std::string(memory_kind_name(*layout->memory_kind)) : "any";
-  const std::string rank = layout->rank ? std::to_string(*layout->rank) : "any";
-  return "memory=" + memory + ",dtype=" + dtype_summary(layout->dtype) + ",rank=" + rank;
+[[nodiscard]] bool reject_lifecycle_cross_process(PhysicalPlanLoweringResult& result,
+                                                  const GraphSnapshotData& snapshot,
+                                                  const PortRecord& target, PortId target_port,
+                                                  bool cross_process) {
+  if (!cross_process || target.setup.lifecycle_tensor_facts == 0U)
+    return false;
+  reject_physical_plan(result,
+                       kPortContractLifecycleCrossProcessUnsupported,
+                       source_for(snapshot, target.owner, target_port),
+                       port_pointer(target_port, "/lifecycle_tensor_facts"),
+                       "Tensor facts declared at setup on a cross-process connection",
+                       "facts bound during a lifecycle stage");
+  return true;
 }
 
 [[nodiscard]] std::string allocation_layout_summary(const TensorAllocationPlanRecord& allocation) {
@@ -63,7 +65,7 @@ constexpr std::uint32_t kCrossProcessTensorMaxRank = 8U;
     layout.emplace();
   }
   layout->memory_kind = allocation.memory_kind;
-  return layout_summary(layout);
+  return tensor_layout_summary(layout);
 }
 
 [[nodiscard]] std::string template_layout_summary(
@@ -73,61 +75,51 @@ constexpr std::uint32_t kCrossProcessTensorMaxRank = 8U;
     layout.emplace();
   }
   layout->memory_kind = provider.memory_kind;
-  return layout_summary(layout);
+  return tensor_layout_summary(layout);
 }
 
 [[nodiscard]] std::string boundary_layout_summary(const TensorBoundaryContractRecord& provider) {
-  return layout_summary(TensorRepresentation{
-      .memory_kind = provider.memory_kind,
-      .dtype = provider.dtype,
-      .rank = provider.rank,
-      .strides = provider.strides,
-  });
+  return tensor_layout_summary(tensor_boundary_representation(provider));
 }
 
 [[nodiscard]] std::string interface_layout_summary(const TensorInterfacePoolPlanRecord& provider) {
   return boundary_layout_summary(provider.logical);
 }
 
-struct DescriptorTensorMemoryKindMismatch {
-  std::optional<std::uint16_t> field_id;
-  std::optional<TensorRepresentation> source;
-  std::optional<TensorRepresentation> target;
+/// Hold one unpooled producer's evidence for a single Tensor.
+struct TensorEvidence {
+  std::optional<TensorContractRecord> contract;
+  std::optional<TensorRepresentation> layout;
 };
 
-[[nodiscard]] std::optional<DescriptorTensorMemoryKindMismatch>
-find_descriptor_tensor_memory_kind_mismatch(const PortRecord& source,
-                                            const PortRecord& target) noexcept {
-  const auto port_source = resolved_layout(source);
-  const auto port_target = resolved_layout(target);
-  if (source.descriptor_tensor_field_count == 1U && target.descriptor_tensor_field_count == 1U &&
-      port_source && port_source->memory_kind && port_target && port_target->memory_kind &&
-      port_source->memory_kind != port_target->memory_kind) {
-    return DescriptorTensorMemoryKindMismatch{.source = port_source, .target = port_target};
-  }
-  for (const auto& target_field : target.setup.tensor_fields) {
-    const auto source_field =
-        std::find_if(source.setup.tensor_fields.begin(),
-                     source.setup.tensor_fields.end(),
-                     [&](const auto& candidate) {
-                       return candidate.field_id == target_field.field_id &&
-                              candidate.tensor_index == target_field.tensor_index;
-                     });
-    // A present source layout is established before its required memory-kind field is inspected.
-    // NOLINTBEGIN(bugprone-unchecked-optional-access)
-    if (source_field != source.setup.tensor_fields.end() && source_field->tensor_layout &&
-        source_field->tensor_layout->memory_kind && target_field.tensor_layout &&
-        target_field.tensor_layout->memory_kind &&
-        source_field->tensor_layout->memory_kind != target_field.tensor_layout->memory_kind) {
-      return DescriptorTensorMemoryKindMismatch{
-          .field_id = target_field.field_id,
-          .source = source_field->tensor_layout,
-          .target = target_field.tensor_layout,
-      };
-    }
-    // NOLINTEND(bugprone-unchecked-optional-access)
-  }
-  return std::nullopt;
+// A singular descriptor schema may state its one Tensor's facts on the port or on its field, so
+// either spelling is evidence for that Tensor.
+[[nodiscard]] TensorEvidence source_tensor_evidence(const PortRecord& source,
+                                                    std::optional<std::uint16_t> field_id,
+                                                    std::uint16_t tensor_index) {
+  const auto evidence = tensor_output_evidence(source, field_id, tensor_index);
+  return {.contract = evidence.contract, .layout = evidence.layout};
+}
+
+// Undeclared local fields are proof obligations, not absent requirements.
+[[nodiscard]] DescriptorTensorCoverage descriptor_tensor_coverage(const PortRecord& source,
+                                                                  const PortRecord& target) {
+  return descriptor_schema_coverage(
+      source.descriptor_tensor_field_count,
+      target,
+      MissingDescriptorField::kUnresolved,
+      [&](std::optional<std::uint16_t> field_id,
+          std::uint32_t tensor_index,
+          const std::optional<TensorRepresentation>& layout,
+          const std::optional<TensorContractRecord>& contract)
+          -> std::optional<DescriptorFieldCoverage> {
+        const auto evidence = source_tensor_evidence(source, field_id, tensor_index);
+        return DescriptorFieldCoverage{
+            .coverage =
+                tensor_pass_through_coverage(evidence.contract, evidence.layout, layout, contract),
+            .provided = evidence.contract ? std::optional{evidence.contract->representation}
+                                          : evidence.layout};
+      });
 }
 
 [[nodiscard]] bool cross_process_service_compatible(
@@ -353,7 +345,9 @@ void canonicalize_channel_bindings(PhysicalPlanLoweringResult& result) {
     PlanGenerationId plan_generation,
     std::span<const VertexProcessPlacementPlanRecord> process_placements,
     PhysicalTopologyFacts& topology, const bool force_holomq_process_local_inline,
-    std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations) {
+    std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations,
+    const MissingEvidencePolicy missing_tensor_evidence,
+    const MissingEvidencePolicy missing_field_evidence) {
   // One source can feed multiple queue-policy families. Compatible fanout shares one HoloMQ
   // service while mixed-policy fanout remains mechanically separate. Tensor release-stream
   // authority belongs to the shared backing, so its bound spans every service for one output.
@@ -439,13 +433,7 @@ void canonicalize_channel_bindings(PhysicalPlanLoweringResult& result) {
                            "kLocalEnum on a cross-process edge");
       continue;
     }
-    const auto delivery_kind =
-        physical_process_local_delivery_kind(topology.holomq_activation_pairs,
-                                             topology.direct_fanout_sources,
-                                             edge,
-                                             *source,
-                                             *target,
-                                             force_holomq_process_local_inline);
+    const auto delivery_kind = topology.delivery_kind(edge);
     if (is_py_object_payload_identity(edge.payload_identity) &&
         (cross_process_edge || delivery_kind != ProcessLocalChannelDeliveryKind::kDirectRetained)) {
       reject_physical_plan(
@@ -470,6 +458,20 @@ void canonicalize_channel_bindings(PhysicalPlanLoweringResult& result) {
           result, kProcessLocalChannelInvalid, source_for(snapshot, target->owner, edge.target));
       continue;
     }
+    // Enum field constraints describe the whole schema message, which a projection does not carry.
+    if (!edge.tensor_projection && edge.payload_identity.kind == PayloadIdentityKind::kSchema &&
+        !admit_field_coverage(result,
+                              evaluate_field_coverage(effective_field_constraints(
+                                                          source->setup, source->graph_override),
+                                                      target->setup.field_constraints),
+                              missing_field_evidence,
+                              snapshot,
+                              source,
+                              target,
+                              source_for(snapshot, target->owner, edge.target),
+                              port_pointer(edge.target, "/field_constraints"))) {
+      continue;
+    }
     const auto payload_size = channel_payload_size_bytes(
         edge.payload_identity, source->serialized_payload_capacity_bytes, !cross_process_edge);
     if (!payload_size) {
@@ -480,18 +482,22 @@ void canonicalize_channel_bindings(PhysicalPlanLoweringResult& result) {
         edge.payload_identity.kind == PayloadIdentityKind::kSchema &&
         edge.payload_identity.payload_kind == PayloadKind::kDescriptorBacked;
     if (descriptor_tensor_schema) {
-      if (const auto mismatch = find_descriptor_tensor_memory_kind_mismatch(*source, *target)) {
-        reject_physical_plan(
-            result,
-            kTensorLayoutMismatch,
-            source_for(snapshot, target->owner, edge.target),
-            port_pointer(
-                edge.target,
-                mismatch->field_id
-                    ? "/tensor_fields/" + std::to_string(*mismatch->field_id) + "/tensor_layout"
-                    : "/tensor_layout"),
-            layout_summary(mismatch->target),
-            layout_summary(mismatch->source));
+      const auto tensors = descriptor_tensor_coverage(*source, *target);
+      if (!admit_tensor_coverage(
+              result,
+              tensors.coverage,
+              missing_tensor_evidence,
+              snapshot,
+              source,
+              target,
+              source_for(snapshot, target->owner, edge.target),
+              port_pointer(
+                  edge.target,
+                  tensors.field_id
+                      ? "/tensor_fields/" + std::to_string(*tensors.field_id) + "/tensor_layout"
+                      : "/tensor_layout"),
+              tensor_layout_summary(tensors.target),
+              tensor_layout_summary(tensors.source))) {
         continue;
       }
     }
@@ -733,8 +739,8 @@ std::unordered_set<std::uint64_t> lower_tensor_channel_services(
     PhysicalTopologyFacts& topology,
     const std::unordered_set<std::uint64_t>& rejected_tensor_fanout_sources,
     const std::unordered_set<std::uint64_t>& rejected_direct_tensor_sources,
-    const bool force_holomq_process_local_inline,
-    std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations) {
+    std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations,
+    const MissingEvidencePolicy missing_tensor_evidence) {
   // A projected edge keeps the producer's schema identity, so it shares the producer's schema
   // service and the loop below never reaches it. Its consumer still declares a Tensor contract, so
   // check the named field against that contract here instead of letting a dtype, rank, or
@@ -747,6 +753,16 @@ std::unordered_set<std::uint64_t> lower_tensor_channel_services(
     const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
     const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
     if (source == nullptr || target == nullptr) {
+      continue;
+    }
+    const auto source_group = process_group_for(process_placements, source->owner);
+    const auto target_group = process_group_for(process_placements, target->owner);
+    if (reject_lifecycle_cross_process(
+            result,
+            snapshot,
+            *target,
+            edge.target,
+            source_group && target_group && *source_group != *target_group)) {
       continue;
     }
     // Resolve the selected field once during admission. Singular schemas may also borrow
@@ -786,50 +802,40 @@ std::unordered_set<std::uint64_t> lower_tensor_channel_services(
     }
     const auto target_layout = resolved_layout(*target);
     const auto target_contract = resolved_tensor_contract(*target);
-    TensorMismatches mismatches;
-    const auto satisfies = [&](const auto& provider) {
-      return tensor_provider_satisfies_input(provider.memory_kind,
-                                             provider.bounds,
-                                             provider.axes,
-                                             provider.layout,
-                                             target_layout,
-                                             target_contract,
-                                             &mismatches);
+    const auto declared =
+        source_tensor_evidence(*source, projection.field_id, projection.tensor_index);
+    const TensorContractRecord* declared_contract =
+        declared.contract ? &*declared.contract : nullptr;
+    const auto coverage = [&](const auto& provider) {
+      return tensor_provider_coverage(provider.memory_kind,
+                                      provider.bounds,
+                                      provider.axes,
+                                      provider.layout,
+                                      target_layout,
+                                      target_contract,
+                                      declared_contract);
     };
-    bool satisfied = false;
+    TensorCoverage covered;
     if (field != result.tensor_field_allocations.end()) {
-      satisfied = satisfies(*field);
+      covered = coverage(*field);
     } else if (allocation != result.tensor_allocations.end()) {
-      satisfied = satisfies(*allocation);
+      covered = coverage(*allocation);
     } else if (lifecycle != result.provider_allocation_plans.end()) {
-      satisfied = satisfies(*lifecycle->tensor_template);
+      covered = coverage(*lifecycle->tensor_template);
     } else {
-      const auto contract = resolved_tensor_contract(*source);
-      const auto layout = resolved_layout(*source);
-      const TensorPoolBounds bounds{
-          .max_rank = contract ? contract->max_rank.value_or(0U) : 0U,
-          .max_byte_span = contract ? contract->max_byte_span.value_or(0U) : 0U,
-      };
-      satisfied = tensor_provider_satisfies_input(
-          layout ? layout->memory_kind.value_or(MemoryKind::kUnknown) : MemoryKind::kUnknown,
-          bounds,
-          contract ? std::span<const TensorAxisBounds>{contract->axes}
-                   : std::span<const TensorAxisBounds>{},
-          layout,
-          target_layout,
-          target_contract,
-          &mismatches);
+      covered = tensor_pass_through_coverage(
+          declared.contract, declared.layout, target_layout, target_contract);
     }
-    if (!satisfied) {
-      reject_physical_plan(result,
-                           kTensorLayoutMismatch,
-                           source_for(snapshot, target->owner, edge.target),
-                           port_pointer(edge.target, "/tensor_layout"),
-                           layout_summary(target_layout),
-                           "selected Tensor provider");
-      result.errors.back().detail =
-          physical_edge_detail(snapshot, source, target, std::move(mismatches));
-    }
+    static_cast<void>(admit_tensor_coverage(result,
+                                            covered,
+                                            missing_tensor_evidence,
+                                            snapshot,
+                                            source,
+                                            target,
+                                            source_for(snapshot, target->owner, edge.target),
+                                            port_pointer(edge.target, "/tensor_layout"),
+                                            tensor_layout_summary(target_layout),
+                                            "selected Tensor provider"));
   }
 
   std::unordered_set<std::uint64_t> rejected_placement_sources;
@@ -855,6 +861,12 @@ std::unordered_set<std::uint64_t> lower_tensor_channel_services(
       continue;
     }
     const bool cross_process_edge = *source_group != *target_group;
+    // Remote consumers use the setup envelope and delivery validation. Their own requirement
+    // cannot bind without a coordinated cross-process barrier, which is not available.
+    if (reject_lifecycle_cross_process(
+            result, snapshot, *target, edge.target, cross_process_edge)) {
+      continue;
+    }
     const auto allocation = std::find_if(
         result.tensor_allocations.begin(), result.tensor_allocations.end(), [&](const auto& pool) {
           return pool.output == edge.source;
@@ -927,49 +939,53 @@ std::unordered_set<std::uint64_t> lower_tensor_channel_services(
       }
       device = *placement;
     }
-    const auto delivery_kind =
-        physical_process_local_delivery_kind(topology.holomq_activation_pairs,
-                                             topology.direct_fanout_sources,
-                                             edge,
-                                             *source,
-                                             *target,
-                                             force_holomq_process_local_inline);
+    const auto delivery_kind = topology.delivery_kind(edge);
 
-    std::vector<DiagnosticMismatch> mismatches;
-    const bool input_compatible =
+    const auto target_layout = resolved_layout(*target);
+    const auto target_contract = resolved_tensor_contract(*target);
+    const auto source_contract = resolved_tensor_contract(*source);
+    const TensorContractRecord* declared_contract = source_contract ? &*source_contract : nullptr;
+    // Facts the producer binds during a lifecycle stage are bounded by its declaration, not yet
+    // fixed by it.
+    const std::uint32_t pending = cross_process_edge ? 0U : source->setup.lifecycle_tensor_facts;
+    // An unpooled pass-through producer owns no planned storage, so its own port contract is its
+    // only evidence; it must satisfy the consumer's requirements like any other provider.
+    const TensorCoverage coverage =
         allocation != result.tensor_allocations.end()
-            ? tensor_provider_satisfies_input(allocation->memory_kind,
-                                              allocation->bounds,
-                                              allocation->axes,
-                                              allocation->layout,
-                                              resolved_layout(*target),
-                                              resolved_tensor_contract(*target),
-                                              &mismatches)
-        : candidate_template != nullptr
-            ? tensor_provider_satisfies_input(candidate_template->memory_kind,
-                                              candidate_template->bounds,
-                                              candidate_template->axes,
-                                              candidate_template->layout,
-                                              resolved_layout(*target),
-                                              resolved_tensor_contract(*target),
-                                              &mismatches)
-        : boundary ? tensor_interface_pool_satisfies_input(*interface_pool,
-                                                           resolved_layout(*target),
-                                                           resolved_tensor_contract(*target),
-                                                           &mismatches)
-                   : true;
-    if ((direct || boundary) && !input_compatible) {
-      reject_physical_plan(
-          result,
-          kTensorLayoutMismatch,
-          source_for(snapshot, target->owner, edge.target),
-          port_pointer(edge.target, "/tensor_layout"),
-          layout_summary(resolved_layout(*target)),
-          allocation != result.tensor_allocations.end() ? allocation_layout_summary(*allocation)
-          : candidate_template != nullptr ? template_layout_summary(*candidate_template)
-                                          : interface_layout_summary(*interface_pool));
-      result.errors.back().detail =
-          physical_edge_detail(snapshot, source, target, std::move(mismatches));
+            ? tensor_provider_coverage(allocation->memory_kind,
+                                       allocation->bounds,
+                                       allocation->axes,
+                                       allocation->layout,
+                                       target_layout,
+                                       target_contract,
+                                       declared_contract,
+                                       pending)
+        : candidate_template != nullptr ? tensor_provider_coverage(candidate_template->memory_kind,
+                                                                   candidate_template->bounds,
+                                                                   candidate_template->axes,
+                                                                   candidate_template->layout,
+                                                                   target_layout,
+                                                                   target_contract,
+                                                                   declared_contract,
+                                                                   pending)
+        : boundary ? tensor_interface_pool_coverage(*interface_pool, target_layout, target_contract)
+                   : tensor_pass_through_coverage(
+                         source_contract, source_layout, target_layout, target_contract, pending);
+    if (!admit_tensor_coverage(
+            result,
+            coverage,
+            missing_tensor_evidence,
+            snapshot,
+            source,
+            target,
+            source_for(snapshot, target->owner, edge.target),
+            port_pointer(edge.target, "/tensor_layout"),
+            tensor_layout_summary(target_layout),
+            allocation != result.tensor_allocations.end() ? allocation_layout_summary(*allocation)
+            : candidate_template != nullptr ? template_layout_summary(*candidate_template)
+            : boundary                      ? interface_layout_summary(*interface_pool)
+                                            : tensor_layout_summary(source_layout),
+            !cross_process_edge)) {
       // Omit the inadmissible service; rejected-plan artifacts retain diagnostics without requiring
       // complete runtime-construction relations.
       continue;
@@ -1050,8 +1066,8 @@ void finalize_process_local_event_wakes_impl(
     std::span<const ExecutionPartitionRecord> execution_partitions,
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets,
     std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures,
-    const bool force_holomq_process_local_event_wake, const bool experimental_split_cut,
-    const ProcessLocalEmitAdmissionScope emit_admission) {
+    const ProcessLocalDeliveryControls& delivery) {
+  const ProcessLocalEmitAdmissionScope emit_admission = delivery.emit_admission_scope();
   const std::size_t service_count = result.process_local_channel_services.size();
   std::vector<ProcessLocalEmitAdmissionFacts> service_emit_facts(service_count);
   std::vector<ProcessLocalHoloMQEventWakeReason> service_wake_reasons(
@@ -1100,18 +1116,15 @@ void finalize_process_local_event_wakes_impl(
                                                        service.max_subscribers,
                                                        execution_partitions,
                                                        source->owner,
-                                                       target->owner,
-                                                       experimental_split_cut)
+                                                       target->owner)
               : ProcessLocalHoloMQEventWakeReason::kInvalidOperatorOwnership;
       wake_reason = combine_process_local_holomq_event_wake_reasons(wake_reason, member_reason);
       service_emit_facts[service_index].add_member(
           member_reason,
           *edge,
           source != nullptr && target != nullptr &&
-              (process_local_emit_admission_restart_owner(
-                   lifecycle_targets, lifecycle_closures, source->owner) ||
-               process_local_emit_admission_restart_owner(
-                   lifecycle_targets, lifecycle_closures, target->owner)),
+              process_local_edge_restartable(
+                  lifecycle_targets, lifecycle_closures, source->owner, target->owner),
           process_local_service_host_tensor_storage(service));
     }
     if (member_count != service.max_subscribers) {
@@ -1182,8 +1195,8 @@ void finalize_process_local_event_wakes_impl(
         if (service.delivery_kind != ProcessLocalChannelDeliveryKind::kHoloMQ) {
           continue;
         }
-        const bool admitted = !force_holomq_process_local_event_wake && family_complete &&
-                              !withheld[service_index] &&
+        // A forced event wake yields ProcessLocalEmitAdmissionScope::kNone, which admits nothing.
+        const bool admitted = family_complete && !withheld[service_index] &&
                               service_member_counts[service_index] == service.max_subscribers &&
                               !service_fanout_ambiguities[service_index] &&
                               service_emit_facts[service_index].admits(emit_admission);
@@ -1196,7 +1209,7 @@ void finalize_process_local_event_wakes_impl(
       if (std::find(emit_admitted.begin(), emit_admitted.end(), true) != emit_admitted.end()) {
         family_wake_reason = remaining_wake_reason;
       }
-      if (force_holomq_process_local_event_wake &&
+      if (delivery.force_holomq_event_wake &&
           family_wake_reason == ProcessLocalHoloMQEventWakeReason::kSuppressed) {
         family_wake_reason = ProcessLocalHoloMQEventWakeReason::kForcedControl;
       }
@@ -1272,17 +1285,10 @@ void finalize_channel_services(
     std::span<const ExecutionPartitionRecord> execution_partitions,
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets,
     std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures,
-    const bool force_holomq_process_local_event_wake, const bool experimental_split_cut,
-    const ProcessLocalEmitAdmissionScope emit_admission) {
+    const ProcessLocalDeliveryControls& delivery) {
   canonicalize_channel_bindings(result);
-  finalize_process_local_event_wakes_impl(result,
-                                          snapshot,
-                                          execution_partitions,
-                                          lifecycle_targets,
-                                          lifecycle_closures,
-                                          force_holomq_process_local_event_wake,
-                                          experimental_split_cut,
-                                          emit_admission);
+  finalize_process_local_event_wakes_impl(
+      result, snapshot, execution_partitions, lifecycle_targets, lifecycle_closures, delivery);
 }
 
 }  // namespace holoscan::detail

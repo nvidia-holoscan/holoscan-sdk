@@ -29,6 +29,7 @@
 #include "core/domain/tensor_access.hpp"
 #include "core/graph_compiler_access.hpp"
 #include "run_session_tensor_test_support.hpp"
+#include "run_session_test_support.hpp"
 #include "runtime/channel_runtime_binding_access.hpp"
 #include "runtime/runtime_diagnostic_sink.hpp"
 #include "runtime/runtime_fanout_test_control.hpp"
@@ -594,17 +595,55 @@ struct RuntimeLifecycleTensorRateRestartProbeState {
   static inline std::optional<ErrorCode> error;
 };
 
+// Select which accepted work keeps the direct-retained Tensor input live at restart.
+enum class RetainedTensorTrigger { kClockDrainAll, kArrival };
+
+// Coordinate the clock/DrainAll control and frozen Tensor arrival/outcome tests, including
+// FrozenTensorArrivalRestartRollsBackWithoutReplacement and
+// FrozenTensorRestartRestoreFailureStopsWithoutResumingWork. Configure before run; read
+// observations and reset the shared control only after join.
+struct RetainedTensorRestartProbe {
+  static void reset() {
+    control.reset();
+    paused = false;
+    first_publication_accepted = false;
+    sink_count_at_pause = 0U;
+    restored = false;
+    fail_restore = false;
+    restored_rate = {};
+  }
+
+  [[nodiscard]] static bool wait_for_pause() {
+    paused = control != nullptr && control->wait_until_paused(5s);
+    const std::lock_guard lock(RuntimeLifecycleTensorRateRestartProbeState::mutex);
+    sink_count_at_pause = RuntimeLifecycleTensorRateRestartProbeState::sink_count;
+    return paused;
+  }
+
+  static inline std::shared_ptr<detail::RuntimePreDispatchTestControl> control;
+  static inline bool paused{};
+  static inline bool first_publication_accepted{};
+  static inline std::size_t sink_count_at_pause{};
+  static inline bool restored{};
+  static inline bool fail_restore{};
+  static inline PortRateView restored_rate;
+};
+
+// Publish 11, request a rate-sensitive restart, then publish 22. Retained-input tests wait for
+// the sink's selected clock or arrival before requesting restart and releasing that owner.
+// Used by RunSessionTest.FrozenTensorArrivalRestartPublishesAdmittedReplacement.
 class RuntimeLifecycleTensorRateRestartSourceOperator final : public Operator<> {
  public:
   explicit RuntimeLifecycleTensorRateRestartSourceOperator(
       std::optional<Rate> maximum_rate = std::nullopt,
       LifecycleStage binding_stage = LifecycleStage::kDiscover,
       LifecycleStage restart_from = LifecycleStage::kDiscover,
-      MemoryKind memory_kind = MemoryKind::kHost) noexcept
+      MemoryKind memory_kind = MemoryKind::kHost, bool preserve_retained_sample = false) noexcept
       : maximum_rate_(maximum_rate),
         binding_stage_(binding_stage),
         restart_from_(restart_from),
-        memory_kind_(memory_kind) {}
+        memory_kind_(memory_kind),
+        preserve_retained_sample_(preserve_retained_sample) {}
 
   void setup(OperatorSpec& spec) override {
     auto& builder = spec.output(output, "output").lifecycle_nominal_rate(binding_stage_);
@@ -634,17 +673,30 @@ class RuntimeLifecycleTensorRateRestartSourceOperator final : public Operator<> 
     if (phase_ == 0U) {
       auto emitted = emit_value(kFirstValue, context, false);
       if (emitted) {
+        if (preserve_retained_sample_) {
+          RetainedTensorRestartProbe::first_publication_accepted = true;
+        }
         phase_ = 1U;
       }
       return emitted;
     }
     if (phase_ == 1U) {
-      if (!RuntimeLifecycleTensorRateRestartProbeState::first_sample_observed()) {
+      if (preserve_retained_sample_) {
+        if (!RetainedTensorRestartProbe::wait_for_pause()) {
+          if (RetainedTensorRestartProbe::control != nullptr) {
+            RetainedTensorRestartProbe::control->release();
+          }
+          return fail(ErrorCode::kTimeout);
+        }
+      } else if (!RuntimeLifecycleTensorRateRestartProbeState::first_sample_observed()) {
         return {};
       }
       RuntimeLifecycleTensorRateRestartProbeState::record_restart_requested();
       auto receipt = context.request_restart(LifecycleRestartOptions{.from_stage = restart_from_});
       RuntimeLifecycleTensorRateRestartProbeState::record_restart(receipt.has_value());
+      if (preserve_retained_sample_) {
+        RetainedTensorRestartProbe::control->release();
+      }
       if (!receipt) {
         return fail(receipt.error().code);
       }
@@ -663,6 +715,18 @@ class RuntimeLifecycleTensorRateRestartSourceOperator final : public Operator<> 
   }
 
   LifecycleStatus discover(LifecycleContext& context) noexcept {
+    if (preserve_retained_sample_ &&
+        context.transition_phase() == LifecycleTransitionPhase::kRestoreOld) {
+      auto rate = context.rate(output);
+      if (!rate) {
+        RuntimeLifecycleTensorRateRestartProbeState::fail(rate.error().code);
+        return LifecycleStatus::kFatalFailure;
+      }
+      RetainedTensorRestartProbe::restored = true;
+      RetainedTensorRestartProbe::restored_rate = *rate;
+      return RetainedTensorRestartProbe::fail_restore ? LifecycleStatus::kFatalFailure
+                                                      : LifecycleStatus::kOk;
+    }
     auto bound = context.bind_nominal_rate(
         output, RuntimeLifecycleTensorRateRestartProbeState::discover_rate());
     if (!bound) {
@@ -720,13 +784,18 @@ class RuntimeLifecycleTensorRateRestartSourceOperator final : public Operator<> 
   LifecycleStage binding_stage_{LifecycleStage::kDiscover};
   LifecycleStage restart_from_{LifecycleStage::kDiscover};
   MemoryKind memory_kind_{MemoryKind::kHost};
+  bool preserve_retained_sample_{};
 };
 
+// Record selected Tensor values without retaining callback views. The default clock/DrainAll
+// mode is the baseline-passing retained-selection control; OnEach isolates an arrival witness.
+// Used by RunSessionTest.FrozenTensorArrivalRestartRollsBackWithoutReplacement.
 class RuntimeLifecycleTensorRateRestartSinkOperator final : public Operator<> {
  public:
   explicit RuntimeLifecycleTensorRateRestartSinkOperator(
-      MemoryKind memory_kind = MemoryKind::kHost) noexcept
-      : memory_kind_(memory_kind) {}
+      MemoryKind memory_kind = MemoryKind::kHost,
+      RetainedTensorTrigger trigger = RetainedTensorTrigger::kClockDrainAll) noexcept
+      : memory_kind_(memory_kind), trigger_(trigger) {}
 
   void setup(OperatorSpec& spec) override {
     spec.input(input, "input")
@@ -737,11 +806,26 @@ class RuntimeLifecycleTensorRateRestartSinkOperator final : public Operator<> {
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnClock{.period = 500ms}).input(input, DrainAll{});
+    if (trigger_ == RetainedTensorTrigger::kArrival) {
+      result.trigger(OnEach{input});
+    } else {
+      result.trigger(OnClock{.period = 500ms}).input(input, DrainAll{});
+    }
     return result;
   }
 
   [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override {
+    if (trigger_ == RetainedTensorTrigger::kArrival) {
+      auto sample = input.receive();
+      if (!sample || sample->data.data_as<std::uint64_t>() == nullptr) {
+        const ErrorCode code = sample ? ErrorCode::kFailure : sample.error().code;
+        RuntimeLifecycleTensorRateRestartProbeState::fail(code);
+        return make_unexpected(Error{code});
+      }
+      RuntimeLifecycleTensorRateRestartProbeState::record_sink(
+          *sample->data.data_as<std::uint64_t>());
+      return {};
+    }
     auto batch = input.selected_batch();
     if (!batch) {
       RuntimeLifecycleTensorRateRestartProbeState::fail(batch.error().code);
@@ -762,6 +846,7 @@ class RuntimeLifecycleTensorRateRestartSinkOperator final : public Operator<> {
 
  private:
   MemoryKind memory_kind_{MemoryKind::kHost};
+  RetainedTensorTrigger trigger_{RetainedTensorTrigger::kClockDrainAll};
 };
 
 [[nodiscard]] ExecutionPlan make_runtime_fixed_rate_tensor_evidence_plan(
@@ -845,16 +930,27 @@ class RuntimeLifecycleTensorRateRestartSinkOperator final : public Operator<> {
   return detail::RuntimeTestPlanAccess::with_tensor_output_test_control(plan, control);
 }
 
+// Retained-input variant: each operator has its own partition/owner, so the sink can pause
+// before dispatch while the source submits its self-restart request.
+//   [retained-tensor-source] source.output --[rate-sized direct-retained Tensor]-->
+//                                                sink.input [retained-tensor-sink]
+// The sink uses clock/DrainAll by default or OnEach for the frozen-arrival regressions.
+// Used by RunSessionTest.FrozenTensorArrivalRestartRollsBackWithoutReplacement.
 [[nodiscard]] ExecutionPlan make_runtime_lifecycle_tensor_rate_restart_plan(
     const std::shared_ptr<detail::RuntimeTensorOutputTestControl>& control,
     std::optional<Rate> maximum_rate = std::nullopt,
     LifecycleStage binding_stage = LifecycleStage::kDiscover,
     LifecycleStage restart_from = LifecycleStage::kDiscover,
-    MemoryKind memory_kind = MemoryKind::kHost) {
+    MemoryKind memory_kind = MemoryKind::kHost, bool preserve_retained_sample = false,
+    RetainedTensorTrigger trigger = RetainedTensorTrigger::kClockDrainAll) {
   Graph graph{unique_runtime_graph_name("runtime-lifecycle-tensor-rate-restart")};
   auto source = graph.op<RuntimeLifecycleTensorRateRestartSourceOperator>(
-      "source", maximum_rate, binding_stage, restart_from, memory_kind);
-  auto sink = graph.op<RuntimeLifecycleTensorRateRestartSinkOperator>("sink", memory_kind);
+      "source", maximum_rate, binding_stage, restart_from, memory_kind, preserve_retained_sample);
+  auto sink = graph.op<RuntimeLifecycleTensorRateRestartSinkOperator>("sink", memory_kind, trigger);
+  if (preserve_retained_sample) {
+    graph.partition("retained-tensor-source").add(source);
+    graph.partition("retained-tensor-sink").add(sink);
+  }
   graph.add_flow(source->output, sink->input);
   graph.lifecycle().allow_self_restart(source);
   graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-rate-restart-clock"));
@@ -1217,6 +1313,297 @@ TEST(RunSessionTest, SameDiscoverRateRestartReusesExactTensorBackingWithoutOverl
   EXPECT_EQ(released.peak_live_physical_entry_count, live.physical_slot_count);
   EXPECT_EQ(released.peak_live_requested_payload_backing_bytes,
             static_cast<std::uint64_t>(live.physical_slot_count) * 8U);
+}
+
+// Clock/DrainAll keeps 11 in the temporal selector; OnEach pins it with the frozen arrival.
+// Both must restore the old binding when replacement has no admitted ceiling.
+void expect_retained_tensor_restart_rollback(RetainedTensorTrigger trigger) {
+  auto pools = std::make_shared<detail::RuntimeTensorOutputTestControl>();
+  RuntimeLifecycleTensorRateRestartProbeState::reset(Rate::hz(60U));
+  RetainedTensorRestartProbe::reset();
+  const ExecutionPlan baseline =
+      make_runtime_lifecycle_tensor_rate_restart_plan(pools,
+                                                      std::nullopt,
+                                                      LifecycleStage::kDiscover,
+                                                      LifecycleStage::kDiscover,
+                                                      MemoryKind::kHost,
+                                                      true,
+                                                      trigger);
+  ASSERT_TRUE(baseline.ok()) << baseline.json();
+  const auto compiled = detail::ExecutionPlanAccess::retain(baseline);
+  ASSERT_NE(compiled, nullptr);
+  ASSERT_EQ(compiled->process_local_channel_services.size(), 1U);
+  ASSERT_EQ(compiled->process_local_channel_services.front().delivery_kind,
+            detail::ProcessLocalChannelDeliveryKind::kDirectRetained);
+  const auto parameters = baseline.operator_parameters();
+  const auto is_sink = [](const auto& row) { return row.operator_path == "sink"; };
+  ASSERT_EQ(std::count_if(parameters.begin(), parameters.end(), is_sink), 1);
+  const auto sink = std::find_if(parameters.begin(), parameters.end(), is_sink);
+  ASSERT_NE(sink, parameters.end());
+  // Key setup: pause the intended clock or arrival before compute; the source requests
+  // restart only after 11 was accepted and this pause is observed.
+  const auto barrier = std::make_shared<detail::RuntimePreDispatchTestControl>(
+      sink->owner.id,
+      trigger == RetainedTensorTrigger::kArrival ? detail::RuntimeEventKind::kInputArrival
+                                                 : detail::RuntimeEventKind::kClockTick);
+  RetainedTensorRestartProbe::control = barrier;
+  struct ResetAfterJoin {
+    ~ResetAfterJoin() { RetainedTensorRestartProbe::control.reset(); }
+  };
+  const ResetAfterJoin reset_after_join;
+  const auto diagnostics = std::make_shared<test::run_session::RecordingDiagnosticSink>();
+  const ExecutionPlan recorded =
+      detail::RuntimeTestPlanAccess::with_diagnostic_sink(baseline, diagnostics);
+  const ExecutionPlan plan =
+      detail::RuntimeTestPlanAccess::enable_pre_dispatch_interleaving(recorded, barrier);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  detail::RuntimeTensorOutputTestControl::PoolSnapshot live;
+  {
+    RunSession session = run_async(plan);
+    struct ReleaseBeforeJoin {
+      RunSession& session;
+      const std::shared_ptr<detail::RuntimePreDispatchTestControl>& barrier;
+      ~ReleaseBeforeJoin() {
+        barrier->release();
+        session.request_stop();
+      }
+    };
+    const ReleaseBeforeJoin release_before_join{session, barrier};
+    const bool delivered = RuntimeLifecycleTensorRateRestartProbeState::wait();
+    live = pools->snapshot(0U);
+    barrier->release();
+    session.request_stop();
+    session.wait();
+
+    EXPECT_TRUE(delivered);
+    EXPECT_TRUE(RetainedTensorRestartProbe::paused);
+    EXPECT_TRUE(RetainedTensorRestartProbe::first_publication_accepted);
+    EXPECT_EQ(RetainedTensorRestartProbe::sink_count_at_pause, 0U);
+    EXPECT_EQ(session.termination(), RunTermination::kStopped);
+    ASSERT_EQ(session.diagnostics().size(), 1U);
+    EXPECT_EQ(session.diagnostics().front().severity, DiagnosticSeverity::kWarning);
+    EXPECT_EQ(session.diagnostics().front().token, "QUEUE_REPLACEMENT_NOT_ADMITTED");
+    EXPECT_TRUE(RetainedTensorRestartProbe::restored);
+    EXPECT_EQ(RetainedTensorRestartProbe::restored_rate.resolved_nominal_rate, Rate::hz(60U));
+    {
+      const std::lock_guard lock(RuntimeLifecycleTensorRateRestartProbeState::mutex);
+      EXPECT_FALSE(RuntimeLifecycleTensorRateRestartProbeState::error.has_value());
+      EXPECT_TRUE(RuntimeLifecycleTensorRateRestartProbeState::restart_accepted);
+      // Key assertion: rollback resumes the accepted 11 exactly once, followed by 22,
+      // with the same rate/run identities and without a replacement allocation.
+      EXPECT_EQ(RuntimeLifecycleTensorRateRestartProbeState::sink_count, 2U);
+      EXPECT_EQ(RuntimeLifecycleTensorRateRestartProbeState::first_value, 11U);
+      EXPECT_EQ(RuntimeLifecycleTensorRateRestartProbeState::second_value, 22U);
+      const auto& first = RuntimeLifecycleTensorRateRestartProbeState::first_compute_rate;
+      const auto& second = RuntimeLifecycleTensorRateRestartProbeState::second_compute_rate;
+      EXPECT_EQ(first.resolved_nominal_rate, Rate::hz(60U));
+      EXPECT_EQ(second.resolved_nominal_rate, Rate::hz(60U));
+      EXPECT_EQ(first.run_generation, second.run_generation);
+      EXPECT_EQ(first.rate_generation, second.rate_generation);
+      EXPECT_EQ(RetainedTensorRestartProbe::restored_rate.rate_generation, first.rate_generation);
+    }
+    const auto generations = session.capture_rate_generations();
+    ASSERT_TRUE(generations) << generations.error().message;
+    ASSERT_NE(generations->published(), nullptr);
+    ASSERT_NE(generations->last_rejected(), nullptr);
+    EXPECT_NE(generations->published()->rate_generation,
+              generations->last_rejected()->rate_generation);
+    EXPECT_EQ(generations->last_rejected()->diagnostic.token, "QUEUE_REPLACEMENT_NOT_ADMITTED");
+    const auto providers = generations->provider_allocations(*generations->published());
+    ASSERT_EQ(providers.size(), 1U);
+    const auto* allocation = optional_value(providers.front().allocation_generation);
+    const auto* storage = optional_value(providers.front().storage_binding_generation);
+    ASSERT_NE(allocation, nullptr);
+    ASSERT_NE(storage, nullptr);
+    EXPECT_EQ(allocation->value, 1U);
+    EXPECT_EQ(storage->value, 1U);
+    const auto receipts = diagnostics->snapshot_lifecycle_receipts();
+    ASSERT_EQ(receipts.size(), 1U);
+    ASSERT_EQ(receipts.front().size(), 1U);
+    const auto& receipt = receipts.front().front();
+    EXPECT_EQ(receipt.state, LifecycleTransactionState::kRolledBack);
+    EXPECT_EQ(receipt.recovery, detail::RuntimeLifecycleRecoveryDisposition::kRestoredOldEpoch);
+    EXPECT_EQ(receipt.previous_epoch, 1U);
+    EXPECT_EQ(receipt.candidate_epoch, 2U);
+    EXPECT_EQ(receipt.effective_epoch, 1U);
+    EXPECT_EQ(live.materialization_count, 1U);
+    EXPECT_EQ(live.live_materialization_count, 1U);
+    EXPECT_EQ(live.peak_live_materialization_count, 1U);
+    EXPECT_EQ(live.maximum_allocation_generation, 1U);
+    EXPECT_EQ(live.maximum_published_pool_generation, 1U);
+    EXPECT_EQ(live.allocation_action, detail::RuntimeTensorPoolAllocationAction::kFresh);
+    EXPECT_EQ(live.peak_live_physical_entry_count, live.physical_slot_count);
+  }
+  const auto released = pools->snapshot(0U);
+  EXPECT_EQ(released.live_materialization_count, 0U);
+  EXPECT_EQ(released.live_physical_entry_count, 0U);
+  EXPECT_EQ(released.live_requested_payload_backing_bytes, 0U);
+  EXPECT_EQ(released.peak_live_materialization_count, 1U);
+  EXPECT_EQ(released.active_claim_mask, 0U);
+}
+
+// REQ: LIFECYCLE-012
+TEST(RunSessionTest, RetainedTensorRateRestartRollsBackWithoutLosingPublishedSamples) {
+  expect_retained_tensor_restart_rollback(RetainedTensorTrigger::kClockDrainAll);
+}
+
+// REQ: LIFECYCLE-012
+// REQ: RUNTIME-024
+TEST(RunSessionTest, FrozenTensorArrivalRestartRollsBackWithoutReplacement) {
+  expect_retained_tensor_restart_rollback(RetainedTensorTrigger::kArrival);
+}
+
+// Drive publication and both irreversible/restore failure controls through one retained-input plan.
+enum class FrozenTensorRestartOutcome { kPublished, kPublicationFailure, kRestoreFailure };
+
+void expect_frozen_tensor_restart_outcome(
+    FrozenTensorRestartOutcome expected,
+    RetainedTensorTrigger trigger = RetainedTensorTrigger::kClockDrainAll) {
+  const bool restore_failure = expected == FrozenTensorRestartOutcome::kRestoreFailure;
+  const bool published = expected == FrozenTensorRestartOutcome::kPublished;
+  auto pools = std::make_shared<detail::RuntimeTensorOutputTestControl>();
+  RuntimeLifecycleTensorRateRestartProbeState::reset(Rate::hz(60U));
+  RetainedTensorRestartProbe::reset();
+  RetainedTensorRestartProbe::fail_restore = restore_failure;
+  if (expected == FrozenTensorRestartOutcome::kPublicationFailure) {
+    pools->arm_fault(detail::RuntimeTensorOutputTestFault::kRestartPublicationPreflightFailure);
+  }
+  const ExecutionPlan baseline = make_runtime_lifecycle_tensor_rate_restart_plan(
+      pools,
+      restore_failure ? std::nullopt : std::optional{Rate::hz(120U)},
+      LifecycleStage::kDiscover,
+      LifecycleStage::kDiscover,
+      MemoryKind::kHost,
+      true,
+      trigger);
+  ASSERT_TRUE(baseline.ok()) << baseline.json();
+  const auto compiled = detail::ExecutionPlanAccess::retain(baseline);
+  ASSERT_NE(compiled, nullptr);
+  ASSERT_EQ(compiled->process_local_channel_services.size(), 1U);
+  ASSERT_EQ(compiled->process_local_channel_services.front().delivery_kind,
+            detail::ProcessLocalChannelDeliveryKind::kDirectRetained);
+  const auto parameters = baseline.operator_parameters();
+  const auto sink = std::find_if(parameters.begin(), parameters.end(), [](const auto& row) {
+    return row.operator_path == "sink";
+  });
+  ASSERT_NE(sink, parameters.end());
+  // Key setup: freeze accepted input before source restart. The arrival variant pins 11
+  // through its witness, while the clock variant keeps it in DrainAll's selector.
+  const auto barrier = std::make_shared<detail::RuntimePreDispatchTestControl>(
+      sink->owner.id,
+      trigger == RetainedTensorTrigger::kArrival ? detail::RuntimeEventKind::kInputArrival
+                                                 : detail::RuntimeEventKind::kClockTick);
+  RetainedTensorRestartProbe::control = barrier;
+  struct ResetAfterJoin {
+    ~ResetAfterJoin() { RetainedTensorRestartProbe::control.reset(); }
+  };
+  const ResetAfterJoin reset_after_join;
+  const auto diagnostics = std::make_shared<test::run_session::RecordingDiagnosticSink>();
+  const auto recorded = detail::RuntimeTestPlanAccess::with_diagnostic_sink(baseline, diagnostics);
+  const auto plan =
+      detail::RuntimeTestPlanAccess::enable_pre_dispatch_interleaving(recorded, barrier);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  {
+    RunSession session = run_async(plan);
+    struct ReleaseBeforeJoin {
+      RunSession& session;
+      const std::shared_ptr<detail::RuntimePreDispatchTestControl>& barrier;
+      ~ReleaseBeforeJoin() {
+        barrier->release();
+        session.request_stop();
+      }
+    };
+    const ReleaseBeforeJoin release_before_join{session, barrier};
+    if (published) {
+      std::unique_lock lock(RuntimeLifecycleTensorRateRestartProbeState::mutex);
+      const bool received = RuntimeLifecycleTensorRateRestartProbeState::cv.wait_for(lock, 5s, [] {
+        return RuntimeLifecycleTensorRateRestartProbeState::source_completed &&
+               RuntimeLifecycleTensorRateRestartProbeState::sink_count >= 1U;
+      });
+      EXPECT_TRUE(received);
+      lock.unlock();
+      session.request_stop();
+    } else {
+      const bool failed = session.wait_for(5s);
+      EXPECT_TRUE(failed);
+      if (!failed)
+        session.request_stop();
+    }
+    session.wait();
+    EXPECT_EQ(session.termination(),
+              published ? RunTermination::kStopped : RunTermination::kFailed);
+    EXPECT_TRUE(RetainedTensorRestartProbe::paused);
+    EXPECT_TRUE(RetainedTensorRestartProbe::first_publication_accepted);
+    EXPECT_EQ(RetainedTensorRestartProbe::sink_count_at_pause, 0U);
+    EXPECT_EQ(RetainedTensorRestartProbe::restored, restore_failure);
+    {
+      const std::lock_guard lock(RuntimeLifecycleTensorRateRestartProbeState::mutex);
+      EXPECT_TRUE(RuntimeLifecycleTensorRateRestartProbeState::restart_accepted);
+      EXPECT_EQ(RuntimeLifecycleTensorRateRestartProbeState::source_completed, published);
+      EXPECT_EQ(RuntimeLifecycleTensorRateRestartProbeState::sink_count, published ? 1U : 0U);
+      if (published) {
+        // Key assertion: publication discards old 11 once; only new-generation 22 runs.
+        EXPECT_EQ(RuntimeLifecycleTensorRateRestartProbeState::first_value, 22U);
+      } else {
+        // Key assertion: either failure stops without resuming old or successor work.
+        EXPECT_EQ(RuntimeLifecycleTensorRateRestartProbeState::successor_compute_at,
+                  std::chrono::steady_clock::time_point{});
+      }
+    }
+    const auto receipts = diagnostics->snapshot_lifecycle_receipts();
+    ASSERT_EQ(receipts.size(), 1U);
+    ASSERT_EQ(receipts.front().size(), 1U);
+    const auto& receipt = receipts.front().front();
+    EXPECT_EQ(receipt.state,
+              published ? LifecycleTransactionState::kPublished
+                        : LifecycleTransactionState::kFailedStopped);
+    EXPECT_EQ(receipt.recovery,
+              published ? detail::RuntimeLifecycleRecoveryDisposition::kPublished
+                        : detail::RuntimeLifecycleRecoveryDisposition::kFailedStopped);
+    EXPECT_EQ(receipt.previous_epoch, 1U);
+    EXPECT_EQ(receipt.candidate_epoch, 2U);
+    EXPECT_EQ(receipt.effective_epoch, published ? 2U : 0U);
+    const auto live = pools->snapshot(0U);
+    EXPECT_EQ(live.materialization_count, restore_failure ? 1U : 2U);
+    EXPECT_EQ(live.maximum_published_pool_generation, published ? 2U : 1U);
+    if (published) {
+      EXPECT_EQ(live.allocation_action, detail::RuntimeTensorPoolAllocationAction::kReplaced);
+      EXPECT_EQ(live.maximum_allocation_generation, 2U);
+      EXPECT_EQ(live.peak_live_materialization_count, 2U);
+    }
+  }
+  const auto released = pools->snapshot(0U);
+  EXPECT_EQ(released.live_materialization_count, 0U);
+  EXPECT_EQ(released.live_physical_entry_count, 0U);
+  EXPECT_EQ(released.live_requested_payload_backing_bytes, 0U);
+  EXPECT_EQ(released.active_claim_mask, 0U);
+  EXPECT_EQ(released.peak_live_materialization_count, restore_failure ? 1U : 2U);
+}
+
+// REQ: RUNTIME-024
+// REQ: LIFECYCLE-012
+TEST(RunSessionTest, FrozenTensorRestartPublishesAdmittedReplacement) {
+  expect_frozen_tensor_restart_outcome(FrozenTensorRestartOutcome::kPublished);
+}
+
+// REQ: RUNTIME-024
+// REQ: LIFECYCLE-012
+TEST(RunSessionTest, FrozenTensorArrivalRestartPublishesAdmittedReplacement) {
+  expect_frozen_tensor_restart_outcome(FrozenTensorRestartOutcome::kPublished,
+                                       RetainedTensorTrigger::kArrival);
+}
+
+// REQ: RUNTIME-024
+// REQ: LIFECYCLE-012
+TEST(RunSessionTest, FrozenTensorRestartPublicationFailureNeverRestoresRetiredWork) {
+  expect_frozen_tensor_restart_outcome(FrozenTensorRestartOutcome::kPublicationFailure);
+}
+
+// REQ: RUNTIME-024
+// REQ: LIFECYCLE-012
+TEST(RunSessionTest, FrozenTensorRestartRestoreFailureStopsWithoutResumingWork) {
+  expect_frozen_tensor_restart_outcome(FrozenTensorRestartOutcome::kRestoreFailure);
 }
 
 // REQ: LIFECYCLE-012

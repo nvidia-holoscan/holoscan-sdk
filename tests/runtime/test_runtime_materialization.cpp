@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <holoscan/core/condition.hpp>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -103,11 +105,17 @@ TEST(RuntimeMaterializationTest, ProviderReportingPreservesIndependentOptionalEv
 // callbacks are not called when materialization fails before reaching kStart.
 class LifecycleMaterializationProbeOperator final : public Operator<> {
  public:
-  void setup(OperatorSpec& spec) override { spec.spin_source(spin_, "activation").capacity(1U); }
+  void setup(OperatorSpec& spec) override {
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
+  }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_});
+    result.trigger(
+        OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -121,7 +129,9 @@ class LifecycleMaterializationProbeOperator final : public Operator<> {
   static inline std::atomic<std::uint32_t> stop_count{};
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 // Compiles one direct-host Tensor output whose queue and pool geometry become concrete only after
@@ -277,11 +287,17 @@ class CudaGreenContextCompletionProbeOperator final : public Operator<> {
     kStop,
   };
 
-  void setup(OperatorSpec& spec) override { spec.spin_source(spin_, "activation").capacity(1U); }
+  void setup(OperatorSpec& spec) override {
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
+  }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_});
+    result.trigger(
+        OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -309,7 +325,9 @@ class CudaGreenContextCompletionProbeOperator final : public Operator<> {
       TerminationRequest::kNone};
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 // Launches one stream-directed CUDA host callback without declaring Tensor ports. Used by
@@ -1187,6 +1205,47 @@ TEST(RuntimeMaterializationTest, RunSessionPreservesDetailedCudaMaterializationD
   EXPECT_TRUE(details.front().cuda_execution.stream_id.empty());
 }
 
+// REQ: RUNTIME-110
+TEST(RuntimeMaterializationTest,
+     ResourceCleanupExcludesPersistentStreamsAndFinalShutdownFencesAll) {
+  auto driver_state = cuda_test::make_state();
+  const cuda_test::FakeDriverScope driver_scope(driver_state);
+  const ExecutionPlan plan = fake_green_context_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto state = ExecutionPlanAccess::retain(plan);
+  auto operators = reconstruct_operators(*state);
+  ASSERT_TRUE(operators);
+  auto resources = RuntimeCudaExecutionResources::create(
+      *state, *operators, RunGenerationId{180U}, green_process_group(*state));
+  ASSERT_TRUE(resources) << resources.error().message;
+  ASSERT_EQ(driver_state.created_streams.size(), 2U);
+  const std::array<cudaStream_t, 1U> persistent{
+      reinterpret_cast<cudaStream_t>(driver_state.created_streams.front())};
+  // A persistent stream cannot complete while the unrelated operator restarts. A fake-driver
+  // failure makes any accidental synchronization observable without requiring device hardware.
+  driver_state.fail_stream_synchronize = driver_state.created_streams.front();
+  driver_state.synchronized_streams.clear();
+  ASSERT_TRUE((*resources)->synchronize_submitted(nullptr, persistent));
+  EXPECT_EQ(driver_state.synchronized_streams,
+            (std::vector<CUstream>{driver_state.created_streams.back()}));
+  // Repeated restart fences must remain fresh and leave stream admission open.
+  ASSERT_TRUE((*resources)->synchronize_submitted(nullptr, persistent));
+  EXPECT_EQ(driver_state.synchronized_streams.size(), 2U);
+  EXPECT_TRUE(driver_state.destroyed_streams.empty());
+  driver_state.fail_stream_synchronize.reset();
+  driver_state.synchronized_streams.clear();
+  // After graph stop, ordinary callback work on that stream must be fenced again.
+  ASSERT_TRUE((*resources)->synchronize_submitted());
+  EXPECT_TRUE(
+      destroyed_exactly_once(driver_state.created_streams, driver_state.synchronized_streams));
+  driver_state.synchronized_streams.clear();
+  ASSERT_TRUE((*resources)->shutdown());
+  for (const auto stream : driver_state.created_streams) {
+    EXPECT_GE(std::ranges::count(driver_state.synchronized_streams, stream), 1);
+  }
+  EXPECT_TRUE(destroyed_exactly_once(driver_state.created_streams, driver_state.destroyed_streams));
+}
+
 // REQ: RUNTIME-056
 TEST(RuntimeMaterializationTest, StreamBindingMismatchRetainsExpectedAndObservedContext) {
   auto driver_state = cuda_test::make_state();
@@ -1982,6 +2041,85 @@ TEST(RuntimeMaterializationTest, StreamLifetimeClosesBeforeSyncAndRetiresAfterIn
   ASSERT_TRUE((*resources)->shutdown());
   EXPECT_EQ(driver_state.stream_synchronize_calls, 2U * driver_state.created_streams.size());
   EXPECT_TRUE(destroyed_exactly_once(driver_state.created_streams, driver_state.destroyed_streams));
+}
+
+// REQ: OPERATOR-087
+TEST(RuntimeMaterializationTest, ResourceBarrierSynchronizesFreshlyWithoutRetiringStreams) {
+  using Lifetime = holomq::cuda::StreamLifetime;
+  auto driver_state = cuda_test::make_state();
+  driver_state.uuid_offset = 0x94U;
+  const cuda_test::FakeDriverScope driver_scope(driver_state);
+  const ExecutionPlan plan = fake_green_context_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto state = ExecutionPlanAccess::retain(plan);
+  auto operators = reconstruct_operators(*state);
+  ASSERT_TRUE(operators);
+  auto resources = RuntimeCudaExecutionResources::create(
+      *state, *operators, RunGenerationId{244U}, green_process_group(*state));
+  ASSERT_TRUE(resources);
+  const auto stream_count = driver_state.created_streams.size();
+  ASSERT_GT(stream_count, 0U);
+  driver_state.stream_synchronize_hook = [&] {
+    for (const auto& instance : *operators) {
+      EXPECT_EQ(instance.compute_stream_lifetime->state(), Lifetime::State::kOpen);
+      EXPECT_TRUE(instance.compute_stream_lifetime->try_pin().pin);
+    }
+    EXPECT_TRUE(driver_state.destroyed_streams.empty());
+  };
+  ASSERT_TRUE((*resources)->synchronize_submitted());
+  EXPECT_EQ(driver_state.stream_synchronize_calls, stream_count);
+  ASSERT_TRUE((*resources)->synchronize_submitted());
+  EXPECT_EQ(driver_state.stream_synchronize_calls, 2U * stream_count);
+  for (const auto& instance : *operators) {
+    EXPECT_EQ(instance.compute_stream_lifetime->state(), Lifetime::State::kOpen);
+    EXPECT_TRUE(instance.compute_stream_lifetime->try_pin().pin);
+  }
+  driver_state.stream_synchronize_hook = nullptr;
+  ASSERT_TRUE((*resources)->shutdown());
+  EXPECT_GT(driver_state.stream_synchronize_calls, 2U * stream_count);
+  EXPECT_TRUE(destroyed_exactly_once(driver_state.created_streams, driver_state.destroyed_streams));
+}
+
+// REQ: OPERATOR-087
+TEST(RuntimeMaterializationTest,
+     LaterResourceBarrierPreservesExactNativeFailureWithoutClosingAdmission) {
+  using Lifetime = holomq::cuda::StreamLifetime;
+  auto driver_state = cuda_test::make_state();
+  driver_state.uuid_offset = 0x95U;
+  const cuda_test::FakeDriverScope driver_scope(driver_state);
+  const ExecutionPlan plan = fake_green_context_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto state = ExecutionPlanAccess::retain(plan);
+  auto operators = reconstruct_operators(*state);
+  ASSERT_TRUE(operators);
+  auto resources = RuntimeCudaExecutionResources::create(
+      *state, *operators, RunGenerationId{245U}, green_process_group(*state));
+  ASSERT_TRUE(resources);
+  ASSERT_TRUE((*resources)->synchronize_submitted());
+  const auto before_failure = driver_state.stream_synchronize_calls;
+  driver_state.stream_synchronize_result = CUDA_ERROR_UNKNOWN;
+  RuntimeCudaExecutionDiagnostic diagnostic;
+  const auto failed = (*resources)->synchronize_submitted(&diagnostic);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error().code, ErrorCode::kFailure);
+  EXPECT_NE(failed.error().message.find("cuStreamSynchronize"), std::string::npos);
+  EXPECT_EQ(driver_state.stream_synchronize_calls, before_failure + 1U);
+  ASSERT_FALSE(plan.cuda_compute_streams().empty());
+  const auto& stream = plan.cuda_compute_streams().front();
+  EXPECT_EQ(diagnostic.operation, "resource_stream_sync");
+  EXPECT_EQ(diagnostic.device, stream.device);
+  EXPECT_EQ(diagnostic.stream_id, stream.stream_id);
+  EXPECT_EQ(diagnostic.run_generation, RunGenerationId{245U});
+  EXPECT_EQ(diagnostic.driver_result, static_cast<std::int32_t>(CUDA_ERROR_UNKNOWN));
+  for (const auto& instance : *operators) {
+    EXPECT_EQ(instance.compute_stream_lifetime->state(), Lifetime::State::kOpen);
+    EXPECT_TRUE(instance.compute_stream_lifetime->try_pin().pin);
+  }
+  EXPECT_TRUE(driver_state.destroyed_streams.empty());
+  // This direct seam test has no submitted work. Restore the shim so normal test teardown is safe;
+  // the separate RunSession test proves failure-driven native-owner quarantine.
+  driver_state.stream_synchronize_result = CUDA_SUCCESS;
+  ASSERT_TRUE((*resources)->shutdown());
 }
 
 // REQ: LIFECYCLE-011

@@ -197,8 +197,22 @@ def _unqualified_type_present(code: str, name: str) -> bool:
     return False
 
 
+def _fern_route_segment(segment: str) -> str:
+    """Return the published Fern route segment for a generated file name.
+
+    Fern lowercases route segments and drops underscores, so ``set_log_level.mdx``
+    is published at ``setloglevel`` and ``hash_holoscanTag.mdx`` at
+    ``hashholoscantag``. Linking to the file name keeps the underscores and
+    yields a path that does not exist on the published site.
+    """
+    if segment in (".", ".."):
+        return segment
+    return segment.replace("_", "").lower()
+
+
 def _relative_api_target(path: Path, target_path: Path) -> str:
-    return os.path.relpath(target_path.with_suffix(""), path.parent).replace(os.sep, "/").lower()
+    relative = os.path.relpath(target_path.with_suffix(""), path.parent).replace(os.sep, "/")
+    return "/".join(_fern_route_segment(segment) for segment in relative.split("/"))
 
 
 def _unique_short_api_targets(targets: dict[str, Path]) -> dict[str, Path]:

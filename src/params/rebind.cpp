@@ -273,6 +273,9 @@ struct OperatorAliasIndex {
   std::vector<std::size_t> by_source;
   std::vector<std::size_t> by_target;
   bool valid{true};
+  bool malformed{};
+  // Borrowed from the caller options, which outlive validation and error construction.
+  const ParamOperatorAlias* rejected_alias{};
 };
 
 [[nodiscard]] int compare_text(std::string_view lhs, std::string_view rhs) noexcept {
@@ -288,12 +291,16 @@ struct OperatorAliasIndex {
     if (alias.from_path.segments().empty() || alias.to_path.segments().empty() ||
         alias.from_schema_version == 0U || alias.to_schema_version == 0U) {
       index.valid = false;
+      index.malformed = true;
+      index.rejected_alias = &alias;
       return index;
     }
     std::string from_path = render_path(alias.from_path);
     std::string to_path = render_path(alias.to_path);
     if (from_path.size() > kMaxPathBytes || to_path.size() > kMaxPathBytes) {
       index.valid = false;
+      index.malformed = true;
+      index.rejected_alias = &alias;
       return index;
     }
     index.entries.push_back(OperatorAliasIndexEntry{.from_path = std::move(from_path),
@@ -310,12 +317,14 @@ struct OperatorAliasIndex {
   std::ranges::sort(index.by_source, [&](std::size_t lhs_index, std::size_t rhs_index) {
     const auto& lhs = index.entries[lhs_index];
     const auto& rhs = index.entries[rhs_index];
-    return std::tie(lhs.from_path, lhs.from_version) < std::tie(rhs.from_path, rhs.from_version);
+    return std::tie(lhs.from_path, lhs.from_version, lhs.ordinal) <
+           std::tie(rhs.from_path, rhs.from_version, rhs.ordinal);
   });
   std::ranges::sort(index.by_target, [&](std::size_t lhs_index, std::size_t rhs_index) {
     const auto& lhs = index.entries[lhs_index];
     const auto& rhs = index.entries[rhs_index];
-    return std::tie(lhs.to_path, lhs.to_version) < std::tie(rhs.to_path, rhs.to_version);
+    return std::tie(lhs.to_path, lhs.to_version, lhs.ordinal) <
+           std::tie(rhs.to_path, rhs.to_version, rhs.ordinal);
   });
   const auto duplicate_source = std::ranges::adjacent_find(
       index.by_source, [&](std::size_t lhs_index, std::size_t rhs_index) {
@@ -331,6 +340,11 @@ struct OperatorAliasIndex {
       });
   index.valid =
       duplicate_source == index.by_source.end() && duplicate_target == index.by_target.end();
+  if (duplicate_source != index.by_source.end()) {
+    index.rejected_alias = index.entries[*duplicate_source].alias;
+  } else if (duplicate_target != index.by_target.end()) {
+    index.rejected_alias = index.entries[*duplicate_target].alias;
+  }
   return index;
 }
 
@@ -357,6 +371,9 @@ struct FieldAliasIndex {
   std::vector<std::size_t> by_source;
   std::vector<std::size_t> by_target;
   bool valid{true};
+  bool malformed{};
+  // Borrowed from the caller options, which outlive validation and error construction.
+  const ParamFieldAlias* rejected_alias{};
 };
 
 [[nodiscard]] FieldAliasIndex make_field_alias_index(std::span<const ParamFieldAlias> aliases) {
@@ -367,6 +384,8 @@ struct FieldAliasIndex {
         alias.to_schema_id.size() > kMaxSchemaIdBytes || alias.from_schema_version == 0U ||
         alias.to_schema_version == 0U || alias.from_field_id == 0U || alias.to_field_id == 0U) {
       index.valid = false;
+      index.malformed = true;
+      index.rejected_alias = &alias;
       return index;
     }
   }
@@ -377,14 +396,14 @@ struct FieldAliasIndex {
   std::ranges::sort(index.by_source, [&](std::size_t lhs_index, std::size_t rhs_index) {
     const auto& lhs = aliases[lhs_index];
     const auto& rhs = aliases[rhs_index];
-    return std::tie(lhs.from_schema_id, lhs.from_schema_version, lhs.from_field_id) <
-           std::tie(rhs.from_schema_id, rhs.from_schema_version, rhs.from_field_id);
+    return std::tie(lhs.from_schema_id, lhs.from_schema_version, lhs.from_field_id, lhs_index) <
+           std::tie(rhs.from_schema_id, rhs.from_schema_version, rhs.from_field_id, rhs_index);
   });
   std::ranges::sort(index.by_target, [&](std::size_t lhs_index, std::size_t rhs_index) {
     const auto& lhs = aliases[lhs_index];
     const auto& rhs = aliases[rhs_index];
-    return std::tie(lhs.to_schema_id, lhs.to_schema_version, lhs.to_field_id) <
-           std::tie(rhs.to_schema_id, rhs.to_schema_version, rhs.to_field_id);
+    return std::tie(lhs.to_schema_id, lhs.to_schema_version, lhs.to_field_id, lhs_index) <
+           std::tie(rhs.to_schema_id, rhs.to_schema_version, rhs.to_field_id, rhs_index);
   });
   const auto duplicate_source = std::ranges::adjacent_find(
       index.by_source, [&](std::size_t lhs_index, std::size_t rhs_index) {
@@ -403,6 +422,11 @@ struct FieldAliasIndex {
       });
   index.valid =
       duplicate_source == index.by_source.end() && duplicate_target == index.by_target.end();
+  if (duplicate_source != index.by_source.end()) {
+    index.rejected_alias = &aliases[*duplicate_source];
+  } else if (duplicate_target != index.by_target.end()) {
+    index.rejected_alias = &aliases[*duplicate_target];
+  }
   return index;
 }
 
@@ -743,17 +767,31 @@ ParamRebindResult<ParamRebindProvenance> set_params(Graph& graph, const ParamSna
   try {
     const OperatorAliasIndex operator_aliases = make_operator_alias_index(options.operator_aliases);
     if (!operator_aliases.valid) {
+      const auto& alias = *operator_aliases.rejected_alias;
       return make_unexpected(rebind_error(ParamRebindErrorCode::kAliasConflict,
                                           ParamToolErrorCode::kInvalidArgument,
-                                          "PARAM_REBIND_OPERATOR_ALIAS_CONFLICT",
-                                          ParamRebindStage::kOperatorAlias));
+                                          operator_aliases.malformed
+                                              ? "PARAM_REBIND_OPERATOR_ALIAS_INVALID"
+                                              : "PARAM_REBIND_OPERATOR_ALIAS_CONFLICT",
+                                          ParamRebindStage::kOperatorAlias,
+                                          render_path(alias.from_path),
+                                          render_path(alias.to_path)));
     }
     const FieldAliasIndex field_aliases = make_field_alias_index(options.field_aliases);
     if (!field_aliases.valid) {
+      const auto& alias = *field_aliases.rejected_alias;
       return make_unexpected(rebind_error(ParamRebindErrorCode::kAliasConflict,
                                           ParamToolErrorCode::kInvalidArgument,
-                                          "PARAM_REBIND_FIELD_ALIAS_CONFLICT",
-                                          ParamRebindStage::kFieldAlias));
+                                          field_aliases.malformed
+                                              ? "PARAM_REBIND_FIELD_ALIAS_INVALID"
+                                              : "PARAM_REBIND_FIELD_ALIAS_CONFLICT",
+                                          ParamRebindStage::kFieldAlias,
+                                          {},
+                                          {},
+                                          alias.from_schema_id,
+                                          alias.to_schema_id,
+                                          alias.from_field_id,
+                                          alias.to_field_id));
     }
     const SnapshotScopeSelector source_scope = make_scope_selector(snapshot.scope());
     const SnapshotOperatorIndex source_index = make_snapshot_operator_index(snapshot);

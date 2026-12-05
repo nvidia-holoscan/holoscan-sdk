@@ -19,8 +19,7 @@ cuda_stream_pool:
   max_size: 4
 cuda_green_context_pool:
   num_partitions: 2
-  # Length must equal num_partitions. Each entry is a partition's SM count and must be a multiple
-  # of the device's structured_sm_quantum (query with query_cuda_green_context_capability at
-  # runtime; typical values on modern NVIDIA parts are 8 or 12). The values below are a
-  # conservative-small default that fits on any device supporting green contexts.
+  # Exact SM counts: query query_cuda_green_context_capability for the target device.
+  # Each count must meet min_sm_partition_size and structured_sm_quantum alignment;
+  # the device must admit both groups. [8, 8] is an example, not a portable default.
   sms_per_partition: [8, 8]

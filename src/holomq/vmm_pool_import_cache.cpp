@@ -8,9 +8,11 @@
 #include <memory>
 
 #include "buffer_pool/sync/stream_release.hpp"
+#if !defined(_WIN32)
 #include "fd_pass/client.hpp"
 #include "fd_pass/protocol.hpp"
 #include "fd_pass/sockaddr.hpp"
+#endif
 
 #include <holomq/logger.hpp>
 
@@ -106,12 +108,14 @@ std::optional<std::int32_t> device_ordinal_for_location(
 VmmPoolImportCache::VmmPoolImportCache(VmmPoolImportCache&& other) noexcept {
   const std::unique_lock lock(other.entries_mutex_);
   entries_ = std::move(other.entries_);
+  in_flight_ = std::move(other.in_flight_);
 }
 
 VmmPoolImportCache& VmmPoolImportCache::operator=(VmmPoolImportCache&& other) noexcept {
   if (this != &other) {
     const std::scoped_lock lock(entries_mutex_, other.entries_mutex_);
     entries_ = std::move(other.entries_);
+    in_flight_ = std::move(other.in_flight_);
   }
   return *this;
 }
@@ -247,6 +251,12 @@ auto VmmPoolImportCache::cached_pool_base(const std::shared_ptr<VmmPoolImportEnt
 
 auto VmmPoolImportCache::import_pool_base(const VmmPoolImportDescriptor& descriptor) noexcept
     -> std::optional<VmmPoolImportBase> {
+#if defined(_WIN32)
+  // Public Context import methods reject this capability with kNotSupported before mapping.
+  static_cast<void>(descriptor);
+  HOLOMQ_LOG_ERROR("CUDA VMM import unavailable: Windows native handle exchange is required");
+  return std::nullopt;
+#else
   if (descriptor.pool_total_bytes == 0U || descriptor.slot_stride_bytes == 0U ||
       descriptor.pool_cookie == 0U) {
     HOLOMQ_LOG_ERROR("CUDA VMM import failed: invalid descriptor");
@@ -276,27 +286,64 @@ auto VmmPoolImportCache::import_pool_base(const VmmPoolImportDescriptor& descrip
     }
   }
 
-  const std::unique_lock lock(entries_mutex_);
-  const auto existing = entries_.find(key);
-  if (existing != entries_.end()) {
-    return cached_pool_base(existing->second, descriptor);
-  }
+  // Double-check under unique_lock: another thread may have inserted, or already be importing,
+  // between the shared_lock check above and here. Cached fast-path threads (shared_lock) are
+  // never blocked by a stalled fd-pass connect/recv, but concurrent misses for the *same* key
+  // must not each perform their own FD transfer and CUDA mapping -- that would multiply socket
+  // traffic, FD creation, and CUDA address reservation/mapping on every cold pool discovery, and
+  // contradicts the single-flight guarantee this class documents. A miss either claims the
+  // importer role for this key or waits on the thread that already claimed it.
+  std::shared_ptr<InFlightImport> in_flight;
+  {
+    std::unique_lock lock(entries_mutex_);
+    const auto existing = entries_.find(key);
+    if (existing != entries_.end()) {
+      return cached_pool_base(existing->second, descriptor);
+    }
+
+    const auto in_flight_it = in_flight_.find(key);
+    if (in_flight_it != in_flight_.end()) {
+      in_flight = in_flight_it->second;
+      import_cv_.wait(lock, [&] { return in_flight->done; });
+      const auto done_entry = entries_.find(key);
+      if (done_entry != entries_.end()) {
+        return cached_pool_base(done_entry->second, descriptor);
+      }
+      return std::nullopt;  // the importing thread failed
+    }
+
+    in_flight = std::make_shared<InFlightImport>();
+    in_flight_.emplace(key, in_flight);
+  }  // unique_lock released — blocking IO proceeds without holding any lock; only the thread that
+     // claimed the importer role above reaches the code below
 
   const fd_pass::Request req{descriptor.pool_cookie};
   auto fd_client_or = fd_pass::Client::create(socket_path);
   if (!fd_client_or.has_value()) {
     HOLOMQ_LOG_ERROR("CUDA VMM import failed: fd_pass client create failed");
+    const std::unique_lock finish_lock(entries_mutex_);
+    in_flight_.erase(key);
+    in_flight->done = true;
+    import_cv_.notify_all();
     return std::nullopt;
   }
   auto fd_or = std::move(fd_client_or).value().send_request(req);
   if (!fd_or.has_value()) {
     HOLOMQ_LOG_ERROR("CUDA VMM import failed: fd_pass request failed");
+    const std::unique_lock finish_lock(entries_mutex_);
+    in_flight_.erase(key);
+    in_flight->done = true;
+    import_cv_.notify_all();
     return std::nullopt;
   }
   auto entry_or = VmmPoolImportCache::VmmPoolImportEntry::import(std::move(fd_or).value(),
                                                                  descriptor.pool_total_bytes,
                                                                  descriptor.slot_stride_bytes,
                                                                  descriptor.cuda_device_ordinal);
+  const std::unique_lock finish_lock(entries_mutex_);
+  in_flight_.erase(key);
+  in_flight->done = true;
+  import_cv_.notify_all();
   if (!entry_or.has_value()) {
     return std::nullopt;
   }
@@ -313,6 +360,7 @@ auto VmmPoolImportCache::import_pool_base(const VmmPoolImportDescriptor& descrip
   } catch (...) {
     return std::nullopt;
   }
+#endif
 }
 
 }  // namespace holomq

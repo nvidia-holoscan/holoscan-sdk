@@ -229,6 +229,10 @@ class TensorRecorder final : public holoscan::Operator<> {
     graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
 
     holoscan::CompileOptions options;
+
+    options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+    options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
     options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
         .operator_path = "feeder",
         .output_port = params.input_port_name,

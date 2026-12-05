@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -17,6 +18,7 @@
 
 #include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/errors.hpp>
+#include <holoscan/core/graph_records.hpp>
 #include <holoscan/core/lifecycle.hpp>
 #include <holoscan/core/run_session.hpp>
 #include <holoscan/core/source_id.hpp>
@@ -130,6 +132,8 @@ static_assert(std::is_trivially_copyable_v<RuntimeLifecycleReceiptDiagnostic>);
 /// same integral reference-clock nanosecond; exact comparison remains the classification source.
 struct RuntimeMaxStartDelayMissDiagnostic {
   bool present{};
+  /// True means the coordinates describe Runtime runnable eligibility, not a new input witness.
+  bool runtime_runnable_coordinate{};
   MaxStartDelaySourceCoordinateKind source_coordinate{
       MaxStartDelaySourceCoordinateKind::kTriggerSample};
   TimePoint source_decision_time{};
@@ -457,6 +461,24 @@ class RuntimeDiagnosticBuffer {
       evidence.mismatches.push_back(
           {mismatch.field.data(), mismatch.provided.data(), mismatch.required.data()});
       evidence.truncated = evidence.truncated || mismatch.truncated;
+      if (mismatch.related_port) {
+        const auto ports = graph.ports();
+        const auto related = std::ranges::find_if(ports, [&](const PortRecord& port) {
+          return port.id.value == mismatch.related_port.value();
+        });
+        if (related != ports.end()) {
+          const auto vertices = graph.vertices();
+          const auto owner = std::ranges::find(vertices, related->owner, &VertexRecord::id);
+          evidence.related_source = DiagnosticSource{
+              .graph_generation = source.graph_generation,
+              .graph = owner != vertices.end() ? owner->graph : GraphId{},
+              .vertex = related->owner,
+              .port = mismatch.related_port,
+          };
+          evidence.related_operator_path = diagnostic_operator_path(graph, related->owner);
+          evidence.related_port_name = related->name;
+        }
+      }
     }
     if (detail != nullptr && !detail->cuda_execution.mismatch.field.empty()) {
       evidence.mismatches.push_back(detail->cuda_execution.mismatch);

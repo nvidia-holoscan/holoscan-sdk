@@ -14,6 +14,7 @@ target_link_libraries(contract_missing_data PRIVATE holoscan::core Threads::Thre
 holoscan_configure_example_install(contract_missing_data)
 
 if(BUILD_TESTING)
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     add_test(NAME EXAMPLE_CPP_CONTRACT_MISSING_DATA_TEST COMMAND contract_missing_data)
     set_tests_properties(EXAMPLE_CPP_CONTRACT_MISSING_DATA_TEST

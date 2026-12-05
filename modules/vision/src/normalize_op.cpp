@@ -21,14 +21,18 @@
 #include <holoscan/vision/normalize_op.hpp>
 
 #include "detail/cvcuda_tensor.hpp"
+#include "detail/image_filter.hpp"
 #include "detail/image_payload.hpp"
 
 namespace holoscan::vision {
-namespace {
 
-constexpr TensorRepresentation kCudaTensorRepresentation{
-    .memory_kind = MemoryKind::kCudaDevice,
-};
+const void* NormalizeOp::graph_operator_type_token(std::type_identity<NormalizeOp>) noexcept {
+  // Writable storage keeps distinct concrete identities separate under data folding.
+  static constinit std::byte token{};
+  return &token;
+}
+
+namespace {
 
 struct ChannelValues {
   float4 values{};
@@ -109,23 +113,12 @@ void NormalizeOp::setup(OperatorSpec& spec) {
   if (!valid_scale) {
     throw RuntimeError(valid_scale.error());
   }
-  spec.input(input, "input")
-      .queue_depth(1U)
-      .tensor_field(schema::ImageTensorFields::data)
-      .expects_tensor(TensorInputSpec{
-          .representation = kCudaTensorRepresentation,
-          .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
-      });
-  spec.output(output, "output")
-      .tensor_field(schema::ImageTensorFields::data)
-      .produces_tensor(
-          TensorOutputSpec{
-              .representation = {.memory_kind = MemoryKind::kCudaDevice,
-                                 .strides = TensorStridePolicy::kContiguousOnly},
-              .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
-              .storage = TensorOutputStorage::kRuntimePool,
-          },
-          input_max_byte_span(input));
+  detail::setup_image_filter(
+      spec,
+      input,
+      output,
+      input_max_byte_span(input),
+      {.change = detail::ImageFieldChange::kPreserve, .values_may_change = true});
 }
 
 Contract NormalizeOp::contract() const {

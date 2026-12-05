@@ -23,9 +23,11 @@
 
 #include <gtest/gtest.h>
 
+#include <holoscan/core/condition.hpp>
 #include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/managed_shutdown_signals.hpp>
 #include <holoscan/logger/logger.hpp>
+#include <holoscan/time/realtime_clock.hpp>
 #include <holoscan/time/synthetic_clock.hpp>
 
 #include "common/allocation_counter.hpp"
@@ -74,13 +76,17 @@ class DiagnosticReplayProbe final : public Operator<> {
       spec.output(output_, "output");
     }
     if (direct_) {
-      spec.spin_source(spin_, "activation").capacity(1U);
+      spin_ = holoscan::condition(
+          "activation",
+          &std::remove_cvref_t<decltype(*this)>::condition_ready,
+          holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     }
   }
   Contract contract() const override {
     Contract result;
     if (direct_) {
-      result.trigger(OnSpin{.event = spin_});
+      result.trigger(
+          OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     } else {
       result.trigger(OnClock{.period = 1ms});
     }
@@ -99,7 +105,9 @@ class DiagnosticReplayProbe final : public Operator<> {
 
  private:
   bool direct_{};
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   Output<std::uint32_t> output_;
 };
 
@@ -538,7 +546,12 @@ TEST(RunSessionTest, ExplicitHelperReportsPublishedWarningPrefixWithoutWaiting) 
   testing::internal::CaptureStderr();
   session.request_stop();
   session.wait();
-  EXPECT_TRUE(testing::internal::GetCapturedStderr().empty());
+  const auto stop_output = testing::internal::GetCapturedStderr();
+  RecordProperty("stop_stderr", stop_output);
+  // The automatic Core policy must not present a failure summary or repeat the warning during
+  // stop. Independent transport logging, such as an interrupted HoloMQ send, remains available.
+  EXPECT_EQ(stop_output.find("RunSession failed:"), std::string::npos) << stop_output;
+  EXPECT_EQ(stop_output.find(token), std::string::npos) << stop_output;
   EXPECT_EQ(session.termination(), RunTermination::kStopped);
   EXPECT_EQ(prefix.front().token, token);
   testing::internal::CaptureStderr();
@@ -684,6 +697,7 @@ TEST(RunSessionTest, RepeatedFailedRunsEachAttemptOneTerminalSummary) {
 // exact bounded diagnostic rather than wrap, reuse a Tag, or collapse the cause into generic
 // readiness failure.
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 TEST(RunSessionTest, TrueTagSequenceExhaustionPublishesExactTerminalDiagnostic) {
   test::RuntimeProbeState::reset();
   const ExecutionPlan direct = test::enable_direct_runtime(test::make_runtime_test_plan(), 2U);
@@ -717,6 +731,110 @@ TEST(RunSessionTest, TrueTagSequenceExhaustionPublishesExactTerminalDiagnostic) 
   ASSERT_EQ(published.front().size(), 1U);
   EXPECT_TRUE(published.front().front().present);
   EXPECT_EQ(published.front().front().error.code, ErrorCode::kResourceExhausted);
+}
+
+class BlockingResultProbe : public Operator<> {
+ public:
+  explicit BlockingResultProbe(bool fail) : fail_(fail) {}
+  void setup(OperatorSpec& spec) override { spec.output(out); }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1ms}).complete_after(ComputeCalls{.limit = 1U});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    if (fail_) {
+      return make_unexpected(Error{ErrorCode::kInvalidArgument, "named compute failure"});
+    }
+    return {};
+  }
+  Output<std::uint32_t> out{"samples"};
+
+ private:
+  bool fail_{};
+};
+
+// REQ: RUNTIME-060
+// REQ: RUNTIME-098
+TEST(RunSessionTest, BlockingResultRetainsExactOutcomeAndNamedAutomaticFailures) {
+  const test::ScopedDiagnosticLogger logger{LogLevel::ERROR};
+  const AutomaticDiagnosticPreferenceGuard guard;
+  set_automatic_diagnostic_logging_enabled(true);
+  for (const bool fail : {false, true}) {
+    Graph graph{"blocking-result"};
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    (void)graph.op<BlockingResultProbe>("named-producer", fail);
+    const auto plan = compile(graph);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    testing::internal::CaptureStderr();
+    auto session = run_and_wait(plan, RunSignalPolicy::kCallerManaged);
+    const auto output = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(session.termination(), fail ? RunTermination::kFailed : RunTermination::kCompleted);
+    EXPECT_EQ(session.diagnostics().empty(), !fail) << output;
+    if (fail) {
+      EXPECT_NE(output.find("named-producer"), std::string::npos) << output;
+      EXPECT_NE(output.find("named compute failure"), std::string::npos) << output;
+    }
+  }
+}
+
+// REQ: RUNTIME-098
+TEST(RunSessionTest, BlockingResultUsesExplicitManagedDomainAndRejectsSpentAdmission) {
+  const test::ScopedDiagnosticLogger logger{LogLevel::ERROR};
+  const AutomaticDiagnosticPreferenceGuard guard;
+  set_automatic_diagnostic_logging_enabled(true);
+  Graph graph{"managed-blocking-result"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  (void)graph.op<BlockingResultProbe>("named-source", false);
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto created = ManagedShutdownSignals::create();
+  ASSERT_TRUE(created);
+  auto signals = std::move(*created);
+  {
+    auto session = run_and_wait(plan, signals);
+    EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+    EXPECT_TRUE(session.diagnostics().empty());
+  }
+  testing::internal::CaptureStderr();
+  auto failed = run_and_wait(plan, signals);
+  const auto output = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(failed.termination(), RunTermination::kFailed);
+  ASSERT_FALSE(failed.diagnostics().empty());
+  EXPECT_EQ(failed.diagnostics().front().source.graph_generation, plan.graph().generation());
+  EXPECT_NE(output.find("RUNTIME_MANAGED_SIGNAL_OWNER_BUSY"), std::string::npos) << output;
+  EXPECT_EQ(output.find("vertex=unknown"), std::string::npos) << output;
+  ASSERT_TRUE(signals.close());
+}
+
+// REQ: RUNTIME-098
+TEST(RunSessionTest, BlockingResultStartupFailureRetainsNamedAutomaticContext) {
+  const test::ScopedDiagnosticLogger logger{LogLevel::ERROR};
+  const AutomaticDiagnosticPreferenceGuard guard;
+  set_automatic_diagnostic_logging_enabled(true);
+  DiagnosticReplayProbe::mode.store(DiagnosticReplayMode::kNone);
+  Graph graph{"startup-summary"};
+  (void)graph.op<DiagnosticReplayProbe>("named-startup-producer", false);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  DiagnosticReplayProbe::mode.store(DiagnosticReplayMode::kDeclaration);
+  testing::internal::CaptureStderr();
+  auto session = run_and_wait(plan, RunSignalPolicy::kCallerManaged);
+  const auto output = testing::internal::GetCapturedStderr();
+  DiagnosticReplayProbe::mode.store(DiagnosticReplayMode::kNone);
+  EXPECT_EQ(session.termination(), RunTermination::kFailed);
+  EXPECT_NE(output.find("named-startup-producer"), std::string::npos) << output;
+  EXPECT_EQ(output.find("vertex=unknown"), std::string::npos) << output;
+}
+
+// REQ: RUNTIME-098
+TEST(RunSessionTest, BlockingResultRejectsUnsupportedSignalPolicy) {
+  // Policy validation precedes empty-plan admission.
+  Graph graph{"invalid-signal-policy"};
+  const ExecutionPlan plan = compile(graph);
+  EXPECT_THROW((void)run_and_wait(plan, static_cast<RunSignalPolicy>(0xffU)),
+               std::invalid_argument);
 }
 
 }  // namespace

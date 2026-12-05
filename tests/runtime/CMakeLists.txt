@@ -29,19 +29,27 @@ add_executable(runtime_test
     test_endpoint_clock_health.cpp
     test_endpoint_clock_health_runtime.cpp
     test_lifecycle_control.cpp
+    test_lifecycle_restart_intents.cpp
     parameter_update_test_support.cpp
     test_parameter_updates.cpp
     test_parameter_updates_runtime.cpp
     test_physical_readiness_binding.cpp
     test_runtime_materialization.cpp
+    test_resource_factory_retirement.cpp
+    test_runtime_cuda_owner_retention.cpp
+    test_cuda_condition_retirement.cpp
+    test_gpu_resident_status.cpp
     test_runtime_fixture_observation.cpp
     test_runtime_fanout_experiment.cpp
     test_runtime_notification_source.cpp
     test_runtime_rate_state.cpp
+    test_runtime_profiler.cpp
     nvtx_emit_marker_capture.cpp
     runtime_channel_binding_test_support.cpp
     runtime_channel_binding_schema_tensor_test_support.cpp
     test_runtime_channel_binding.cpp
+    test_runtime_channel_try_emit.cpp
+    test_runtime_continuation_api_errors.cpp
     test_runtime_channel_binding_delivery.cpp
     test_runtime_channel_binding_fanout.cpp
     test_runtime_channel_binding_publication.cpp
@@ -84,6 +92,10 @@ add_executable(runtime_test
     test_tensor_stream_readiness.cpp
     test_holomq_tensor_lifetime.cpp
     test_temporal_freshness.cpp
+    # White-box clock boundary tests use the same non-exported adapter as RunSession.
+    ${holoscan_SOURCE_DIR}/src/runtime/run_session_port_bindings.cpp
+    test_pump_tick_freshness.cpp
+    test_writer_preferring_shared_mutex.cpp
     test_runtime_inline_partition_execution.cpp
     test_runtime_inline_tensor_execution.cpp
     test_runtime_partition_owner_execution.cpp
@@ -93,12 +105,21 @@ add_executable(runtime_test
     run_session_channel_execution_test_support.cpp
     run_session_tensor_test_support.cpp
     test_run_session.cpp
+    test_late_shutdown_signals.cpp
     run_session_test_support.cpp
     test_run_session_completion.cpp
+    test_run_session_continuation.cpp
+    test_run_session_continuation_timing.cpp
+    test_run_session_continuation_parameters.cpp
+    test_run_session_continuation_health.cpp
+    test_run_session_continuation_causal.cpp
+    test_run_session_continuation_pool_restart.cpp
+    test_run_session_capacity.cpp
     test_run_session_diagnostics.cpp
     test_run_session_fanout.cpp
     test_run_session_reconstruction.cpp
     test_runtime_wake_state.cpp
+    test_session_terminal_observer.cpp
     test_optional_inputs.cpp
     test_run_session_channel_execution.cpp
     test_run_session_cuda_graph.cpp
@@ -109,6 +130,8 @@ add_executable(runtime_test
     test_run_session_tensor_completion.cpp
     test_run_session_tensor_fanout.cpp
     test_run_session_tensor_green_context.cpp
+    test_run_session_tensor_lifecycle_facts.cpp
+    test_run_session_tensor_loan_retirement.cpp
     test_run_session_tensor_rate_lifecycle.cpp
     test_run_session_tensor_stream_lifetime.cpp
     test_execution_lane.cpp
@@ -116,6 +139,9 @@ add_executable(runtime_test
 
     $<TARGET_OBJECTS:holoscan_runtime_channel_test_access_objects>
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(runtime_test PRIVATE test_native_wait_regimes.cpp)
+endif()
 holoscan_configure_test_clang_tidy(runtime_test)
 holoscan_test_precompile_headers(runtime_test
     <gtest/gtest.h>
@@ -144,11 +170,13 @@ target_link_libraries(runtime_test
     PRIVATE
         holoscan_core_private_archive
         holoscan::core
+        holoscan::essential
         holoscan::schema
         holoscan::sensor_io
         holomq::holomq
         runtime_test_graph_support
         prepared_descriptor_schema_generated
+        prepared_ordinary_schema_generated
         GTest::gtest_main
         Threads::Threads
 )
@@ -194,7 +222,40 @@ gtest_discover_tests(runtime_graph_phase_trace_test
     PROPERTIES LABELS "runtime;benchmark;phase-trace" TIMEOUT 15
 )
 
+# Test the source-private admission algorithm without Core/CUDA linkage.
+add_executable(runtime_tensor_output_reference_control_test
+    test_runtime_tensor_output_reference_control.cpp
+)
+holoscan_configure_test_clang_tidy(runtime_tensor_output_reference_control_test)
+target_include_directories(runtime_tensor_output_reference_control_test
+    PRIVATE ${holoscan_SOURCE_DIR}/src
+)
+target_link_libraries(runtime_tensor_output_reference_control_test
+    PRIVATE GTest::gtest_main Threads::Threads
+)
+gtest_discover_tests(runtime_tensor_output_reference_control_test
+    DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX RUNTIME.
+    WORKING_DIRECTORY ${holoscan_BINARY_DIR}
+    PROPERTIES LABELS "runtime;tensor;lifetime" TIMEOUT 15
+)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(runtime_import_topic_process_test test_import_topic_publisher_process.cpp)
+    holoscan_configure_test_clang_tidy(runtime_import_topic_process_test)
+    target_include_directories(runtime_import_topic_process_test
+        PRIVATE ${holoscan_SOURCE_DIR}/benchmark/runtime
+    )
+    target_link_libraries(runtime_import_topic_process_test
+        PRIVATE holoscan::core GTest::gtest_main Threads::Threads
+    )
+    gtest_discover_tests(runtime_import_topic_process_test
+        DISCOVERY_MODE PRE_TEST
+        TEST_PREFIX RUNTIME.
+        WORKING_DIRECTORY ${holoscan_BINARY_DIR}
+        PROPERTIES TIMEOUT 10 LABELS "runtime;benchmark;channel"
+    )
+
     add_executable(runtime_benchmark_signal_admission_test test_benchmark_signal_admission.cpp)
     holoscan_configure_test_clang_tidy(runtime_benchmark_signal_admission_test)
     target_include_directories(runtime_benchmark_signal_admission_test
@@ -229,9 +290,40 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             Threads::Threads
     )
 
+    # REQ: RUNTIME-097
+    add_executable(runtime_late_signal_failure_probe test_late_shutdown_signal_failures.cpp)
+    holoscan_configure_test_clang_tidy(runtime_late_signal_failure_probe)
+    target_link_libraries(runtime_late_signal_failure_probe
+        PRIVATE holoscan::core Threads::Threads ${CMAKE_DL_LIBS})
+    # Export the two libc interposers from this test process to the shared Core library.
+    set_target_properties(runtime_late_signal_failure_probe
+        PROPERTIES CXX_VISIBILITY_PRESET default ENABLE_EXPORTS ON)
+    set(late_signal_failure_scenarios
+        install-int install-term install-term-rollback install-mask rollback-term rollback-int
+        close-term close-int close-block close-unblock close-success)
+    foreach(scenario IN LISTS late_signal_failure_scenarios)
+        add_test(NAME RUNTIME.LateShutdownSignals.Failure.${scenario}
+            COMMAND runtime_late_signal_failure_probe ${scenario})
+        set_tests_properties(RUNTIME.LateShutdownSignals.Failure.${scenario}
+            PROPERTIES LABELS "runtime;signals" TIMEOUT 30)
+    endforeach()
+
+    # REQ: RUNTIME-095
+    # REQ: RUNTIME-096
+    set(late_signal_scenarios
+        late-managed-first late-first late-wait late-repeat-int late-repeat-term late-mixed
+        late-wrong-thread-destruction)
+    foreach(scenario IN LISTS late_signal_scenarios)
+        add_test(NAME RUNTIME.LateShutdownSignals.${scenario}
+            COMMAND runtime_signal_process_probe ${scenario})
+        set_tests_properties(RUNTIME.LateShutdownSignals.${scenario}
+            PROPERTIES LABELS "runtime;signals" TIMEOUT 30)
+    endforeach()
+
     set(managed_signal_scenarios
         complete
         sigint
+        result-sigint
         sigint-blocked
         sigterm
         domain-adopt
@@ -442,3 +534,54 @@ foreach(policy_environment IN ITEMS ON OFF)
         WORKING_DIRECTORY ${holoscan_BINARY_DIR}
     )
 endforeach()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+
+add_executable(external_owner_wait_test test_external_owner_wait.cpp)
+holoscan_configure_test_clang_tidy(external_owner_wait_test)
+target_include_directories(external_owner_wait_test PRIVATE ${holoscan_SOURCE_DIR}/src)
+target_link_libraries(external_owner_wait_test PRIVATE holoscan::core GTest::gtest_main)
+gtest_discover_tests(external_owner_wait_test DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX RUNTIME_EXTERNAL_WAIT. WORKING_DIRECTORY ${holoscan_BINARY_DIR})
+
+add_executable(external_owner_wait_interruption_test
+    test_external_owner_wait_interruption.cpp
+    ${holoscan_SOURCE_DIR}/src/runtime/external_owner_wait.cpp)
+holoscan_configure_test_clang_tidy(external_owner_wait_interruption_test)
+target_include_directories(external_owner_wait_interruption_test PRIVATE ${holoscan_SOURCE_DIR}/src)
+target_link_libraries(external_owner_wait_interruption_test PRIVATE holoscan::core GTest::gtest_main)
+target_link_options(external_owner_wait_interruption_test PRIVATE -Wl,--wrap=ppoll)
+gtest_discover_tests(external_owner_wait_interruption_test DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX RUNTIME_EXTERNAL_WAIT_INTERRUPTION. WORKING_DIRECTORY ${holoscan_BINARY_DIR})
+endif()
+
+# Link the exact host callback and stop path with no CUDA implementation. An accidental CUDA
+# API call in either path becomes a link failure, before any hardware test can hide it.
+add_executable(gpu_resident_host_control_test test_gpu_resident_host_control.cpp
+    ${holoscan_SOURCE_DIR}/src/runtime/external_owner_wait.cpp)
+target_compile_features(gpu_resident_host_control_test PRIVATE cxx_std_20)
+target_compile_definitions(gpu_resident_host_control_test PRIVATE HOLOSCAN_CORE_STATIC_DEFINE)
+target_include_directories(gpu_resident_host_control_test PRIVATE
+    $<TARGET_PROPERTY:core,INTERFACE_INCLUDE_DIRECTORIES>
+    ${holoscan_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(gpu_resident_host_control_test PRIVATE
+    GTest::gtest_main Threads::Threads fmt::fmt dlpack::dlpack tl::expected)
+gtest_discover_tests(gpu_resident_host_control_test DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX RUNTIME. WORKING_DIRECTORY ${holoscan_BINARY_DIR})
+
+# Exercise real CUDA-condition attachment teardown with isolated native API failures.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(cuda_condition_cleanup_test test_cuda_condition_cleanup.cpp)
+    holoscan_configure_test_clang_tidy(cuda_condition_cleanup_test)
+    target_include_directories(cuda_condition_cleanup_test PRIVATE ${holoscan_SOURCE_DIR}/src)
+    target_link_libraries(cuda_condition_cleanup_test PRIVATE
+        holoscan_core_private_archive holoscan::core holomq::holomq GTest::gtest_main)
+    foreach(api IN ITEMS cudaGetDevice cudaSetDevice cudaFuncGetAttributes cudaMalloc
+            cudaMallocHost cudaEventCreateWithFlags cudaMemsetAsync cudaLaunchKernel
+            cudaMemcpyAsync cudaEventRecord cudaStreamSynchronize cudaEventDestroy
+            cudaFree cudaFreeHost)
+        target_link_options(cuda_condition_cleanup_test PRIVATE "-Wl,--wrap=${api}")
+    endforeach()
+    gtest_discover_tests(cuda_condition_cleanup_test DISCOVERY_MODE PRE_TEST
+        TEST_PREFIX RUNTIME. WORKING_DIRECTORY ${holoscan_BINARY_DIR})
+endif()

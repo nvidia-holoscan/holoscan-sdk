@@ -108,7 +108,8 @@ class ClockDiscipline {
   static constexpr std::uint32_t kDefaultPrimeRounds = 8;
 
   /// @brief Admit any measured uncertainty, leaving the acceptance decision entirely to the caller.
-  static constexpr std::int64_t kUnboundedUncertaintyNs = std::numeric_limits<std::int64_t>::max();
+  static constexpr std::int64_t kUnboundedUncertaintyNs =
+      (std::numeric_limits<std::int64_t>::max)();
 
   /// @brief Widest uncertainty \ref prime admits when the caller names no other bound.
   ///
@@ -187,7 +188,7 @@ class ClockDiscipline {
       return LifecycleStatus::kSkipped;
     }
 
-    ClockOffsetEstimate best{.uncertainty_ns = std::numeric_limits<std::int64_t>::max()};
+    ClockOffsetEstimate best{.uncertainty_ns = (std::numeric_limits<std::int64_t>::max)()};
     for (std::uint32_t round = 0; round < rounds; ++round) {
       const std::optional<std::int64_t> before = reference_now();
       const std::optional<std::int64_t> device = device_now();
@@ -276,8 +277,8 @@ class ClockDiscipline {
  private:
   static constexpr std::optional<std::int64_t> checked_add(std::int64_t lhs,
                                                            std::int64_t rhs) noexcept {
-    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
-    constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int64_t kMax = (std::numeric_limits<std::int64_t>::max)();
+    constexpr std::int64_t kMin = (std::numeric_limits<std::int64_t>::min)();
     if ((rhs > 0 && lhs > kMax - rhs) || (rhs < 0 && lhs < kMin - rhs)) {
       return std::nullopt;
     }
@@ -286,8 +287,8 @@ class ClockDiscipline {
 
   static constexpr std::optional<std::int64_t> checked_sub(std::int64_t lhs,
                                                            std::int64_t rhs) noexcept {
-    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
-    constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int64_t kMax = (std::numeric_limits<std::int64_t>::max)();
+    constexpr std::int64_t kMin = (std::numeric_limits<std::int64_t>::min)();
     if ((rhs < 0 && lhs > kMax + rhs) || (rhs > 0 && lhs < kMin + rhs)) {
       return std::nullopt;
     }

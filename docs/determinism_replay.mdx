@@ -144,12 +144,32 @@ Substituting one is a graph-authoring concern, done in the same place you would
 declare any named clock:
 
 ```cpp
-// Production: the default clock tracks real (steady) time.
+// Production: this explicit default clock tracks real (steady) time.
 graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("runtime-clock"));
 
 // Replay/test: same graph, same operators — only the time base changes.
 graph.set_default_clock(graph.add_clock<holoscan::ManualClock>("replay-clock"));
 ```
+
+To reject missing clock authoring in a test or replay fixture, compile with an
+explicit-clock policy:
+
+<Tabs>
+  <Tab title="C++">
+    ```cpp
+    auto plan = holoscan::compile(graph, {.require_explicit_clock = true});
+    ```
+  </Tab>
+  <Tab title="Python">
+    ```python
+    plan = hs.compile(graph, hs.CompileOptions(require_explicit_clock=True))
+    ```
+  </Tab>
+</Tabs>
+
+Without that option, an eligible Standard root resolves a real-time clock when
+one is needed. The strict option enforces authoring; the test must still supply
+and advance its chosen controlled clock.
 
 To drive the clock from a test harness while the graph reads it, construct the
 clock yourself and share the live instance with `bind_shared_clock()`:

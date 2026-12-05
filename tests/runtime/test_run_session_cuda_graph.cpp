@@ -4,12 +4,18 @@
  */
 
 #include <gtest/gtest.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <chrono>
+#include <holoscan/core/condition.hpp>
+#include <type_traits>
 
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +31,9 @@
 
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/run.hpp>
+#include <holoscan/core/run_bindings.hpp>
+#include <holoscan/core/source_selector.hpp>
+#include <holoscan/essential/fd_run_bindings.hpp>
 #include <holoscan/time/realtime_clock.hpp>
 
 #include "../support/optional_assertions.hpp"
@@ -36,6 +45,10 @@
 #include "core/domain/tensor_access.hpp"
 #include "core/graph_compiler_access.hpp"
 #include "cuda_execution/cuda_green_context_driver.hpp"
+#include "essential/fd_readiness_internal.hpp"
+#if defined(__linux__)
+#include "native_wait_probe.hpp"
+#endif
 #include "runtime/physical_readiness_binding.hpp"
 #include "runtime/runtime_channel_binding_test_access.hpp"
 #include "runtime/runtime_fixture_observation.hpp"
@@ -753,6 +766,18 @@ class CUDAGraphRuntimeTransform final : public Operator<> {
         detail::TensorConsumerScope::lifetime(context.cuda_stream().get()) != nullptr) {
       return make_unexpected(Error{ErrorCode::kFailure, "CUDA_GRAPH_CAPTURE_BINDING_INVALID"});
     }
+    const std::array patch{ParamInlinePatch{
+        .target = {.operator_instance = context.self()},
+        .value = ParamValue::from(std::int32_t{42}),
+    }};
+    // Capture contexts expose an inert facade. This update-disabled plan cannot distinguish a
+    // missing capture hook from policy rejection; update-enabled capture members are inadmissible.
+    const auto submitted = context.param_control().try_submit_from_compute(patch);
+    if (submitted.status != ParamUpdateStatus::kUpdatesDisabled ||
+        submitted.state != ParamUpdateState::kRejected || submitted.update_sequence != 0U) {
+      return make_unexpected(
+          Error{ErrorCode::kFailure, "CUDA_GRAPH_CAPTURE_PARAM_INGRESS_ENABLED"});
+    }
     auto& probe = cuda_graph_runtime_probe();
     probe.computes[index_].fetch_add(1U, std::memory_order_relaxed);
     if (probe.starts[index_].load(std::memory_order_relaxed) != 1U ||
@@ -1259,8 +1284,9 @@ enum class CUDAGraphIndependentRoot : std::uint8_t {
   kClock,
   kNotification,
   kReadable,
+  kNativeReadable,
   kDoorbell,
-  kSpin,
+  kCondition,
 };
 
 struct CUDAGraphIndependentNotificationState {
@@ -1316,13 +1342,20 @@ class CUDAGraphIndependentSource final : public Operator<> {
         spec.lifecycle().stage(LifecycleStage::kArm, &CUDAGraphIndependentSource::arm);
         break;
       case CUDAGraphIndependentRoot::kReadable:
+      case CUDAGraphIndependentRoot::kNativeReadable:
         spec.readable_source(readable_, "activation");
+        if (root_ == CUDAGraphIndependentRoot::kNativeReadable) {
+          fd_binding_.declare(spec, readable_, BindingSupply::kExternalRequired);
+        }
         break;
       case CUDAGraphIndependentRoot::kDoorbell:
         spec.doorbell_source(doorbell_, "activation").capacity(2U);
         break;
-      case CUDAGraphIndependentRoot::kSpin:
-        spec.spin_source(spin_, "activation").capacity(1U);
+      case CUDAGraphIndependentRoot::kCondition:
+        spin_ = holoscan::condition(
+            "activation",
+            &std::remove_cvref_t<decltype(*this)>::condition_ready,
+            holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
         break;
     }
   }
@@ -1337,13 +1370,15 @@ class CUDAGraphIndependentSource final : public Operator<> {
         result.trigger(OnNotified{notification_});
         break;
       case CUDAGraphIndependentRoot::kReadable:
+      case CUDAGraphIndependentRoot::kNativeReadable:
         result.trigger(OnReadable{readable_});
         break;
       case CUDAGraphIndependentRoot::kDoorbell:
         result.trigger(OnDoorbell{doorbell_});
         break;
-      case CUDAGraphIndependentRoot::kSpin:
-        result.trigger(OnSpin{spin_});
+      case CUDAGraphIndependentRoot::kCondition:
+        result.trigger(
+            OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
         break;
     }
     if (completion_limit_) {
@@ -1423,8 +1458,11 @@ class CUDAGraphIndependentSource final : public Operator<> {
   EmitOptions capture_options_{};
   NotificationSource notification_;
   ReadableSource readable_;
+  essential::FDReadinessBinding fd_binding_;
   DoorbellSource doorbell_;
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   void* device_value_{};
 };
 
@@ -1446,15 +1484,15 @@ class CUDAGraphIndependentPhysicalFactory final : public detail::RuntimePortBind
       expected_kind = detail::RuntimeEventKind::kReadable;
     } else if (root_ == CUDAGraphIndependentRoot::kDoorbell) {
       expected_kind = detail::RuntimeEventKind::kDoorbell;
-    } else if (root_ == CUDAGraphIndependentRoot::kSpin) {
-      expected_kind = detail::RuntimeEventKind::kSpin;
+    } else if (root_ == CUDAGraphIndependentRoot::kCondition) {
+      expected_kind = detail::RuntimeEventKind::kCondition;
     } else {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
     }
     if (request.kind != expected_kind) {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
     }
-    const bool spin = expected_kind == detail::RuntimeEventKind::kSpin;
+    const bool spin = expected_kind == detail::RuntimeEventKind::kCondition;
     const detail::PhysicalReadinessBindingDescriptor descriptor{
         .request = request,
         .wake_requirement = spin ? ReadinessWakeRequirement::kBusyPollRequired
@@ -1462,7 +1500,12 @@ class CUDAGraphIndependentPhysicalFactory final : public detail::RuntimePortBind
         .wake_mode = spin ? WakeMode::kBusyPoll : WakeMode::kSleepingWaitset,
         .execution_lane = request.execution_lane,
         .poll_state = spin ? this : nullptr,
-        .poll_asserted = spin ? &poll_false : nullptr,
+        .poll_asserted = spin ? &poll_condition : nullptr,
+        .condition = spin ? std::optional<ConditionRecord>{ConditionRecord{
+                                .name = "activation",
+                                .options = {.invocation_budget = 500ms},
+                                .firing = ConditionFiring::kRisingEdge}}
+                          : std::nullopt,
     };
     auto physical = detail::PhysicalReadinessBindingFactory::create(
         std::span<const detail::PhysicalReadinessBindingDescriptor>{&descriptor, 1U});
@@ -1496,8 +1539,25 @@ class CUDAGraphIndependentPhysicalFactory final : public detail::RuntimePortBind
     return bound_;
   }
 
+  // A private fixture handshake proves that false was sampled before publishing the next true.
+  bool set_condition_and_wait(bool value) {
+    std::unique_lock lock(mutex_);
+    condition_value_ = value;
+    const auto revision = ++condition_revision_;
+    return cv_.wait_for(lock, 5s, [&] { return sampled_revision_ == revision; });
+  }
+
  private:
-  static expected<bool, Error> poll_false(void*) noexcept { return false; }
+  static expected<bool, Error> poll_condition(void* state) noexcept {
+    auto& self = *static_cast<CUDAGraphIndependentPhysicalFactory*>(state);
+    const std::lock_guard lock(self.mutex_);
+    self.sampled_revision_ = self.condition_revision_;
+    self.cv_.notify_all();
+    return self.condition_value_;
+  }
+  bool condition_value_{};
+  std::uint64_t condition_revision_{};
+  std::uint64_t sampled_revision_{};
 
   CUDAGraphIndependentRoot root_;
   mutable std::mutex mutex_;
@@ -1505,6 +1565,104 @@ class CUDAGraphIndependentPhysicalFactory final : public detail::RuntimePortBind
   std::shared_ptr<detail::PhysicalReadinessBindingFactory> physical_;
   std::optional<BoundControl> bound_;
 };
+
+#if defined(__linux__)
+struct NativeCudaWaitState {
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::optional<Tensor> held;
+  bool allow_hold{true};
+  unsigned writes{};
+  std::array<std::uint32_t, 2U> values{};
+};
+
+class NativeCudaWaitWriter final : public Operator<> {
+ public:
+  explicit NativeCudaWaitWriter(std::shared_ptr<NativeCudaWaitState> state)
+      : state_(std::move(state)) {}
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input").queue_depth(1U).expects_tensor(device_input_spec());
+  }
+  Contract contract() const override { return Contract{}.trigger(OnEach{input}); }
+  expected<void, Error> compute(ExecutionContext& context) override {
+    auto sample = input.receive();
+    if (!sample) {
+      return make_unexpected(std::move(sample.error()));
+    }
+    std::uint32_t value{};
+    if (cudaMemcpyAsync(&value,
+                        sample->data.data(),
+                        sizeof(value),
+                        cudaMemcpyDeviceToHost,
+                        context.cuda_stream().get()) != cudaSuccess ||
+        cudaStreamSynchronize(context.cuda_stream().get()) != cudaSuccess) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+    unsigned count{};
+    {
+      const std::lock_guard lock(state_->mutex);
+      if (state_->writes >= state_->values.size()) {
+        return make_unexpected(Error{ErrorCode::kProtocolError});
+      }
+      state_->values[state_->writes] = value;
+      if (state_->writes == 0U && state_->allow_hold) {
+        state_->held.emplace(std::move(sample->data));
+      }
+      count = ++state_->writes;
+    }
+    state_->changed.notify_all();
+    if (count == 2U) {
+      context.request_completion();
+    }
+    return {};
+  }
+  Input<Tensor> input;
+
+ private:
+  std::shared_ptr<NativeCudaWaitState> state_;
+};
+
+class NativeCudaWaitProbe final : public test::NativeWaitProbe {
+ public:
+  int descriptor{-1};
+  int writer{-1};
+  std::atomic_bool quiet{};
+  std::atomic_bool staged{};
+  std::atomic_bool write_failed{};
+  std::atomic<unsigned> hidden_timeouts{};
+
+ private:
+  void before_wait(std::uint32_t, std::span<const pollfd> descriptors) noexcept override {
+    if (descriptors.size() == 2U && descriptors[1].fd == descriptor && quiet.load() &&
+        !staged.exchange(true)) {
+      if (write(writer, "x", 1U) != 1) {
+        write_failed = true;
+      }
+    }
+  }
+  void after_wait(std::uint32_t, std::span<const pollfd> descriptors, int result,
+                  int) noexcept override {
+    if (result == 0 && descriptors.size() == 2U) {
+      if (descriptors[1].fd == descriptor) {
+        quiet = true;
+      } else if (descriptors[1].fd < 0) {
+        hidden_timeouts.fetch_add(1U, std::memory_order_release);
+      }
+    }
+  }
+};
+
+struct NativeCudaWaitPipe {
+  std::array<int, 2U> descriptors{{-1, -1}};
+  ~NativeCudaWaitPipe() {
+    for (const int descriptor : descriptors) {
+      if (descriptor >= 0) {
+        close(descriptor);
+      }
+    }
+  }
+};
+#endif
 
 class CUDAGraphPinnedEgressTransform final : public Operator<> {
  public:
@@ -1663,7 +1821,8 @@ class CUDAGraphClosedSource final : public Operator<> {
 
 [[nodiscard]] ExecutionPlan compile_cuda_graph_runtime(
     Graph& graph, CompileOptions options = {},
-    const std::shared_ptr<detail::RuntimeTensorOutputTestControl>& tensor_control = {}) {
+    const std::shared_ptr<detail::RuntimeTensorOutputTestControl>& tensor_control = {},
+    const bool transported_tensor = false) {
   const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
   if (!snapshot) {
     return {};
@@ -1679,6 +1838,9 @@ class CUDAGraphClosedSource final : public Operator<> {
   }
   auto evidence = detail::runtime_compile_evidence_view();
   evidence.tensor_device_bindings = devices;
+  if (transported_tensor) {
+    evidence.process_local_delivery = detail::ProcessLocalDeliveryControls::holomq();
+  }
   const ExecutionPlan plan =
       detail::compile_with_runtime_evidence(graph, std::move(options), evidence);
   return tensor_control
@@ -1781,21 +1943,42 @@ struct CUDAGraphIndependentSourcePlan {
   graph.set_default_clock(graph.add_clock<RealtimeClock>("default"));
 
   CompileOptions options;
-  if (root == CUDAGraphIndependentRoot::kSpin) {
+  if (root == CUDAGraphIndependentRoot::kCondition) {
     options.deployment.bind_thread_placement("runtime",
                                              ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
   }
   ExecutionPlan plan = compile_cuda_graph_runtime(graph, std::move(options));
   std::shared_ptr<CUDAGraphIndependentPhysicalFactory> physical_factory;
   if (root == CUDAGraphIndependentRoot::kReadable || root == CUDAGraphIndependentRoot::kDoorbell ||
-      root == CUDAGraphIndependentRoot::kSpin) {
+      root == CUDAGraphIndependentRoot::kCondition) {
     physical_factory = std::make_shared<CUDAGraphIndependentPhysicalFactory>(root);
     plan = detail::RuntimeTestPlanAccess::with_port_binding_factory(plan, physical_factory);
   }
   return {.plan = std::move(plan), .physical_factory = std::move(physical_factory)};
 }
 
-[[nodiscard]] ExecutionPlan completion_limited_cuda_graph_plan(std::uint64_t limit) {
+// The quarantine witness needs a BufferHandle publisher. Its captured process-local sidecar
+// deliberately has no maintenance capability, so keep a separate admitted idle catalog export.
+class CUDAGraphIdleCatalogSource final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    auto output_spec = device_output_spec();
+    output_spec.representation.memory_kind = MemoryKind::kHost;
+    output_spec.storage = TensorOutputStorage::kPassThrough;
+    spec.output(output, "output").max_emits_per_compute(1U).produces_tensor(output_spec);
+  }
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1h});
+    result.complete_after(ComputeCalls{.limit = 0U});
+    return result;
+  }
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Output<Tensor> output;
+};
+
+[[nodiscard]] ExecutionPlan completion_limited_cuda_graph_plan(
+    std::uint64_t limit, const bool transported_tensor = false) {
   Graph graph{"cuda-graph-compute-call-completion"};
   auto source = graph.op<CUDAGraphIndependentSource>(
       "captured-source", CUDAGraphIndependentRoot::kClock, std::optional{limit});
@@ -1803,9 +1986,27 @@ struct CUDAGraphIndependentSourcePlan {
       graph.op<CUDAGraphRuntimeWriter>("writer", 1U, static_cast<std::uint32_t>(limit + 1U));
   graph.add_flow(source->output, writer->input, ConnectionOptions{.queue_depth = 1U});
   graph.region("captured").add(source).constrain(RegionConstraint::cuda_graph());
+  if (transported_tensor) {
+    auto idle = graph.op<CUDAGraphIdleCatalogSource>("idle-export-source");
+    TopicOptions options;
+    options.tensor = TensorBoundaryContract{
+        .representation = {.memory_kind = MemoryKind::kHost,
+                           .dtype = kUint32,
+                           .rank = 1U,
+                           .strides = TensorStridePolicy::kContiguousOnly},
+        .bounds = {.max_rank = 1U,
+                   .max_byte_span = sizeof(std::uint32_t),
+                   .axes = kSingleElementAxis},
+    };
+    const auto endpoint_name =
+        "cuda-quarantine-idle-export-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    auto exported = graph.export_topic<Tensor>("holomq://" + endpoint_name, options);
+    graph.add_flow(idle->output, exported.input());
+  }
   graph.partition("runtime").include_all();
   graph.set_default_clock(graph.add_clock<RealtimeClock>("default"));
-  return compile_cuda_graph_runtime(graph);
+  return compile_cuda_graph_runtime(graph, {}, {}, transported_tensor);
 }
 
 [[nodiscard]] ExecutionPlan reverse_authored_inputless_region_plan() {
@@ -2197,7 +2398,8 @@ struct CUDAGraphBoundaryPlacement {
     detail::RuntimeCudaExecutionFailurePoint failure_point, std::string_view expected_token,
     bool require_region_identity = false,
     std::optional<detail::RuntimeCudaExecutionObserverPoint> allocation_failure_point =
-        std::nullopt) {
+        std::nullopt,
+    const bool qualify_maintenance = false) {
   if (cudaSetDevice(0) != cudaSuccess) {
     return 1;
   }
@@ -2207,8 +2409,32 @@ struct CUDAGraphBoundaryPlacement {
       test::fail_allocation_on_current_thread(0U);
     });
   }
-  const ExecutionPlan plan = detail::RuntimeTestPlanAccess::with_cuda_execution_test_control(
-      completion_limited_cuda_graph_plan(2U), control);
+  struct MaintenanceObservation {
+    std::shared_ptr<detail::RuntimePhaseCounters> counters;
+    bool joined_before_quarantine{};
+  } maintenance;
+  if (qualify_maintenance) {
+    if (allocation_failure_point) {
+      return 7;  // One observer slot: keep allocation-failure probes independent.
+    }
+    maintenance.counters = std::make_shared<detail::RuntimePhaseCounters>();
+    control->set_failure_observer(
+        detail::RuntimeCudaExecutionObserverPoint::kQuiesceFailureRetention,
+        &maintenance,
+        [](void* opaque) noexcept {
+          auto& observation = *static_cast<MaintenanceObservation*>(opaque);
+          observation.joined_before_quarantine =
+              observation.counters
+                  ->thread_usage_snapshot()[detail::RuntimePhaseCounters::thread_usage_index(
+                      detail::RuntimeThreadUsageRole::kPublisherMaintenance)]
+                  .samples == 1U;
+        });
+  }
+  ExecutionPlan plan = detail::RuntimeTestPlanAccess::with_cuda_execution_test_control(
+      completion_limited_cuda_graph_plan(2U, qualify_maintenance), control);
+  if (qualify_maintenance) {
+    plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, maintenance.counters);
+  }
   if (!plan.ok()) {
     return 2;
   }
@@ -2216,6 +2442,13 @@ struct CUDAGraphBoundaryPlacement {
   const auto plan_state = detail::ExecutionPlanAccess::retain(plan);
   if (plan_state == nullptr || plan_state->cuda_graph_execution_regions.size() != 1U) {
     return 3;
+  }
+  if (qualify_maintenance &&
+      !std::ranges::any_of(plan_state->process_local_channel_services, [](const auto& service) {
+        return service.tensor_payload &&
+               service.delivery_kind == detail::ProcessLocalChannelDeliveryKind::kHoloMQ;
+      })) {
+    return 8;
   }
   const auto& region = plan_state->cuda_graph_execution_regions.front();
   RunSession failed = run_async(plan);
@@ -2229,6 +2462,15 @@ struct CUDAGraphBoundaryPlacement {
       });
   if (!original_failure) {
     return 4;
+  }
+
+  if (qualify_maintenance &&
+      (!maintenance.joined_before_quarantine ||
+       maintenance.counters
+               ->thread_usage_snapshot()[detail::RuntimePhaseCounters::thread_usage_index(
+                   detail::RuntimeThreadUsageRole::kPublisherMaintenance)]
+               .samples != 1U)) {
+    return 9;
   }
 
   const ExecutionPlan successor_plan = completion_limited_cuda_graph_plan(2U);
@@ -2365,12 +2607,12 @@ TEST_P(CUDAGraphIndependentSourceTest, ReplaysFromTheOriginalIndependentSourceCo
       ASSERT_TRUE(second);
       ASSERT_TRUE(second->witness_accepted);
     } else {
-      ASSERT_EQ(GetParam(), CUDAGraphIndependentRoot::kSpin);
-      ASSERT_TRUE(bound->control.observe_spin(true, coordinate(1)));
+      ASSERT_EQ(GetParam(), CUDAGraphIndependentRoot::kCondition);
+      ASSERT_TRUE(configured.physical_factory->set_condition_and_wait(true));
       ASSERT_TRUE(probe.wait_for_writes(1U));
       ASSERT_TRUE(wait_for_physical_retirement(bound->control));
-      ASSERT_TRUE(bound->control.observe_spin(false, coordinate(2)));
-      ASSERT_TRUE(bound->control.observe_spin(true, coordinate(3)));
+      ASSERT_TRUE(configured.physical_factory->set_condition_and_wait(false));
+      ASSERT_TRUE(configured.physical_factory->set_condition_and_wait(true));
     }
   }
 
@@ -2395,7 +2637,7 @@ INSTANTIATE_TEST_SUITE_P(SupportedIndependentContracts, CUDAGraphIndependentSour
                                          CUDAGraphIndependentRoot::kNotification,
                                          CUDAGraphIndependentRoot::kReadable,
                                          CUDAGraphIndependentRoot::kDoorbell,
-                                         CUDAGraphIndependentRoot::kSpin));
+                                         CUDAGraphIndependentRoot::kCondition));
 
 // REQ: RUNTIME-062
 TEST(RunSessionCUDAGraphTest, FixtureObservationRejectsFusedExecutionBeforeStartup) {
@@ -3212,6 +3454,104 @@ TEST(RunSessionCUDAGraphTest, RetainsSourceActivationsWhileFixedEgressIsOwned) {
   EXPECT_EQ(probe.writes.load(std::memory_order_relaxed), kFrameCount);
 }
 
+#if defined(__linux__)
+// REQ: RUNTIME-106
+// REQ: RUNTIME-104
+TEST(RunSessionCUDAGraphTest, NativeDescriptorWaitRetainsFallbackWhileFixedEgressIsHeld) {
+  int device_count{};
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+    GTEST_SKIP() << "No CUDA device is available";
+  }
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  cuda_graph_runtime_probe().reset();
+  NativeCudaWaitPipe pipe;
+  ASSERT_EQ(pipe2(pipe.descriptors.data(), O_NONBLOCK | O_CLOEXEC), 0);
+  const auto state = std::make_shared<NativeCudaWaitState>();
+  Graph graph{"cuda-graph-native-descriptor-wait"};
+  const auto source =
+      graph.op<CUDAGraphIndependentSource>("source", CUDAGraphIndependentRoot::kNativeReadable);
+  const auto writer = graph.op<NativeCudaWaitWriter>("writer", state);
+  graph.add_flow(source->output, writer->input, ConnectionOptions{.queue_depth = 1U});
+  graph.region("captured").add(source).constrain(RegionConstraint::cuda_graph());
+  graph.partition("source").add(source);
+  graph.partition("writer").add(writer);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  auto plan = compile_cuda_graph_runtime(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  RunBindings bindings;
+  const auto selector = select_source<ReadableSource>(source, "activation");
+  ASSERT_TRUE(essential::bind_fd(bindings, selector, essential::borrow_fd(pipe.descriptors[0])));
+  const auto waits = std::make_shared<NativeCudaWaitProbe>();
+  waits->descriptor = essential::detail::FdReadinessTestAccess::descriptor(bindings, selector);
+  waits->writer = pipe.descriptors[1];
+  plan = detail::RuntimeTestPlanAccess::with_external_wait_observer(plan, waits);
+  auto session = run_async(plan, std::move(bindings));
+  bool held{};
+  {
+    std::unique_lock lock(state->mutex);
+    held = state->changed.wait_for(lock, 5s, [&] { return state->held.has_value(); });
+  }
+  const auto before = waits->hidden_timeouts.load(std::memory_order_acquire);
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (held && waits->hidden_timeouts.load(std::memory_order_acquire) < before + 2U &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  const bool fallback = waits->hidden_timeouts.load(std::memory_order_acquire) >= before + 2U;
+  unsigned held_writes{};
+  {
+    const std::lock_guard lock(state->mutex);
+    held_writes = state->writes;
+    // Always release the real Tensor lease before any stop/join, including failed assertions.
+    state->allow_hold = false;
+    state->held.reset();
+  }
+  const bool completed = session.wait_for(5s);
+  if (!completed) {
+    session.request_stop();
+  }
+  session.wait();
+  EXPECT_TRUE(held);
+  EXPECT_TRUE(fallback);
+  EXPECT_EQ(held_writes, 1U);
+  EXPECT_TRUE(completed);
+  EXPECT_EQ(session.termination(), RunTermination::kRequestedCompleted);
+  EXPECT_TRUE(session.diagnostics().empty());
+  EXPECT_EQ(state->writes, 2U);
+  EXPECT_EQ(state->values, (std::array{0x51525354U, 0x51525354U}));
+  EXPECT_FALSE(waits->overflowed());
+  EXPECT_TRUE(waits->staged.load());
+  EXPECT_FALSE(waits->write_failed.load());
+  const auto hidden_submission = [](const auto& row) {
+    return !row.returned && row.count == 2U && row.descriptors[0].fd >= 0 &&
+           row.descriptors[1].fd < 0;
+  };
+  const auto hidden_submissions = waits->count_if(hidden_submission);
+  EXPECT_GE(hidden_submissions, 2U);
+  // This bounds the selected timeout; descheduling before observation can shorten it.
+  EXPECT_EQ(waits->count_if([&](const auto& row) {
+    return hidden_submission(row) && row.deadline - row.submitted_at <= 1ms;
+  }),
+            hidden_submissions);
+  EXPECT_GT(waits->count_if([&](const auto& row) {
+    return !row.returned && row.count == 2U && row.descriptors[1].fd == waits->descriptor &&
+           row.descriptors[0].fd >= 0 && row.descriptors[0].fd != waits->descriptor;
+  }),
+            0U);
+  EXPECT_GT(waits->count_if([&](const auto& row) {
+    return row.returned && row.result > 0 && row.count == 2U &&
+           row.descriptors[1].fd == waits->descriptor && (row.descriptors[1].revents & POLLIN) != 0;
+  }),
+            0U);
+  // No payload was consumed and there was exactly one stimulus write. Persistent level plus
+  // bounded egress-slot discovery, not another native event, must produce the second frame.
+  char value{};
+  EXPECT_EQ(read(pipe.descriptors[0], &value, 1U), 1);
+  EXPECT_EQ(value, 'x');
+  EXPECT_EQ(cuda_graph_runtime_probe().computes[0U].load(), 1U);
+}
+#endif
+
 // REQ: RUNTIME-025
 // REQ: RUNTIME-026
 // REQ: RUNTIME-059
@@ -3597,6 +3937,23 @@ TEST(RunSessionCUDAGraphDeathTest, QuiesceFailureRejectsSameDeviceSuccessor) {
   EXPECT_EXIT(std::_Exit(run_cuda_graph_terminal_failure_probe(
                   detail::RuntimeCudaExecutionFailurePoint::kCUDAGraphQuiesce,
                   "CUDA_GRAPH_RUNTIME_QUIESCE_FAILED")),
+              testing::ExitedWithCode(0),
+              "");
+}
+
+// REQ: RUNTIME-100
+TEST(RunSessionCUDAGraphDeathTest, QuiesceFailureJoinsPublisherMaintenanceBeforeQuarantine) {
+  int device_count{};
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+    GTEST_SKIP() << "No CUDA device is available";
+  }
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(std::_Exit(run_cuda_graph_terminal_failure_probe(
+                  detail::RuntimeCudaExecutionFailurePoint::kCUDAGraphQuiesce,
+                  "CUDA_GRAPH_RUNTIME_QUIESCE_FAILED",
+                  false,
+                  std::nullopt,
+                  true)),
               testing::ExitedWithCode(0),
               "");
 }

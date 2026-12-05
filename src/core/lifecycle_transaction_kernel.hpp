@@ -131,6 +131,14 @@ struct LifecycleTransactionReceiptView {
   ParamGeneration candidate_generation{};
 };
 
+/// Private capacity reservation; it is not an observable accepted receipt.
+/// Identities are never reused, including after an aborted reservation.
+struct LifecycleDeferredReservation {
+  LifecycleRestartReceipt receipt{};
+  LifecycleTransactionId transaction_id{};
+  LifecycleFenceId fence_id{};
+};
+
 /// Pure bounded state machine used by the later RunSession executor.
 ///
 /// Construction performs every dynamic allocation. All public transitions are
@@ -148,6 +156,40 @@ class LifecycleTransactionKernel {
 
   [[nodiscard]] expected<LifecycleRestartReceipt, LifecycleTransactionKernelError> submit(
       const LifecycleTransactionRequest& request) noexcept;
+
+  /// Reserve every native resource without installing fences or executable work.
+  /// A nonzero exact_join identifies an existing identical dormant transaction.
+  [[nodiscard]] expected<LifecycleDeferredReservation, LifecycleTransactionKernelError>
+  reserve_deferred(const LifecycleTransactionRequest& request,
+                   LifecycleTransactionId exact_join = 0U) noexcept;
+
+  /// Validate acceptance before the caller commits its admission cut and deadline.
+  /// The caller serializes both registries through preflight and commit. With that
+  /// state unchanged, commit is infallible, adds this contributor's executor gate,
+  /// and exposes only waiting-for-drain state. Aborting never adds a gate.
+  [[nodiscard]] expected<void, LifecycleTransactionKernelError> preflight_commit_deferred(
+      LifecycleDeferredReservation reservation) const noexcept;
+  [[nodiscard]] expected<void, LifecycleTransactionKernelError> commit_deferred(
+      LifecycleDeferredReservation reservation) noexcept;
+  [[nodiscard]] expected<void, LifecycleTransactionKernelError> abort_deferred(
+      LifecycleDeferredReservation reservation) noexcept;
+
+  /// Validate native entry after the caller checks drain readiness and contributors.
+  /// Hold the same synchronization through the intent entry decision and promotion;
+  /// promotion then installs pre-reserved fences without allocation or capacity failure.
+  [[nodiscard]] expected<void, LifecycleTransactionKernelError> preflight_promote_deferred(
+      LifecycleTransactionId transaction) const noexcept;
+  [[nodiscard]] expected<void, LifecycleTransactionKernelError> promote_deferred(
+      LifecycleTransactionId transaction) noexcept;
+
+  /// Retain one withdrawn, expired or canceled receipt without changing its siblings.
+  [[nodiscard]] expected<void, LifecycleTransactionKernelError> terminalize_deferred_receipt(
+      LifecycleRestartReceipt receipt, LifecycleTransactionState state) noexcept;
+
+  /// Release dormant storage only after all contributions terminate and the caller
+  /// acknowledges actual release of the exact admission cut.
+  [[nodiscard]] expected<void, LifecycleTransactionKernelError> release_deferred(
+      LifecycleTransactionId transaction) noexcept;
 
   [[nodiscard]] expected<void, LifecycleTransactionKernelError> begin_quiescing(
       LifecycleTransactionId transaction) noexcept;
@@ -206,6 +248,8 @@ class LifecycleTransactionKernel {
   [[nodiscard]] bool stop_requested() const noexcept { return stop_requested_; }
 
  private:
+  enum class AdmissionMode : std::uint8_t { kOrdinary, kDeferred, kPromotedDeferred };
+
   struct CandidateRecord {
     OperatorInstanceId owner{};
     ParamGeneration generation{};
@@ -220,11 +264,15 @@ class LifecycleTransactionKernel {
 
   struct TransactionSlot {
     bool occupied{};
+    bool exposed{};
+    AdmissionMode admission{AdmissionMode::kOrdinary};
     LifecycleTransactionId id{};
     LifecycleTransactionState state{LifecycleTransactionState::kRejected};
     LifecycleFenceId fence_id{};
     LifecycleStage effective_stage{LifecycleStage::kConfigure};
     LifecycleTransactionCompatibilityKey compatibility{};
+    OperatorRef deferred_target{};
+    LifecycleStage deferred_requested_stage{LifecycleStage::kConfigure};
     bool has_explicit_intent{};
     std::vector<OperatorInstanceId> members;
     std::vector<CandidateRecord> candidates;
@@ -234,12 +282,16 @@ class LifecycleTransactionKernel {
   struct FenceRecord {
     OperatorInstanceId owner{};
     std::size_t holders{};
+    std::size_t reserved_holders{};
     bool failed_stopped{};
   };
 
   struct ReceiptRecord {
     LifecycleTransactionReceiptView view;
     std::size_t reserved_events{};
+    std::uint8_t required_gate{};
+    bool exposed{true};
+    bool deferred{};
   };
 
   [[nodiscard]] TransactionSlot* find_transaction(LifecycleTransactionId transaction) noexcept;
@@ -247,11 +299,17 @@ class LifecycleTransactionKernel {
       LifecycleTransactionId transaction) const noexcept;
   [[nodiscard]] ReceiptRecord* find_receipt(std::uint64_t receipt_id) noexcept;
   [[nodiscard]] const ReceiptRecord* find_receipt(std::uint64_t receipt_id) const noexcept;
+  [[nodiscard]] const ReceiptRecord* find_reservation(
+      LifecycleDeferredReservation reservation) const noexcept;
   [[nodiscard]] FenceRecord* find_fence(OperatorInstanceId owner) noexcept;
   [[nodiscard]] const FenceRecord* find_fence(OperatorInstanceId owner) const noexcept;
   [[nodiscard]] TransactionSlot* find_coalescing_transaction(
       LifecycleTransactionCompatibilityKey compatibility) noexcept;
   [[nodiscard]] TransactionSlot* find_free_transaction_slot() noexcept;
+  [[nodiscard]] expected<void, LifecycleTransactionKernelError> check_deferred_conflicts(
+      const LifecycleTransactionRequest& request, LifecycleTransactionId exact_join,
+      const TransactionSlot* transaction) const noexcept;
+  void reserve_deferred_fences(std::span<const OperatorInstanceId> closure) noexcept;
   [[nodiscard]] bool request_valid(const LifecycleTransactionRequest& request) const noexcept;
   [[nodiscard]] bool is_head_transaction(LifecycleTransactionId transaction) const noexcept;
   void set_transaction_receipts_state(LifecycleTransactionId transaction,
@@ -268,6 +326,8 @@ class LifecycleTransactionKernel {
   std::vector<ReceiptRecord> receipts_;
   std::size_t pending_requests_{};
   std::size_t pending_transactions_{};
+  std::size_t deferred_requests_{};
+  std::size_t deferred_transactions_{};
   std::size_t candidate_generations_{};
   std::size_t reserved_events_{};
   std::size_t quiesce_records_{};

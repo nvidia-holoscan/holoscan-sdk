@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 
 namespace {
 
@@ -50,6 +51,31 @@ TEST(CudaStreamGenerationTest, RejectsInvalidInputs) {
   EXPECT_FALSE(holomq::stream_wait_generation(nullptr, 0x1000U, 1U));
   EXPECT_FALSE(holomq::stream_write_generation(stream, 0U, 1U));
   EXPECT_FALSE(holomq::stream_wait_generation(stream, 0U, 1U));
+
+  ASSERT_EQ(cuStreamDestroy(stream), CUDA_SUCCESS);
+}
+
+// Review feedback on MR !5169 (M1): a single sentinel check on UINT64_MAX does not close the
+// stream-wedge finding, because CU_STREAM_WAIT_VALUE_GEQ uses a cyclic signed comparison rather
+// than a plain >=. With a current device word of 0, a forged value of INT64_MAX is "not yet
+// reached" under that comparison and would block the stream for an unbounded time. Both boundary
+// values must be rejected before cuStreamWaitValue64 is ever enqueued -- neither check below
+// touches a real device word, so a rejection that regressed into actually enqueuing a blocking
+// wait would hang this test rather than fail it quickly.
+TEST(CudaStreamGenerationTest, RejectsImplausiblyLargeGenerationValues) {
+  skip_unless_cuda_available();
+
+  holomq::cuda::Context cuda_ctx = make_cuda_context();
+  ASSERT_TRUE(static_cast<bool>(cuda_ctx));
+  ASSERT_EQ(cuCtxSetCurrent(cuda_ctx.get()), CUDA_SUCCESS);
+
+  CUstream stream{};
+  ASSERT_EQ(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), CUDA_SUCCESS);
+
+  EXPECT_FALSE(
+      holomq::stream_wait_generation(stream, 0x1000U, std::numeric_limits<std::uint64_t>::max()));
+  EXPECT_FALSE(holomq::stream_wait_generation(
+      stream, 0x1000U, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
 
   ASSERT_EQ(cuStreamDestroy(stream), CUDA_SUCCESS);
 }

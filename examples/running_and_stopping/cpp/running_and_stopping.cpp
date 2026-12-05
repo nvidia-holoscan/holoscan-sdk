@@ -212,8 +212,8 @@ int main(int argc, char** argv) {
   if (default_managed_only) {
     const holoscan::ExecutionPlan plan_f =
         compile_pipeline<CompletingSink>("default-managed-completion");
+    holoscan::log_diagnostics(plan_f);
     if (!plan_f.ok()) {
-      std::cerr << plan_f.json() << '\n';
       return 1;
     }
     if (holoscan::run(plan_f) != 0) {
@@ -235,8 +235,8 @@ int main(int argc, char** argv) {
   // --- Sub-run M: early managed domain + async binding ----------------------
   StopObservation::reset();
   const holoscan::ExecutionPlan plan_m = compile_pipeline<CountingSink>("managed-async");
+  holoscan::log_diagnostics(plan_m);
   if (!plan_m.ok()) {
-    std::cerr << plan_m.json() << '\n';
     return 1;
   }
 #if defined(__linux__)
@@ -264,8 +264,8 @@ int main(int argc, char** argv) {
   // --- Sub-run A: cooperative stop -> kStopped -------------------------------
   StopObservation::reset();
   const holoscan::ExecutionPlan plan_a = compile_pipeline<CountingSink>("run-and-stop");
+  holoscan::log_diagnostics(plan_a);
   if (!plan_a.ok()) {
-    std::cerr << plan_a.json() << '\n';
     return 1;
   }
   {
@@ -290,8 +290,8 @@ int main(int argc, char** argv) {
   // --- Sub-run B: compute error -> kFailed with diagnostics ------------------
   StopObservation::reset();
   const holoscan::ExecutionPlan plan_b = compile_pipeline<FailingSink>("fail-closed");
+  holoscan::log_diagnostics(plan_b);
   if (!plan_b.ok()) {
-    std::cerr << plan_b.json() << '\n';
     return 1;
   }
   {
@@ -311,8 +311,8 @@ int main(int argc, char** argv) {
   // --- Sub-run C: operator-requested completion -> kRequestedCompleted -------
   StopObservation::reset();
   const holoscan::ExecutionPlan plan_c = compile_pipeline<CompletingSink>("requested-completion");
+  holoscan::log_diagnostics(plan_c);
   if (!plan_c.ok()) {
-    std::cerr << plan_c.json() << '\n';
     return 1;
   }
   {

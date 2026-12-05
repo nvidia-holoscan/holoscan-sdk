@@ -1,0 +1,50 @@
+From 51af36120b3371a14cec32ec2af72d7d939f12b2 Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Thu, 12 Nov 2026 13:32:44 -0500
+Subject: [PATCH] fix(test): serialize HSB emulator suites
+
+Acquire the shared emulator resource lock for the I2C Python suite.
+Constructing HSBEmulator binds the control port even when tests use
+direct register access, so parallel receiver tests can reach the wrong
+emulator. Document the lock requirement for future tests.
+
+Assisted-by: Codex:GPT-6.1-sol
+Upstream-Status: Pending [accepted for the next Holoscan Sensor Bridge release]
+
+diff --git a/.agents/rules/testing.md b/.agents/rules/testing.md
+index 905b8db1..8f0f3f78 100644
+--- a/.agents/rules/testing.md
++++ b/.agents/rules/testing.md
+@@ -15,6 +15,10 @@ paths:
+ 
+ - Run focused tests appropriate to the change in a supported environment; use the
+   existing build and test procedures rather than assuming local GPU or board access.
++- Every CTest entry that constructs an `HSBEmulator`, including Python test suites,
++  must use `RESOURCE_LOCK hsb_emulator`. Construction binds the shared control UDP
++  port even without a call to `start()`. Run these tests in one CTest process so
++  the lock coordinates their execution.
+ - Use `--headless` for pytest runs without a window server. Retain visualization testing
+   when the change affects displayed output.
+ - Preserve existing hardware markers and option gates in `pytest.ini` and
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 419b4902..c1f6db77 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -76,7 +76,8 @@ if(HOLOLINK_BUILD_PYTHON)
+   if(HOLOLINK_BUILD_EMULATOR)
+     # hololink.emulation imports and its HSBConfiguration pickles (copy.copy of the module
+     # constant is what the emulator examples do); the I2C peripheral tests drive a Python
+-    # peripheral through HSBEmulator.write/read, no network, no board.
++    # peripheral through HSBEmulator.write/read, without a board. Constructing HSBEmulator
++    # binds the shared control UDP port even when tests call register methods directly.
+     add_test(NAME hololink_emulation_python_import_test
+       COMMAND python3 -c "import copy, hololink.emulation as hemu, hololink.emulation.sensors as hemusens; cfg = copy.copy(hemu.HSB_EMULATOR_CONFIG); assert cfg.serial_num == hemu.HSB_EMULATOR_CONFIG.serial_num; hemusens.Vb1940Emulator().set_eeprom_data(b'\\x01\\x02')")
+     set_tests_properties(hololink_emulation_python_import_test PROPERTIES
+@@ -88,6 +89,7 @@ if(HOLOLINK_BUILD_PYTHON)
+         ${CMAKE_CURRENT_SOURCE_DIR}/test_emulator_i2c_peripheral.py
+         ${CMAKE_CURRENT_SOURCE_DIR}/test_vb1940_emulator_eeprom.py)
+     set_tests_properties(hololink_emulation_i2c_peripheral_python_test PROPERTIES
++      RESOURCE_LOCK hsb_emulator
+       ENVIRONMENT
+         "PYTHONPATH=${CMAKE_BINARY_DIR}/python:${CMAKE_BINARY_DIR}/python/lib:$ENV{PYTHONPATH}")
+   endif()

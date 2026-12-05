@@ -1108,8 +1108,11 @@ TEST(RunSessionTest, PinnedHostTensorHostWritesDoNotRecordCudaReadiness) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
 // REQ: RUNTIME-056
 // REQ: TENSOR-STORAGE-015
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(RunSessionTest, ForwardedTensorBackingReachesFinalPartitionUnderBothStreamPolicies) {
   if (cudaFree(nullptr) != cudaSuccess) {
     GTEST_SKIP() << "CUDA managed allocation is unavailable";
@@ -1158,8 +1161,11 @@ TEST(RunSessionTest, ForwardedTensorBackingReachesFinalPartitionUnderBothStreamP
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
 // REQ: RUNTIME-056
 // REQ: TENSOR-STORAGE-015
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(RunSessionTest, GreenOnlyForwardingBindingsRetainOriginalBackingUnderBothPolicies) {
   auto capability = query_cuda_green_context_capability(DeviceId{0});
   if (!capability) {
@@ -2130,7 +2136,10 @@ TEST(RunSessionTest, DirectTensorSameStreamElisionFallsBackToLazyCrossStreamFenc
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
 // REQ: RUNTIME-056
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(RunSessionTest, DirectTensorMixedCatalogFanoutConstructsWithFencesEnabled) {
   auto control = std::make_shared<detail::RuntimeTensorOutputTestControl>();
   RuntimeDirectTensorRestartProbeState::reset();

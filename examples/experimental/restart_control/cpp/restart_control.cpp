@@ -98,6 +98,12 @@ using namespace std::chrono_literals;
       return "accepted-no-change";
     case holoscan::LifecycleTransactionState::kQueued:
       return "queued";
+    case holoscan::LifecycleTransactionState::kWaitingForDrain:
+      return "waiting-for-drain";
+    case holoscan::LifecycleTransactionState::kWithdrawn:
+      return "withdrawn";
+    case holoscan::LifecycleTransactionState::kDrainExpired:
+      return "drain-expired";
     case holoscan::LifecycleTransactionState::kQuiescing:
       return "quiescing";
     case holoscan::LifecycleTransactionState::kRestarting:

@@ -382,6 +382,7 @@ bool has_independent_temporal_source(const ExecutionPlanState& plan, VertexId ow
           case TemporalRecordTriggerKind::kNotified:
           case TemporalRecordTriggerKind::kDoorbell:
           case TemporalRecordTriggerKind::kSpin:
+          case TemporalRecordTriggerKind::kCondition:
             return true;
           case TemporalRecordTriggerKind::kPredicate:
             return !trigger.trigger_input && trigger.trigger_clock.valid();

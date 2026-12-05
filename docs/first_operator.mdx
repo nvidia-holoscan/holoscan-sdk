@@ -18,7 +18,7 @@ to take shape.
     `compute()` is work.
   - How to bind typed `Input<T>`/`Output<T>` members in `setup()`.
   - How to write a `compute()` body with `HOLOSCAN_TRY` and a checked `emit()`.
-  - Why simple operators skip `contract()` entirely (the `OnAnyInput` default).
+  - Why simple operators skip `contract()` entirely (the connected-input default).
   - How a minimal contract declares a trigger, input selection, and a
     missing-data policy.
   - Why the steady-state data path performs no per-frame heap allocation.
@@ -62,15 +62,15 @@ start/stop boundary; see
 
 ## A first operator — no contract required
 
-The omitted form is supported today. Its synthesized `OnAnyInput` currently
-has different optimization and rate-sizing eligibility from explicit `OnEach`,
-even with one connected input; do not assume their compiled plans are equivalent.
-With zero connected inputs and no contract, an operator is inert. A partially
-authored contract without its trigger is rejected rather than silently defaulted.
+An empty contract with exactly one connected input synthesizes `OnEach` for that
+actual port. It has the same execution, optimization, and rate-sizing eligibility
+as explicit `OnEach`, while retaining `core_synthesized` provenance. With several
+connected inputs, the default remains `OnAnyInput`. With zero connected inputs,
+no trigger is synthesized and the operator remains inert. A partially authored
+contract without its trigger is rejected rather than silently defaulted.
 
-If you do not override `contract()`, you get the default trigger,
-`OnAnyInput`: the operator activates whenever any connected input accepts a
-sample. For a simple single-input, single-rate operator that is exactly what
+If you do not override `contract()`, your single-input operator activates for each
+accepted sample. For a simple single-input, single-rate operator that is exactly what
 you want, so your first operator needs only two declarations — structure and
 work:
 
@@ -219,8 +219,8 @@ move-only loans) when you emit your first tensor in
 - `contract()` states what the runtime must satisfy *before* `compute()` runs:
   trigger, input selection, missing-data policy. `compute()` stays temporally
   oblivious.
-- Simple operators skip `contract()` — the default `OnAnyInput` trigger
-  activates on any connected input.
+- Simple single-input operators skip `contract()` — synthesized `OnEach`
+  has the same execution and sizing eligibility as the explicit form.
 - Always check `emit()`: it is `[[nodiscard]]`, and `HOLOSCAN_TRY` keeps the
   checks to one line each.
 - The data path does no per-frame heap allocation: pools are preallocated,

@@ -59,9 +59,19 @@ set(installed_package_dir "${install_prefix}/${HOLOSCAN_INSTALL_LIB_DIR}/cmake/h
 foreach(required_install_path IN ITEMS
         "${installed_include_dir}/holoscan/holoscan.hpp"
         "${installed_core_include_dir}/core/graph.hpp"
+        "${installed_core_include_dir}/python/constructor_handle_capsule.hpp"
         "${installed_package_dir}/holoscan-config.cmake")
     if(NOT EXISTS "${required_install_path}")
         message(FATAL_ERROR "Installed Core boundary prerequisite is missing: ${required_install_path}")
+    endif()
+endforeach()
+
+# Native Core must not advertise bridges whose matched Python envelope or optional
+# Essential/RDMA includes are absent from this component-only installation.
+foreach(header IN ITEMS binding_services_compatibility bridge_capsule resource_binding
+        callback_binding rdma_binding)
+    if(EXISTS "${installed_core_include_dir}/python/${header}.hpp")
+        message(FATAL_ERROR "Native Core contains a Python-component provider header: ${header}.hpp")
     endif()
 endforeach()
 

@@ -3,111 +3,56 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <atomic>
+#include <charconv>
 #include <chrono>
-#include <condition_variable>
-#include <cstddef>
 #include <cstdint>
 #include <iostream>
-#include <mutex>
-#include <utility>
+#include <string_view>
+#include <system_error>
 
-#include <holoscan/core/compile.hpp>
-#include <holoscan/core/connection_options.hpp>
-#include <holoscan/core/execution_context.hpp>
-#include <holoscan/core/expected_macros.hpp>
-#include <holoscan/core/graph.hpp>
-#include <holoscan/core/operator.hpp>
-#include <holoscan/core/operator_spec.hpp>
-#include <holoscan/core/run.hpp>
-#include <holoscan/core/temporal_contract.hpp>
-#include <holoscan/time/realtime_clock.hpp>
+#include <holoscan/holoscan.hpp>
 
 namespace {
-
+// [docs:begin operators]
 using namespace std::chrono_literals;
-
-// The guide page uses a leisurely 100ms period; the shipped example ticks at
-// 10ms so the smoke test finishes in well under a second. Same lesson, faster.
-constexpr std::chrono::nanoseconds kTickPeriod = 10ms;
-constexpr std::uint32_t kTickLimit = 10U;
-
-// Operators run on runtime threads; main() must not poll or sleep. The sink
-// records every result here, and main() blocks on the condition variable until
-// the expected count arrives (or a 10s safety cap expires).
-struct PipelineObservation {
-  static void reset() noexcept {
-    count.store(0U, std::memory_order_relaxed);
-    last_value.store(0U, std::memory_order_relaxed);
-  }
-
-  static void record(std::uint32_t value) {
-    {
-      const std::lock_guard lock(mutex);
-      last_value.store(value, std::memory_order_relaxed);
-      count.fetch_add(1U, std::memory_order_release);
-    }
-    ready.notify_all();
-  }
-
-  [[nodiscard]] static bool wait_for(std::size_t expected) {
-    std::unique_lock lock(mutex);
-    return ready.wait_for(
-        lock, 10s, [expected] { return count.load(std::memory_order_acquire) >= expected; });
-  }
-
-  static inline std::mutex mutex;
-  static inline std::condition_variable ready;
-  static inline std::atomic<std::size_t> count{};
-  static inline std::atomic<std::uint32_t> last_value{};
+struct CounterSourceParams {
+  std::int64_t limit{10};  // negative leaves the source unbounded; zero closes without computing
 };
 
-// A source has no inputs, so it cannot react to data; it must opt into time.
-// OnClock activates compute() on every period of the graph's default clock.
-class CounterSource final : public holoscan::Operator<> {
- public:
-  explicit CounterSource(std::uint32_t limit) noexcept : limit_(limit) {}
+HOLOSCAN_PARAM_SCHEMA(CounterSourceParams,
+                      holoscan::param_schema("holoscan.examples.CounterSourceParams", 1),
+                      holoscan::field<&CounterSourceParams::limit>("limit").recompile_required());
 
-  void setup(holoscan::OperatorSpec& spec) override {
-    spec.output(out, "out");  // max_emits_per_compute defaults to 1
-  }
+class CounterSource final : public holoscan::Operator<CounterSourceParams> {
+ public:
+  void setup(holoscan::OperatorSpec& spec) override { spec.output(out); }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnClock{.period = kTickPeriod});
+    result.trigger(holoscan::OnClock{.period = 10ms});
+    if (params().limit >= 0) {
+      result.complete_after(
+          holoscan::ComputeCalls{.limit = static_cast<std::uint64_t>(params().limit)});
+    }
     return result;
   }
 
   [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
       holoscan::ExecutionContext&) override {
-    if (next_ >= limit_) {
-      return {};  // exhausted: keep ticking idly; main() observes the count and stops the run
-    }
     return out.emit(++next_);
   }
 
-  holoscan::Output<std::uint32_t> out;
+  holoscan::Output<std::uint32_t> out{"out"};
 
  private:
-  std::uint32_t limit_;
   std::uint32_t next_{};
 };
 
-// A transform reacts to data, not time: OnEach activates compute() once per
-// accepted sample and implicitly pins that driving sample for this activation.
 class DoubleIt final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.input(in, "in").queue_depth(4U);
-    spec.output(out, "out");
-  }
-
-  [[nodiscard]] holoscan::Contract contract() const override {
-    holoscan::Contract result;
-    // OnEach pins the driving sample itself; declaring a selector for the
-    // driver port is rejected at compile ("must not reselect its driver").
-    result.trigger(holoscan::OnEach{in});
-    return result;
+    spec.input(in);
+    spec.output(out);
   }
 
   [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
@@ -116,76 +61,83 @@ class DoubleIt final : public holoscan::Operator<> {
     return out.emit(value * 2U);
   }
 
-  holoscan::Input<std::uint32_t> in;
-  holoscan::Output<std::uint32_t> out;
+  holoscan::Input<std::uint32_t> in{"in"};
+  holoscan::Output<std::uint32_t> out{"out"};
 };
 
 class PrintSink final : public holoscan::Operator<> {
  public:
-  void setup(holoscan::OperatorSpec& spec) override { spec.input(in, "in").queue_depth(4U); }
-
-  [[nodiscard]] holoscan::Contract contract() const override {
-    holoscan::Contract result;
-    result.trigger(holoscan::OnEach{in});
-    return result;
-  }
+  void setup(holoscan::OperatorSpec& spec) override { spec.input(in); }
 
   [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
       holoscan::ExecutionContext&) override {
-    auto value = in.receive_data();
-    if (!value) {
-      return holoscan::make_unexpected(std::move(value).error());
-    }
-    std::cout << "tick " << *value << '\n';  // sole printer while the graph runs
-    PipelineObservation::record(*value);
+    HOLOSCAN_TRY(const std::uint32_t value, in.receive_data());
+    std::cout << "tick " << value << '\n';
     return {};
   }
 
-  holoscan::Input<std::uint32_t> in;
+  holoscan::Input<std::uint32_t> in{"in"};
 };
-
+// [docs:end operators]
 }  // namespace
 
-int main() {
-  PipelineObservation::reset();
+// [docs:begin compose]
+int main(int argc, char** argv) {
+  CounterSourceParams source_params;
+  if (argc != 1) {
+    if (argc != 3 || std::string_view(argv[1]) != "--limit") {
+      std::cerr << "usage: first_pipeline [--limit COUNT] (negative means unbounded)\n";
+      return 1;
+    }
+    const std::string_view value{argv[2]};
+    const auto [end, error] =
+        std::from_chars(value.data(), value.data() + value.size(), source_params.limit);
+    if (error != std::errc() || end != value.data() + value.size()) {
+      std::cerr << "first_pipeline: --limit requires a signed 64-bit integer\n";
+      return 1;
+    }
+  }
 
-  // Phase 1: compose. Structural mistakes (bad ports, type mismatches) fail here.
   holoscan::Graph graph{"first-pipeline"};
-  const auto source = graph.op<CounterSource>("source", kTickLimit);
+  auto source = graph.op<CounterSource>("source");
+  source.set_params(source_params);
   const auto doubler = graph.op<DoubleIt>("doubler");
   const auto sink = graph.op<PrintSink>("sink");
-  graph.add_flow(source->out, doubler->in, holoscan::ConnectionOptions{.queue_depth = 4U});
-  graph.add_flow(doubler->out, sink->in, holoscan::ConnectionOptions{.queue_depth = 4U});
-  // Two-step clock opt-in: add a clock resource, then make it the default that
-  // OnClock schedules against. There is no implicit ambient clock.
-  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  graph.add_flow(source->out, doubler->in);
+  graph.add_flow(doubler->out, sink->in);
 
-  // Phase 2: compile. The plan is either accepted or rejected with diagnostics.
   const holoscan::ExecutionPlan plan = holoscan::compile(graph);
+  holoscan::log_diagnostics(plan);
   if (!plan.ok()) {
-    std::cerr << plan.json() << '\n';
     return 1;
   }
 
-  // Phase 3: run. main() owns termination: observe, then cooperatively stop.
-  holoscan::RunSession session = holoscan::run_async(plan);
-  const bool complete = PipelineObservation::wait_for(kTickLimit);
-  session.request_stop();
-  session.wait();
+  const auto defaults = holoscan::inspect_resolved_defaults(plan);
+  if (!defaults) {
+    std::cerr << "first_pipeline: " << defaults.error().message << '\n';
+    return 1;
+  }
+  std::cout << holoscan::format_resolved_defaults(*defaults);
 
-  if (!complete) {
-    std::cerr << "first_pipeline: timed out waiting for " << kTickLimit << " ticks\n";
+  // For manual control, for example with a negative limit, a UI/control thread can use:
+  // auto session = holoscan::run_async(plan);
+  // ... wait for an application event ...
+  // session.request_stop();
+  // session.wait();
+  // Explicit stop does not promise EOS or downstream drain.
+
+  // Cooperatively handle process signals and retain the outcome after source EOS and drain.
+  holoscan::RunSession session = holoscan::run_and_wait(plan);
+  holoscan::log_diagnostics(session.diagnostics(), plan.graph());
+  if (session.termination() != holoscan::RunTermination::kCompleted) {
+    std::cerr << "first_pipeline: run did not complete naturally\n";
     return 2;
   }
-  if (session.termination() != holoscan::RunTermination::kStopped ||
-      !session.diagnostics().empty()) {
-    std::cerr << "first_pipeline: unexpected termination state\n";
+  if (!session.diagnostics().empty()) {
+    std::cerr << "first_pipeline: completed with diagnostics\n";
     return 2;
   }
-
-  std::cout << "first_pipeline: received "
-            << PipelineObservation::count.load(std::memory_order_relaxed) << " doubled ticks (last="
-            << PipelineObservation::last_value.load(std::memory_order_relaxed)
-            << ") termination=stopped\n";
+  std::cout << "termination=completed\n";
   return 0;
 }
+// [docs:end compose]

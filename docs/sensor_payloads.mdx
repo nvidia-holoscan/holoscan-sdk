@@ -132,7 +132,7 @@ descriptor = Image(
 )
 request = hs.tensor.LoanRequest(
     shape=(1080, 1920, 4),
-    dtype=hs.tensor.DLDataType(1, 8, 1),
+    dtype="uint8",
 )
 
 with self.out.allocate_tensors(descriptor, {"data": request}) as loan:

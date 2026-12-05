@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+include "tensor.fbs";
+
+namespace app3p;
+
+table Leaf {
+  label: string (id: 0);
+  tags: [int] (id: 1);
+}
+
+table Branch {
+  label: string (id: 0);
+  leaves: [Leaf] (id: 1);
+}
+
+table Trunk {
+  branches: [Branch] (id: 0);
+}
+
+table TableVectorFrame {
+  branches: [Branch] (id: 0);
+  trunk: Trunk (id: 1);
+  frame: holoscan.schema.Tensor (id: 2);
+}
+
+root_type TableVectorFrame;
+file_identifier "TVF1";

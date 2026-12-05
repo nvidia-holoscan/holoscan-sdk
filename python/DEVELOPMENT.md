@@ -203,7 +203,9 @@ deterministic stubs and pass the installed-surface checks.
 read-only `holoscan.clocks.ClockRef` facade. Omitting the lifecycle key selects
 the admitted default clock. Lifecycle resolution must always use the callback
 Operator's owning Graph: equal import names in two embedded Graph instances may
-be bound to different parent clocks.
+be bound to different parent clocks. Resolve clocks from `CONFIGURE` through
+`ARM` and keep the returned `ClockRef`; a call from `RELEASE` raises
+`LifecycleInvalidCallingContextError`.
 
 ```python
 # Inside a reusable Graph's compose(); this key belongs to this Graph instance.

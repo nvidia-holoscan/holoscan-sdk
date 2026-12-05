@@ -162,6 +162,7 @@ static_assert(!HasMaxSamples<holoscan::DrainAll>);
 // REQ: CONTRACT-013
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 // REQ: RUNTIME-050
 // REQ: CHAN-136
 int main() {

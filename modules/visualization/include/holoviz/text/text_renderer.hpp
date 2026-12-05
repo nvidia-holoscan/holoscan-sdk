@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// TextRenderer: convenience per-frame text drawing on top of HoloViz. The 5.0
+// TextRenderer: convenience per-frame text drawing on top of HoloViz. The default
 // implementation drives a private Dear ImGui context through imgui::Renderer
 // (create_text_renderer); the class itself is a handle over a pure-virtual
 // impl seam, so the push-constant monospace renderer (monospace_text_renderer.hpp,

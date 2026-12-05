@@ -114,7 +114,6 @@ struct RuntimeDirectCompositeCompletionReport {
   bool successor_retired{};
   bool activation_cut_completed{};
   bool stop_observed{};
-  bool restart_observed{};
 
   [[nodiscard]] bool complete() const noexcept {
     constexpr auto phase = [](RuntimeDirectCompositePhaseDelta delta) {
@@ -133,7 +132,7 @@ struct RuntimeDirectCompositeCompletionReport {
            continuation == RuntimeDirectCompositeContinuationDisposition::kAccepted &&
            callbacks_attempted == kRuntimeDirectCompositeCallbackCapacity &&
            callbacks_completed == kRuntimeDirectCompositeCallbackCapacity && source_retired &&
-           successor_retired && activation_cut_completed && !stop_observed && !restart_observed &&
+           successor_retired && activation_cut_completed && !stop_observed &&
            first_error.code == ErrorCode::kSuccess && callback_errors[0] == ErrorCode::kSuccess &&
            callback_errors[1] == ErrorCode::kSuccess &&
            source.context == RuntimeCallbackContext::kCompute &&

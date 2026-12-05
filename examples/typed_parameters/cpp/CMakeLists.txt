@@ -14,6 +14,7 @@ target_link_libraries(typed_parameters PRIVATE holoscan::core)
 holoscan_configure_example_install(typed_parameters)
 
 if(BUILD_TESTING)
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     add_test(NAME EXAMPLE_CPP_TYPED_PARAMETERS_TEST COMMAND typed_parameters)
     set_tests_properties(EXAMPLE_CPP_TYPED_PARAMETERS_TEST

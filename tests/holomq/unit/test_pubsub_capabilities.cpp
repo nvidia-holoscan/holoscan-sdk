@@ -19,7 +19,11 @@ void expect_common_typed_payload_capabilities(const holomq::PubSubCapabilities& 
   EXPECT_TRUE(capabilities.local_descriptor_payload_transfer);
   EXPECT_TRUE(capabilities.buffer_handle_payload_transfer);
   EXPECT_FALSE(capabilities.local_descriptor_resolution);
+#if defined(_WIN32)
+  EXPECT_FALSE(capabilities.buffer_handle_resolution);
+#else
   EXPECT_TRUE(capabilities.buffer_handle_resolution);
+#endif
 }
 
 void expect_same_capabilities(const holomq::PubSubCapabilities& actual,
@@ -41,6 +45,7 @@ void expect_same_capabilities(const holomq::PubSubCapabilities& actual,
 
 }  // namespace
 
+// REQ: MQ-CTX-006
 TEST(PubSubCapabilitiesTest, DefaultCapabilitiesExposeTypedControlPlaneSupport) {
   const holomq::PubSubCapabilities capabilities = holomq::default_pubsub_capabilities();
 
@@ -48,8 +53,13 @@ TEST(PubSubCapabilitiesTest, DefaultCapabilitiesExposeTypedControlPlaneSupport) 
   EXPECT_EQ(capabilities.delivery_attribution, holomq::DeliveryAttribution::kPerRecipient);
 }
 
+// REQ: MQ-CTX-006
 TEST(PubSubCapabilitiesTest, ContextReportsDefaultCapabilities) {
+#if defined(_WIN32)
+  auto context = holomq::ContextBuilder().with_vmm_fd_export(false).create();
+#else
   auto context = holomq::ContextBuilder().create();
+#endif
   ASSERT_TRUE(context.has_value());
 
   expect_same_capabilities(context->pubsub_capabilities(), holomq::default_pubsub_capabilities());
@@ -72,6 +82,7 @@ TEST(PubSubCapabilitiesTest, QueuePolicyPredicatesMatchCapabilityBits) {
   EXPECT_FALSE(holomq::supports_queue_policy(capabilities, static_cast<holomq::QueuePolicy>(2U)));
 }
 
+// REQ: MQ-CTX-006
 TEST(PubSubCapabilitiesTest, BufferTransferPredicatesSeparateTransportFromResolution) {
   const holomq::PubSubCapabilities capabilities = holomq::default_pubsub_capabilities();
 
@@ -86,8 +97,9 @@ TEST(PubSubCapabilitiesTest, BufferTransferPredicatesSeparateTransportFromResolu
                                                     holomq::BufferTransferMode::kInlinePayload));
   EXPECT_FALSE(holomq::resolves_buffer_transfer_mode(capabilities,
                                                      holomq::BufferTransferMode::kLocalDescriptor));
-  EXPECT_TRUE(holomq::resolves_buffer_transfer_mode(capabilities,
-                                                    holomq::BufferTransferMode::kBufferHandle));
+  EXPECT_EQ(holomq::resolves_buffer_transfer_mode(capabilities,
+                                                  holomq::BufferTransferMode::kBufferHandle),
+            capabilities.buffer_handle_resolution);
 }
 
 #if defined(HOLOMQ_TRANSPORT_IOX2)

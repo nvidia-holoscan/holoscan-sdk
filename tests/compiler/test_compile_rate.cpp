@@ -796,7 +796,7 @@ TEST(CompileRatePlan, ProductionCompileReturnsRejectedArtifactForInvalidHeadroom
   ASSERT_EQ(plan.queue_sizing_recipes().size(), 1U);
   EXPECT_EQ(plan.queue_sizing_recipes().front().headroom_ratio, (RateRatio{1U, 1U}));
   EXPECT_EQ(plan.queue_sizing_recipes().front().disposition, PlanDisposition::kRejected);
-  EXPECT_NE(plan.json().find("\"schema\":\"holoscan.execution_plan.private.v9\""),
+  EXPECT_NE(plan.json().find("\"schema\":\"holoscan.execution_plan.private.v14\""),
             std::string_view::npos);
 }
 
@@ -979,7 +979,7 @@ TEST(CompileRatePlan, LifecycleOnEachInverseRateArtifactMatchesNormalizedBaselin
   const ExecutionPlan normalized_plan = ExecutionPlanAccess::make(std::move(normalized));
 
   const std::string golden_path = std::string(HOLOSCAN_COMPILER_TEST_DATA_DIR) +
-                                  "/lifecycle_on_each_inverse_rate_horizons.v9.normalized.json";
+                                  "/lifecycle_on_each_inverse_rate_horizons.v14.normalized.json";
   std::ifstream golden_stream{golden_path, std::ios::binary};
   ASSERT_TRUE(golden_stream.is_open()) << golden_path;
   const std::string golden{std::istreambuf_iterator<char>{golden_stream},
@@ -1382,7 +1382,7 @@ TEST(CompileRatePlan, UnboundedCadenceAndAdvancementRemainUnclassified) {
                           TemporalRecordTriggerKind::kReadable,
                           TemporalRecordTriggerKind::kNotified,
                           TemporalRecordTriggerKind::kDoorbell,
-                          TemporalRecordTriggerKind::kSpin}) {
+                          TemporalRecordTriggerKind::kCondition}) {
     SCOPED_TRACE(static_cast<std::uint32_t>(kind));
     const std::array triggers{TemporalTriggerPlanRecord{
         .owner = OperatorRef{.id = 2U, .plan_generation = 41U},
@@ -1945,7 +1945,7 @@ TEST(CompileRatePlan, TransportedDropOldestTensorStagingTakesASecondRecipeDepend
                           nullptr,
                           {},
                           {},
-                          LowerForTestOptions{.force_holomq_process_local_inline = holomq,
+                          LowerForTestOptions{.delivery = {.force_holomq_inline = holomq},
                                               .resolved_queue_sizings = rate.queue_sizings,
                                               .queue_sizing_recipes = rate.queue_sizing_recipes});
   };
@@ -1975,11 +1975,12 @@ TEST(CompileRatePlan, TransportedDropOldestTensorStagingTakesASecondRecipeDepend
             direct.tensor_allocations.front().slot_count + depth + 1U);
 }
 
-// A direct DrainAll subscriber keeps one private survivor for its clock tick, in addition to its
-// authored staging depth and refill reservation. The extra backing is fixed on both sizing paths.
+// A local DrainAll subscriber keeps two private survivors for frozen and future clock cuts,
+// beyond authored staging depth and refill reservation. A pump also needs a vacant receive slot.
+// Both sizing paths budget these fixed backings.
 // REQ: CHAN-131
 // REQ: TENSOR-STORAGE-016
-TEST(CompileRatePlan, DirectDrainAllTensorBudgetsOneFixedTickSurvivor) {
+TEST(CompileRatePlan, DrainAllTensorBudgetsTwoFixedTickSurvivors) {
   for (const bool recipe_sized : {false, true}) {
     SCOPED_TRACE(recipe_sized ? "recipe-sized" : "fixed-sized");
     auto snapshot = fixed_rate_graph(3U);
@@ -2013,14 +2014,15 @@ TEST(CompileRatePlan, DirectDrainAllTensorBudgetsOneFixedTickSurvivor) {
           {},
           {},
           LowerForTestOptions{
-              .force_holomq_process_local_inline = holomq,
+              .delivery = {.force_holomq_inline = holomq},
               .resolved_queue_sizings =
                   recipe_sized ? std::span<const ResolvedQueueSizing>{rate.queue_sizings}
                                : std::span<const ResolvedQueueSizing>{},
               .queue_sizing_recipes =
                   recipe_sized
                       ? std::span<const QueueSizingRecipePlanRecord>{rate.queue_sizing_recipes}
-                      : std::span<const QueueSizingRecipePlanRecord>{}});
+                      : std::span<const QueueSizingRecipePlanRecord>{},
+              .temporal_triggers = triggers});
     };
     const auto fixed_transport = [](const PhysicalPlanLoweringResult& result) {
       const auto id = result.tensor_allocations.front().pool_id + ".transport-retention";
@@ -2037,8 +2039,8 @@ TEST(CompileRatePlan, DirectDrainAllTensorBudgetsOneFixedTickSurvivor) {
           << (result->errors.empty() ? std::string{} : result->errors.front().token);
       ASSERT_EQ(result->tensor_allocations.size(), 1U);
     }
-    EXPECT_EQ(fixed_transport(drain), fixed_transport(exact) + 1U);
-    EXPECT_EQ(fixed_transport(transported_drain), fixed_transport(transported_exact));
+    EXPECT_EQ(fixed_transport(drain), fixed_transport(exact) + 2U);
+    EXPECT_EQ(fixed_transport(transported_drain), fixed_transport(transported_exact) + 3U);
   }
 }
 
@@ -2408,7 +2410,7 @@ TEST(CompileRatePlan, ProductionCompileAcceptsFiniteLifecycleCeilingAsConcreteAr
             AllocationGeometryMode::kCompileConcrete);
   ASSERT_EQ(plan.tensor_allocations().size(), 1U);
   EXPECT_GT(plan.tensor_allocations().front().slot_count, 0U);
-  EXPECT_NE(plan.json().find("\"schema\":\"holoscan.execution_plan.private.v9\""),
+  EXPECT_NE(plan.json().find("\"schema\":\"holoscan.execution_plan.private.v14\""),
             std::string::npos);
 }
 
@@ -2497,7 +2499,7 @@ TEST(CompileRatePlan, LifecycleCandidateQueueRejectsHoloMQPhysicalRealization) {
                      nullptr,
                      {},
                      {},
-                     LowerForTestOptions{.force_holomq_process_local_inline = true,
+                     LowerForTestOptions{.delivery = ProcessLocalDeliveryControls::holomq(),
                                          .resolved_queue_sizings = rate.queue_sizings,
                                          .queue_sizing_recipes = rate.queue_sizing_recipes});
 
@@ -2533,7 +2535,7 @@ TEST(CompileRatePlan, FiniteMaximumAutomaticQueueRejectsHoloMQWithoutActiveLimit
                      nullptr,
                      {},
                      {},
-                     LowerForTestOptions{.force_holomq_process_local_inline = true,
+                     LowerForTestOptions{.delivery = ProcessLocalDeliveryControls::holomq(),
                                          .resolved_queue_sizings = rate.queue_sizings,
                                          .queue_sizing_recipes = rate.queue_sizing_recipes});
 
@@ -2740,7 +2742,7 @@ TEST(CompileRatePlan, ProductionCompilePublishesRateRecipesAndDerivedPhysicalDep
   ASSERT_EQ(plan.queue_sizing_recipes().size(), 1U);
   EXPECT_EQ(plan.queue_sizing_recipes().front().origin, QueueDepthOrigin::kRateAndContractDerived);
   const std::string_view artifact = plan.json();
-  EXPECT_NE(artifact.find("\"schema\":\"holoscan.execution_plan.private.v9\""),
+  EXPECT_NE(artifact.find("\"schema\":\"holoscan.execution_plan.private.v14\""),
             std::string_view::npos);
   EXPECT_NE(artifact.find("\"port_rates\":["), std::string_view::npos);
   EXPECT_NE(artifact.find("\"accumulation_horizons\":["), std::string_view::npos);

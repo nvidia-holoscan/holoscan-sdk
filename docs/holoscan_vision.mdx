@@ -6,16 +6,16 @@
 </Note>
 
 Holoscan Vision is the [core module](/holoscan/sdk-user-guide/modules) for
-GPU-resident image and detection pipelines. Eight operators use CV-CUDA, while
-`BayerDemosaicOp` uses NPP because CV-CUDA has no Bayer demosaic operation. All
-nine use the Holoscan 5.x programming model: typed ports, temporal
+GPU-resident image and detection pipelines. Its operators use CV-CUDA, NPP, and
+dedicated CUDA kernels in the Holoscan 5.x programming model: typed ports, temporal
 contracts, bounded output pools, typed image payloads, and explicit image
 metadata transformations.
 
 <Warning>
   The operators listed below and the types in
-  `<holoscan/vision/vision_types.hpp>` are the public, supported API of this
-  module in Holoscan SDK 5.0. The CV-CUDA and NPP calls each operator issues are an
+  `<holoscan/vision/vision_types.hpp>` and `<holoscan/vision/pixel_format.hpp>` are the
+  public, supported API of this module. The CV-CUDA and NPP calls each
+  operator issues are an
   implementation detail: backend versions and how the module invokes them may
   change in any release. Write applications against the operators.
 </Warning>
@@ -26,7 +26,7 @@ All operators live in the `holoscan::vision` namespace. Image operators use
 `Input<schema::ImageT>` and `Output<schema::ImageT>` ports named `input` and
 `output`. Their `Image.data` field holds the CUDA tensor. `RemapOp` also has a
 `map` input carrying `Tensor`; NMS uses `Tensor` for boxes, scores, and mask.
-The eight image operators have no Tensor compatibility ports or payload template
+Image operators have no Tensor compatibility ports or payload template
 variants.
 Names such as `CustomCropOp`, `CopyMakeBorderOp`, `ConvertToOp`, and
 `ReformatOp` deliberately retain their CV-CUDA operation names so developers
@@ -42,6 +42,8 @@ can find the corresponding backend documentation and behavior directly.
 | `NormalizeOp` | `input` → `output` | Apply per-channel base and scale values, plus global scale and shift |
 | `ConvertToOp` | `input` → `output` | Apply `alpha * input + beta` and saturate to a configured element type |
 | `ReformatOp` | `input` → `output` | Convert between interleaved HWC/NHWC and planar CHW/NCHW layouts |
+| `PixelFormatConverterOp` | `input` → `output` | Convert packing, layout, dtype, alpha and YUV subsampling while preserving color space |
+| `ColorSpaceConverterOp` | `input` → `output` | Convert RGB(A) transfer functions and color primaries, including PQ and HLG |
 | `NonMaximumSuppressionOp` | `boxes` + `scores` → `mask` | Select boxes by score and intersection-over-union thresholds |
 
 Unary operators process each input sample independently. By default,
@@ -60,18 +62,43 @@ a zero-width alignment window and requires identical image and map capture
 times. `NonMaximumSuppressionOp` always applies that exact requirement to boxes
 and scores.
 
+## Pixel and color conversion
+
+Choose a conversion operator by the change your next pipeline stage requires:
+
+| Required change | Operator | Typical use |
+|---|---|---|
+| Cast scalar elements, optionally applying `alpha * input + beta` | `ConvertToOp` | Convert U8 image samples to F32 before normalization |
+| Reorder interleaved and planar tensor axes | `ReformatOp` | Convert HWC/NHWC storage to CHW/NCHW for a downstream consumer |
+| Change pixel encoding while preserving the declared color space | `PixelFormatConverterOp` | Convert NV12 to RGB or pack RGB(A) into a supported pixel format |
+| Change RGB(A) transfer function and color primaries | `ColorSpaceConverterOp` | Convert between SDR and HDR color spaces with explicit luminance parameters |
+
+An element cast does not rescale integer code values unless you configure its
+scale and offset. Reordering tensor axes does not convert a YUV image to RGB.
+For a pipeline that needs both a pixel encoding change and a color-space change,
+first produce RGB(A) with the pixel converter. Apply the color-space converter
+when the source and destination color spaces are supported: `SRGB`, `REC709`,
+`REC2020`, `REC2020_PQ`, or `REC2020_HLG`. Then repack the result if required by
+the consumer. This sequence does not support `REC601` color-space conversion.
+
+See [Pixel and color conversion](/holoscan/sdk-user-guide/modules/vision/pixel-color-conversion)
+for supported formats, valid-bit alignment, YUV range and chroma siting, alpha,
+HDR luminance conventions, and complete C++ and Python examples.
+
 ## Tensor contract
 
-Image inputs use rank-3 HWC or rank-4 NHWC layouts; `BayerDemosaicOp` accepts
-only rank-3 HWC. `ReformatOp` additionally accepts CHW and NCHW inputs and
-produces the corresponding target layout.
+The scalar image operators use rank-3 HWC or rank-4 NHWC layouts;
+`BayerDemosaicOp` accepts only rank-3 HWC. `ReformatOp` additionally accepts
+CHW and NCHW inputs and produces the corresponding target layout.
 `Image.width` and `Image.height` must match tensor dimensions. The image
 encoding must agree with the tensor's dtype, channels, and layout, and supplied
 plane descriptors must agree with its strides. `CUSTOM` encodings are accepted
 when the scalar storage satisfies the operator's requirements.
 
-Packed and chroma-subsampled encodings are unsupported and are rejected rather
-than reinterpreted as scalar image data.
+These scalar image operators reject packed and chroma-subsampled encodings.
+`PixelFormatConverterOp` supports those representations, and `ColorSpaceConverterOp` accepts
+RGB(A), including packed RGBA1010102. Their single-frame storage, precision, alpha, and luminance
+contracts are described in [Pixel and color conversion](/holoscan/sdk-user-guide/modules/vision/pixel-color-conversion).
 
 <Warning>
   After `ReformatOp` produces CHW or NCHW, the next Holoscan Vision image
@@ -186,6 +213,10 @@ Image descriptors track the actual output geometry and storage. Plane offsets
 and row strides are rebuilt from output tensor strides. For NHWC/NCHW batches,
 the planes describe the first image; the tensor batch stride repeats that
 layout for the remaining images.
+
+Each operator also declares these changes for the encoding, the color space
+and the axis layout, so compilation carries a source's stated encoding
+through the chain and proves a downstream requirement on it.
 
 | Operator | Image metadata changes |
 |---|---|
@@ -365,9 +396,19 @@ the matching Debian packages for your architecture and CUDA version from the
 Bayer demosaic also requires NPP, declared as a dependency of the Vision Debian
 package and Python wheel.
 
+## Ambiguous CUSTOM image layouts
+
+Interleaved image transforms and Reformat require explicit plane layouts for a multichannel
+`CUSTOM` image whose height, width, and channel count are equal. For example, `{3, 3, 3}` without
+planes could describe either HWC or CHW storage. Such a frame is rejected before transformation
+so the operator cannot propagate an axis layout that disagrees with its output. Supply one
+plane for interleaved storage, or the planar plane records when the selected operation accepts
+planar input. Shape, stride, and encoding checks continue to apply.
+
+
 ## Recap
 
-- Holoscan Vision provides nine C++ operators backed by CV-CUDA and NPP
+- Holoscan Vision provides eleven operators backed by CV-CUDA, NPP, and dedicated CUDA kernels
   for Bayer demosaic, image transformation, normalization, format conversion, and NMS.
 - Image payloads carry validated descriptors and CUDA tensors. Work runs on
   the HSDK runtime stream and outputs use bounded, plan-owned tensor pools.

@@ -25,6 +25,13 @@ class RuntimeSupportThreadControl {
   /// @return Success, or a typed setup error that prevents unqualified measurement.
   /// @throws Any exception propagated by a source-tree control implementation.
   [[nodiscard]] virtual expected<void, Error> enter(SupportThreadRole role) = 0;
+
+  /// @brief Distinguish publisher maintenance for private measurement controls.
+  /// @details Maintenance uses the public ChannelPump placement policy. Controls that do not
+  /// distinguish its evidence retain the same startup/fault behavior through enter().
+  [[nodiscard]] virtual expected<void, Error> enter_publisher_maintenance() {
+    return enter(SupportThreadRole::kChannelPump);
+  }
 };
 
 }  // namespace holoscan::detail

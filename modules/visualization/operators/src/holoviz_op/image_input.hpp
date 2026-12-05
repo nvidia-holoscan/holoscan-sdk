@@ -3,12 +3,18 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <holoscan/core/tensor_dtype.hpp>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include <holoscan/core/domain/tensor.hpp>
+#include <holoscan/core/tensor_contract.hpp>
 #include <holoscan/visualization/holoviz_op.hpp>
 
 #include "holoviz_op/backends/image_layout.hpp"
@@ -70,6 +76,90 @@ inline bool tensor_matches_format(const holoscan::Tensor& tensor,
   return dtype.bits == 8U &&
          channels == static_cast<std::int64_t>(backends::source_pixel_bytes(format));
 }
+
+/// Bytes the Tensor can address from its first logical element, honoring byte strides: a padded
+/// backing is bounded by what it can address, not by the product of its extents.
+inline std::size_t tensor_byte_span(const holoscan::Tensor& tensor) noexcept {
+  // Span accessors, not shape()/strides(): those materialize vectors on every admitted frame.
+  const std::span<const std::int64_t> shape = tensor.shape_span();
+  const std::span<const std::int64_t> strides = tensor.dlpack_strides_span();  // in elements
+  if (shape.empty()) {
+    return 0;
+  }
+  if (strides.size() != shape.size()) {
+    return static_cast<std::size_t>(std::max<std::int64_t>(tensor.nbytes(), 0));
+  }
+  constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+  const std::size_t item = static_cast<std::size_t>(tensor.itemsize());
+  std::size_t span = item;
+  for (std::size_t axis = 0; axis < shape.size(); ++axis) {
+    if (shape[axis] <= 0) {
+      return 0;
+    }
+    const auto steps = static_cast<std::size_t>(shape[axis] - 1);
+    const auto stride = static_cast<std::size_t>(std::max<std::int64_t>(strides[axis], 0));
+    // Overflow means the Tensor cannot describe a real extent; 0 makes every plane fail
+    // containment instead of letting a wrapped value pass it.
+    if (stride != 0 && steps > kMax / stride) {
+      return 0;
+    }
+    const std::size_t reach = steps * stride;
+    if (item != 0 && reach > kMax / item) {
+      return 0;
+    }
+    const std::size_t bytes = reach * item;
+    if (bytes > kMax - span) {
+      return 0;
+    }
+    span += bytes;
+  }
+  return span;
+}
+
+/// Tensor forms an image layer reads, stated as its input port requirement so a mismatched
+/// producer fails compile rather than every frame.
+///
+/// Single-plane formats take the forms tensor_matches_format() admits: the natural element type
+/// as `{H, W}` (one channel only) or `{H, W, channels}`, or a packed `uint8 {H, W, bytes}` view.
+/// NV12 reads uint8 storage of any shape through `ImageT::plane_layouts`. Memory kind is left
+/// open because host and CUDA tensors both render.
+class ImageLayerRequirement {
+ public:
+  /// @return The requirement for \p format, or no value when the format cannot be a source.
+  [[nodiscard]] static std::optional<ImageLayerRequirement> for_format(
+      ImageFormat format) noexcept {
+    const auto element = format_element(format);
+    if (!element) {
+      return std::nullopt;
+    }
+    ImageLayerRequirement result;
+    if (format == ImageFormat::kNV12) {
+      result.forms_[result.count_++] = TensorAlternative{.dtypes = kUInt8};
+      return result;
+    }
+    result.forms_[result.count_++] = TensorAlternative{
+        .ranks = element->channels == 1 ? TensorRankSet{2U, 3U} : TensorRankSet{3U},
+        .dtypes = element->bits == 8U ? std::span<const DLDataType>{kUInt8}
+                                      : std::span<const DLDataType>{kUInt16},
+    };
+    if (element->bits != 8U) {
+      result.forms_[result.count_++] = TensorAlternative{.ranks = {3U}, .dtypes = kUInt8};
+    }
+    return result;
+  }
+
+  /// @return A spec borrowing this requirement's forms; keep this object alive while it is used.
+  [[nodiscard]] TensorInputSpec spec() const {
+    return TensorInputSpec{.alternatives = std::span{forms_.data(), count_}};
+  }
+
+ private:
+  static constexpr std::array kUInt8{holoscan::dtype::kUInt8};
+  static constexpr std::array kUInt16{holoscan::dtype::kUInt16};
+
+  std::array<TensorAlternative, 2> forms_{};
+  std::size_t count_{};
+};
 
 struct TensorImageLayout {
   backends::ImageLayout layout;

@@ -72,6 +72,35 @@ function(configure_sccache cache_dir_name)
     message(STATUS "SCCache executable path: ${SCCACHE_BIN_PATH}")
     message(STATUS "SCCache data directory : ${SCCACHE_DIR}")
 
+    if(WIN32)
+        if(NOT MSVC)
+            message(FATAL_ERROR "Native Windows sccache requires an MSVC-compatible toolchain")
+        endif()
+        if(NOT EXISTS "${SCCACHE_BIN_PATH}" OR IS_DIRECTORY "${SCCACHE_BIN_PATH}")
+            message(FATAL_ERROR "Native Windows sccache executable does not exist: ${SCCACHE_BIN_PATH}")
+        endif()
+        # Native build tools cannot execute the Unix launcher. A CMake command list preserves
+        # paths containing spaces and supplies the same local cache defaults without Bash/UDS.
+        foreach(setting IN ITEMS SCCACHE_DIR SCCACHE_CACHE_SIZE)
+            if(DEFINED ENV{${setting}} AND NOT "$ENV{${setting}}" STREQUAL "")
+                set(${setting} "$ENV{${setting}}")
+            endif()
+        endforeach()
+        set(native_launcher "${CMAKE_COMMAND}" -E env
+            "SCCACHE_DIR=${SCCACHE_DIR}" "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE}"
+            -- "${SCCACHE_BIN_PATH}")
+        set(CMAKE_C_COMPILER_LAUNCHER "${native_launcher}" PARENT_SCOPE)
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${native_launcher}" PARENT_SCOPE)
+        if(NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
+            set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
+                "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>" PARENT_SCOPE)
+        endif()
+        # CUDA and Rust launchers are deliberately not configured by this native C/C++ path.
+        set(SCCACHE_DIR "${SCCACHE_DIR}" PARENT_SCOPE)
+        message(STATUS "Configured native Windows sccache for C and C++ compilation.")
+        return()
+    endif()
+
     gen_cache_launcher(LANGUAGE C LAUNCHER_TYPE sccache)
     set(CMAKE_C_COMPILER_LAUNCHER "${GEN_BIN_EXECUTABLE_PATH}" PARENT_SCOPE)
     gen_cache_launcher(LANGUAGE CXX LAUNCHER_TYPE sccache)

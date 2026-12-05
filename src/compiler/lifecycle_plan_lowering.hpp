@@ -61,7 +61,6 @@ struct LifecyclePlanLowering {
 /// `effective_vertex_profiles` must use the same canonical VertexId-indexed
 /// layout as the snapshot. Target admission and evidence use each entry rather
 /// than substituting the root profile for tighter regions.
-// REQ: COMPILE-008
 [[nodiscard]] LifecyclePlanLowering lower_lifecycle_plan(
     const GraphSnapshotData& snapshot,
     std::span<const std::optional<Profile>> effective_vertex_profiles,

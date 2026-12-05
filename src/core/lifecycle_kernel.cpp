@@ -1087,7 +1087,8 @@ LifecycleExecutionResult execute_lifecycle_startup(
 
 LifecycleExecutionResult execute_lifecycle_restart(
     const LifecycleStageGraph& graph, const std::vector<LifecycleCallbackBinding>& bindings,
-    LifecycleStage requested_stage, LifecycleKernelState& state) noexcept {
+    LifecycleStage requested_stage, LifecycleKernelState& state,
+    LifecycleRestartCleanup cleanup) noexcept {
   log_transition_begin(LifecycleLogOperation::kRestart, state);
   const std::size_t requested_index = stage_index(requested_stage);
   if (requested_index >= kForwardStageCount) {
@@ -1167,7 +1168,16 @@ LifecycleExecutionResult execute_lifecycle_restart(
     return log_transition_end(LifecycleLogOperation::kRestart, candidate, state);
   }
 
-  // Candidate rollback returned the ledger to the retained predecessor prefix. Re-run the exact
+  if (cleanup.before_restore != nullptr) {
+    candidate.rollback_failure = cleanup.before_restore(cleanup.state, candidate.primary_failure);
+    if (candidate.rollback_failure.present) {
+      candidate.disposition = LifecycleExecutionDisposition::kRollbackFailed;
+      candidate.steady_state = false;
+      return log_transition_end(LifecycleLogOperation::kRestart, candidate, state);
+    }
+  }
+
+  // Candidate rollback returned both ledgers to the retained predecessor prefix. Re-run the exact
   // invalidated suffix against the old published state. The original candidate failure remains
   // primary evidence even when restoration itself fails.
   const auto restoration = run_forward(graph,

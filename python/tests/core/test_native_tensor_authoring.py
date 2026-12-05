@@ -3,11 +3,92 @@
 
 """Structural Tensor and rate authoring through native Python Operators."""
 
+import ctypes
 import json
 
 import pytest
 
 import holoscan as hs
+
+
+# REQ: TENSOR-PY-017
+# REQ: COMPILE-050
+@pytest.mark.parametrize("policy_name", ["DISABLE", "ALLOW_IF_SAFE", "REQUIRE"])
+@pytest.mark.parametrize("surface", ["keyword", "fluent"])
+def test_conversion_request_rejects_and_default_override_restores_direct_execution(
+    policy_name, surface
+):
+    """Reject unsupported conversion policies and restore execution with a default override."""
+    # Key setup: Request non-default conversion on an otherwise compatible host Tensor edge.
+    #
+    #   source --Tensor--> sink
+    np = pytest.importorskip("numpy")
+    received = []
+    dtype = hs.tensor.DLDataType(1, 8, 1)
+
+    class Source(hs.Operator):
+        out = hs.Output("out", hs.payload.Tensor)
+
+        def setup(self, spec):
+            spec.output(self.out).produces_tensor(
+                hs.tensor.OutputSpec(
+                    storage="runtime_pool",
+                    memory_kind=hs.tensor.MemoryKind.HOST,
+                    dtype=dtype,
+                    rank=1,
+                    bounds=hs.tensor.TensorBounds(max_shape=(4,), max_byte_span=4),
+                )
+            )
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(1)
+
+        def compute(self, context):
+            with self.out.allocate_tensor(shape=(4,), dtype=dtype) as loan:
+                storage = (ctypes.c_uint8 * 4).from_address(loan.tensor.data)
+                storage[:] = (3, 1, 4, 1)
+
+    class Sink(hs.Operator):
+        inp = hs.Input("in", hs.payload.Tensor)
+
+        def setup(self, spec):
+            spec.input(self.inp).expects_tensor(
+                hs.tensor.InputSpec(
+                    memory_kind=hs.tensor.MemoryKind.HOST,
+                    dtype=dtype,
+                    rank=1,
+                    bounds=hs.tensor.TensorBounds(max_shape=(4,), max_byte_span=4),
+                )
+            )
+
+        def compute(self, context):
+            received.append(np.asarray(self.inp.receive_data()).copy())
+
+    graph = hs.Graph("conversion-policy-recovery", default_clock=hs.RealtimeClock)
+    source = graph.op(Source, "source")
+    sink = graph.op(Sink, "sink")
+    policy = getattr(hs.tensor.MemoryConversionPolicy, policy_name)
+    if surface == "keyword":
+        flow = graph.add_flow(source.out, sink["in"], memory_conversion=policy)
+    else:
+        flow = graph.add_flow(source.out, sink["in"])
+        graph.configure(flow).memory_conversion(policy)
+    rejected = hs.compile(graph)
+    assert not rejected.ok
+    assert any(error.token == "PHYSICAL_TENSOR_CONVERSION_UNSUPPORTED" for error in rejected.errors)
+    assert received == []
+
+    # DEFAULT overrides the authored request. A successful run proves that the rejected draft
+    # did not damage the graph and the override reaches lowering rather than only a Python getter.
+    graph.configure(flow).memory_conversion(hs.tensor.MemoryConversionPolicy.DEFAULT)
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    session = hs.run(plan)
+    assert session.diagnostics == []
+    # Key assertion: Each unsupported policy rejects, while resetting DEFAULT executes the same
+    # values directly.
+    assert len(received) == 1
+    np.testing.assert_array_equal(received[0], np.array([3, 1, 4, 1], dtype=np.uint8))
 
 
 class StructuralTensorSource(hs.Operator):
@@ -111,6 +192,9 @@ def test_structural_tensor_and_rate_authoring_lowers():
     assert memory_derivation is not None
     assert memory_derivation.resolved_memory_kind is hs.tensor.MemoryKind.PINNED_HOST
     assert memory_derivation.parameter_path == "pinned"
+    # Python operators cannot yet derive an element type, so none is recorded.
+    assert plan.tensor_dtype_derivations == []
+    assert plan.find_tensor_dtype_derivation("transform", "out") is None
     assert sorted(
         allocation["bounds"]["max_byte_span"] for allocation in document["tensor_allocations"]
     ) == [256, 1024]

@@ -7,6 +7,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -53,6 +54,7 @@ void track_python_tensor_untracked_export(const Tensor& tensor);
 // Source-tree test observation retains only a liveness block, never Tensor storage or its stream.
 std::shared_ptr<const holomq::cuda::StreamLifetime> python_tensor_stream_lifetime(
     const Tensor& tensor, cudaStream_t stream);
+std::pair<std::size_t, std::size_t> python_tensor_release_counts();
 void drain_python_tensor_releases(double timeout = -1);
 void shutdown_python_tensor_releases();
 

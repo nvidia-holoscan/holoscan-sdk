@@ -14,6 +14,7 @@ target_link_libraries(tensors_101 PRIVATE holoscan::core)
 holoscan_configure_example_install(tensors_101)
 
 if(BUILD_TESTING)
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     add_test(NAME EXAMPLE_CPP_TENSORS_101_TEST COMMAND tensors_101)
     set_tests_properties(EXAMPLE_CPP_TENSORS_101_TEST
@@ -32,3 +33,5 @@ install(TARGETS tensors_101
     RUNTIME DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/tensors_101/cpp"
     COMPONENT holoscan-core-examples
 )
+
+holoscan_require_example_contract_evidence()

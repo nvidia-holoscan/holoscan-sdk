@@ -40,3 +40,11 @@ for the graph before publication, and downstream Tensor access performs the requ
 `--normal` as the correctness comparison when diagnosing asynchronous CUDA failures. Measure both
 modes on your application; fusion reduces launch overhead but one-slot ownership can limit pipeline
 overlap when a downstream consumer retains the output.
+
+## GPU-resident mapped-input self-test
+
+`gpu_resident_mapped_input` runs a CUDA-conditioned source, CUDA transform and verification sink
+in one GPU-resident partition. A user thread publishes mapped-memory frames at a target 120 Hz.
+No camera, IGX or DOCA is required. The [example source](cpp/gpu_resident_mapped_input.cu) documents
+the handoff protocol, build commands, checks and required CUDA capabilities. Unsupported hardware
+returns exit code 77; successful GPU-resident execution prints `gpu_resident_mapped_input PASS`.

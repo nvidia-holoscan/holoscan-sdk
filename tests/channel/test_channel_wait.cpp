@@ -32,13 +32,19 @@
 #include <thread>
 #include <utility>
 
+#if !defined(_WIN32)
 #include <dirent.h>
+#endif
 #if HOLOMQ_HAS_NATIVE_DESCRIPTOR_READINESS
+#if !defined(_WIN32)
 #include <poll.h>
 #endif
+#endif
+#if !defined(_WIN32)
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 using namespace holoscan::channel_test;  // NOLINT(build/namespaces)
 
@@ -63,6 +69,7 @@ using WaitPayload = std::uint64_t;
 // made to fail on demand without disturbing the descriptors already in use. The cap is expressed
 // relative to the highest descriptor open at construction, because RLIMIT_NOFILE bounds descriptor
 // numbers rather than counts. Linux-only, which the event-wake transport already is.
+#if !defined(_WIN32)
 class ScopedDescriptorBudget {
  public:
   ScopedDescriptorBudget() noexcept {
@@ -113,6 +120,7 @@ class ScopedDescriptorBudget {
   int highest_{0};
   bool usable_{false};
 };
+#endif
 
 }  // namespace
 
@@ -184,7 +192,7 @@ TEST(ChannelWaitTest, WaitAndReceiveDistinguishesTimeoutCancellationAndClose) {
   EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(1));
 
   // A stop requested before the call is answered without entering a kernel wait.
-  const std::stop_source source;
+  std::stop_source source;
   source.request_stop();
   const auto cancel_started = std::chrono::steady_clock::now();
   auto cancelled =
@@ -222,7 +230,7 @@ TEST(ChannelWaitTest, CancellationDoesNotDisableLaterWaits) {
   ASSERT_TRUE(wait_for_subscribers(publisher.value(), std::chrono::seconds(2)));
 
   // Cancel a real, blocked wait. This latches the subscriber's trigger.
-  const std::stop_source source;
+  std::stop_source source;
   std::jthread canceller([&source] {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     source.request_stop();
@@ -645,7 +653,7 @@ TEST(ChannelWaitTest, WaitForSampleReportsInterruptedAndStaysUsable) {
 
   // A stop already requested before the call must be seen before the first block, not after the
   // per-pass clamp, so this is bounded well below both the clamp and the deadline.
-  const std::stop_source presignalled;
+  std::stop_source presignalled;
   presignalled.request_stop();
   const auto presignalled_started = std::chrono::steady_clock::now();
   auto pre = subscriber->wait_for_sample(in(std::chrono::seconds(30)), presignalled.get_token());
@@ -780,6 +788,7 @@ TEST(ChannelWaitTest, WaitOnMovedFromSubscriberReportsClosed) {
 // A wait that is already blocked must be woken by a stop requested from another thread, and must
 // report cancellation rather than running to its deadline.
 // Key assertion: kInterrupted well inside the 30 s deadline, under either interleaving.
+// REQ: CHAN-142
 TEST(ChannelWaitTest, CancellationDuringBlockedWaitReturnsInterrupted) {
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -792,7 +801,7 @@ TEST(ChannelWaitTest, CancellationDuringBlockedWaitReturnsInterrupted) {
   ASSERT_TRUE(subscriber) << holoscan::runtime_error_message(subscriber.error());
   ASSERT_TRUE(wait_for_subscribers(publisher.value(), std::chrono::seconds(2)));
 
-  const std::stop_source source;
+  std::stop_source source;
   std::jthread canceller([&source] {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     source.request_stop();
@@ -1393,34 +1402,6 @@ TEST(ChannelReadinessTest, TensorDescriptorWakesOnProtectedEndOfStreamLane) {
 #define HOLOSCAN_CHANNEL_EVENT_WAIT_CHILD_EXE ""
 #endif
 
-namespace {
-
-// Forks channel_event_wait_child with the pipes and environment it expects, and returns the child
-// pid. The child makes exactly one wait_and_receive_sample call; the parent drives its timing.
-[[nodiscard]] pid_t spawn_event_wait_child(const char* const child_exe,
-                                           const std::string& channel_name,
-                                           const bool expect_sample,
-                                           std::array<int, 2>& result_pipe,
-                                           std::array<int, 2>& start_pipe) {
-  const pid_t child = ::fork();
-  if (child != 0) {
-    return child;
-  }
-  ::close(result_pipe[0]);
-  ::close(start_pipe[1]);
-  const std::string result_fd = std::to_string(result_pipe[1]);
-  const std::string start_fd = std::to_string(start_pipe[0]);
-  static_cast<void>(::setenv("HOLOSCAN_CHANNEL_EVENT_WAIT_RESULT_FD", result_fd.c_str(), 1));
-  static_cast<void>(::setenv("HOLOSCAN_CHANNEL_EVENT_WAIT_START_FD", start_fd.c_str(), 1));
-  static_cast<void>(::setenv("HOLOSCAN_CHANNEL_EVENT_WAIT_NAME", channel_name.c_str(), 1));
-  static_cast<void>(
-      ::setenv("HOLOSCAN_CHANNEL_EVENT_WAIT_EXPECT_SAMPLE", expect_sample ? "1" : "0", 1));
-  ::execl(child_exe, "channel_event_wait_child", static_cast<char*>(nullptr));
-  _exit(127);
-}
-
-}  // namespace
-
 // The acceptance criterion the whole feature exists for: waiting does not require periodic polling,
 // and it works across a process boundary. The child calls wait_and_receive_sample exactly once,
 // with no loop and no sleep, and additionally refuses to pass if that call burned CPU while
@@ -1438,16 +1419,14 @@ TEST(ChannelWaitTest, ChildBlockedInWaitReceivesSampleWithoutPolling) {
   options.subscriber_queue_depth = 8U;
   options.expected_recipient_count = 1U;
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child =
-      spawn_event_wait_child(child_exe, channel_name, true, result_pipe, start_pipe);
-  ASSERT_GE(child, 0);
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup =
+      ChildProcessCleanup::spawn(child_exe,
+                                 {{"HOLOSCAN_CHANNEL_EVENT_WAIT_NAME", channel_name},
+                                  {"HOLOSCAN_CHANNEL_EVENT_WAIT_EXPECT_SAMPLE", "1"}},
+                                 "HOLOSCAN_CHANNEL_EVENT_WAIT_RESULT_FD",
+                                 "HOLOSCAN_CHANNEL_EVENT_WAIT_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -1492,10 +1471,10 @@ TEST(ChannelWaitTest, ChildBlockedInWaitReceivesSampleWithoutPolling) {
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   // 16U is the idle-CPU refusal: the wait returned the right sample but spun to get it.
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
@@ -1505,22 +1484,21 @@ TEST(ChannelWaitTest, ChildBlockedInWaitReceivesSampleWithoutPolling) {
 // a cross-process client can bound its own shutdown without a watchdog.
 // Topology (blocking, event wake): child subscriber process with no publisher at all
 // Key assertion: the child's single blocking call returns kTimeout and the process exits cleanly.
+// REQ: CHAN-142
 TEST(ChannelWaitTest, ChildWaitWithNoProducerTimesOut) {
   const char* const child_exe = HOLOSCAN_CHANNEL_EVENT_WAIT_CHILD_EXE;
   ASSERT_NE(child_exe[0], '\0') << "HOLOSCAN_CHANNEL_EVENT_WAIT_CHILD_EXE not configured";
 
   const std::string channel_name = make_unique_channel_name();
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child =
-      spawn_event_wait_child(child_exe, channel_name, false, result_pipe, start_pipe);
-  ASSERT_GE(child, 0);
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup =
+      ChildProcessCleanup::spawn(child_exe,
+                                 {{"HOLOSCAN_CHANNEL_EVENT_WAIT_NAME", channel_name},
+                                  {"HOLOSCAN_CHANNEL_EVENT_WAIT_EXPECT_SAMPLE", "0"}},
+                                 "HOLOSCAN_CHANNEL_EVENT_WAIT_RESULT_FD",
+                                 "HOLOSCAN_CHANNEL_EVENT_WAIT_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   constexpr std::uint8_t kStartChild = 1U;
   ASSERT_TRUE(write_exact(child_cleanup.start_fd(), &kStartChild, sizeof(kStartChild)));
@@ -1537,10 +1515,10 @@ TEST(ChannelWaitTest, ChildWaitWithNoProducerTimesOut) {
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 }
@@ -1562,6 +1540,9 @@ TEST(ChannelWaitTest, ChildWaitWithNoProducerTimesOut) {
 // Key assertion: after a failed setup the same subscriber still reaches a real wait.
 // REQ: CHAN-142
 TEST(ChannelWaitTest, WaitContextSetupFailureLeavesSubscriberUsable) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "RLIMIT_NOFILE fault injection cannot constrain Windows native wait handles";
+#else
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
   const std::string channel_name = make_unique_channel_name();
@@ -1619,4 +1600,5 @@ TEST(ChannelWaitTest, WaitContextSetupFailureLeavesSubscriberUsable) {
   auto received = subscriber->wait_and_receive_sample(in(std::chrono::seconds(5)));
   ASSERT_TRUE(received) << holoscan::runtime_error_message(received.error());
   EXPECT_EQ(received->data, 7U);
+#endif  // defined(_WIN32)
 }

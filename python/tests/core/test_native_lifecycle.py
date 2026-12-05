@@ -19,6 +19,99 @@ def diagnostic_error_messages(diagnostics):
 
 
 # REQ: PY-OP-009
+@pytest.mark.parametrize("fail_discovery", ["none", "raise", "status"])
+def test_discovery_preserves_parameters_failure_detail_and_context_lifetime(fail_discovery):
+    """Preserve discovery facts and cleanup after exceptions or a failing lifecycle status."""
+    # Key setup: Run a discovery-capable Python sink behind a registered native source.
+    #
+    #   source[C++] --uint32--> probe[Python]
+    mode = fail_discovery
+    observations = []
+    discovered = []
+    retained = []
+    computed = threading.Event()
+
+    class DiscoveryProbe(hs.Operator):
+        inp = hs.Input("in", hs.payload.uint32)
+        amount = hs.Param(7)
+
+        def setup(self, spec):
+            spec.input(self.inp)
+            spec.lifecycle().stage(hs.lifecycle.LifecycleStage.CONFIGURE, "configure")
+            spec.lifecycle().stage(hs.lifecycle.LifecycleStage.DISCOVER, "discover")
+            spec.lifecycle().stage(hs.lifecycle.LifecycleStage.RELEASE, "release")
+
+        def configure(self, context):
+            observations.append("configure")
+
+        def discover(self, context):
+            observations.append("discover")
+            discovered.append(
+                (dict(context.params), context.params_generation, context.transition_phase)
+            )
+            retained.append(context)
+            if mode == "raise":
+                raise RuntimeError("discovery failure sentinel")
+            if mode == "status":
+                return hs.lifecycle.LifecycleStatus.FATAL_FAILURE
+            return hs.lifecycle.LifecycleStatus.OK
+
+        def release(self, context):
+            observations.append("release")
+
+        def compute(self, context):
+            self.inp.receive()
+            computed.set()
+
+    graph = hs.Graph("discovery-contract", default_clock=hs.RealtimeClock)
+    source = graph.op(COUNTER, "source", limit=1)
+    probe = graph.op(DiscoveryProbe, "probe", amount=17)
+    graph.add_flow(source.out, probe["in"], queue_depth=1)
+    plan = hs.compile(graph)
+    assert plan.ok, plan.json()
+    if fail_discovery != "none":
+        session = hs.run(plan)
+        assert session.termination is hs.RunTermination.FAILED
+        assert not computed.is_set()
+        assert session.diagnostics
+        if fail_discovery == "raise":
+            assert any(
+                "discovery failure sentinel" in m
+                for m in diagnostic_error_messages(session.diagnostics)
+            )
+        # Discovery failed before Allocate, so release is not eligible. Finalization is
+        # idempotent, preserves the primary failure, and expires the failed callback context.
+        assert observations == ["configure", "discover"]
+        tokens = [diagnostic.token for diagnostic in session.diagnostics]
+        session.request_stop()
+        assert session.wait(timeout=5.0)
+        assert [diagnostic.token for diagnostic in session.diagnostics] == tokens
+        with pytest.raises(hs.errors.NotReadyError, match="EXPIRED"):
+            _ = retained[0].params
+        observations.clear()
+        discovered.clear()
+        retained.clear()
+        mode = "none"
+    # A fresh run of the same Plan must remain usable after either discovery failure form.
+    with hs.run_async(plan) as session:
+        assert computed.wait(5.0)
+        session.request_stop()
+        assert session.wait(5.0)
+    assert not session.diagnostics
+    assert observations[:2] == ["configure", "discover"]
+    assert observations.count("release") == 1
+    assert observations[-1] == "release"
+    assert discovered == [
+        ({"amount": 17}, 0, hs.lifecycle.LifecycleTransitionPhase.STARTUP_FORWARD)
+    ]
+    # Key assertion: Failed contexts expire without premature release, and a fresh run discovers
+    # and releases once.
+    assert len(retained) == 1
+    with pytest.raises(hs.errors.NotReadyError, match="EXPIRED"):
+        _ = retained[0].params
+
+
+# REQ: PY-OP-009
 def test_named_lifecycle_callbacks_receive_phase_parameters_and_expire():
     """Exercise cold name resolution and callback-lifetime lifecycle views."""
 
@@ -220,6 +313,75 @@ def test_lifecycle_context_resolves_live_clocks_in_the_owning_graph_scope():
     for context in retained_contexts:
         with pytest.raises(hs.errors.NotReadyError, match="PYTHON_LIFECYCLE_CONTEXT_EXPIRED"):
             context.resolve_clock()
+
+
+# REQ: PY-OP-009
+# REQ: LIFECYCLE-017
+def test_lifecycle_context_resolves_named_clock_in_arm_and_rejects_teardown():
+    """Resolve a sensor's named capture clock in ARM; RELEASE gets a stage error."""
+    # Key setup: A Python sensor stand-in behind a native source, with a named capture clock
+    # declared next to the scheduling default.
+    #
+    #   source[C++] --uint32--> sensor[Python]
+    observations = {}
+    armed = threading.Event()
+    graph = hs.Graph("native-lifecycle-capture-clock")
+    graph.set_default_clock(graph.add_clock(hs.RealtimeClock, "clock"))
+    capture_clock = graph.add_clock(hs.RealtimeClock, "capture-clock")
+    missing_scope = hs.Graph("missing-capture-clock-scope")
+    missing_clock = missing_scope.add_clock(hs.RealtimeClock, "missing-clock")
+
+    class CaptureClockSensor(hs.Operator):
+        inp = hs.Input("in", hs.payload.uint32)
+
+        def setup(self, spec):
+            spec.input(self.inp, queue_depth=2)
+            spec.lifecycle().stage(hs.lifecycle.LifecycleStage.ARM, "arm")
+            spec.lifecycle().stage(hs.lifecycle.LifecycleStage.RELEASE, "release")
+
+        def arm(self, context):
+            named = context.resolve_clock(capture_clock)
+            observations["arm"] = named.now()
+            observations["clock_ids"] = (named.id, context.resolve_clock().id)
+            try:
+                context.resolve_clock(missing_clock)
+            except hs.errors.NotFoundError as error:
+                observations["missing"] = (error.token, str(error))
+            armed.set()
+            return hs.lifecycle.LifecycleStatus.OK
+
+        def release(self, context):
+            try:
+                context.resolve_clock(capture_clock)
+            except hs.errors.LifecycleInvalidCallingContextError as error:
+                observations["release"] = (error.token, str(error))
+
+        def compute(self, context):
+            self.inp.receive()
+
+    source = graph.op(COUNTER, "source", limit=1)
+    sensor = graph.op(CaptureClockSensor, "sensor")
+    graph.add_flow(source.out, sensor["in"], queue_depth=2)
+
+    with hs.run_async(hs.compile(graph)) as session:
+        assert armed.wait(timeout=5.0)
+        session.request_stop()
+        assert session.wait(timeout=5.0)
+
+    # Key assertion: ARM resolves a live named clock distinct from the default, an undeclared name
+    # reports what was missing, and RELEASE is rejected with an explicit stage error.
+    assert session.diagnostics == []
+    assert observations["arm"].valid
+    named_id, default_id = observations["clock_ids"]
+    assert named_id != default_id
+    token, message = observations["missing"]
+    assert token == "NOT_FOUND"
+    assert (
+        "clock 'missing-clock' is not declared in the Graph that owns operator 'sensor'" in message
+    )
+    token, message = observations["release"]
+    assert token == "LIFECYCLE_INVALID_CALLING_CONTEXT"
+    assert "lifecycle stage Release (operator 'sensor')" in message
 
 
 # REQ: PY-OP-007, PY-OP-009

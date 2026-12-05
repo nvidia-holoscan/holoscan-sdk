@@ -11,13 +11,13 @@ bounded codec, native traits, and Runtime type-ops at build time. Application co
   cross-release compatibility.
 </Note>
 
-**Complete Operator/Graph example:** `public/examples/flatbuffer_schemas/custom_schema/cpp`
+**Complete Operator/Graph example:** `examples/flatbuffer_schemas/custom_schema/cpp`
 
-**Descriptor-Tensor Operator/Graph example:** `public/examples/flatbuffer_schemas/descriptor_tensor_schema/cpp`
+**Descriptor-Tensor Operator/Graph example:** `examples/flatbuffer_schemas/descriptor_tensor_schema/cpp`
 
 **Prepared multi-Tensor transform example:** `examples/flatbuffer_schemas/multi_tensor_schema/cpp`
 
-**Descriptor-Tensor external-topic example:** `public/examples/flatbuffer_schemas/descriptor_tensor_external_topic/cpp`
+**Descriptor-Tensor external-topic example:** `examples/flatbuffer_schemas/descriptor_tensor_external_topic/cpp`
 
 <Note title="You will learn">
   - When to use an application-owned FlatBuffer schema
@@ -508,7 +508,7 @@ than Tensor storage, which remains separately descriptor-backed.
 The source then declares `Output<app::DetectionFrameT>`, configures its Tensor layout and allocation
 bounds, calls `allocate_tensor()`, writes the loan, and publishes it with `emit_tensor()`. The sink
 declares `Input<app::DetectionFrameT>` and receives a typed sample normally. The complete source
-lives at `public/examples/flatbuffer_schemas/descriptor_tensor_schema/cpp` in the SDK tree.
+lives at `examples/flatbuffer_schemas/descriptor_tensor_schema/cpp` in the SDK tree.
 
 The installed `multi_tensor_schema` example adds prepared metadata to a three-Tensor transform.
 Its transform borrows the input, copies ordinary fields with
@@ -518,11 +518,23 @@ allocates a fresh three-field output bundle, copies into those output loans, and
 extends an input Tensor's lifetime or replaces Runtime stream ordering.
 
 Descriptor generation currently supports ordinary scalar, string, scalar/enum/string-vector,
-fixed-struct, and acyclic nested-table fields using the generated `RootT` and `std::shared_ptr`
-representation. Unsupported unions, recursive tables, table/struct vectors, nested Tensor fields,
-required reference fields, and custom native representations require a hand-written codec where
-the descriptor envelope contract otherwise permits the shape. File identifiers are mandatory and
-verified; structs aligned above 8 bytes are not supported by the current descriptor envelope.
+struct-vector, table-vector, fixed-struct, and acyclic nested-table fields using the generated
+`RootT` and `std::shared_ptr` representation. Unsupported unions, recursive tables, nested Tensor
+fields, required reference fields, and custom native representations require a hand-written codec
+where the descriptor envelope contract otherwise permits the shape. File identifiers are mandatory
+and verified; structs aligned above 8 bytes are not supported by the current descriptor envelope,
+including when they appear as vector elements.
+
+Table-vector elements are walked by the same codec as a single nested table, so the acyclicity
+rule and the direct-Tensor-field rule both reach into elements: a vector element that reaches its
+own table, or that contains a Tensor, is rejected at generation time. A null element in the native
+vector cannot be expressed as a table offset, so `encode_root` walks the whole native value before
+building any offset and reports `kProtocolError` for the first null element it finds, at any depth.
+Encoding a table vector packs each element and then collects the element offsets in a temporary
+host vector, so it allocates on every encode even when the builder uses caller-owned storage.
+Table vectors are supported only by the generated C++ descriptor codec: requesting Python values
+or registration with `holoscan_add_flatbuffer_schema(PYTHON)` for a schema that contains one fails
+generation. Prepared native storage also rejects table vectors.
 Generated receive storage
 grows strings, vectors, and optional nested objects only when incoming metadata contains them;
 `MAX_SERIALIZED_SIZE` is a metadata byte bound, not an element-reservation hint.

@@ -4,10 +4,13 @@
  */
 
 #include "temporal_plan_lowering.hpp"
+#include "../core/condition_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <string>
@@ -19,6 +22,7 @@
 #include "core/canonical_text_encoding.hpp"
 #include "core/clock_binding_resolution.hpp"
 #include "core/diagnostic_context.hpp"
+#include "core/diagnostic_registry.hpp"
 #include "core/graph_compiler_access.hpp"
 #include "core/operator_spec_compiler_access.hpp"
 #include "core/readiness_source_internal.hpp"
@@ -41,15 +45,6 @@ namespace {
     message.append(cause.message);
   }
   return make_unexpected(Error{cause.code, std::move(message)});
-}
-
-[[nodiscard]] const PortRecord* find_port(const GraphSnapshotData& snapshot, VertexId owner,
-                                          PortDirection direction, std::string_view name) noexcept {
-  const auto found =
-      std::find_if(snapshot.ports.begin(), snapshot.ports.end(), [&](const auto& port) {
-        return port.owner == owner && port.direction == direction && port.name == name;
-      });
-  return found == snapshot.ports.end() ? nullptr : &*found;
 }
 
 [[nodiscard]] const EdgeRecord* incoming_edge(const GraphSnapshotData& snapshot,
@@ -106,6 +101,9 @@ void bind_source(const OperatorSpecCompilerAccess::SourceMetadata& source, Sourc
       ReadinessSourceAccess::bind(
           *static_cast<SpinSource*>(declaration),
           ReadinessSourceAccess::make_ref<ReadinessSourceKind::kSpin>(id, generation));
+      break;
+    case ReadinessSourceKind::kCondition:
+      // Conditions retain descriptor identity and are resolved during temporal lowering.
       break;
   }
 }
@@ -300,6 +298,7 @@ struct SourceClockCoordinate {
     case TemporalRecordTriggerKind::kNotified:
     case TemporalRecordTriggerKind::kDoorbell:
     case TemporalRecordTriggerKind::kSpin:
+    case TemporalRecordTriggerKind::kCondition:
       return MaxStartDelaySourceCoordinateKind::kReadinessWitness;
     case TemporalRecordTriggerKind::kAligned:
       return MaxStartDelaySourceCoordinateKind::kAlignedHighOrClosureProof;
@@ -537,6 +536,52 @@ void add_error(TemporalPlanLoweringResult& result, std::string token, VertexId o
       {.token = std::move(token), .source = DiagnosticSource{.vertex = owner, .port = port}});
 }
 
+void add_condition_source_error(TemporalPlanLoweringResult& result,
+                                const GraphSnapshotData& snapshot, const VertexRecord& owner,
+                                const ConditionBinding& condition, const ClockKey& clock,
+                                ErrorCode code, const char* cause, const char* required,
+                                const char* provided, const char* remedy) {
+  add_error(result, "TEMPORAL_TRIGGER_SOURCE_UNRESOLVED", owner.id);
+  auto& diagnostic = result.errors.back();
+  diagnostic.source.graph_generation = snapshot.generation;
+  diagnostic.source.graph = owner.graph;
+  constexpr auto limit = DiagnosticCapture::kTextCapacity;
+  const auto name = condition.name();
+  const std::string_view requested = clock.is_default() ? "default" : clock.name();
+  std::array<char, limit> message{};
+  const int size =
+      std::snprintf(message.data(),
+                    message.size(),
+                    "%s condition=%.*s requested_clock=%.*s required=%s provided=%s remedy=%s",
+                    cause,
+                    static_cast<int>(std::min(name.size(), limit / 4U)),
+                    name.data(),
+                    static_cast<int>(std::min(requested.size(), limit / 4U)),
+                    requested.data(),
+                    required,
+                    provided,
+                    remedy);
+  DiagnosticCapture capture;
+  capture.append(code, message.data());
+  capture.truncated |= size < 0 || static_cast<std::size_t>(size) >= message.size() ||
+                       name.size() > limit / 4U || requested.size() > limit / 4U;
+  attach_diagnostic_capture(diagnostic.detail, capture, DiagnosticOperation::kCompile);
+  if (!diagnostic.detail.has_value())
+    return;
+  auto& detail = *diagnostic.detail;
+  try {
+    copy_diagnostic_context(detail.operator_path,
+                            canonical_operator_path(snapshot, owner).value_or(owner.name),
+                            detail,
+                            limit / 2U);
+    diagnostic.required = required;
+    diagnostic.provided = provided;
+    diagnostic.json_pointer = "/temporal_triggers";
+  } catch (...) {
+    detail.truncated = true;
+  }
+}
+
 void add_replay_error(TemporalPlanLoweringResult& result, const Error& error) {
   const std::string_view message = error.message;
   const std::size_t separator = message.find(": ");
@@ -562,6 +607,7 @@ void add_warning(TemporalPlanLoweringResult& result, std::string token, VertexId
     case TemporalTriggerKind::kNotified:
     case TemporalTriggerKind::kDoorbell:
     case TemporalTriggerKind::kSpin:
+    case TemporalTriggerKind::kCondition:
       return true;
     case TemporalTriggerKind::kNone:
     case TemporalTriggerKind::kAnyInput:
@@ -715,6 +761,7 @@ void add_undeclared_temporal_clock_error(TemporalPlanLoweringResult& result,
     case TemporalTriggerKind::kNotified:
     case TemporalTriggerKind::kDoorbell:
     case TemporalTriggerKind::kSpin:
+    case TemporalTriggerKind::kCondition:
     case TemporalTriggerKind::kNone:
       break;
   }
@@ -735,6 +782,7 @@ void add_undeclared_temporal_clock_error(TemporalPlanLoweringResult& result,
     case TemporalTriggerKind::kNotified:
     case TemporalTriggerKind::kDoorbell:
     case TemporalTriggerKind::kSpin:
+    case TemporalTriggerKind::kCondition:
       return true;
     case TemporalTriggerKind::kEach:
     case TemporalTriggerKind::kWindow:
@@ -905,7 +953,7 @@ GraphCompilerAccess::replay_temporal_contracts(const ExecutableFactoryInventory&
                                                PlanGenerationId plan_generation,
                                                std::span<const ReadinessPlanRecord> readiness,
                                                Diagnostic* failure) {
-  // REQ: COMPILE-015 - replay typed declarations into the canonical plan
+  // Replay typed declarations into the canonical plan
   // generation before resolving copied temporal identities.
   if (plan_generation == 0U) {
     return replay_error("TEMPORAL_PLAN_GENERATION_INVALID");
@@ -959,6 +1007,11 @@ GraphCompilerAccess::replay_temporal_contracts(const ExecutableFactoryInventory&
                     &OperatorSpecCompilerAccess::declaration_error(spec));
     }
 
+    if (!OperatorSpecCompilerAccess::resource_bindings_match(entry.resource_bindings, spec)) {
+      const Error cause{ErrorCode::kIncompatible, "RESOURCE_DECLARATION_REPLAY_MISMATCH"};
+      return failed("TEMPORAL_CONTRACT_SETUP_FAILED", DiagnosticOperation::kSetup, &cause);
+    }
+
     TemporalReplay replay{
         .owner = owner,
         .operator_id = entry.operator_id,
@@ -970,7 +1023,8 @@ GraphCompilerAccess::replay_temporal_contracts(const ExecutableFactoryInventory&
     replay.ports.reserve(OperatorSpecCompilerAccess::port_count(spec));
     for (std::size_t index = 0; index < OperatorSpecCompilerAccess::port_count(spec); ++index) {
       const auto metadata = OperatorSpecCompilerAccess::port(spec, index);
-      const PortRecord* canonical = find_port(snapshot, owner, metadata.direction, metadata.name);
+      const PortRecord* canonical =
+          find_owned_port(snapshot, owner, metadata.direction, metadata.name);
       if (canonical == nullptr) {
         return replay_error("TEMPORAL_CONTRACT_PORT_UNRESOLVED");
       }
@@ -998,16 +1052,35 @@ GraphCompilerAccess::replay_temporal_contracts(const ExecutableFactoryInventory&
       return failed("TEMPORAL_CONTRACT_REPLAY_FAILED", DiagnosticOperation::kContract);
     }
     const std::size_t connected_count = connected_input_count(snapshot, owner);
-    // Existing operators that have no temporal authoring and no connected input are inert in
-    // baseline. Inputful contracts may omit the trigger and normalize to OnAnyInput, including when
-    // they customize selectors, missing policy, or max_start_delay policy.
-    if (connected_count == 0U && ContractTestAccess::empty(contract)) {
+    // Empty disconnected operators remain inert. Resolve a single-input default using the
+    // canonical connected port, including interface aliases, rather than declaration order.
+    if (connected_count == 0U && TemporalContractAccess::empty(contract)) {
       continue;
     }
-    auto normalized = ContractTestAccess::normalize(contract, connected_count);
+    const auto connected = connected_inputs(snapshot, owner);
+    const PortRecord* single = connected.size() == 1U
+                                   ? find_port(snapshot, GraphPortId{connected.front().value()})
+                                   : nullptr;
+    auto normalized = TemporalContractAccess::normalize(
+        contract, connected_count, single == nullptr ? std::string_view{} : single->name);
     if (!normalized) {
       return failed(
           "TEMPORAL_CONTRACT_INVALID", DiagnosticOperation::kContract, &normalized.error());
+    }
+    if (normalized->allow_continuation &&
+        normalized->trigger.kind == TemporalTriggerKind::kNotified &&
+        std::any_of(replay.ports.begin(), replay.ports.end(), [](const auto& port) {
+          return port.direction == PortDirection::kInput;
+        })) {
+      const Error cause{ErrorCode::kInvalidArgument,
+                        "CONTINUATION_TRIGGER: continuation OnNotified requires zero declared "
+                        "input ports"};
+      return failed("TEMPORAL_CONTRACT_INVALID", DiagnosticOperation::kContract, &cause);
+    }
+    if (normalized->trigger.kind == TemporalTriggerKind::kCondition &&
+        !valid_condition_receiver(normalized->trigger.condition, spec, *created.value())) {
+      const Error cause{ErrorCode::kIncompatible, "CONDITION_RECEIVER_MISMATCH"};
+      return failed("TEMPORAL_CONTRACT_INVALID", DiagnosticOperation::kContract, &cause);
     }
     replay.contract = std::move(*normalized);
     result.push_back(std::move(replay));
@@ -1082,16 +1155,84 @@ TemporalPlanLoweringResult lower_temporal_plan(
       continue;
     }
     const ClockKey reference_key = (contract.trigger.kind == TemporalTriggerKind::kClock ||
+                                    contract.trigger.kind == TemporalTriggerKind::kCondition ||
                                     contract.trigger.kind == TemporalTriggerKind::kWindow ||
                                     (contract.trigger.kind == TemporalTriggerKind::kPredicate &&
                                      contract.trigger.predicate_clock_source))
                                        ? contract.trigger.clock
                                        : ClockKey{};
     const ClockId reference_clock = resolve_clock(snapshot, clocks, vertex->graph, reference_key);
+    if (contract.trigger.kind == TemporalTriggerKind::kCondition) {
+      if (!reference_clock.valid()) {
+        add_condition_source_error(
+            result,
+            snapshot,
+            *vertex,
+            contract.trigger.condition,
+            reference_key,
+            ErrorCode::kNotFound,
+            "CONDITION_CLOCK_UNRESOLVED",
+            "resolved Condition clock",
+            "requested clock is undeclared or has no default binding",
+            "declare or bind the requested clock and select a default when required");
+        continue;
+      }
+      if (next_temporal_source == 0U) {
+        add_condition_source_error(result,
+                                   snapshot,
+                                   *vertex,
+                                   contract.trigger.condition,
+                                   reference_key,
+                                   ErrorCode::kResourceExhausted,
+                                   "CONDITION_SOURCE_ID_EXHAUSTED",
+                                   "available readiness source identity",
+                                   "source identity space exhausted",
+                                   "reduce the readiness source inventory");
+        continue;
+      }
+      if (std::ranges::any_of(readiness, [&](const auto& source) {
+            return source.owner == replay.owner && source.name == contract.trigger.condition.name();
+          })) {
+        add_condition_source_error(result,
+                                   snapshot,
+                                   *vertex,
+                                   contract.trigger.condition,
+                                   reference_key,
+                                   ErrorCode::kDuplicateName,
+                                   "CONDITION_NAME_COLLISION",
+                                   "unique source name within this Operator",
+                                   "a readiness source already uses the Condition name",
+                                   "rename the Condition or the other readiness source");
+        continue;
+      }
+      contract.trigger.source_id = make_source_id(next_temporal_source++);
+      readiness.push_back(ReadinessPlanRecord{
+          .source_id = contract.trigger.source_id,
+          .plan_generation = plan_generation,
+          .owner = replay.owner,
+          .owner_path = canonical_operator_path(snapshot, *vertex).value_or(vertex->name),
+          .declaration_ordinal = 0U,
+          .kind = ReadinessSourceKind::kCondition,
+          .name = std::string{contract.trigger.condition.name()},
+          .effective_profile = profile,
+          .requested_clock = contract.trigger.clock,
+          .resolved_clock = reference_clock,
+          .requested_capacity = 1U,
+          .accepted_capacity = 1U,
+          .binding = {.family = ReadinessBindingFamily::kCondition,
+                      .supply =
+                          (ConditionBindingAccess::state(contract.trigger.condition)->evaluator ||
+                           ConditionBindingAccess::state(contract.trigger.condition)->cuda_kernel)
+                              ? BindingSupply::kOperator
+                              : BindingSupply::kExternalRequired},
+          .condition =
+              condition_record(contract.trigger.condition, contract.trigger.condition_firing)});
+    }
     const bool readiness_trigger = contract.trigger.kind == TemporalTriggerKind::kReadable ||
                                    contract.trigger.kind == TemporalTriggerKind::kNotified ||
                                    contract.trigger.kind == TemporalTriggerKind::kDoorbell ||
-                                   contract.trigger.kind == TemporalTriggerKind::kSpin;
+                                   contract.trigger.kind == TemporalTriggerKind::kSpin ||
+                                   contract.trigger.kind == TemporalTriggerKind::kCondition;
     auto readiness_source = readiness.end();
     if (readiness_trigger) {
       readiness_source =
@@ -1165,7 +1306,9 @@ TemporalPlanLoweringResult lower_temporal_plan(
     };
 
     if (readiness_trigger) {
-      context.source_provenance = "operator.setup.readiness-source";
+      context.source_provenance = contract.trigger.kind == TemporalTriggerKind::kCondition
+                                      ? "operator.contract"
+                                      : "operator.setup.readiness-source";
     }
 
     const auto connected = connected_inputs(snapshot, replay.owner);
@@ -1277,7 +1420,7 @@ TemporalPlanLoweringResult lower_temporal_plan(
             "connect the input when its data is required");
         continue;
       }
-      // REQ: COMPILE-017 - freeze the final retained geometry before deriving
+      // Freeze the final retained geometry before deriving
       // selector cardinality or selected-sample bounds.
       std::uint32_t depth = effective_queue_depth(*port, *edge);
       if (depth == 0U) {
@@ -1421,7 +1564,7 @@ TemporalPlanLoweringResult lower_temporal_plan(
     std::optional<PredicateCallablePlanRecord> callable_plan;
     if (contract.trigger.kind == TemporalTriggerKind::kPredicate) {
       const auto kind = contract.trigger.predicate.callable_kind();
-      // REQ: COMPILE-016 - configured predicates require a qualified canonical semantic codec.
+      // Configured predicates require a qualified canonical semantic codec.
       // Raw object bytes, padding, size, and alignment never authorize plan identity.
       if (contract.trigger.predicate_config_size != 0U &&
           !contract.trigger.predicate_config_identity_available) {
@@ -1502,7 +1645,9 @@ TemporalPlanLoweringResult lower_temporal_plan(
 
     auto logical = lower_temporal_contract_records(contract, context);
     if (!logical) {
-      add_error(result, "TEMPORAL_CONTRACT_INVALID", replay.owner);
+      result.errors.push_back({.token = "TEMPORAL_CONTRACT_INVALID",
+                               .source = DiagnosticSource{.vertex = replay.owner},
+                               .provided = logical.error().message});
       continue;
     }
 
@@ -1556,6 +1701,9 @@ TemporalPlanLoweringResult lower_temporal_plan(
       }
       readiness_source->referenced = true;
       readiness_source->materialized = true;
+      if (readiness_source->disposition_reason == diagnostic_id("READINESS_SOURCE_UNUSED")) {
+        readiness_source->disposition_reason = {};
+      }
       trigger.reference_clock = readiness_source->resolved_clock;
       trigger.bounded_state_capacity = readiness_source->accepted_capacity;
     } else {
@@ -2036,6 +2184,12 @@ TemporalPlanLoweringResult lower_temporal_plan(
           .limit = contract.compute_calls->limit,
       });
     }
+    if (contract.allow_continuation) {
+      result.operator_continuations.push_back(OperatorContinuationPlanRecord{
+          .owner = trigger.owner,
+          .seed_on_run_start = contract.seed_on_run_start,
+      });
+    }
     result.triggers.push_back(std::move(trigger));
   }
   std::sort(
@@ -2048,6 +2202,9 @@ TemporalPlanLoweringResult lower_temporal_plan(
   std::sort(result.operator_completion_rules.begin(),
             result.operator_completion_rules.end(),
             [](const auto& left, const auto& right) { return left.owner.id < right.owner.id; });
+  std::sort(result.operator_continuations.begin(),
+            result.operator_continuations.end(),
+            [](const auto& left, const auto& right) { return left.owner.id < right.owner.id; });
   ClockId scheduling_clock{};
   for (const auto& trigger : result.triggers) {
     if (!trigger.reference_clock.valid()) {
@@ -2056,7 +2213,23 @@ TemporalPlanLoweringResult lower_temporal_plan(
     if (!scheduling_clock.valid()) {
       scheduling_clock = trigger.reference_clock;
     } else if (trigger.reference_clock != scheduling_clock) {
-      add_error(result, "TEMPORAL_SCHEDULING_DOMAIN_UNSUPPORTED", VertexId{trigger.owner.id});
+      const auto describe = [&](ClockId id) {
+        const auto clock = std::ranges::find(clocks, id, &ClockPlanRecord::id);
+        if (clock == clocks.end()) {
+          return std::string{"unresolved clock"};
+        }
+        const auto* graph = find_graph(snapshot, clock->graph);
+        return (graph == nullptr ? std::string{"_root"} : canonical_graph_path(*graph)) + "/" +
+               std::string{clock->key.name()};
+      };
+      result.errors.push_back({
+          .token = "TEMPORAL_SCHEDULING_DOMAIN_UNSUPPORTED",
+          .source = DiagnosticSource{.vertex = VertexId{trigger.owner.id}},
+          .required = "Use one shared scheduling clock; reusable children import a clock and "
+                      "the parent binds it with bind_clock()",
+          .provided = "active clock domains: " + describe(scheduling_clock) + " and " +
+                      describe(trigger.reference_clock),
+      });
       break;
     }
   }

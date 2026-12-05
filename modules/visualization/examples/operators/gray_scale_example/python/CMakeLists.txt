@@ -37,6 +37,19 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
         "PYTHONPATH=${HOLOSCAN_PYTHON_MODULE_ROOT}"
         "PYTHONUNBUFFERED=1"
     )
+
+    # Run the real bounded graph when a display route is available. The example returns 77 only
+    # for the renderer's explicit missing-window-route diagnostic; other runtime failures fail.
+    add_test(NAME EXAMPLE_GRAY_SCALE_PYTHON.window
+        COMMAND "${Python3_EXECUTABLE}" "${_gray_scale_py}" --seconds 1 --fps 10)
+    set_tests_properties(EXAMPLE_GRAY_SCALE_PYTHON.window
+        PROPERTIES
+            ENVIRONMENT "${_gray_scale_py_environment}"
+            LABELS "examples;visualization;python;display;gpu"
+            RUN_SERIAL TRUE
+            SKIP_RETURN_CODE 77
+            TIMEOUT 120)
+
     # option:value pairs; ':' keeps each pair one list element (';' would flatten the list).
     set(_gray_scale_py_bad_args
         seconds:abc
@@ -79,4 +92,5 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
     unset(_gray_scale_py_option)
     unset(_gray_scale_py_value)
     unset(_gray_scale_py_test)
+    holoscan_require_example_contract_evidence()
 endif()

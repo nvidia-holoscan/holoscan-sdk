@@ -368,6 +368,18 @@ struct CompileOptions {
   OpaqueObjectPayloadPolicy opaque_object_payloads{OpaqueObjectPayloadPolicy::kAllow};
   /// Admission policy for a serialization domain split across execution partitions.
   SerializationDomainSplitPolicy serialization_domain_splits{SerializationDomainSplitPolicy::kWarn};
+  /// Admission policy for a connection whose producer states no evidence for a required Tensor
+  /// fact. The default admits missing evidence with a warning through Holoscan SDK 5.2 and
+  /// becomes kReject in 5.3. Each delivered Tensor is still checked; known conflicts always fail.
+  MissingEvidencePolicy missing_tensor_evidence{MissingEvidencePolicy::kWarn};
+  /// Admission policy for a connection whose producer promises no value for a required schema
+  /// enum field, such as an Image encoding. The default admits it with a warning in Holoscan SDK
+  /// 5.1 and 5.2 while producers learn to declare their fields; it becomes kReject in 5.3.
+  /// An admitted connection checks each delivered value against the requirement instead. A
+  /// promised value outside the requirement always fails.
+  MissingEvidencePolicy missing_field_evidence{MissingEvidencePolicy::kWarn};
+  /// Require authored clocks; disable Standard-root real-time clock synthesis for this compile.
+  bool require_explicit_clock{false};
 };
 
 /// @brief Select the deployment artifact destination for explicit publication.
@@ -412,6 +424,10 @@ class HOLOSCAN_CORE_EXPORT CompileError : public RuntimeError {
 /// a process resource prevents construction of any plan result.
 /// @note Admission failures are represented by a rejected \ref ExecutionPlan;
 /// they do not throw and never mutate a previously returned plan.
+/// @note A Standard root without clock declarations/imports resolves a session-local real-time
+/// default when required, unless a root operator has a stricter effective profile. Empty/inert
+/// graphs remain clock-free. Explicit clocks and child import/binding requirements retain their
+/// authority. The plan records clock origin; the source Graph is not mutated.
 [[nodiscard]] HOLOSCAN_CORE_EXPORT ExecutionPlan compile(Graph& graph, CompileOptions options = {});
 
 /// @brief Publish one accepted plan's canonical deployment artifacts.

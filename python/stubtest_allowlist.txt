@@ -6,17 +6,77 @@
 # Native callables use nanobind.nb_func rather than types.FunctionType, and
 # runtime generic aliases expose implementation-only __class_getitem__ hooks;
 # handwritten callable and generic signatures remain authoritative for both.
+# Defaults-report values follow the native class/constructor and enum-capsule
+# conventions above. Public fields remain checked against their refined stubs.
+holoscan.execution.ClockPlanRecord
+holoscan.execution.ClockPlanRecord.__init__
+holoscan.execution.NotReportedFamily
+holoscan.execution.NotReportedFamily.__init__
+holoscan.execution.OperatorCompletionPlanRecord
+holoscan.execution.OperatorCompletionPlanRecord.__init__
+holoscan.execution.OperatorCompletionProgressRecord
+holoscan.execution.OperatorCompletionProgressRecord.__init__
+holoscan.execution.PoolCapacityContributorRecord
+holoscan.execution.PoolCapacityContributorRecord.__init__
+holoscan.execution.ResolvedConnectionContract
+holoscan.execution.ResolvedConnectionContract.__init__
+holoscan.execution.ResolvedDefaultsReport
+holoscan.execution.ResolvedDefaultsReport.__init__
+holoscan.execution.ResolvedOperatorDefaults
+holoscan.execution.ResolvedOperatorDefaults.__init__
+holoscan.execution.ResolvedOutputFact
+holoscan.execution.ResolvedOutputFact.__init__
+holoscan.execution.ResolvedQueueDefaults
+holoscan.execution.ResolvedQueueDefaults.__init__
+holoscan.execution.ResolvedTensorPoolDefaults
+holoscan.execution.ResolvedTensorPoolDefaults.__init__
+holoscan.execution.ResolvedTensorTransferDefaults
+holoscan.execution.ResolvedTensorTransferDefaults.__init__
+holoscan.execution.ShadowedQueueDepth
+holoscan.execution.ShadowedQueueDepth.__init__
+holoscan.execution.TemporalTriggerPlanRecord
+holoscan.execution.TemporalTriggerPlanRecord.__init__
+holoscan.execution.ConnectionContractStatus.__nb_enum__
+holoscan.execution.OperatorCompletionRuleKind.__nb_enum__
+holoscan.execution.QueueDepthOrigin.__nb_enum__
+holoscan.execution.TemporalRecordOrigin.__nb_enum__
+holoscan.execution.TemporalRecordTriggerKind.__nb_enum__
+holoscan.execution.TensorSourceClass.__nb_enum__
+holoscan.execution.TensorContractValueOrigin.__nb_enum__
+holoscan.execution.TensorTransferRealization.__nb_enum__
+holoscan.inspect_resolved_defaults
+
 holoscan.ActivationReason.__nb_enum__
 holoscan.ActivationStatus
 holoscan.BracketedWindow
+holoscan.CapacityWaitToken
+holoscan.CapacityWaitToken.__init__
 holoscan.CompileOptions
 holoscan.ConnectionOptions
+holoscan.ConditionFlag
+holoscan.RunBindings
+holoscan.BindingSupply.__nb_enum__
+holoscan.BindingOrigin.__nb_enum__
+holoscan.ReadableSource
+holoscan.NotificationSource
+holoscan.NotificationSender
+holoscan.NotificationSender.__init__
+holoscan.DoorbellSource
+holoscan.SourceSelector
+holoscan.OnReadable
+holoscan.OnNotified
+holoscan.OnDoorbell
+holoscan.SourceSelector.__init__
+holoscan.select_source
 holoscan.Contract
 holoscan.DrainAll
+holoscan.EmitAttempt
+holoscan.EmitAttempt.__init__
 holoscan.EmitOptions
 holoscan.Exact
 holoscan.ExecutionContext
 holoscan.ExecutionContext.__init__
+holoscan.FieldSelection.__nb_enum__
 holoscan.Flow
 holoscan.Flow.__init__
 holoscan.FlowConfigurator
@@ -29,6 +89,7 @@ holoscan.InputSelection
 holoscan.InputSelection.__init__
 holoscan.InputState.__nb_enum__
 holoscan.LatestWithin
+holoscan.MissingEvidencePolicy.__nb_enum__
 holoscan.OnAligned
 holoscan.OnAnyInput
 holoscan.OnClock
@@ -43,6 +104,7 @@ holoscan.OnWindow
 holoscan.OpaqueObjectPayloadPolicy.__nb_enum__
 holoscan.Output
 holoscan.Param
+holoscan.ParameterField
 holoscan.Param.__class_getitem__
 holoscan.PayloadKind.__nb_enum__
 holoscan.Plan
@@ -52,8 +114,13 @@ holoscan.Port.__init__
 holoscan.PortConfigurator
 holoscan.PortConfigurator.__init__
 holoscan.PortDirection.__nb_enum__
+holoscan.Preserve
 holoscan.QueuePolicy.__nb_enum__
 holoscan.ReuseLast
+holoscan.RunPartition
+holoscan.RunPartition.__init__
+holoscan.GPUResidentStatus
+holoscan.GPUResidentStatus.__init__
 holoscan.RunSession
 holoscan.RunSession.__init__
 holoscan.RunTermination.__nb_enum__
@@ -74,10 +141,13 @@ holoscan.SelectedBatch.__class_getitem__
 holoscan.SelectedBatch.__init__
 holoscan.SelectionReason.__nb_enum__
 holoscan.Skip
+holoscan.Tag
+holoscan.Tag.__init__
 holoscan.Tensor
 holoscan.Tensor.__init__
 holoscan.Tensor.as_tensor
 holoscan.Tensor.from_dlpack
+holoscan.WorkActivationReason.__nb_enum__
 holoscan.channel.CancelToken
 holoscan.channel.ChannelOptions
 holoscan.channel.ClockHealthAssessment.__nb_enum__
@@ -180,9 +250,11 @@ holoscan.execution.SupportThreadRole.__nb_enum__
 holoscan.execution.TensorByteSpanDerivation
 holoscan.execution.TensorByteSpanDerivation.__init__
 holoscan.execution.TensorByteSpanDerivationUpdateDisposition.__nb_enum__
+holoscan.execution.TensorDtypeDerivation
+holoscan.execution.TensorDtypeDerivation.__init__
+holoscan.execution.TensorFactDerivationUpdateDisposition.__nb_enum__
 holoscan.execution.TensorMemoryKindDerivation
 holoscan.execution.TensorMemoryKindDerivation.__init__
-holoscan.execution.TensorMemoryKindDerivationUpdateDisposition.__nb_enum__
 holoscan.execution.ThreadPlacement
 holoscan.execution.ThreadScheduling
 holoscan.execution.WakeMode.__nb_enum__
@@ -197,6 +269,10 @@ holoscan.lifecycle.LifecycleControlHandle
 holoscan.lifecycle.LifecycleControlHandle.__init__
 holoscan.lifecycle.LifecycleOperatorRef
 holoscan.lifecycle.LifecycleOperatorRef.__init__
+holoscan.lifecycle.LifecycleRestartAdmission.__nb_enum__
+holoscan.lifecycle.LifecycleRestartAdmissionOptions
+holoscan.lifecycle.LifecycleRestartAdmissionView
+holoscan.lifecycle.LifecycleRestartAdmissionView.__init__
 holoscan.lifecycle.LifecycleRestartOptions
 holoscan.lifecycle.LifecycleRestartReceipt
 holoscan.lifecycle.LifecycleRestartReceipt.__init__
@@ -268,6 +344,8 @@ holoscan.sensor_io.ProvenanceAccumulator
 holoscan.sensor_io.SequenceObservation
 holoscan.sensor_io.SequenceObservation.__init__
 holoscan.sensor_io.SequenceTracker
+holoscan.tensor.TensorAlternative
+holoscan.tensor.TensorAxisLayout.__nb_enum__
 holoscan.tensor.ByteSpanExpression
 holoscan.tensor.ByteSpanExpression.__init__
 holoscan.tensor.ByteSpanExpressionInvalidReason.__nb_enum__
@@ -287,6 +365,7 @@ holoscan.tensor.OutputSpec
 holoscan.tensor.OutputStorage.__nb_enum__
 holoscan.tensor.TensorBoundaryContract
 holoscan.tensor.TensorBounds
+holoscan.tensor.TensorFact.__nb_enum__
 holoscan.tensor.TensorLoan
 holoscan.tensor.TensorLoan.__init__
 holoscan.tensor.TensorProjection
@@ -337,3 +416,32 @@ holoscan.topics.TensorBoundaryContractView.__init__
 holoscan.topics.TopicAttachPolicy
 holoscan.topics.TopicDirection.__nb_enum__
 holoscan.topics.TopicOptions
+
+# Clock provenance uses the same private nanobind enum capsule.
+holoscan.execution.ClockOrigin.__nb_enum__
+
+# Native resource descriptors use the existing nanobind class/function metadata.
+holoscan.ResourceFactory
+holoscan.ResourceSlot
+holoscan.ResourceSlot.__class_getitem__
+holoscan.ResourceSelector
+holoscan.ResourceSelector.__class_getitem__
+holoscan.ResourceSelector.__init__
+holoscan.select_resource
+holoscan.bind_resource
+
+# Native Condition descriptors use the same nanobind metadata conventions above.
+holoscan.ConditionBinding
+holoscan.ConditionBinding.__init__
+holoscan.ConditionFiring.__nb_enum__
+holoscan.ConditionOptions
+holoscan.ConditionSelector
+holoscan.ConditionSelector.__init__
+holoscan.OnCondition
+holoscan.bind_condition_flag
+holoscan.condition_flag
+holoscan.select_condition
+
+# Native static callables use nb_func; the refined signature is checked separately.
+holoscan.tensor.OutputSpec.bounded_shape
+holoscan.tensor.DLDataType.from_name

@@ -5,7 +5,7 @@ import enum
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import ClassVar, Final, Literal, Required, TypedDict, overload
+from typing import ClassVar, Final, Literal, Protocol, Required, TypedDict, overload
 
 import holoscan
 from holoscan.operators import OperatorHandle as _OperatorHandle
@@ -78,6 +78,14 @@ type _Topology = Literal["line_list", "line_strip", "cross_list", "rectangle_lis
 
 # Tagged dictionaries: the hand-authored declaration form.
 
+class _ArrayPalette(Protocol):
+    # An array palette such as a NumPy ``(K, 4)`` float array.
+    def tolist(self) -> list[list[float]]: ...
+
+class _ArrayColor(Protocol):
+    # An array color such as a NumPy RGBA vector.
+    def tolist(self) -> list[float]: ...
+
 class _ViewTransform(TypedDict, total=False):
     offset_x: float
     offset_y: float
@@ -96,6 +104,7 @@ class _ImageLayer(TypedDict, total=False):
     # Only a view dictionary: a typed ``ViewTransform`` is not lowered inside a layer dictionary
     # and the facade rejects it with ``TypeError``. Use ``ImageLayer(view=ViewTransform(...))``.
     view: _ViewTransform | None
+    opacity: float
 
 class _GeometryLayer(TypedDict, total=False):
     port_name: Required[str]
@@ -110,6 +119,9 @@ class _GeometryLayer(TypedDict, total=False):
     ]
     max_primitives: Required[int]
     default_line_width: float
+    # Straight RGBA in [0, 1]; a list or tuple of four numbers.
+    color: list[float] | tuple[float, float, float, float]
+    opacity: float
 
 class _TextLayer(TypedDict, total=False):
     port_name: Required[str]
@@ -117,17 +129,33 @@ class _TextLayer(TypedDict, total=False):
     max_glyphs: Required[int]
     # Interpret record x/y as framebuffer fractions instead of the default pixel coordinates.
     normalized_coordinates: bool
+    opacity: float
 
 class _LutLayer(TypedDict, total=False):
     port_name: Required[str]
     kind: Required[Literal["lut"]]
-    lut_size: Required[int]
     max_width: Required[int]
     max_height: Required[int]
+    # Table capacity; 0 or absent uses the length of ``color_lut``.
+    lut_size: int
+    # 0 to 65536 straight RGBA colors, one per index; may be empty when ``lut_size`` is set. The
+    # native dictionary converter accepts only lists and tuples; ``LutLayer`` also accepts an
+    # array with ``tolist()``, such as a NumPy ``(K, 4)`` colormap.
+    color_lut: (
+        list[list[float]]
+        | list[tuple[float, float, float, float]]
+        | list[list[float] | tuple[float, float, float, float]]
+        | tuple[list[float] | tuple[float, float, float, float], ...]
+    )
+    # Adds a ``<port_name>_color_lut`` input whose samples replace the table.
+    color_lut_input: bool
+    view: _ViewTransform | None
+    opacity: float
 
 class _LayerTrigger(TypedDict, total=False):
     kind: Required[Literal["layer"]]
-    layer: int
+    # A declared layer index or a layer ``port_name``.
+    layer: int | str
 
 class _ClockTrigger(TypedDict, total=False):
     kind: Required[Literal["clock"]]
@@ -200,6 +228,7 @@ class ImageLayer:
     yuv_model: YuvModel | _YuvModel | None
     yuv_range: YuvRange | _YuvRange | None
     view: ViewTransform | Mapping[str, float] | None
+    opacity: float
     def __init__(
         self,
         *,
@@ -211,6 +240,7 @@ class ImageLayer:
         yuv_model: YuvModel | _YuvModel | None = ...,
         yuv_range: YuvRange | _YuvRange | None = ...,
         view: ViewTransform | _ViewTransform | None = ...,
+        opacity: float = ...,
     ) -> None: ...
     def __post_init__(self) -> None: ...
     def _holoscan_parameters(self) -> dict[str, object]: ...
@@ -222,6 +252,8 @@ class GeometryLayer:
     topologies: tuple[GeometryTopology | _Topology, ...]
     max_primitives: int
     default_line_width: float
+    color: tuple[float, float, float, float]
+    opacity: float
     def __init__(
         self,
         *,
@@ -229,6 +261,8 @@ class GeometryLayer:
         topologies: _Topologies,
         max_primitives: int,
         default_line_width: float = ...,
+        color: Sequence[float] | _ArrayColor = ...,
+        opacity: float = ...,
     ) -> None: ...
     def __post_init__(self) -> None: ...
     def _holoscan_parameters(self) -> dict[str, object]: ...
@@ -240,8 +274,14 @@ class TextLayer:
     max_glyphs: int
     # Interpret record x/y as framebuffer fractions instead of the default pixel coordinates.
     normalized_coordinates: bool
+    opacity: float
     def __init__(
-        self, *, port_name: str, max_glyphs: int, normalized_coordinates: bool = ...
+        self,
+        *,
+        port_name: str,
+        max_glyphs: int,
+        normalized_coordinates: bool = ...,
+        opacity: float = ...,
     ) -> None: ...
     def _holoscan_parameters(self) -> dict[str, object]: ...
 
@@ -249,12 +289,26 @@ class TextLayer:
 class LutLayer:
     kind: ClassVar[Literal["lut"]]
     port_name: str
-    lut_size: int
     max_width: int
     max_height: int
+    lut_size: int
+    color_lut: Sequence[Sequence[float]]
+    color_lut_input: bool
+    view: ViewTransform | Mapping[str, float] | None
+    opacity: float
     def __init__(
-        self, *, port_name: str, lut_size: int, max_width: int, max_height: int
+        self,
+        *,
+        port_name: str,
+        max_width: int,
+        max_height: int,
+        lut_size: int = ...,
+        color_lut: Sequence[Sequence[float]] | _ArrayPalette = ...,
+        color_lut_input: bool = ...,
+        view: ViewTransform | _ViewTransform | None = ...,
+        opacity: float = ...,
     ) -> None: ...
+    def __post_init__(self) -> None: ...
     def _holoscan_parameters(self) -> dict[str, object]: ...
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -324,8 +378,8 @@ class CudaSink:
 @dataclass(frozen=True, kw_only=True, slots=True)
 class LayerTrigger:
     kind: ClassVar[Literal["layer"]]
-    layer: int
-    def __init__(self, *, layer: int = ...) -> None: ...
+    layer: int | str
+    def __init__(self, *, layer: int | str = ...) -> None: ...
     def _holoscan_parameters(self) -> dict[str, object]: ...
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -350,7 +404,8 @@ type _Sink = (
     _WindowSink | _ExclusiveDisplaySink | _CudaSink | WindowSink | ExclusiveDisplaySink | CudaSink
 )
 
-class _HolovizOpType:
+class _OperatorFacade:
+    def __init__(self, registry_name: str) -> None: ...
     @property
     def Handle(self) -> type[_OperatorHandle]: ...  # noqa: N802
     @property
@@ -367,6 +422,10 @@ class _HolovizOpType:
     def parameters(self) -> Mapping[str, _OperatorParameterInfo]: ...
     @property
     def required_parameters(self) -> frozenset[str]: ...
+    def __repr__(self) -> str: ...
+
+class _HolovizOpType(_OperatorFacade):
+    def __init__(self) -> None: ...
     # Overload 1 keeps contextual TypedDict inference for inline layer lists; overload 2 accepts
     # preconstructed homogeneous lists (e.g. ``list[ImageLayer]``), which the invariant
     # ``list[_Layer]`` would reject.
@@ -392,15 +451,74 @@ class _HolovizOpType:
         trigger: _Trigger | None = None,
         max_input_age: Duration | timedelta | None = None,
     ) -> _OperatorHandle: ...
-    def __repr__(self) -> str: ...
+
+class _DirectDisplayOpType(_OperatorFacade):
+    def __init__(self) -> None: ...
+    def __call__(
+        self,
+        graph: holoscan.Graph,
+        instance_name: str,
+        *,
+        display_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        refresh_hz: int = 0,
+        present_mode: PresentMode | _PresentMode = "auto",
+    ) -> _OperatorHandle: ...
+
+class _WindowDisplayOpType(_OperatorFacade):
+    def __init__(self) -> None: ...
+    def __call__(
+        self,
+        graph: holoscan.Graph,
+        instance_name: str,
+        *,
+        title: str = "Holoscan",
+        width: int = 0,
+        height: int = 0,
+        resizable: bool = False,
+        present_mode: PresentMode | _PresentMode = "auto",
+    ) -> _OperatorHandle: ...
+
+class _FullscreenWindowDisplayOpType(_OperatorFacade):
+    def __init__(self) -> None: ...
+    def __call__(
+        self,
+        graph: holoscan.Graph,
+        instance_name: str,
+        *,
+        display_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        refresh_hz: int = 0,
+        present_mode: PresentMode | _PresentMode = "auto",
+    ) -> _OperatorHandle: ...
+
+class _CompositorOpType(_OperatorFacade):
+    def __init__(self) -> None: ...
+    def __call__(
+        self,
+        graph: holoscan.Graph,
+        instance_name: str,
+        *,
+        input_count: int = 2,
+        max_input_age: Duration | timedelta = ...,
+    ) -> _OperatorHandle: ...
 
 HolovizOp: Final[_HolovizOpType]
+DirectDisplayOp: Final[_DirectDisplayOpType]
+WindowDisplayOp: Final[_WindowDisplayOpType]
+FullscreenWindowDisplayOp: Final[_FullscreenWindowDisplayOpType]
+CompositorOp: Final[_CompositorOpType]
 
 __all__: list[str] = [
     "ClockTrigger",
     "ColorSpace",
+    "CompositorOp",
     "CudaSink",
+    "DirectDisplayOp",
     "ExclusiveDisplaySink",
+    "FullscreenWindowDisplayOp",
     "GeometryLayer",
     "GeometryTopology",
     "HolovizOp",
@@ -411,6 +529,7 @@ __all__: list[str] = [
     "PresentMode",
     "TextLayer",
     "ViewTransform",
+    "WindowDisplayOp",
     "WindowSink",
     "YuvModel",
     "YuvRange",

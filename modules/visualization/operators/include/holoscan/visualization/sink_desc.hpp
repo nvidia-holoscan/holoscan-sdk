@@ -39,8 +39,8 @@ enum class PresentMode : uint8_t {
 ///
 /// \note HolovizOp does not set \c __GL_SYNC_DISPLAY_DEVICE. When \p display_name is not the
 /// primary output, export that variable before any Vulkan use in the process so the NVIDIA X11
-/// driver paces presents on the named monitor (see the module README, "Fullscreen windows and
-/// G-Sync/VRR").
+/// driver paces presents on the named monitor (see the module DEVELOPER.md, "Fullscreen windows
+/// and G-Sync/VRR").
 struct WindowSinkDesc {
   std::string title;
   uint32_t width = 0;

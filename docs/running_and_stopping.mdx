@@ -28,6 +28,31 @@ The Python tabs below show the corresponding session API.
   - Why Python runs are caller-managed and should use a context manager
 </Note>
 
+For a blocking C++ call that retains exact outcomes, use
+`holoscan::run_and_wait(plan)`. Like `run(plan)`, it uses managed process
+signals by default on Linux and returns the joined `RunSession`, including
+diagnostics and completion progress:
+
+```cpp
+holoscan::RunSession session = holoscan::run_and_wait(plan);
+const bool drained = session.termination() == holoscan::RunTermination::kCompleted;
+```
+
+`run_and_wait(plan, RunSignalPolicy::kCallerManaged)` explicitly leaves signal
+ownership to the application; the application disposition may terminate the
+process without SDK cleanup. `run_and_wait(plan, signals)` uses an explicitly
+established early `ManagedShutdownSignals` domain and preserves its creator-thread,
+mask-inheritance, and admission requirements. The existing integer-returning `run()` overloads
+retain their signal policies and success mapping.
+
+Python `hs.run(plan)` already returns the terminal session. Its wait polls Python
+signals; `KeyboardInterrupt` propagates, and normal session destruction requests
+stop and joins with the GIL released. Cleanup is cooperative: a wait timeout is
+not cancellation, and neither SIGINT nor destruction guarantees a time bound for
+an uncooperative native callback. Fallback retirement may use the session reaper.
+After a completed run, `session.operator_completion_progress` owns the configured
+limit, successful-call count, and limit-reached state for each finite-source rule.
+
 ## The blocking entry point: `run()`
 
 When your main thread has nothing else to do while the pipeline executes, call
@@ -98,6 +123,9 @@ overloads; Python `run()` and `run_async()` are always caller-managed:
 | `run(plan)` | Managed by default on Linux; ordinary blocking execution elsewhere |
 | `run(plan, RunSignalPolicy::kManaged)` | Same behavior as plain `run(plan)` |
 | `run(plan, RunSignalPolicy::kCallerManaged)` | Caller owns signals; HSDK performs no managed-signal-domain work |
+| `run_and_wait(plan)` | Managed default, as for `run(plan)`; returns the joined session |
+| `run_and_wait(plan, RunSignalPolicy::kCallerManaged)` | Explicit caller-managed policy; returns the joined session |
+| `run_and_wait(plan, signals)` | Explicit early managed domain; returns the joined session |
 | `run_async(plan)` | Caller-managed on every platform |
 | `run_async(plan, signals)` | Managed through an explicitly established early domain |
 
@@ -141,6 +169,56 @@ signal-waiting thread. Plain async is also caller-managed:
     for the complete caller-managed contract.
   </Tab>
 </Tabs>
+
+When a profiler or embedding runtime creates threads before the application can establish a
+`ManagedShutdownSignals` domain, use the explicit late-process adapter with `run_async()`:
+
+```cpp
+auto signals = holoscan::LateShutdownSignals::create();
+if (!signals) {
+  // Report signals.error().
+  return 1;
+}
+auto session = holoscan::run_async(plan);
+if (auto waited = signals->wait(session); !waited) {
+  // Report waited.error().
+  return 1;
+}
+if (auto closed = signals->close(); !closed) {
+  // Report closed.error().
+  return 1;
+}
+```
+
+This fallback installs process-wide signal dispositions whose handler only updates lock-free
+state. It therefore tolerates threads that predate the adapter, but it cannot provide the
+signal-mask ownership guarantees of an early managed domain. Create, wait, close, and destroy the
+adapter on one thread. Late and Managed ownership are mutually exclusive, including the
+transient domain used by default `run(plan)`. Use plain `run_async(plan)` with this adapter.
+The first occurrence of each signal requests cooperative stop; repeating that same signal
+uses its default disposition, not the saved host handler. SIGINT followed by SIGTERM does
+not escalate. `close()` restores the prior dispositions and the creator's original
+SIGINT/SIGTERM mask membership, preserving intervening mask changes for other signals.
+
+<Warning>
+  Unlike `ManagedShutdownSignals`, the late adapter overrides a prior `SIG_IGN` disposition.
+  If the host previously ignored SIGINT, the first Ctrl+C now requests cooperative stop and
+  a second Ctrl+C terminates the process by default. The same policy applies to SIGTERM.
+  Successful `close()` restores the saved disposition, including `SIG_IGN`.
+</Warning>
+
+An explicit `close()` on the wrong thread reports `kInvalidArgument` and can be retried
+on the creator thread. Destruction on the wrong thread attempts an error diagnostic
+and permanently blocks new Late and Managed signal owners. Subsequent default `run(plan)`
+calls also fail with `RUNTIME_MANAGED_SIGNAL_OWNER_BUSY`. This prevents subsequent ownership
+conflicts; it does **not** restore the process's original signal state. The application must
+exit or restart.
+
+If restoring a disposition or signal mask fails during `close()`, cleanup still attempts
+all remaining steps and consumes the handle, but keeps new Late and Managed owners blocked.
+The same containment applies if setup fails and its rollback cannot restore a disposition.
+A setup failure with successful rollback permits retry. A restoration or rollback failure
+requires the application to exit or restart; it does not establish restored signal state.
 
 Do not try to make default managed `run(plan)` work by changing only one thread
 in an already-multithreaded process. Signal masks are per-thread, and that does
@@ -213,7 +291,7 @@ close-on-exec. In the post-fork child, reset the mask with async-signal-safe
 
 ### First and second accepted signals
 
-HSDK installs no asynchronous signal handler and does not mutate `sigaction`.
+The Managed signal mode installs no asynchronous handler and does not mutate `sigaction`.
 Every participant in a managed domain inherits blocked SIGINT/SIGTERM, and an
 ordinary controller or broker synchronously accepts process-directed
 occurrences with Linux `signalfd`:
@@ -323,6 +401,10 @@ Its final accepted publications and downstream work drain before natural
 unbounded source prevents natural whole-graph completion. A callback that emits
 nothing but returns success still consumes a call; publication retries therefore
 need separate message accounting. Inputful operators cannot use this rule.
+
+See [Your first pipeline](/holoscan/sdk-user-guide/getting-started/first-pipeline)
+for C++ and Python programs that print every value and check natural completion
+after joining, without an observation thread or explicit stop.
 
 `request_completion()` instead requests immediate whole-run success, with no
 EOS or downstream-drain promise. A sink count can define a local stopping
@@ -608,7 +690,8 @@ That machinery has its own page — see
 - The first synchronously accepted process signal requests cooperative stop;
   the second accepted signal is delegated under the unchanged prior policy.
   Standard signals may coalesce, and simultaneously pending mixed order is
-  unspecified. HSDK installs no signal handler and mutates no disposition.
+  unspecified. The Managed signal mode installs no handler and mutates no disposition.
+  The explicit `LateShutdownSignals` fallback installs handlers as described above.
 - An operator may call `request_completion()` for immediate whole-run success,
   without EOS, source-closure, queued-delivery, or downstream-drain guarantees.
 - C++ `run_async(plan)` returns a move-only `RunSession`; Python returns a

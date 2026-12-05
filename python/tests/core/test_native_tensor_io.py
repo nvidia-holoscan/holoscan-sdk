@@ -12,6 +12,7 @@ import threading
 import types
 import warnings
 
+import holoscan_test_support
 import pytest
 
 import holoscan as hs
@@ -626,6 +627,79 @@ def test_tensor_loan_exception_abandons_and_allows_another_allocation():
     assert AbandonSink.received == bytes((4, 3, 2, 1))
 
 
+# REQ: TENSOR-PY-020
+# REQ: TENSOR-PY-016
+def test_borrowed_dlpack_refreshes_reused_runtime_loan_layout():
+    """Refresh borrowed element strides while reusing one runtime-pool slot."""
+    # Key setup: Abandon successive loans to reuse one slot of an unconnected runtime output.
+    #
+    #   clock --> source[runtime pool, same slot] --> borrow metadata --> abandon --> reuse
+    np = pytest.importorskip("numpy")
+    layouts = [((2, 3), (10, 2)), ((1, 2), None), ((2, 2), (8, 2)), ((2, 3), None)]
+    observed = []
+
+    class BorrowingSource(hs.Operator):
+        """Observe real pool contexts for the enclosing borrowed-layout reuse regression."""
+
+        out = hs.Output("out", hs.payload.Tensor)
+
+        def setup(self, spec):
+            spec.output(self.out).produces_tensor(
+                hs.tensor.OutputSpec(
+                    storage="runtime_pool",
+                    memory_kind=hs.tensor.MemoryKind.HOST,
+                    dtype="uint16",
+                    rank=2,
+                    strides=hs.tensor.TensorStridePolicy.BOUNDED_STRIDED,
+                    bounds=hs.tensor.TensorBounds(
+                        max_shape=(2, 3), max_byte_span=16, max_abs_byte_strides=(10, 2)
+                    ),
+                )
+            )
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(1)
+
+        def compute(self, context):
+            for index, (shape, strides) in enumerate(layouts):
+                loan = self.out.allocate_tensor(shape=shape, dtype="uint16", strides=strides)
+                tensor = loan.tensor
+                view = np.asarray(tensor)
+                view[...] = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape) + index * 10
+                first = holoscan_test_support._borrowed_tensor_metadata(tensor)
+                second = holoscan_test_support._borrowed_tensor_metadata(tensor)
+                observed.append((first, second, view.copy(), tensor.data, view.strides))
+                del view, tensor, loan
+
+    graph = hs.Graph("borrowed-runtime-loan-layout")
+    graph.op(BorrowingSource, "source")
+    graph.set_default_clock(graph.add_clock(hs.RealtimeClock, "clock"))
+    plan = hs.compile(graph)
+    assert plan.ok, plan.summary()
+    # The compiler reserves producer and retirement capacity. Address checks below establish
+    # that these sequential abandoned loans actually reuse one context, despite that headroom.
+    assert json.loads(plan.json())["tensor_allocations"][0]["slot_count"] == 2
+    session = hs.run(plan)
+    assert session.diagnostics == []
+    # Key assertion: Each reuse exposes the current layout and values from the same owned cache.
+    assert len(observed) == len(layouts)
+    for index, ((shape, strides), (first, second, values, data, numpy_strides)) in enumerate(
+        zip(layouts, observed, strict=True)
+    ):
+        expected = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape) + index * 10
+        assert first == second
+        assert first["shape"] == shape
+        expected_strides = strides if strides is not None else expected.strides
+        assert numpy_strides == expected_strides
+        assert first["strides"] == tuple(stride // 2 for stride in expected_strides)
+        assert first["data"] == data
+        assert first["byte_offset"] == 0
+        np.testing.assert_array_equal(values, expected)
+    assert observed[0][0]["strides_address"] != 0
+    assert len({entry[0]["strides_address"] for entry in observed}) == 1
+    assert len({entry[3] for entry in observed}) == 1
+
+
 # REQ: TENSOR-PY-016
 def test_cuda_stream_context_manager_unwinds_every_loaded_library(monkeypatch):
     # Key setup: Install fake CuPy and PyTorch stream scopes with controlled enter/exit failures.
@@ -881,3 +955,254 @@ def test_cuda_stream_rejects_double_enter_without_array_libraries(monkeypatch):
         stream.__enter__()
     assert raised.value.token == "PYTHON_CUDA_STREAM_ALREADY_ENTERED"
     assert stream.__exit__(None, None, None) is False
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+def test_class_attribute_tensor_specs_deliver_and_validate_input_constraints():
+    received = []
+
+    class Source(hs.Operator):
+        out = hs.Output(
+            hs.payload.Tensor,
+            tensor_spec=hs.tensor.OutputSpec.bounded_shape(
+                (4,), dtype="uint8", memory_kind=hs.tensor.MemoryKind.HOST
+            ),
+        )
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(1)
+
+        def compute(self, context):
+            with self.out.allocate_tensor(shape=(4,), dtype="uint8") as loan:
+                storage = (ctypes.c_uint8 * 4).from_address(loan.tensor.data)
+                storage[:] = (4, 3, 2, 1)
+
+    class Sink(hs.Operator):
+        inp = hs.Input(
+            hs.payload.Tensor,
+            as_=tensor_bytes,
+            tensor_spec=hs.tensor.InputSpec(memory_kind=hs.tensor.MemoryKind.HOST, rank=1),
+        )
+
+        def compute(self, context):
+            received.append(self.inp.receive_data())
+
+    graph = hs.Graph("declarative-tensor", default_clock=hs.RealtimeClock)
+    source = graph.op(Source, "source")
+    sink = graph.op(Sink, "sink")
+    graph.add_flow(source.out, sink.inp)
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    session = hs.run(plan)
+    assert session.termination is hs.RunTermination.COMPLETED
+    assert session.diagnostics == []
+    assert received == [bytes((4, 3, 2, 1))]
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+def test_static_tensor_spec_rejects_conflicting_setup_and_non_tensor_ports():
+    declaration = hs.tensor.OutputSpec(
+        storage="runtime_pool",
+        memory_kind=hs.tensor.MemoryKind.HOST,
+        dtype="uint8",
+        rank=1,
+        bounds=hs.tensor.TensorBounds(max_shape=(4,)),
+    )
+    with pytest.raises(TypeError, match="tensor_spec requires a Tensor output port"):
+        hs.Output(hs.payload.uint32, tensor_spec=declaration)
+
+    class Conflicting(hs.Operator):
+        out = hs.Output(hs.payload.Tensor, tensor_spec=declaration)
+
+        def setup(self, spec):
+            spec.output(self.out).produces_tensor(declaration)
+
+        def compute(self, context):
+            pass
+
+    graph = hs.Graph("conflicting-spec")
+    with pytest.raises(hs.HoloscanError, match="tensor_spec and setup"):
+        graph.op(Conflicting, "source")
+
+
+# REQ: OPERATOR-076
+@pytest.mark.parametrize("shape, expected_bytes, rank", [((2, 3), 24, 2), ((), 4, 0)])
+def test_bounded_shape_output_owns_its_bound_and_explains_existing_pool(
+    shape, expected_bytes, rank
+):
+    mutable = list(shape)
+    declaration = hs.tensor.OutputSpec.bounded_shape(
+        mutable, dtype="float32", memory_kind=hs.tensor.MemoryKind.HOST
+    )
+    mutable[:] = [999]
+    assert declaration.max_shape == shape
+    assert declaration.storage is hs.tensor.OutputStorage.RUNTIME_POOL
+    assert declaration.representation.rank == rank
+
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.Tensor, tensor_spec=declaration)
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(0)
+
+        def compute(self, context):
+            raise AssertionError("zero work")
+
+    graph = hs.Graph("bounded-shape")
+    graph.op(Source, "source")
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    report = hs.inspect_resolved_defaults(plan)
+    assert len(report.tensor_pools) == 1
+    pool = report.tensor_pools[0]
+    assert pool.max_slot_bytes == expected_bytes
+    assert pool.entries > 0
+    assert pool.logical_payload_bytes == pool.entries * expected_bytes
+    assert pool.physical_reserved_bytes is None
+    assert hs.run(plan).termination is hs.RunTermination.COMPLETED
+
+
+# REQ: OPERATOR-076
+@pytest.mark.parametrize("shape", [(0,), (-1,), (2**62, 16)])
+def test_bounded_shape_rejects_nonpositive_or_overflowing_shape_at_registration(shape):
+    class Source(hs.Operator):
+        out = hs.Output(
+            hs.payload.Tensor,
+            tensor_spec=hs.tensor.OutputSpec.bounded_shape(
+                shape, dtype="float32", memory_kind=hs.tensor.MemoryKind.HOST
+            ),
+        )
+
+        def compute(self, context):
+            pass
+
+    graph = hs.Graph("invalid-bounded-shape")
+    with pytest.raises(
+        hs.HoloscanError, match="GRAPH_TENSOR_(BOUNDED_SHAPE_INVALID|LOGICAL_BOUNDS_INVALID)"
+    ):
+        graph.op(Source, "source")
+
+
+# REQ: OPERATOR-076
+@pytest.mark.parametrize("shape", [(True,), (extent for extent in (True,))])
+def test_bounded_shape_rejects_boolean_before_consuming_iterable(shape):
+    with pytest.raises(hs.errors.InvalidArgumentError, match="shape"):
+        hs.tensor.OutputSpec.bounded_shape(
+            shape, dtype="uint8", memory_kind=hs.tensor.MemoryKind.HOST
+        )
+
+
+# REQ: OPERATOR-076
+def test_bounded_shape_consumes_generator_once_and_accepts_smaller_tensor():
+    received = []
+    declaration = hs.tensor.OutputSpec.bounded_shape(
+        (extent for extent in (8,)), dtype="uint8", memory_kind=hs.tensor.MemoryKind.HOST
+    )
+    assert declaration.max_shape == (8,)
+
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.Tensor, tensor_spec=declaration)
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(1)
+
+        def compute(self, context):
+            with self.out.allocate_tensor(shape=(4,), dtype="uint8") as loan:
+                storage = (ctypes.c_uint8 * 4).from_address(loan.tensor.data)
+                storage[:] = (1, 2, 3, 4)
+
+    class Sink(hs.Operator):
+        inp = hs.Input(hs.payload.Tensor, as_=tensor_bytes)
+
+        def compute(self, context):
+            received.append(self.inp.receive_data())
+
+    graph = hs.Graph("smaller-than-bound")
+    source = graph.op(Source, "source")
+    sink = graph.op(Sink, "sink")
+    graph.add_flow(source.out, sink.inp)
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    assert hs.run(plan).termination is hs.RunTermination.COMPLETED
+    assert received == [bytes((1, 2, 3, 4))]
+
+
+# REQ: OPERATOR-076
+def test_bounded_shape_proves_consumer_facts_and_sizes_pool():
+    # Key setup: an 8-byte maximum shape, read by a consumer that requires its type and rank.
+    declaration = hs.tensor.OutputSpec.bounded_shape(
+        (8,),
+        dtype="uint8",
+        memory_kind=hs.tensor.MemoryKind.HOST,
+    )
+    with pytest.raises(TypeError):
+        hs.tensor.OutputSpec.bounded_shape(
+            (8,), dtype="uint8", memory_kind=hs.tensor.MemoryKind.HOST, capacity=object()
+        )
+
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.Tensor, tensor_spec=declaration)
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(0)
+
+        def compute(self, context):
+            raise AssertionError("zero work")
+
+    class Sink(hs.Operator):
+        inp = hs.Input(
+            hs.payload.Tensor,
+            tensor_spec=hs.tensor.InputSpec(
+                memory_kind=hs.tensor.MemoryKind.HOST, dtype="uint8", rank=1
+            ),
+        )
+
+        def compute(self, context):
+            pass
+
+    graph = hs.Graph("bounded-shape-capacity", default_clock=hs.RealtimeClock)
+    source = graph.op(Source, "source")
+    graph.add_flow(source.out, graph.op(Sink, "sink").inp)
+    plan = hs.compile(graph)
+
+    # Key assertion: the shape proves the consumer and sizes the pool.
+    plan.require_no_errors()
+    assert not [item for item in plan.warnings if item.token.startswith("PORT_CONTRACT_")]
+    (pool,) = hs.inspect_resolved_defaults(plan).tensor_pools
+    assert pool.max_slot_bytes == 8
+
+
+# REQ: OPERATOR-076
+@pytest.mark.parametrize("provider", ["numpy", "torch", "dlpack", "text"])
+def test_bounded_shape_accepts_the_output_constructor_dtype_protocols(provider):
+    if provider == "numpy":
+        dtype = pytest.importorskip("numpy").dtype("float32")
+    elif provider == "torch":
+        dtype = pytest.importorskip("torch").float32
+    elif provider == "dlpack":
+        dtype = hs.tensor.DLDataType(2, 32, 1)
+    else:
+        dtype = "float32"
+    declaration = hs.tensor.OutputSpec.bounded_shape(
+        (2, 3), dtype=dtype, memory_kind=hs.tensor.MemoryKind.HOST
+    )
+    assert declaration.representation.dtype.code == 2
+    assert declaration.representation.dtype.bits == 32
+    assert declaration.representation.dtype.lanes == 1
+
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.Tensor, tensor_spec=declaration)
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(0)
+
+        def compute(self, context):
+            raise AssertionError("zero work")
+
+    graph = hs.Graph("bounded-shape-dtype-protocols")
+    graph.op(Source, "source")
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    assert hs.inspect_resolved_defaults(plan).tensor_pools[0].max_slot_bytes == 24

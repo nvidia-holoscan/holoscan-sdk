@@ -18,7 +18,7 @@ back here instead of re-explaining it.
     name
   - The five cross-cutting motifs you will meet on every other page: errors as
     values, bounded by construction, weak handles vs durable views, the
-    mandatory default clock, and never syncing CUDA on the hot path
+    resolved default clock, and never syncing CUDA on the hot path
 </Note>
 
 If you keep one sentence from this page, keep this: **authoring throws,
@@ -160,7 +160,7 @@ and [graph composition](/holoscan/sdk-user-guide/composing-applications/graph-co
 The value returned by `contract()` combines three parts, each from a small
 closed vocabulary:
 
-- a **trigger** — `OnAnyInput{}` (the default for operators with inputs),
+- a **trigger** — `OnEach` (the single-connected-input default) or `OnAnyInput{}`,
   `OnClock{.period = ...}`, or alignment/window/predicate triggers;
 - a per-input **selector** — `Exact{}`, `LatestWithin{.max_age}`, `DrainAll{}`,
   or `BracketedWindow{...}`;
@@ -169,8 +169,8 @@ closed vocabulary:
 
 Contracts are owned by the operator type and compiled into the plan;
 application code cannot rewrite another operator's temporal behavior from the
-outside. An operator with inputs that returns an empty contract gets the
-explicit, plan-visible `OnAnyInput{}` default. The full vocabulary lives in
+outside. An operator returning an empty contract gets a plan-visible synthesized `OnEach`
+for its sole connected input, or `OnAnyInput{}` for multiple connected inputs. The full vocabulary lives in
 [temporal contracts](/holoscan/sdk-user-guide/building-operators/temporal-contracts).
 
 ### ExecutionPlan — immutable and inspectable
@@ -318,14 +318,18 @@ A third, narrower category exists inside `compute()`: activation-scoped views
 (such as batch selections) are valid only for the current activation and must
 never be stored past it.
 
-### The mandatory default clock
+### The resolved default clock
 
-Ordinary clock- and input-triggered pipelines declare and select a default clock:
-`graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"))`.
-Python can use `hs.Graph("pipeline", default_clock=hs.RealtimeClock)`.
-A missing declaration rejects compilation with `TEMPORAL_CLOCK_UNDECLARED`;
-a missing required runtime binding instead fails startup. Readiness-only sources
-can be clock-free when their selections require no time. Explicit clock domains
+An eligible Standard-profile root with no clock declarations or imports receives
+a compiler-resolved real-time clock when its operators need one. The plan records
+its synthesized origin. Empty and inert graphs remain clock-free. Other profiles,
+roots with operators in a
+[region with a non-Standard profile](/holoscan/sdk-user-guide/configuration/configuring-applications#profiles-naming-your-deployment-posture),
+and reusable children require explicit clock selection.
+To override the default, use
+`graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"))`,
+or Python `hs.Graph("pipeline", default_clock=hs.RealtimeClock)`. Declaring a clock
+without selecting it reports `TEMPORAL_CLOCK_UNDECLARED`. Explicit domains
 also let tests substitute a controlled clock. See
 [Time and clocks](/holoscan/sdk-user-guide/getting-started/time-and-clocks).
 
@@ -352,6 +356,6 @@ copy. Start with [tensors 101](/holoscan/sdk-user-guide/getting-started/tensors-
   missing-data policy that the runtime must satisfy before calling `compute()`.
 - Five motifs recur everywhere: errors as values (`HOLOSCAN_TRY`), bounded by
   construction (`kResourceExhausted`), weak handles vs durable views, the
-  mandatory default clock, and never syncing CUDA on the hot path.
+  resolved default clock, and never syncing CUDA on the hot path.
 
 Next: [Errors as values](/holoscan/sdk-user-guide/getting-started/errors-as-values).

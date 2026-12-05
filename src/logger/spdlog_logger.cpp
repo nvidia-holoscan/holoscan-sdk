@@ -8,15 +8,35 @@
 
 #include <holoscan/logger/spdlog_logger.hpp>
 
+// stdout_color_sinks.h selects wincolor_sink on Windows, so the ANSI sink this file derives from
+// must be included directly to stay available on every platform.
+#include <spdlog/sinks/ansicolor_sink.h>
+#include "logger_fork.hpp"
+
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+#include "logger_fork_test_access.hpp"
+#endif
+
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
+#include <holoscan/logger/logger.hpp>
 
 namespace spdlog {
 
@@ -43,6 +63,92 @@ static inline std::shared_ptr<logger> create_file_logger(const std::string& name
 }  // namespace spdlog
 
 namespace holoscan::logger {
+namespace {
+
+struct LoggerForkState {
+  std::mutex* sink_mutex{};
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+  std::atomic<std::uint64_t> prepare_count{};
+  bool prepared{};
+#endif
+};
+
+LoggerForkState& logger_fork_state() noexcept {
+  static constinit LoggerForkState state{};
+  return state;
+}
+
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+struct LoggerInitializationProbe {
+  std::atomic<std::uint64_t> count{};
+  std::thread::id thread{};
+};
+
+LoggerInitializationProbe& logger_initialization_probe() {
+  static LoggerInitializationProbe probe;
+  return probe;
+}
+#endif
+
+#ifndef _WIN32
+void prepare_logger_fork() noexcept {
+  auto& state = logger_fork_state();
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+  static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+  state.prepare_count.fetch_add(1, std::memory_order_release);
+#endif
+  state.sink_mutex->lock();
+}
+
+void finish_logger_fork() noexcept {
+  logger_fork_state().sink_mutex->unlock();
+}
+#endif
+
+}  // namespace
+
+int detail::prepare_logger_for_fork() {
+  static const int registration = [] {
+    static_cast<void>(holoscan::Logger::level());
+    auto& state = logger_fork_state();
+    state.sink_mutex = &spdlog::details::console_mutex::mutex();
+    // Use the mutex instantiated by this very sink TU. The handlers touch only this warmed
+    // state. Neither the sink nor the reaper's initialization lock calls into the other while
+    // held, so their registration order does not establish an inverse lock dependency.
+#ifndef _WIN32
+    const int result =
+        pthread_atfork(&prepare_logger_fork, &finish_logger_fork, &finish_logger_fork);
+#else
+    const int result = 0;
+#endif
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+    state.prepared = result == 0;
+#endif
+    return result;
+  }();
+  return registration;
+}
+
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+detail::LoggerForkSnapshot detail::logger_fork_snapshot_for_test() {
+  auto& state = logger_fork_state();
+  auto& probe = logger_initialization_probe();
+  const auto count = probe.count.load(std::memory_order_acquire);
+  return {count, count != 0 && probe.thread == std::this_thread::get_id(), state.prepared};
+}
+
+std::mutex& detail::logger_sink_mutex_for_test() {
+  auto* mutex = logger_fork_state().sink_mutex;
+  if (mutex == nullptr) {
+    throw std::logic_error("logger fork preparation has not completed");
+  }
+  return *mutex;
+}
+
+std::uint64_t detail::logger_prepare_count_for_test() {
+  return logger_fork_state().prepare_count.load(std::memory_order_acquire);
+}
+#endif
 
 constexpr int kMaxSeverity = 255;
 
@@ -197,6 +303,13 @@ SpdlogLogger::SpdlogLogger(const char* name, std::shared_ptr<ILogger> logger, Lo
   // Set default log level and pattern
   level(spdlog::level::info);
   pattern("[%^%l%$] [%s:%#] %v");
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+  if (name_ == "holoscan") {
+    auto& probe = logger_initialization_probe();
+    probe.thread = std::this_thread::get_id();
+    probe.count.fetch_add(1, std::memory_order_release);
+  }
+#endif
 }
 
 DefaultSpdlogLogger::DefaultSpdlogLogger(std::string& name, std::string& pattern, int& level,

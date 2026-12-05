@@ -35,8 +35,8 @@ class DirectPortBinding final : public detail::PortBinding {
   [[nodiscard]] expected<void, Error> push(detail::RuntimeEvent event) noexcept;
   void close() noexcept { closed_ = true; }
 
-  [[nodiscard]] expected<std::size_t, Error> drain(
-      std::span<detail::RuntimeEvent> destination) noexcept override;
+  [[nodiscard]] expected<std::size_t, Error> drain(std::span<detail::RuntimeEvent> destination,
+                                                   detail::ReadinessErrorOrigin*) noexcept override;
   [[nodiscard]] SourceId source() const noexcept override { return restart_event_.source; }
   void cancel() noexcept override;
   [[nodiscard]] expected<std::uint64_t, Error> advance_source_generation() noexcept override;

@@ -7,11 +7,52 @@ import os
 import subprocess
 import sys
 import textwrap
+import types
 from pathlib import Path
 
+import holoscan_test_support as support
 import pytest
 
 import holoscan as hs
+
+
+# REQ: PY-API-013
+@pytest.mark.parametrize("fail_binding", [False, True])
+def test_function_registration_restores_module_name_and_preserves_primary_error(fail_binding):
+    """Restore module naming after registration failure without replacing the primary error."""
+    # Key setup: Use a registration object that fails while the helper temporarily exposes its
+    # public name.
+    target = types.ModuleType("private_binding_probe")
+    observed = []
+    sentinel = LookupError("function registration sentinel")
+
+    def bind():
+        observed.append(target.__name__)
+        if fail_binding:
+            raise sentinel
+        target.value = 17
+
+    if fail_binding:
+        with pytest.raises(LookupError) as caught:
+            support._bind_functions_in_module(target, bind)
+        assert caught.value is sentinel
+        assert not hasattr(target, "value")
+    else:
+        support._bind_functions_in_module(target, bind)
+        assert target.value == 17
+    assert observed == ["holoscan.test.binding_probe"]
+    assert target.__name__ == "private_binding_probe"
+
+    # A subsequent registration gets the temporary public name and restores the private one too.
+    def recover():
+        assert target.__name__ == "holoscan.test.binding_probe"
+        target.recovered = True
+
+    support._bind_functions_in_module(target, recover)
+    assert target.recovered
+    # Key assertion: The sentinel and original module name survive, and the next registration
+    # sees the right name.
+    assert target.__name__ == "private_binding_probe"
 
 
 def _write_package(site: Path, name: str, body: str, *, package: bool = True) -> None:
@@ -50,6 +91,90 @@ def _run_isolated(site: Path, source: str) -> subprocess.CompletedProcess[str]:
         env=environment,
         text=True,
     )
+
+
+@pytest.mark.parametrize("first", ["attribute", "direct", "from"])
+# REQ: PY-API-052
+def test_bundled_readiness_is_lazy_and_keeps_canonical_identity(tmp_path, first):
+    # Key setup: Start with Core alone and inspect its namespace before importing either adapter.
+    completed = _run_isolated(
+        tmp_path,
+        f"""
+        import importlib
+        import sys
+        import holoscan
+
+        for name in ("readiness", "rdma_readiness"):
+            assert "holoscan." + name not in sys.modules
+            assert name in dir(holoscan)
+            assert "holoscan." + name not in sys.modules
+            if {first!r} == "attribute":
+                module = getattr(holoscan, name)
+            elif {first!r} == "direct":
+                module = importlib.import_module("holoscan." + name)
+            else:
+                namespace = {{}}
+                exec("from holoscan import " + name, namespace)
+                module = namespace[name]
+            assert module.__name__ == "holoscan." + name
+            assert module is getattr(holoscan, name)
+            assert module is importlib.import_module("holoscan." + name)
+            native = importlib.import_module("holoscan." + name + "._" + name)
+            assert native.__name__ == "holoscan." + name + "._" + name
+            assert "holoscan_" + name not in sys.modules
+            assert "holoscan_" + name + "._" + name not in sys.modules
+        """,
+    )
+
+    # Key assertion: Every import spelling selects one Core-owned package without an alias wheel.
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+# REQ: PY-API-016, PY-API-052
+def test_provider_cannot_shadow_bundled_readiness(tmp_path):
+    # Key setup: An unrelated provider advertises the reserved bundled namespace.
+    _write_package(tmp_path, "foreign_readiness", 'raise AssertionError("shadow loaded")')
+    _write_entry_points(tmp_path, "foreign_readiness", ["readiness = foreign_readiness"])
+    completed = _run_isolated(
+        tmp_path,
+        """
+        import warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            import holoscan
+        assert any("readiness" in str(w.message) and "reserved" in str(w.message)
+                   for w in caught)
+        assert holoscan.readiness.__name__ == "holoscan.readiness"
+        """,
+    )
+
+    # Key assertion: Conflict diagnostics remain visible and the foreign provider never executes.
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+# REQ: PY-API-052
+def test_retired_readiness_distribution_has_explicit_upgrade_guidance(tmp_path):
+    # Key setup: Preserve old experimental distribution metadata during a Core upgrade.
+    metadata = tmp_path / "holoscan_readiness_cu13-5.0.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: holoscan-readiness-cu13\nVersion: 5.0.0\n"
+    )
+    completed = _run_isolated(
+        tmp_path,
+        """
+        import warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            import holoscan
+        assert any("holoscan-readiness-cu13" in str(w.message)
+                   and "pip uninstall" in str(w.message) for w in caught)
+        assert holoscan.readiness.__name__ == "holoscan.readiness"
+        """,
+    )
+
+    # Key assertion: Core remains usable and identifies the exact retired package to remove.
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 @pytest.mark.parametrize("public_first", [False, True])
@@ -279,4 +404,35 @@ def test_refresh_seam_recovers_new_metadata_and_reports_metadata_failure(tmp_pat
     )
 
     # Key assertion: Tests can rebuild discovery state and metadata failures remain non-fatal.
+    assert completed.returncode == 0, completed.stderr
+
+
+# REQ: PY-API-016
+def test_refresh_does_not_load_or_delete_an_unloaded_provider(tmp_path):
+    # Key setup: Discover a provider whose root attribute has never been materialized.
+    site = tmp_path / "site"
+    site.mkdir()
+    _write_package(
+        site, "unloaded_provider", 'raise AssertionError("provider imported by refresh")'
+    )
+    _write_entry_points(site, "unloaded_provider", ["unloaded = unloaded_provider"])
+    completed = _run_isolated(
+        site,
+        """
+        import sys
+        import holoscan
+        from holoscan import _module_discovery
+
+        assert "unloaded" in _module_discovery.registered_names()
+        assert "unloaded" not in vars(holoscan)
+        assert "unloaded_provider" not in sys.modules
+        _module_discovery.refresh_for_tests()
+        _module_discovery.refresh_for_tests(())
+        assert "unloaded" not in vars(holoscan)
+        assert "unloaded_provider" not in sys.modules
+        assert "holoscan.unloaded" not in sys.modules
+        """,
+    )
+
+    # Key assertion: Refresh removes only aliases actually published by a loaded provider.
     assert completed.returncode == 0, completed.stderr

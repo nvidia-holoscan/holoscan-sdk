@@ -19,7 +19,38 @@ namespace holomq {
 
 class ShmRefCountMapping;
 
-/// View over a POSIX SHM mapping: header and per-slot ref-count state.
+/// View over a native shared-memory payload: header and per-slot ref-count state.
+///
+/// ## Trust model
+///
+/// The ref-count segment is mapped \c PROT_READ|PROT_WRITE into every subscriber process:
+/// subscribers must perform atomic CAS operations on the shared ref-count words (\ref add_ref,
+/// \ref release_ref). The publisher gates slot reuse on \ref try_acquire_slot, a CAS that
+/// succeeds only when the shared count is zero.
+///
+/// This design assumes HoloMQ participants are cooperative, same-UID processes in the same
+/// application — HoloMQ's intended deployment model. A subscriber that decrements a ref count
+/// it no longer holds (early-release bug) or that crashes while holding a ref (slot leak) is
+/// exhibiting a subscriber defect, not crossing a security boundary.
+///
+/// On Windows, a session-local named mapping has an explicit protected DACL for the effective
+/// user SID, verified again on open. The native private size prefix is captured once; logical
+/// bounds exclude page padding. This is not a boundary against a same-user peer that deliberately
+/// reopens and rewrites the backing. Names persist until the last participant releases its handle;
+/// owner exit does not unlink them while peers remain. A crashed participant can still leak a
+/// held slot; no automatic ref-count recovery is implied.
+///
+/// On POSIX, the actual access boundary on this segment is the OS: \c shm_open creates it with mode
+/// \c 0600 (see \c SharedMemory::SharedMemory in \c shared_memory.cpp), so the kernel refuses
+/// \c shm_open from any process with a different UID regardless of whether it can name the
+/// segment. The CSPRNG-derived \c shm_ref_count_id in the segment name
+/// (\c /holomq_ref_<pid>_<id>) is not a second, independent gate on top of that -- POSIX SHM
+/// names are visible in the shared namespace (e.g. \c /dev/shm listing), so an unpredictable name
+/// does not withstand enumeration by a same-UID process, and the fd-pass control socket's
+/// \c SO_PEERCRED check gates CUDA VMM fd distribution, not \c shm_open of this segment. The
+/// unpredictable id instead guards against name squatting/collision and against a
+/// same-UID-but-uninvited local process discovering a segment it was never handed a
+/// \c BufferHandle for.
 class ShmRefCountTable {
  public:
   /// Per-buffer slot in the ref-count SHM segment (standard-layout for mapped memory).

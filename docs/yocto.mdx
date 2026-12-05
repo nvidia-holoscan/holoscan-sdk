@@ -3,16 +3,214 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 */}
 
-NVIDIA Holoscan accelerates deployment of production-quality applications
-by providing a set of **OpenEmbedded** build recipes and reference configurations
-in the [meta-tegra-community](https://github.com/NVIDIA/meta-tegra-community) project.
-A developer can leverage those recipes to customize and build Holoscan-compatible OpenEmbedded for Tegra (OE4T)
-embedded board support packages (BSP) on the NVIDIA Jetson AGX Developer Kits.
+Holoscan SDK 5 is available through **OpenEmbedded for Tegra (OE4T)**.
+OpenEmbedded is a build framework for creating customized embedded Linux
+distributions. `meta-tegra-community` provides Holoscan SDK recipes, and
+`tegra-demo-distro` provides the `demo-image-holoscan` image recipe. Together
+with OE4T's board support packages (BSPs), these let you build a Linux image
+with Holoscan for NVIDIA Jetson.
 
-An OpenEmbedded build is done on a developer's host machine and is then flashed onto the NVIDIA Jetson AGX
-Developer Kit using provided scripts.
+Build the Holoscan demo image on a Linux host, then flash it onto your Jetson
+device using the provided scripts. You can also integrate the recipes into
+your own distribution.
 
-To get started with a demo image that includes Holoscan SDK, use
-[tegra-demo-distro](https://github.com/NVIDIA/tegra-demo-distro). A tutorial covering
-the steps to build and deploy the demo image is coming soon in
-[holoscan-tutorials](https://github.com/nvidia-holoscan/holoscan-tutorials).
+## Repositories and layers
+
+| Repository | NVIDIA release tags | Role |
+| --- | --- | --- |
+| [OE4T/tegra-demo-distro](https://github.com/OE4T/tegra-demo-distro) | [NVIDIA/tegra-demo-distro](https://github.com/NVIDIA/tegra-demo-distro/tags) | Distro configuration, pinned recipe layers, and `demo-image-holoscan`. |
+| [OE4T/meta-tegra-community](https://github.com/OE4T/meta-tegra-community) | [NVIDIA/meta-tegra-community](https://github.com/NVIDIA/meta-tegra-community/tags) | Holoscan SDK and Camera recipes. |
+| [nvidia-holoscan/meta-iceoryx2](https://github.com/nvidia-holoscan/meta-iceoryx2) | [nvidia-holoscan/meta-iceoryx2](https://github.com/nvidia-holoscan/meta-iceoryx2/tags) | The iceoryx2 dependency used by Holoscan's HoloMQ transport. |
+
+`meta-tegra-community` maintains the
+[Holoscan recipes](https://github.com/OE4T/meta-tegra-community/tree/master/dynamic-layers/meta-iceoryx2/recipes-holoscan)
+under `dynamic-layers/meta-iceoryx2/recipes-holoscan`. BitBake includes these
+recipes when the `meta-iceoryx2` dependency layer is enabled. Obtain that
+layer from the `nvidia-holoscan/meta-iceoryx2` fork listed above.
+
+## Choose your source revisions
+
+Choose the source revisions for your goal:
+
+| Goal | Source selection |
+| --- | --- |
+| Reproduce a Holoscan release configuration | Use the matching NVIDIA release tags below, which record the repository revisions validated for that release. |
+| Follow upstream development | Use compatible OE4T `master` branches and dependency revisions. Follow the upstream [demo-image](https://github.com/OE4T/tegra-demo-distro/blob/master/layers/meta-tegrademo/dynamic-layers/meta-iceoryx2/README.md) or [recipe-integration](https://github.com/OE4T/meta-tegra-community/blob/master/dynamic-layers/meta-iceoryx2/README.md) instructions for the current integration. |
+| Maintain a product distribution | Select a compatible maintained OE4T release branch, using an LTS branch for long-term maintenance. Confirm that it supplies the Holoscan version and dependencies you need. |
+
+OE4T provides both development and maintained production branches. See
+its [branch-selection guide](https://oe4t.github.io/master/Which-branch-should-I-use.html)
+for hardware, Jetson Linux (L4T), JetPack, and OE-Core compatibility. A
+release-validation snapshot records one tested combination; a maintained
+branch provides an ongoing update path. Validate your integration when
+selecting a different combination of distro and recipe-layer revisions.
+
+{/* holoscan-version-sync:begin */}
+The examples below use matching `holoscan-sdk-X.Y.Z` release tags in
+`NVIDIA/tegra-demo-distro`, `NVIDIA/meta-tegra-community`, and
+`nvidia-holoscan/meta-iceoryx2` to reproduce the selected Holoscan release
+revisions. The tag version tracks the Holoscan SDK release; the iceoryx2
+recipes retain their own library versions. For Holoscan SDK 5.1.0, set:
+
+```bash
+HOLOSCAN_RELEASE_TAG="holoscan-sdk-5.1.0"
+```
+{/* holoscan-version-sync:end */}
+
+## Build the Holoscan demo image
+
+This walkthrough uses the NVIDIA release-tagged distro configuration.
+
+Prepare a Linux host using the
+[Yocto Project host requirements](https://docs.yoctoproject.org/brief-yoctoprojectqs/index.html).
+Clone the tagged NVIDIA distro fork:
+
+```bash
+git clone --branch "$HOLOSCAN_RELEASE_TAG" https://github.com/NVIDIA/tegra-demo-distro.git
+cd tegra-demo-distro
+TEGRA_DEMO_DISTRO_ROOT="$PWD"
+```
+
+List the available machine and distro names with `. ./setup-env --help`.
+For the NVIDIA Jetson AGX Thor Developer Kit, use
+[`jetson-agx-thor-devkit`](https://github.com/OE4T/meta-tegra/blob/master/conf/machine/jetson-agx-thor-devkit.conf)
+and [`tegrademo-extended`](https://github.com/OE4T/tegra-demo-distro/blob/master/layers/meta-tegrademo/conf/distro/tegrademo-extended.conf),
+which enables the graphics and other distro features required by the image.
+Create the build environment:
+
+```bash
+. ./setup-env --machine jetson-agx-thor-devkit --distro tegrademo-extended
+```
+
+`setup-env` initializes the distro's recorded submodules and enters the
+default `build/` directory. It configures BitBake on your host and does not
+create a Docker image. Use a new build directory when changing the machine
+or distro; existing configuration is preserved.
+
+<Note title="Check whether the dependency is already configured">
+NVIDIA's `holoscan-sdk-5.0.0` distro snapshot records `meta-iceoryx2` as a
+submodule and includes it in the layer configuration. `setup-env` initializes
+that checkout. OE4T's current development layout obtains this optional layer
+separately, as shown below; this is a difference in repository setup rather
+than a change to Holoscan's iceoryx2 dependency.
+
+For your selected release, reuse the distro's existing checkout and symlink
+if supplied. Check `bitbake-layers show-layers` and register the layer only
+if it is absent. The release tag selects matching source revisions; it does
+not by itself determine whether a separate checkout is needed.
+</Note>
+
+In the same shell, return to the distro checkout root. Check out the matching
+iceoryx2 release tag under `repos/`, expose it under `layers/`, and register
+the layer. Then return to the configured build directory:
+
+```bash
+cd "$TEGRA_DEMO_DISTRO_ROOT"
+git clone --branch "$HOLOSCAN_RELEASE_TAG" https://github.com/nvidia-holoscan/meta-iceoryx2.git repos/meta-iceoryx2
+ln -s ../repos/meta-iceoryx2 layers/meta-iceoryx2
+bitbake-layers add-layer layers/meta-iceoryx2
+cd "$BUILDDIR"
+```
+
+This follows the distro's `repos/` and `layers/` layout with a regular Git
+checkout. Registration in `BBLAYERS` enables the dynamic recipes.
+
+To include the SDK and Camera runtime test suites, enable `ptest` before
+building (optional):
+
+```bash
+cat <<'EOF' >> "$BUILDDIR/conf/local.conf"
+DISTRO_FEATURES:append = " ptest"
+EOF
+```
+
+Build the image:
+
+```bash
+bitbake demo-image-holoscan
+```
+
+The image includes Holoscan SDK, Python bindings, Camera, examples, and
+benchmarks through `packagegroup-demo-holoscan` and
+`packagegroup-demo-holoscan-tests`. When `DISTRO_FEATURES` includes `ptest`,
+the tests packagegroup also installs the SDK and Camera test suites.
+The built image's `.manifest` under `tmp/deploy/images/<machine>/` lists
+installed packages, including packagegroup dependencies.
+
+Flash the image using the upstream
+[Flashing Basics](https://oe4t.github.io/master/Flashing.html) instructions
+for your platform.
+
+<Tip>
+To cross-compile applications for the demo image on a Linux host, generate
+its matching SDK installer:
+
+```bash
+bitbake demo-image-holoscan -c populate_sdk
+```
+
+The installer under `tmp/deploy/sdk/` provides the cross-compilation toolchain,
+headers, and libraries. Follow the upstream
+[SDK instructions](https://github.com/OE4T/tegra-demo-distro/blob/master/layers/meta-tegrademo/dynamic-layers/meta-iceoryx2/README.md#sdk)
+for installation and use. Generating this SDK is optional for building and
+flashing the image.
+</Tip>
+
+## Integrate Holoscan into your own distribution
+
+<Note title="Choose compatible OE4T branches">
+Select BSP and recipe-layer revisions compatible with your hardware,
+Jetson Linux (L4T), JetPack, and OE-Core releases. OE4T branches are named
+for the OE-Core branch they track:
+
+- `master` follows the latest available Jetson Linux release and OE-Core
+  development; its contents change continuously.
+- Regular release branches track the Jetson Linux release available when
+  the branch is created.
+- Long-term support (LTS) branches receive Jetson Linux updates; additional
+  branches preserve older L4T release series when needed.
+
+See OE4T's [branch-selection guide](https://oe4t.github.io/master/Which-branch-should-I-use.html)
+for the current branch, platform, and release mappings. Confirm that the
+Holoscan and iceoryx2 recipes you need are available on the selected branch
+and support its BSP and OE-Core versions. Holoscan version availability
+varies between branches. NVIDIA release tags identify a validated
+combination; check compatibility before using those recipe layers in a
+different distro configuration.
+</Note>
+
+Start with a distribution that provides the compatible BSP and dependency
+layers listed in
+[`meta-tegra-community/conf/layer.conf`](https://github.com/OE4T/meta-tegra-community/blob/master/conf/layer.conf).
+Choose Holoscan and iceoryx2 recipe revisions compatible with that
+configuration. The example below uses the NVIDIA release-tagged layers and
+assumes your distro is compatible with those revisions. For an OE4T release
+branch, use the compatible recipe and dependency revisions provided for it.
+
+The example uses source checkouts under `repos/` and symlinks under `layers/`.
+Set `DISTRO_ROOT` to your distro checkout and adapt the paths if its layout
+differs. Reuse compatible checkouts and register only layers that are not
+already configured.
+
+In your distro's initialized BitBake shell, obtain and register the layers,
+then build the Holoscan recipe:
+
+```bash
+DISTRO_ROOT="/path/to/your-distro"
+mkdir -p "$DISTRO_ROOT/repos" "$DISTRO_ROOT/layers"
+
+git clone --branch "$HOLOSCAN_RELEASE_TAG" https://github.com/NVIDIA/meta-tegra-community.git "$DISTRO_ROOT/repos/meta-tegra-community"
+ln -s ../repos/meta-tegra-community "$DISTRO_ROOT/layers/meta-tegra-community"
+bitbake-layers add-layer "$DISTRO_ROOT/layers/meta-tegra-community"
+
+git clone --branch "$HOLOSCAN_RELEASE_TAG" https://github.com/nvidia-holoscan/meta-iceoryx2.git "$DISTRO_ROOT/repos/meta-iceoryx2"
+ln -s ../repos/meta-iceoryx2 "$DISTRO_ROOT/layers/meta-iceoryx2"
+bitbake-layers add-layer "$DISTRO_ROOT/layers/meta-iceoryx2"
+
+bitbake holoscan-sdk
+```
+
+Include the resulting Holoscan packages in your image configuration.
+See the upstream
+[iceoryx2 dependency setup notes](https://github.com/OE4T/meta-tegra-community/blob/master/dynamic-layers/meta-iceoryx2/README.md)
+for compatibility details.

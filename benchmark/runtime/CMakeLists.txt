@@ -312,18 +312,39 @@ if(BUILD_TESTING)
     )
     set_tests_properties(BENCHMARK_CONTROL_LOOP_SPLIT_RCB_COUNTERS
         PROPERTIES LABELS "benchmark;runtime;control_loop" TIMEOUT 20)
-    # A 50 ms plan stage overruns every 1 ms control tick, and the 137 Hz target lane keeps
-    # publishing past the nominal run length its records are sized for. The run must count the
-    # publications it could not record and report itself invalid.
+    # Exercise the exact publication-ledger boundary and valid_run rejection deterministically.
+    # The self-test emits the required negative record only after its positive and boundary checks
+    # pass; calibrated work duration cannot guarantee that the target exhausts its records.
     add_test(
         NAME BENCHMARK_CONTROL_LOOP_OVERRUN_REJECTS_LOST_TARGET_OBSERVATIONS
-        COMMAND runtime_control_loop_benchmark
-            --mode no-framework --topology rcb --samples 20 --warmup 5
-            --work-ns plan=50000000 --timeout-ms 10000
+        COMMAND runtime_control_loop_benchmark --self-test-target-observation-overflow
     )
     set_tests_properties(BENCHMARK_CONTROL_LOOP_OVERRUN_REJECTS_LOST_TARGET_OBSERVATIONS
         PROPERTIES LABELS "benchmark;runtime;control_loop" TIMEOUT 20
         PASS_REGULAR_EXPRESSION "\"valid\":false.*\"target_observation_overflows\":[1-9]")
+    # Independent producer lanes feed both fenced inputs of one clock owner. Check real
+    # selections and checksums in both delivery modes before using this shape for timings.
+    foreach(CONTROL_LOOP_DELIVERY IN ITEMS DIRECT PUMP)
+        set(CONTROL_LOOP_SECOND_INPUT_ARGUMENTS)
+        set(CONTROL_LOOP_SECOND_INPUT_KIND direct)
+        if(CONTROL_LOOP_DELIVERY STREQUAL "PUMP")
+            list(APPEND CONTROL_LOOP_SECOND_INPUT_ARGUMENTS --force-pump-delivery --force-holomq)
+            set(CONTROL_LOOP_SECOND_INPUT_KIND pump)
+        endif()
+        set(CONTROL_LOOP_SECOND_INPUT_TEST
+            BENCHMARK_CONTROL_LOOP_TWO_FENCED_INPUTS_${CONTROL_LOOP_DELIVERY})
+        add_test(
+            NAME ${CONTROL_LOOP_SECOND_INPUT_TEST}
+            COMMAND runtime_control_loop_benchmark
+                --mode split --topology rcb --joint-payload tensor-host
+                --second-target-input --samples 50 --warmup 10 --work-profile zero
+                --timeout-ms 10000 ${CONTROL_LOOP_SECOND_INPUT_ARGUMENTS}
+                --expect "plan.joint_state==drop_oldest:${CONTROL_LOOP_SECOND_INPUT_KIND}"
+                --expect "count.second_side_samples>0"
+        )
+        set_tests_properties(${CONTROL_LOOP_SECOND_INPUT_TEST}
+            PROPERTIES LABELS "benchmark;runtime;control_loop" TIMEOUT 20)
+    endforeach()
     # Native ticks follow OnClock coalescing: after an overrun or a late wake, the newest due tick
     # runs at once.
     add_test(
@@ -669,7 +690,7 @@ if(BUILD_TESTING)
     )
     set_tests_properties(BENCHMARK_CONTROL_LOOP_GUARD_SELF_TEST PROPERTIES
         LABELS "benchmark;runtime;control_loop" TIMEOUT 20
-        PASS_REGULAR_EXPRESSION "drop_oldest:direct\"..\"guards\":.\"passed\":false")
+        PASS_REGULAR_EXPRESSION "\"joint_state\":\"drop_oldest:direct\"[^}]*}.\"guards\":.\"passed\":false")
     # --plan-only writes its report where --output points: to a file, and failing on /dev/full.
     foreach(CONTROL_LOOP_PLAN_OUTPUT IN ITEMS FILE UNWRITABLE)
         set(CONTROL_LOOP_PLAN_OUTPUT_PATH "${CMAKE_CURRENT_BINARY_DIR}/control_loop_plan.json")
@@ -1100,6 +1121,41 @@ if(BUILD_TESTING)
                     TIMEOUT 120
             )
 
+            # The phase trace requires one typed-retention record per sample; cover the raw Tensor and
+            # descriptor-backed Image ingress paths as well as the POD smoke above. Transport-wait
+            # attribution is optional: a scan can retain several samples after one wait or receive
+            # an arrival after a timeout. Use the documented 5 ms period and run them alone to
+            # reduce parallel CTest load while collecting latency evidence.
+            foreach(trace_payload IN ITEMS tensor image)
+                string(TOUPPER "${trace_payload}" trace_payload_upper)
+                add_test(
+                    NAME "BENCHMARK_RUNTIME_GRAPH_INTERPROCESS_${trace_payload_upper}_PHASE_TRACE_SMOKE"
+                    COMMAND ${Python3_EXECUTABLE}
+                            "${CMAKE_CURRENT_SOURCE_DIR}/run_runtime_graph_interprocess_benchmark.py"
+                            "$<TARGET_FILE:runtime_graph_interprocess_benchmark>"
+                            --payload "${trace_payload}"
+                            --workload latency
+                            --samples 8
+                            --warmup 2
+                            --queue-depth 1
+                            --publisher-period-us 5000
+                            --payload-validation all
+                            --runtime-phase-trace
+                            --session-timeout-ms 10000
+                            --process-timeout-sec 30
+                            --output-dir
+                            "${CMAKE_CURRENT_BINARY_DIR}/runtime_graph_interprocess_${trace_payload}_phase_trace_smoke"
+                )
+                set_tests_properties(
+                    "BENCHMARK_RUNTIME_GRAPH_INTERPROCESS_${trace_payload_upper}_PHASE_TRACE_SMOKE"
+                    PROPERTIES
+                        LABELS "benchmark;runtime;interprocess"
+                        SKIP_RETURN_CODE 77
+                        TIMEOUT 120
+                        RUN_SERIAL TRUE
+                )
+            endforeach()
+
             # Exercise compiler-owned cross-process Tensor pools for each supported storage kind.
             foreach(tensor_storage IN ITEMS pageable_host pinned_host device)
                 string(TOUPPER "${tensor_storage}" tensor_storage_upper)
@@ -1493,11 +1549,17 @@ if(BUILD_TESTING)
                         --output-dir
                         "${CMAKE_CURRENT_BINARY_DIR}/runtime_graph_interprocess_1to2_saturated_smoke"
             )
+            # A full cross-process recipient gets a bounded retry, and other fanout recipients may
+            # already hold the sample when that retry expires. The unpaced producer keeps both
+            # depth-2 queues full, so a consumer that concurrent tests starve of CPU for longer than
+            # the retry budget fails the publication as indeterminate. Run serially so the smoke
+            # measures fanout rather than CTest scheduling.
             set_tests_properties(BENCHMARK_RUNTIME_GRAPH_INTERPROCESS_1TO2_SATURATED_SMOKE
                 PROPERTIES
                     LABELS "benchmark;runtime;interprocess;fanout"
                     SKIP_RETURN_CODE 77
                     TIMEOUT 120
+                    RUN_SERIAL TRUE
             )
 
             # Prove one exact stream crosses source, relay, and sink process groups in order.
@@ -3486,4 +3548,39 @@ if(BUILD_TESTING)
             LABELS "benchmark;runtime;tensor"
             TIMEOUT 15
     )
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(runtime_import_topic_benchmark runtime_import_topic_benchmark.cpp)
+    add_dependencies(holoscan-benchmark-targets runtime_import_topic_benchmark)
+    target_link_libraries(runtime_import_topic_benchmark
+        PRIVATE benchmark::benchmark holoscan::core Threads::Threads)
+    if(BUILD_TESTING)
+        add_test(NAME BENCHMARK_RUNTIME_IMPORT_TOPIC
+            COMMAND runtime_import_topic_benchmark --benchmark_filter=InterprocessLatency/0)
+        # SkipWithError does not produce a failing process exit, so match its report.
+        set_tests_properties(BENCHMARK_RUNTIME_IMPORT_TOPIC
+            PROPERTIES
+                LABELS "benchmark;runtime;channel"
+                TIMEOUT 30
+                FAIL_REGULAR_EXPRESSION "ERROR OCCURRED")
+    endif()
+endif()
+
+# Native external readiness uses production RunSession observation; no direct-witness support.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET holoscan::essential)
+    add_executable(runtime_external_readiness_benchmark runtime_external_readiness_benchmark.cpp)
+    add_dependencies(holoscan-benchmark-targets runtime_external_readiness_benchmark)
+    target_include_directories(runtime_external_readiness_benchmark PRIVATE ${holoscan_SOURCE_DIR}/src)
+    target_link_libraries(runtime_external_readiness_benchmark PRIVATE
+        benchmark::benchmark_main holoscan_core_private_archive holoscan::core
+        holoscan::essential Threads::Threads)
+    if(BUILD_TESTING)
+        add_test(NAME BENCHMARK_RUNTIME_EXTERNAL_READINESS
+            COMMAND runtime_external_readiness_benchmark)
+        set_tests_properties(BENCHMARK_RUNTIME_EXTERNAL_READINESS PROPERTIES
+            LABELS "benchmark;runtime;readiness"
+            TIMEOUT 180
+            FAIL_REGULAR_EXPRESSION "ERROR OCCURRED")
+    endif()
 endif()

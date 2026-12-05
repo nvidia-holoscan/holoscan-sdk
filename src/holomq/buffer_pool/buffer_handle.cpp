@@ -64,7 +64,9 @@ namespace {
       handle_data.pool_total_bytes == 0U || handle_data.pool_cookie == 0U) {
     return false;
   }
-  if (handle_data.buffer_bytes + k_slot_gpu_generation_bytes > handle_data.slot_stride_bytes) {
+  // Overflow-safe: rearrange buffer_bytes + K <= stride as buffer_bytes <= stride - K.
+  if (handle_data.slot_stride_bytes < k_slot_gpu_generation_bytes ||
+      handle_data.buffer_bytes > handle_data.slot_stride_bytes - k_slot_gpu_generation_bytes) {
     return false;
   }
   if (handle_data.cuda_device_ordinal < 0) {
@@ -101,7 +103,9 @@ namespace {
   }
 
   if (host_handle_uses_devicemap_interleaved(handle_data)) {
-    return handle_data.buffer_bytes + k_slot_gpu_generation_bytes <= handle_data.slot_stride_bytes;
+    // Overflow-safe: rearrange buffer_bytes + K <= stride as buffer_bytes <= stride - K.
+    return handle_data.slot_stride_bytes >= k_slot_gpu_generation_bytes &&
+           handle_data.buffer_bytes <= handle_data.slot_stride_bytes - k_slot_gpu_generation_bytes;
   }
 
   if (handle_data.slot_stride_bytes != handle_data.buffer_bytes) {

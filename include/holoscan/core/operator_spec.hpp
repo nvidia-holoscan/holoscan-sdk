@@ -5,19 +5,33 @@
 
 #pragma once
 
+#include <holoscan/core/readiness_binding.hpp>
+#include <holoscan/core/resource.hpp>
+
+namespace holoscan::detail {
+struct ReadinessDeclarationAccess;
+struct ResourceDeclarationDescriptor;
+struct ResourceProviderLifetime;
+}  // namespace holoscan::detail
+
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <typeinfo>
 #include <unordered_set>
 #include <utility>
@@ -36,6 +50,8 @@
 #include <holoscan/core/predicate_input_view.hpp>
 #include <holoscan/core/rate.hpp>
 #include <holoscan/core/sample.hpp>
+#include <holoscan/core/schema_field.hpp>
+#include <holoscan/core/schema_field_expression.hpp>
 #include <holoscan/core/schema_identity.hpp>
 #include <holoscan/core/tensor_contract.hpp>
 #include <holoscan/core/tensor_field.hpp>
@@ -100,6 +116,23 @@ inline constexpr const std::byte& kOperatorSpecLocalTypeToken = kPublishedPayloa
 /// Its address is never copied into a Graph snapshot, plan, trace, diagnostic, or wire record.
 template <typename T>
 inline constexpr std::byte kLifecycleDeclaringTypeToken{};
+
+/// @brief Resolve one exact concrete Operator's cold process-local identity.
+///
+/// Exported Operator classes may opt in with a public static
+/// `const void* graph_operator_type_token(std::type_identity<T>) noexcept` defined out of line
+/// in their owning library. Requiring the exact tag prevents an inherited accessor from granting
+/// a derived type its base's identity. Other types retain the original module-local token.
+/// Parameter and payload identity are independent and never use this resolver.
+template <typename T>
+[[nodiscard]] const void* operator_type_token() noexcept {
+  using Accessor = const void* (*)(std::type_identity<T>) noexcept;
+  if constexpr (requires { static_cast<Accessor>(&T::graph_operator_type_token); }) {
+    return static_cast<Accessor>(&T::graph_operator_type_token)(std::type_identity<T>{});
+  } else {
+    return &kLifecycleDeclaringTypeToken<T>;
+  }
+}
 
 /// @brief Return the cold semantic payload family associated with an admitted port type.
 /// @tparam T Admitted public payload type.
@@ -209,8 +242,8 @@ template <PublishedPayload T>
             schema_transport_profile_tag(schema_package<T>().transport_profile());
       }
     } else {
-      static_assert(sizeof(T) <= std::numeric_limits<std::uint32_t>::max());
-      static_assert(alignof(T) <= std::numeric_limits<std::uint32_t>::max());
+      static_assert(sizeof(T) <= (std::numeric_limits<std::uint32_t>::max)());
+      static_assert(alignof(T) <= (std::numeric_limits<std::uint32_t>::max)());
       result.kind = PayloadIdentityKind::kPod;
       PodIdentityRecord pod{
           .canonical_name = std::string(ChannelTypeIdentity<T>::name),
@@ -284,6 +317,19 @@ template <PublishedPayload T>
   }
 }
 
+/// @brief Return the field ID of a single-Tensor descriptor schema's sole direct Tensor field.
+/// @return No value for a raw Tensor, a payload without Tensor fields, or several Tensor fields.
+template <PublishedPayload T>
+[[nodiscard]] consteval std::optional<std::uint16_t>
+operator_spec_descriptor_tensor_field_id() noexcept {
+  if constexpr (HasDescriptorTensorSchemaNativeTraits<T>) {
+    if constexpr (descriptor_tensor_schema_tensor_count_v<T> == 1U) {
+      return descriptor_tensor_schema_field_ids_v<T>.front();
+    }
+  }
+  return std::nullopt;
+}
+
 /// @brief Copy view-bearing producer options into OperatorSpec-owned storage.
 /// @param options Call-lifetime producer options.
 /// @return Deep-owned options safe for later Graph capture.
@@ -312,9 +358,13 @@ template <PublishedPayload T>
   // Runtime-pool normalization guarantees both values; keep that invariant explicit here instead
   // of scattering unchecked optional accesses across each authoring builder.
   // NOLINTBEGIN(bugprone-unchecked-optional-access)
+  // Capacity, when declared, covers the logical bounds and sizes the pool instead.
+  const auto& capacity = contract.capacity;
   return TensorPoolBounds{
-      .max_rank = contract.max_rank.value(),
-      .max_byte_span = static_cast<std::size_t>(contract.max_byte_span.value()),
+      .max_rank = capacity && capacity->max_rank ? *capacity->max_rank : contract.max_rank.value(),
+      .max_byte_span = static_cast<std::size_t>(capacity && capacity->max_byte_span
+                                                    ? *capacity->max_byte_span
+                                                    : contract.max_byte_span.value()),
   };
   // NOLINTEND(bugprone-unchecked-optional-access)
 }
@@ -332,9 +382,181 @@ struct AuthoredTensorFieldConfiguration {
   TensorFieldConfigurationRecord configuration;
   std::optional<TensorByteSpanExpression> tensor_byte_span_expression;
   std::optional<TensorMemoryKindExpression> tensor_memory_kind_expression;
+  std::optional<TensorDtypeExpression> tensor_dtype_expression;
   const void* schema_type_token{};
   bool selector_valid{};
 };
+
+/// Lifecycle-bound Tensor facts of one port as authored, validated when the Operator is added.
+struct AuthoredLifecycleTensorFacts {
+  std::optional<LifecycleStage> stage;
+  std::uint32_t facts{};
+  bool conflicting{};  ///< Two calls named different stages.
+
+  void declare(LifecycleStage declared_stage, TensorFact declared_facts) noexcept {
+    conflicting = conflicting || (stage && *stage != declared_stage);
+    stage = declared_stage;
+    facts |= static_cast<std::uint32_t>(declared_facts);
+  }
+};
+
+/// Cold-only Parameter field expression, normalized and evaluated by the shared fact pass.
+struct AuthoredSchemaFieldExpression {
+  TensorFactParameterDependency parameter;
+  std::vector<SchemaFieldMappingRecord> cases;
+  std::string projector;
+  TensorByteSpanProjectorIdentity implementation;
+  std::uint64_t envelope{};
+  std::function<std::optional<std::uint64_t>(const void*)> evaluate;
+};
+
+template <typename EnumT>
+[[nodiscard]] AuthoredSchemaFieldExpression authored_schema_field_expression(
+    const ParameterFieldExpression<EnumT>& expression) {
+  std::uint64_t envelope = 0U;
+  for (const auto value : expression.envelope_) {
+    const auto numeric = static_cast<std::uint64_t>(value);
+    if (numeric <= kMaximumSchemaFieldValue)
+      envelope |= std::uint64_t{1U} << numeric;
+  }
+  AuthoredSchemaFieldExpression result{.parameter = expression.parameter_,
+                                       .cases = expression.cases_,
+                                       .projector = expression.projector_,
+                                       .implementation = expression.implementation_,
+                                       .envelope = envelope};
+  if (expression.evaluate_) {
+    result.evaluate =
+        [project = expression.evaluate_](const void* aggregate) -> std::optional<std::uint64_t> {
+      const auto values = project(aggregate);
+      if (!values)
+        return 0U;
+      std::uint64_t mask = 0U;
+      for (const auto value : *values) {
+        const auto numeric = static_cast<std::uint64_t>(value);
+        if (numeric > kMaximumSchemaFieldValue)
+          return std::nullopt;
+        mask |= std::uint64_t{1U} << numeric;
+      }
+      return mask != 0U ? std::optional{mask} : std::nullopt;
+    };
+  }
+  return result;
+}
+
+/// Cold-only schema enum field constraint plus its process-local schema-type discriminator.
+struct AuthoredSchemaFieldConstraint {
+  SchemaFieldConstraintRecord record;
+  const void* schema_type_token{};
+  const std::type_info* schema_type_info{};  ///< Native type witness across compatible DSOs.
+  bool valid{};  ///< Every listed value is named and within kMaximumSchemaFieldValue.
+  std::optional<AuthoredSchemaFieldExpression> expression;  ///< Output-only Parameter source.
+};
+
+/// Cold-only schema enum field preservation plus its process-local schema-type discriminator.
+struct AuthoredSchemaFieldPreservation {
+  SchemaFieldPreservationRecord record;
+  const void* schema_type_token{};
+  bool valid{};              ///< Every mapped value is named, within range, and mapped once.
+  bool default_selection{};  ///< Cold expansion of preserves_fields(), overridden per field.
+};
+
+/// @brief Return the names of a generated enum's values, indexed by value.
+template <typename EnumT>
+[[nodiscard]] std::vector<std::string> schema_field_value_names(const char* (*value_name)(EnumT)) {
+  std::vector<std::string> names;
+  if (value_name == nullptr) {
+    return names;
+  }
+  for (std::uint32_t value = 0U; value <= kMaximumSchemaFieldValue; ++value) {
+    const char* name = value_name(static_cast<EnumT>(value));
+    if (name != nullptr && *name != '\0') {
+      names.resize(value + 1U);
+      names[value] = name;
+    }
+  }
+  return names;
+}
+
+/// @brief Return the set bit of one named enum value, or zero when it cannot be constrained.
+template <typename EnumT>
+[[nodiscard]] std::uint64_t schema_field_value_bit(EnumT value,
+                                                   const std::vector<std::string>& names) noexcept {
+  const auto raw = static_cast<std::int64_t>(static_cast<std::underlying_type_t<EnumT>>(value));
+  if (raw < 0 || raw >= static_cast<std::int64_t>(names.size()) ||
+      names[static_cast<std::size_t>(raw)].empty()) {
+    return 0U;
+  }
+  return std::uint64_t{1U} << static_cast<std::uint32_t>(raw);
+}
+
+/// Validate owned field names and raw values through the common descriptor-authoring path.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT AuthoredSchemaFieldConstraint
+authored_schema_field_constraint(SchemaFieldConstraintRecord record, const void* schema_type_token,
+                                 std::span<const std::uint32_t> values);
+/// Validate owned field names and raw mappings through the common descriptor-authoring path.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT AuthoredSchemaFieldPreservation
+authored_schema_field_preservation(SchemaFieldPreservationRecord record,
+                                   const void* schema_type_token,
+                                   std::span<const SchemaFieldValueMapping> mappings,
+                                   bool values_valid);
+
+/// @brief Return the names of a described enum's values, indexed by value.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT std::vector<std::string> schema_field_value_names(
+    const SchemaEnumFieldDescriptor& field);
+/// Author a described field constraint for a process-local schema payload token.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT AuthoredSchemaFieldConstraint authored_schema_field_constraint(
+    const SchemaEnumFieldDescriptor& field, const void* schema_type_token,
+    std::span<const std::uint32_t> values);
+/// Author described field preservation for a process-local schema payload token.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT AuthoredSchemaFieldPreservation
+authored_schema_field_preservation(const SchemaEnumFieldDescriptor& field,
+                                   const void* schema_type_token,
+                                   std::span<const SchemaFieldValueMapping> mappings);
+
+template <typename SchemaT, typename EnumT>
+[[nodiscard]] AuthoredSchemaFieldConstraint authored_schema_field_constraint(
+    const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+    std::span<const std::type_identity_t<EnumT>> values) {
+  SchemaFieldConstraintRecord record{.field_id = selector.field_id,
+                                     .field_name = std::string{selector.name},
+                                     .value_names = schema_field_value_names(selector.value_name)};
+  std::vector<std::uint32_t> raw;
+  raw.reserve(values.size());
+  for (const auto value : values)
+    raw.push_back(static_cast<std::uint32_t>(
+        std::countr_zero(schema_field_value_bit(value, record.value_names))));
+  auto result = authored_schema_field_constraint(
+      std::move(record), &kOperatorSpecLocalTypeToken<SchemaT>, raw);
+  result.schema_type_info = &typeid(SchemaT);
+  return result;
+}
+
+template <typename SchemaT, typename EnumT>
+[[nodiscard]] AuthoredSchemaFieldPreservation authored_schema_field_preservation(
+    const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+    std::initializer_list<SchemaEnumValueMapping<EnumT>> mappings) {
+  SchemaFieldPreservationRecord record{
+      .field_id = selector.field_id,
+      .field_name = std::string{selector.name},
+      .value_names = schema_field_value_names(selector.value_name)};
+  std::vector<SchemaFieldValueMapping> raw;
+  raw.reserve(mappings.size());
+  bool valid = selector.value_name != nullptr;
+  for (const auto& mapping : mappings) {
+    const auto from = schema_field_value_bit(mapping.from, record.value_names);
+    std::uint64_t to = 0U;
+    bool targets_valid = mapping.to.size() != 0U;
+    for (const auto value : mapping.to) {
+      const auto bit = schema_field_value_bit(value, record.value_names);
+      targets_valid = targets_valid && bit != 0U;
+      to |= bit;
+    }
+    valid = valid && targets_valid;
+    raw.push_back({.from = static_cast<std::uint32_t>(std::countr_zero(from)), .to = to});
+  }
+  return authored_schema_field_preservation(
+      std::move(record), &kOperatorSpecLocalTypeToken<SchemaT>, raw, valid);
+}
 
 /// @brief Add the selected field identity to a common Tensor-contract diagnostic.
 [[nodiscard]] inline Error tensor_field_contract_error(
@@ -523,6 +745,48 @@ class InputSpecBuilder {
   InputSpecBuilder& tensor_fields(
       const std::array<std::pair<TensorFieldSelector<SchemaT>, TensorInputSpec>, N>& fields);
 
+  /// @brief Require every received message to carry one of the listed values in an enum field.
+  ///
+  /// Compilation proves the requirement from the connected producer's promised values, as it does
+  /// Tensor facts. A producer that promises nothing for the field leaves it unproved.
+  /// @tparam SchemaT Owning generated schema type.
+  /// @tparam EnumT Generated enum type of the field.
+  /// @param selector Generated schema enum field, such as `schema::ImageFields::encoding`.
+  /// @param values Admitted values; each must be a named value of the enum.
+  /// @return This input builder.
+  template <typename SchemaT, typename EnumT>
+  InputSpecBuilder& expects_field(const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+                                  std::span<const std::type_identity_t<EnumT>> values) {
+    field_constraints_.push_back(detail::authored_schema_field_constraint(selector, values));
+    return *this;
+  }
+
+  /// @copydoc expects_field
+  template <typename SchemaT, typename EnumT>
+  InputSpecBuilder& expects_field(const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+                                  std::initializer_list<std::type_identity_t<EnumT>> values) {
+    return expects_field(selector, std::span<const EnumT>{values.begin(), values.size()});
+  }
+
+  /// @brief Bind some of this input's Tensor requirements during a lifecycle stage.
+  ///
+  /// The requirements declared with expects_tensor() are the envelope every binding must refine;
+  /// an input that declares none accepts any Tensor until the binding. A connection is not proved
+  /// until the binding, and the barrier after
+  /// the stage fails startup when the connected producer does not satisfy the bound requirement. A
+  /// producer outside the envelope fails at compile, since no binding could admit it.
+  /// @param stage Lifecycle stage whose callback binds the requirement; LifecycleStage::kDiscover.
+  /// @param facts TensorFact flags to bind: kDtype, kRank, kBounds, or kAxisLayout.
+  /// @return This input builder.
+  HOLOSCAN_CORE_EXPORT InputSpecBuilder& lifecycle_tensor_requirement(LifecycleStage stage,
+                                                                      TensorFact facts);
+
+  /// @brief Record a field requirement authored by a language binding.
+  InputSpecBuilder& expects_field(detail::AuthoredSchemaFieldConstraint authored) {
+    field_constraints_.push_back(std::move(authored));
+    return *this;
+  }
+
  private:
   std::optional<std::uint32_t> queue_depth_;
   bool optional_{};
@@ -536,6 +800,8 @@ class InputSpecBuilder {
   std::uint16_t descriptor_tensor_field_count_{};
   bool accepts_projected_tensor_{};
   std::vector<detail::AuthoredTensorFieldConfiguration> tensor_fields_;
+  std::vector<detail::AuthoredSchemaFieldConstraint> field_constraints_;
+  detail::AuthoredLifecycleTensorFacts lifecycle_tensor_;
 
   friend class OperatorSpec;
   friend class TensorFieldInputSpecBuilder;
@@ -702,6 +968,167 @@ class TensorOutputSpecBuilder {
     return follows_input(input, ratio);
   }
 
+  /// @brief Pass through every Tensor fact this output does not declare itself.
+  /// An exact rank or rank family authored at setup, or rank authority from a Discover binding
+  /// of rank, bounds, or axis layout, excludes both Bounds and AxisLayout from this default.
+  /// Authored bounds without an exact rank do not exclude AxisLayout. Bounds is one fact,
+  /// including byte span; select kBounds explicitly when unchanged, or state new geometry.
+  /// Application assertions remain checked against the connected producer. Future fact kinds
+  /// participate in the default; explicit flags provide a stable selection.
+  /// @param input Same-Operator input whose producer supplies the unstated facts.
+  /// @return This specialized builder.
+  template <PublishedPayload U>
+  TensorOutputSpecBuilder& preserves(const Input<U>& input) {
+    return preserves_input(input, std::nullopt);
+  }
+
+  /// @brief Preserve unstated output facts and map their input axis layouts.
+  /// @param input Same-Operator input supplying the unstated facts.
+  /// @param axis_layouts Rank-preserving mappings of the inherited axis layouts.
+  /// @return This specialized builder.
+  template <PublishedPayload U>
+  TensorOutputSpecBuilder& preserves(const Input<U>& input,
+                                     std::span<const TensorAxisLayoutMapping> axis_layouts) {
+    return preserves_input(input, std::nullopt, axis_layouts);
+  }
+
+  /// @brief Pass Tensor facts through unchanged from one input owned by the same Operator.
+  ///
+  /// Compilation copies the connected producer's evidence for each named fact into this output's
+  /// contract, and each emitted Tensor is checked against it. A preserved fact must not also be
+  /// declared on this output. An operator that converts or filters its input declares its output
+  /// facts directly instead.
+  /// @param input Input whose connected producer supplies the facts.
+  /// @param facts One or more TensorFact flags.
+  /// @return This specialized builder.
+  template <PublishedPayload U>
+  TensorOutputSpecBuilder& preserves(const Input<U>& input, TensorFact facts) {
+    return preserves_input(input, facts, {});
+  }
+
+  /// @brief Pass Tensor facts through from one input, changing the axis layout by a fixed map.
+  ///
+  /// The output emits the input's axis layout unless a mapping names it, so a converter from
+  /// interleaved to planar maps kHWC to kCHW and kNHWC to kNCHW. Each mapping keeps the rank, and
+  /// `facts` must include TensorFact::kAxisLayout.
+  /// @param input Input whose connected producer supplies the facts.
+  /// @param facts One or more TensorFact flags, including kAxisLayout.
+  /// @param axis_layouts Layouts this output emits in place of the named input layouts.
+  /// @return This specialized builder.
+  template <PublishedPayload U>
+  TensorOutputSpecBuilder& preserves(const Input<U>& input, TensorFact facts,
+                                     std::span<const TensorAxisLayoutMapping> axis_layouts) {
+    return preserves_input(input, facts, axis_layouts);
+  }
+
+  /// @brief Promise that every emitted message carries one of the listed values in an enum field.
+  ///
+  /// Each emitted message is checked against the promise.
+  /// @tparam SchemaT Owning generated schema type.
+  /// @tparam EnumT Generated enum type of the field.
+  /// @param selector Generated schema enum field, such as `schema::ImageFields::encoding`.
+  /// @param values Values this output may emit; each must be a named value of the enum.
+  /// @return This specialized builder.
+  template <typename SchemaT, typename EnumT>
+  TensorOutputSpecBuilder& produces_field(const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+                                          std::span<const std::type_identity_t<EnumT>> values) {
+    field_constraints_.push_back(detail::authored_schema_field_constraint(selector, values));
+    return *this;
+  }
+
+  /// @copydoc produces_field
+  template <typename SchemaT, typename EnumT>
+  TensorOutputSpecBuilder& produces_field(
+      const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+      std::initializer_list<std::type_identity_t<EnumT>> values) {
+    return produces_field(selector, std::span<const EnumT>{values.begin(), values.size()});
+  }
+
+  /// @brief Derive this field promise from an immutable or recompile-required Parameter.
+  /// @param selector Field of this output schema.
+  /// @param expression Complete selecting mapping or bounded structured projection.
+  /// @return This specialized builder. Compile resolves it before connection admission.
+  template <typename SchemaT, typename EnumT>
+  TensorOutputSpecBuilder& produces_field(const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+                                          const ParameterFieldExpression<EnumT>& expression) {
+    auto authored = detail::authored_schema_field_constraint(selector, expression.envelope());
+    authored.expression = detail::authored_schema_field_expression(expression);
+    if (expression.fallback_input_ != nullptr) {
+      auto fallback = detail::authored_schema_field_preservation(selector, {});
+      fallback.record.only_if_unstated = true;
+      preserves_field_input(*expression.fallback_input_, std::move(fallback));
+    }
+    field_constraints_.push_back(std::move(authored));
+    return *this;
+  }
+
+  /// @brief Bind some of this output's Tensor facts during a lifecycle stage.
+  ///
+  /// The facts declared at setup are the envelope, and a Runtime pool is sized from it: every
+  /// binding must refine it. A connection whose requirement the envelope already proves is
+  /// proved at compile; one the envelope cannot settle is proved by the barrier after the stage;
+  /// one no binding could satisfy fails at compile.
+  /// @param stage Lifecycle stage whose callback binds the facts; LifecycleStage::kDiscover.
+  /// @param facts TensorFact flags to bind: kDtype, kRank, kBounds, or kAxisLayout.
+  /// @return This specialized builder.
+  HOLOSCAN_CORE_EXPORT TensorOutputSpecBuilder& lifecycle_tensor_facts(LifecycleStage stage,
+                                                                       TensorFact facts);
+
+  /// @brief Record a field promise authored by a language binding.
+  TensorOutputSpecBuilder& produces_field(detail::AuthoredSchemaFieldConstraint authored) {
+    field_constraints_.push_back(std::move(authored));
+    return *this;
+  }
+
+  /// @brief Record a field preservation authored by a language binding.
+  /// @param input Same-Operator input whose connected producer supplies the values.
+  /// @param preserved Field and value maps, authored for this output's schema.
+  /// @return This specialized builder.
+  HOLOSCAN_CORE_EXPORT TensorOutputSpecBuilder& preserves_field_input(
+      const InputBase& input, detail::AuthoredSchemaFieldPreservation preserved);
+
+  /// @brief Pass an enum field through from one input, changing the listed values.
+  ///
+  /// Compilation gives this output the values the input's connected producer promises, each
+  /// replaced by its mapped values when a mapping names it; a resize maps every Bayer encoding to
+  /// `CUSTOM`. A preserved field must not also be promised with produces_field().
+  /// @param input Input whose connected producer supplies the values; the same input as any
+  /// preserved Tensor facts.
+  /// @param selector Generated schema enum field, such as `schema::ImageFields::encoding`.
+  /// @param mappings Values this output emits in place of the named received values.
+  /// @return This specialized builder.
+  template <PublishedPayload U, typename SchemaT, typename EnumT>
+  TensorOutputSpecBuilder& preserves_field(
+      const Input<U>& input, const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+      std::initializer_list<SchemaEnumValueMapping<std::type_identity_t<EnumT>>> mappings = {}) {
+    return preserves_field_input(input,
+                                 detail::authored_schema_field_preservation(selector, mappings));
+  }
+
+  /// @brief Preserve every enum field not supplied or explicitly mapped by this output.
+  /// @tparam U Generated descriptor-backed schema payload.
+  /// @param input Same-Operator input of the same generated schema.
+  /// @return This output builder. Tensor facts require a separate preserves() declaration.
+  /// @note A nullable projected promise uses the input only for its null case.
+  template <PublishedPayload U>
+    requires(detail::kRuntimeDescriptorTensorSchemaPayload<U>)
+  TensorOutputSpecBuilder& preserves_fields(const Input<U>& input) {
+    using Binding = typename DescriptorTensorSchemaNativeTraits<U>::Binding;
+    if constexpr (requires { Binding::enum_fields; })
+      return preserves_fields_input(
+          input, Binding::enum_fields, &detail::kOperatorSpecLocalTypeToken<U>);
+    return preserves_fields_input(input, {}, &detail::kOperatorSpecLocalTypeToken<U>);
+  }
+
+  /// @brief Record a whole-schema field default from a language binding.
+  /// @param input Same-Operator input whose values supply unstated output fields.
+  /// @param fields Generated descriptors for all constrainable enum fields of that schema.
+  /// @param schema_type_token Process-local discriminator of the input schema type.
+  /// @return This output builder; incompatible schemas reject during Graph authoring.
+  HOLOSCAN_CORE_EXPORT TensorOutputSpecBuilder& preserves_fields_input(
+      const InputBase& input, std::span<const SchemaEnumFieldDescriptor> fields,
+      const void* schema_type_token);
+
   /// @brief Set the maximum publications admitted from one compute activation.
   /// @param count Positive finite burst bound; the declaration default is one.
   /// @return This specialized builder.
@@ -731,67 +1158,7 @@ class TensorOutputSpecBuilder {
   /// @brief Record one normalized producer Tensor spec.
   /// @param spec Representation, finite bounds, storage intent, and transfer policy.
   /// @return This specialized builder.
-  // Contract validation is deliberately centralized so every builder overload records the same
-  // first error and leaves the partially authored specification unchanged.
-  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-  TensorOutputSpecBuilder& produces_tensor(const TensorOutputSpec& spec) {
-    if (tensor_byte_span_expression_ || tensor_memory_kind_expression_) {
-      if (tensor_contract_error_.code == ErrorCode::kSuccess) {
-        tensor_contract_error_ =
-            Error{ErrorCode::kInvalidArgument,
-                  tensor_memory_kind_expression_ ? "GRAPH_TENSOR_MEMORY_KIND_SOURCE_CONFLICT"
-                                                 : "GRAPH_TENSOR_BYTE_SPAN_SOURCE_CONFLICT"};
-      }
-      return *this;
-    }
-    auto normalized = detail::normalize_tensor_output_spec(spec);
-    if (!normalized) {
-      if (tensor_contract_error_.code == ErrorCode::kSuccess) {
-        tensor_contract_error_ = std::move(normalized.error());
-      }
-      return *this;
-    }
-    if (!tensor_contract_ && payload_options_ &&
-        detail::payload_options_carry_tensor_transfer(*payload_options_)) {
-      if (tensor_contract_error_.code == ErrorCode::kSuccess) {
-        tensor_contract_error_ =
-            Error{ErrorCode::kInvalidArgument, "GRAPH_TENSOR_TRANSFER_SOURCE_CONFLICT"};
-      }
-      return *this;
-    }
-    tensor_layout_ = detail::tensor_representation(*normalized);
-    if (normalized->storage == TensorOutputStorage::kRuntimePool) {
-      tensor_allocation_ = detail::normalized_tensor_pool_bounds(*normalized);
-      has_tensor_allocation_ = true;
-    } else {
-      tensor_allocation_ = {};
-      has_tensor_allocation_ = false;
-    }
-    std::optional<SchemaIdentityRecord> schema;
-    if (payload_options_) {
-      schema = std::move(payload_options_->schema);
-    }
-    payload_options_.reset();
-    if (normalized->transfer || schema) {
-      PayloadOptionsRecord options{.schema = std::move(schema)};
-      std::optional<std::uint64_t> schema_tensor_staging_byte_span;
-      if (normalized->transfer) {
-        const auto& transfer = detail::normalized_tensor_transfer(*normalized);
-        options.max_inline_bytes =
-            transfer.max_inline_bytes
-                ? std::optional{static_cast<std::uint32_t>(*transfer.max_inline_bytes)}
-                : std::nullopt;
-        options.interface_tensor_emit_policy = transfer.foreign_emit_policy;
-        if (descriptor_tensor_schema_) {
-          schema_tensor_staging_byte_span = transfer.max_staging_byte_span;
-        }
-      }
-      options.max_tensor_byte_span = schema_tensor_staging_byte_span;
-      payload_options_ = std::move(options);
-    }
-    tensor_contract_ = std::move(*normalized);
-    return *this;
-  }
+  HOLOSCAN_CORE_EXPORT TensorOutputSpecBuilder& produces_tensor(const TensorOutputSpec& spec);
 
   /// @brief Record a runtime-pool Tensor spec with compile-derived slot byte capacity.
   /// @param spec Runtime-pool representation, rank capacity, and optional transfer policy.
@@ -810,85 +1177,8 @@ class TensorOutputSpecBuilder {
   /// @return This specialized builder.
   /// @note Each derivation is the sole authoring source for its fact. Changing a
   /// recompile-required Parameter requires compiling a new plan.
-  // Derived-fact validation shares the base contract path to preserve its first-error semantics.
-  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-  TensorOutputSpecBuilder& produces_tensor(const TensorOutputSpec& spec,
-                                           TensorOutputDerivations derivations) {
-    const bool derive_byte_span = derivations.max_byte_span.has_value();
-    const bool derive_memory_kind = derivations.memory_kind.has_value();
-    if (!derive_byte_span && !derive_memory_kind) {
-      record_contract_error("GRAPH_TENSOR_DERIVATION_INVALID");
-      return *this;
-    }
-    if (descriptor_tensor_schema_) {
-      record_contract_error(derive_memory_kind ? "GRAPH_TENSOR_MEMORY_KIND_DERIVATION_INVALID"
-                                               : "GRAPH_TENSOR_BYTE_SPAN_DERIVATION_INVALID");
-      return *this;
-    }
-    if (tensor_contract_ || tensor_byte_span_expression_ || tensor_memory_kind_expression_) {
-      record_contract_error(derive_memory_kind ? "GRAPH_TENSOR_MEMORY_KIND_SOURCE_CONFLICT"
-                                               : "GRAPH_TENSOR_BYTE_SPAN_SOURCE_CONFLICT");
-      return *this;
-    }
-    if (derive_memory_kind && spec.storage != TensorOutputStorage::kRuntimePool) {
-      record_contract_error("GRAPH_TENSOR_MEMORY_KIND_DERIVATION_INVALID");
-      return *this;
-    }
-    if (derive_byte_span && (derivations.max_byte_span->invalid_reason_ !=
-                                 TensorByteSpanExpressionInvalidReason::kNone ||
-                             derivations.max_byte_span->nodes_.empty())) {
-      record_contract_error(derivations.max_byte_span->invalid_reason_ ==
-                                    TensorByteSpanExpressionInvalidReason::kProjectionInvalid
-                                ? "GRAPH_TENSOR_BYTE_SPAN_PROJECTION_INVALID"
-                                : "GRAPH_TENSOR_BYTE_SPAN_DERIVATION_INVALID");
-      return *this;
-    }
-    if (derive_memory_kind && (derivations.memory_kind->invalid_reason_ !=
-                                   TensorMemoryKindExpressionInvalidReason::kNone ||
-                               !derivations.memory_kind->parameter_)) {
-      record_contract_error("GRAPH_TENSOR_MEMORY_KIND_DERIVATION_INVALID");
-      return *this;
-    }
-    if (payload_options_ && detail::payload_options_carry_tensor_transfer(*payload_options_)) {
-      record_contract_error("GRAPH_TENSOR_TRANSFER_SOURCE_CONFLICT");
-      return *this;
-    }
-    auto normalized = detail::normalize_tensor_output_spec_with_derivations(
-        spec, derive_byte_span, derive_memory_kind);
-    if (!normalized) {
-      record_contract_error(std::move(normalized.error()));
-      return *this;
-    }
-    tensor_layout_ = detail::tensor_representation(*normalized);
-    if (derive_byte_span) {
-      tensor_allocation_ = {};
-      has_tensor_allocation_ = false;
-    } else {
-      tensor_allocation_ = detail::normalized_tensor_pool_bounds(*normalized);
-      has_tensor_allocation_ = true;
-    }
-    std::optional<SchemaIdentityRecord> schema;
-    if (payload_options_) {
-      schema = std::move(payload_options_->schema);
-    }
-    payload_options_.reset();
-    if (normalized->transfer || schema) {
-      PayloadOptionsRecord options{.schema = std::move(schema)};
-      if (normalized->transfer) {
-        const auto& transfer = detail::normalized_tensor_transfer(*normalized);
-        options.max_inline_bytes =
-            transfer.max_inline_bytes
-                ? std::optional{static_cast<std::uint32_t>(*transfer.max_inline_bytes)}
-                : std::nullopt;
-        options.interface_tensor_emit_policy = transfer.foreign_emit_policy;
-      }
-      payload_options_ = std::move(options);
-    }
-    tensor_contract_ = std::move(*normalized);
-    tensor_byte_span_expression_ = std::move(derivations.max_byte_span);
-    tensor_memory_kind_expression_ = std::move(derivations.memory_kind);
-    return *this;
-  }
+  HOLOSCAN_CORE_EXPORT TensorOutputSpecBuilder& produces_tensor(
+      const TensorOutputSpec& spec, TensorOutputDerivations derivations);
 
   /// @brief Record schema identity and payload options carried by this output.
   /// @param options Complete payload options copied into this builder.
@@ -971,6 +1261,9 @@ class TensorOutputSpecBuilder {
  private:
   HOLOSCAN_CORE_EXPORT TensorOutputSpecBuilder& follows_input(const InputBase& input,
                                                               RateRatio ratio);
+  HOLOSCAN_CORE_EXPORT TensorOutputSpecBuilder& preserves_input(
+      const InputBase& input, std::optional<TensorFact> facts,
+      std::span<const TensorAxisLayoutMapping> axis_layouts = {});
 
   void record_contract_error(std::string_view token) {
     record_contract_error(Error{ErrorCode::kInvalidArgument, std::string{token}});
@@ -992,11 +1285,22 @@ class TensorOutputSpecBuilder {
   std::optional<TensorContractRecord> tensor_contract_;
   std::optional<TensorByteSpanExpression> tensor_byte_span_expression_;
   std::optional<TensorMemoryKindExpression> tensor_memory_kind_expression_;
+  std::optional<TensorDtypeExpression> tensor_dtype_expression_;
   Error tensor_contract_error_{ErrorCode::kSuccess};
   std::uint16_t descriptor_tensor_field_count_{};
+  std::optional<std::uint16_t> descriptor_tensor_field_id_;
   bool descriptor_tensor_schema_{};
   std::vector<detail::AuthoredTensorFieldConfiguration> tensor_fields_;
   detail::AuthoredPortRate rate_;
+  const InputBase* preserves_input_{};
+  std::uint32_t preserved_tensor_facts_{};
+  bool preserve_unstated_tensor_facts_{};
+  std::vector<TensorAxisLayoutMapping> preserved_axis_layouts_;
+  std::vector<detail::AuthoredSchemaFieldConstraint> field_constraints_;
+  std::vector<detail::AuthoredSchemaFieldPreservation> preserved_fields_;
+  bool preserve_unstated_fields_{};
+  const void* preserved_field_schema_type_{};
+  detail::AuthoredLifecycleTensorFacts lifecycle_tensor_;
 
   friend class OperatorSpec;
   friend class TensorFieldOutputSpecBuilder;
@@ -1030,6 +1334,16 @@ class TensorFieldInputSpecBuilder {
     return *this;
   }
 
+  /// @brief Require one of the listed values in an enum field of the same schema port.
+  /// @see InputSpecBuilder::expects_field
+  template <typename SchemaT, typename EnumT>
+  TensorFieldInputSpecBuilder& expects_field(
+      const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+      std::initializer_list<std::type_identity_t<EnumT>> values) {
+    parent_->expects_field(selector, values);
+    return *this;
+  }
+
  private:
   TensorFieldInputSpecBuilder(InputSpecBuilder* parent, std::size_t index) noexcept
       : parent_(parent), index_(index) {}
@@ -1055,40 +1369,7 @@ class TensorFieldOutputSpecBuilder {
   /// @brief Record a normalized producer spec for the selected field.
   /// @param spec Representation, finite bounds, storage intent, and transfer policy.
   /// @return This field-scoped builder.
-  TensorFieldOutputSpecBuilder& produces_tensor(const TensorOutputSpec& spec) {
-    if (authored_record().tensor_byte_span_expression ||
-        authored_record().tensor_memory_kind_expression) {
-      record_error(authored_record().tensor_memory_kind_expression
-                       ? "GRAPH_TENSOR_MEMORY_KIND_SOURCE_CONFLICT"
-                       : "GRAPH_TENSOR_BYTE_SPAN_SOURCE_CONFLICT");
-      return *this;
-    }
-    auto normalized = detail::normalize_tensor_output_spec(spec);
-    if (!normalized) {
-      if (parent_->tensor_contract_error_.code == ErrorCode::kSuccess) {
-        parent_->tensor_contract_error_ =
-            detail::tensor_field_contract_error(std::move(normalized.error()), record());
-      }
-      return *this;
-    }
-    record().tensor_layout = detail::tensor_representation(*normalized);
-    if (normalized->storage == TensorOutputStorage::kRuntimePool) {
-      record().tensor_allocation = detail::normalized_tensor_pool_bounds(*normalized);
-    } else {
-      record().tensor_allocation.reset();
-    }
-    record().payload_options.reset();
-    if (normalized->transfer) {
-      const auto& transfer = detail::normalized_tensor_transfer(*normalized);
-      record().payload_options = TensorFieldTransferRecord{
-          .max_inline_bytes = transfer.max_inline_bytes,
-          .max_tensor_byte_span = transfer.max_staging_byte_span,
-          .interface_tensor_emit_policy = transfer.foreign_emit_policy,
-      };
-    }
-    record().tensor_contract = std::move(*normalized);
-    return *this;
-  }
+  HOLOSCAN_CORE_EXPORT TensorFieldOutputSpecBuilder& produces_tensor(const TensorOutputSpec& spec);
 
   /// @brief Record a runtime-pool field spec with compile-derived slot byte capacity.
   /// @param spec Runtime-pool representation, rank capacity, and optional transfer policy.
@@ -1103,66 +1384,83 @@ class TensorFieldOutputSpecBuilder {
   /// @param spec Runtime-pool representation, finite bounds, and optional transfer policy.
   /// @param derivations Named field facts resolved from generation-zero Parameters.
   /// @return This field-scoped builder.
-  TensorFieldOutputSpecBuilder& produces_tensor(const TensorOutputSpec& spec,
-                                                TensorOutputDerivations derivations) {
-    const bool derive_byte_span = derivations.max_byte_span.has_value();
-    const bool derive_memory_kind = derivations.memory_kind.has_value();
-    if (!derive_byte_span && !derive_memory_kind) {
-      record_error("GRAPH_TENSOR_DERIVATION_INVALID");
-      return *this;
-    }
-    if (record().tensor_contract || authored_record().tensor_byte_span_expression ||
-        authored_record().tensor_memory_kind_expression) {
-      record_error(derive_memory_kind ? "GRAPH_TENSOR_MEMORY_KIND_SOURCE_CONFLICT"
-                                      : "GRAPH_TENSOR_BYTE_SPAN_SOURCE_CONFLICT");
-      return *this;
-    }
-    if (derive_memory_kind && spec.storage != TensorOutputStorage::kRuntimePool) {
-      record_error("GRAPH_TENSOR_MEMORY_KIND_DERIVATION_INVALID");
-      return *this;
-    }
-    if (derive_byte_span && (derivations.max_byte_span->invalid_reason_ !=
-                                 TensorByteSpanExpressionInvalidReason::kNone ||
-                             derivations.max_byte_span->nodes_.empty())) {
-      record_error(derivations.max_byte_span->invalid_reason_ ==
-                           TensorByteSpanExpressionInvalidReason::kProjectionInvalid
-                       ? "GRAPH_TENSOR_BYTE_SPAN_PROJECTION_INVALID"
-                       : "GRAPH_TENSOR_BYTE_SPAN_DERIVATION_INVALID");
-      return *this;
-    }
-    if (derive_memory_kind && (derivations.memory_kind->invalid_reason_ !=
-                                   TensorMemoryKindExpressionInvalidReason::kNone ||
-                               !derivations.memory_kind->parameter_)) {
-      record_error("GRAPH_TENSOR_MEMORY_KIND_DERIVATION_INVALID");
-      return *this;
-    }
-    auto normalized = detail::normalize_tensor_output_spec_with_derivations(
-        spec, derive_byte_span, derive_memory_kind);
-    if (!normalized) {
-      if (parent_->tensor_contract_error_.code == ErrorCode::kSuccess) {
-        parent_->tensor_contract_error_ =
-            detail::tensor_field_contract_error(std::move(normalized.error()), record());
-      }
-      return *this;
-    }
-    record().tensor_layout = detail::tensor_representation(*normalized);
-    if (derive_byte_span) {
-      record().tensor_allocation.reset();
-    } else {
-      record().tensor_allocation = detail::normalized_tensor_pool_bounds(*normalized);
-    }
-    record().payload_options.reset();
-    if (normalized->transfer) {
-      const auto& transfer = detail::normalized_tensor_transfer(*normalized);
-      record().payload_options = TensorFieldTransferRecord{
-          .max_inline_bytes = transfer.max_inline_bytes,
-          .max_tensor_byte_span = transfer.max_staging_byte_span,
-          .interface_tensor_emit_policy = transfer.foreign_emit_policy,
-      };
-    }
-    record().tensor_contract = std::move(*normalized);
-    authored_record().tensor_byte_span_expression = std::move(derivations.max_byte_span);
-    authored_record().tensor_memory_kind_expression = std::move(derivations.memory_kind);
+  HOLOSCAN_CORE_EXPORT TensorFieldOutputSpecBuilder& produces_tensor(
+      const TensorOutputSpec& spec, TensorOutputDerivations derivations);
+
+  /// @brief Pass through every Tensor fact this output field does not declare itself.
+  /// An exact rank or rank family authored at setup, or rank authority from a Discover binding
+  /// of rank, bounds, or axis layout, excludes both Bounds and AxisLayout from this default.
+  /// Authored bounds without an exact rank do not exclude AxisLayout. Bounds is one fact,
+  /// including byte span; select kBounds explicitly when unchanged, or state new geometry.
+  /// Application assertions remain checked against the connected producer. Future fact kinds
+  /// participate in the default; explicit flags provide a stable selection.
+  /// @param input Same-Operator input supplying the unstated facts.
+  /// @return This field builder.
+  template <PublishedPayload U>
+  TensorFieldOutputSpecBuilder& preserves(const Input<U>& input) {
+    parent_->preserves_input(input, std::nullopt);
+    return *this;
+  }
+
+  /// @brief Preserve unstated output facts and map their input axis layouts.
+  /// @param input Same-Operator input supplying the unstated facts.
+  /// @param axis_layouts Rank-preserving mappings of the inherited axis layouts.
+  /// @return This field builder.
+  template <PublishedPayload U>
+  TensorFieldOutputSpecBuilder& preserves(const Input<U>& input,
+                                          std::span<const TensorAxisLayoutMapping> axis_layouts) {
+    parent_->preserves_input(input, std::nullopt, axis_layouts);
+    return *this;
+  }
+
+  /// @brief Pass Tensor facts through unchanged from one input owned by the same Operator.
+  ///
+  /// Compilation copies the connected producer's evidence for each named fact into this field's
+  /// contract, and each emitted Tensor is checked against it. A preserved fact must not also be
+  /// declared on this field. An operator that converts or filters its input declares its output
+  /// facts directly instead.
+  /// @param input Input whose connected producer supplies the facts.
+  /// @param facts One or more TensorFact flags.
+  /// @return This field builder.
+  /// @note Only a schema with one Tensor field can preserve facts on that field.
+  template <PublishedPayload U>
+  TensorFieldOutputSpecBuilder& preserves(const Input<U>& input, TensorFact facts) {
+    parent_->preserves_input(input, facts, {});
+    return *this;
+  }
+
+  /// @brief Pass Tensor facts through from one input, changing the axis layout by a fixed map.
+  ///
+  /// The field emits the input's axis layout unless a mapping names it. Each mapping keeps the
+  /// rank, and `facts` must include TensorFact::kAxisLayout.
+  /// @param input Input whose connected producer supplies the facts.
+  /// @param facts One or more TensorFact flags, including kAxisLayout.
+  /// @param axis_layouts Layouts this field emits in place of the named input layouts.
+  /// @return This field builder.
+  template <PublishedPayload U>
+  TensorFieldOutputSpecBuilder& preserves(const Input<U>& input, TensorFact facts,
+                                          std::span<const TensorAxisLayoutMapping> axis_layouts) {
+    parent_->preserves_input(input, facts, axis_layouts);
+    return *this;
+  }
+
+  /// @brief Promise one of the listed values in an enum field of the same schema port.
+  /// @see TensorOutputSpecBuilder::produces_field
+  template <typename SchemaT, typename EnumT>
+  TensorFieldOutputSpecBuilder& produces_field(
+      const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+      std::initializer_list<std::type_identity_t<EnumT>> values) {
+    parent_->produces_field(selector, values);
+    return *this;
+  }
+
+  /// @brief Pass an enum field of the same schema port through from one input.
+  /// @see TensorOutputSpecBuilder::preserves_field
+  template <PublishedPayload U, typename SchemaT, typename EnumT>
+  TensorFieldOutputSpecBuilder& preserves_field(
+      const Input<U>& input, const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+      std::initializer_list<SchemaEnumValueMapping<std::type_identity_t<EnumT>>> mappings = {}) {
+    parent_->preserves_field(input, selector, mappings);
     return *this;
   }
 
@@ -1176,13 +1474,6 @@ class TensorFieldOutputSpecBuilder {
 
   detail::AuthoredTensorFieldConfiguration& authored_record() noexcept {
     return parent_->tensor_fields_[index_];
-  }
-
-  void record_error(std::string_view token) {
-    if (parent_->tensor_contract_error_.code == ErrorCode::kSuccess) {
-      parent_->tensor_contract_error_ = detail::tensor_field_contract_error(
-          Error{ErrorCode::kInvalidArgument, std::string{token}}, record());
-    }
   }
 
   TensorOutputSpecBuilder* parent_{};
@@ -1527,6 +1818,7 @@ class HOLOSCAN_CORE_EXPORT OperatorSpec {
                                        &typeid(T));
     builder.descriptor_tensor_field_count_ =
         detail::operator_spec_descriptor_tensor_field_count<T>();
+    builder.descriptor_tensor_field_id_ = detail::operator_spec_descriptor_tensor_field_id<T>();
     builder.descriptor_tensor_schema_ = true;
     return builder;
   }
@@ -1548,6 +1840,7 @@ class HOLOSCAN_CORE_EXPORT OperatorSpec {
                                        &typeid(T));
     builder.descriptor_tensor_field_count_ =
         detail::operator_spec_descriptor_tensor_field_count<T>();
+    builder.descriptor_tensor_field_id_ = detail::operator_spec_descriptor_tensor_field_id<T>();
     builder.descriptor_tensor_schema_ = true;
     return builder;
   }
@@ -1612,6 +1905,51 @@ class HOLOSCAN_CORE_EXPORT OperatorSpec {
   /// @note Registration is cold metadata only; callbacks are never invoked from `setup()`.
   [[nodiscard]] LifecycleBuilder& lifecycle() noexcept { return lifecycle_builder_; }
 
+  /// @brief Declare a typed native resource with external admission before Configure.
+  /// Without a native factory, an absent Operator default remains managed by user lifecycle code.
+  template <RegisteredNativeResource T>
+  void resource(ResourceSlot<T>& slot, std::string_view name,
+                BindingSupply supply = BindingSupply::kExternalRequired) {
+    declare_resource(&slot,
+                     name,
+                     ResourceTraits<T>::name,
+                     typeid(T),
+                     supply,
+                     slot.identity_,
+                     [](const NativeResource& owner) noexcept {
+                       return dynamic_cast<const T*>(&owner) != nullptr;
+                     });
+  }
+
+  /// @brief Declare a typed native default with explicit creation, release, and stage.
+  /// @param slot Stable resource declaration owned by this Operator.
+  /// @param name Operator-local name.
+  /// @param supply Operator or external-or-default selection; external-required rejects a factory.
+  /// @param factory Native recipe; never executed during setup or compilation.
+  /// @throws RuntimeError when either function is null, the stage is outside Configure through Arm,
+  /// or the supply forbids defaults. Rejection leaves the slot undeclared.
+  template <RegisteredNativeResource T>
+  void resource(ResourceSlot<T>& slot, std::string_view name, BindingSupply supply,
+                ResourceFactory<T> factory) {
+    declare_resource(
+        &slot,
+        name,
+        ResourceTraits<T>::name,
+        typeid(T),
+        supply,
+        slot.identity_,
+        [](const NativeResource& owner) noexcept {
+          return dynamic_cast<const T*>(&owner) != nullptr;
+        },
+        std::make_shared<const detail::ResourceFactoryStorageModel<T>>(factory));
+  }
+
+  /// @brief Couple a resource and a declared readable source into one atomic override choice.
+  template <RegisteredNativeResource T>
+  void resource_source(ResourceSlot<T>& slot, ReadableSource& source) {
+    associate_resource(&slot, &source);
+  }
+
   /// @brief Declare one capacity-one readable source.
   /// @param source Stable nonmovable source member.
   /// @param name Local source name copied into spec storage.
@@ -1670,7 +2008,7 @@ class HOLOSCAN_CORE_EXPORT OperatorSpec {
     }
 
     [[nodiscard]] const void* declaring_type_token() const noexcept override {
-      return &detail::kLifecycleDeclaringTypeToken<T>;
+      return detail::operator_type_token<T>();
     }
 
    private:
@@ -1715,7 +2053,10 @@ class HOLOSCAN_CORE_EXPORT OperatorSpec {
     ReadinessSourceKind kind{static_cast<ReadinessSourceKind>(0)};
     SourceBuilderFamily builder_family{SourceBuilderFamily::kSingleWitness};
     std::size_t builder_index{};
+    ReadinessBindingDeclaration binding;
   };
+
+  friend struct detail::ReadinessDeclarationAccess;
 
   InputSpecBuilder& bind_input(InputBase& input, std::string_view name,
                                const void* local_type_token, PayloadIdentityRecord payload_identity,
@@ -1796,6 +2137,18 @@ class HOLOSCAN_CORE_EXPORT OperatorSpec {
   std::deque<DoorbellSourceSpecBuilder> doorbell_source_builders_;
   std::vector<PortRecord> ports_;
   std::vector<SourceRecord> sources_;
+  struct ResourceRecord {
+    std::shared_ptr<const detail::ResourceDeclarationDescriptor> descriptor;
+    const void* declaration{};
+    std::shared_ptr<detail::ResourceSlotIdentity> identity;
+  };
+  std::vector<ResourceRecord> resources_;
+  void declare_resource(const void*, std::string_view, std::string_view, const std::type_info&,
+                        BindingSupply, std::shared_ptr<detail::ResourceSlotIdentity>,
+                        bool (*)(const NativeResource&) noexcept,
+                        std::shared_ptr<const detail::ResourceFactoryStorage> = {},
+                        std::shared_ptr<const detail::ResourceProviderLifetime> = {});
+  void associate_resource(const void*, const void*);
   std::vector<LifecycleCallbackRecord> lifecycle_callbacks_;
   std::vector<LifecycleFactRecord> lifecycle_facts_;
   std::unordered_set<std::string> names_;

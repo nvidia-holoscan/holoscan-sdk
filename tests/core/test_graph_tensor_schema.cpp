@@ -18,14 +18,19 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
+#include <holoscan/core/compile.hpp>
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/graph.hpp>
+#include <holoscan/core/run.hpp>
 #include <holoscan/schema/sdk_schemas.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
+#include <holoscan/time/manual_clock.hpp>
 
 #include "core/graph_compiler_access.hpp"
 #include "core/operator_spec_compiler_access.hpp"
+#include "runtime/runtime_test_access.hpp"
 
 #include "graph_test_support.hpp"
 
@@ -377,6 +382,131 @@ class DerivedMultiTensorOutputOp final : public Operator<> {
   expected<void, Error> compute(ExecutionContext&) override { return {}; }
 
   Output<MultiTensorGraphSchema> output;
+};
+
+// Replays malformed input declarations before a valid one, on raw and field-scoped ports.
+// Used by InvalidThenValidInputsPreserveTheFirstNormalizationError and
+// TensorDeclarationErrorsRejectAtomicallyAndFreshValidFlowExecutes.
+class RepairedTensorInputOp final : public Operator<> {
+ public:
+  RepairedTensorInputOp(bool malformed, bool field_scoped,
+                        std::shared_ptr<std::vector<std::uint32_t>> observed = {})
+      : malformed_(malformed), field_scoped_(field_scoped), observed_(std::move(observed)) {}
+
+  void setup(OperatorSpec& spec) override {
+    const auto configure = [&](auto& builder) {
+      if (malformed_) {
+        builder.expects_tensor(
+            TensorInputSpec{.representation = {.dtype = DLDataType{kDLUInt, 0U, 1U}}});
+        // Invalid finite rank is a different error from zero dtype bits, so the first must survive.
+        builder.expects_tensor(
+            TensorInputSpec{.bounds = TensorBounds{.max_rank = 0U, .max_byte_span = 16U}});
+      }
+      builder.expects_tensor(
+          TensorInputSpec{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 32U, 1U},
+                                             .rank = 1U}});
+    };
+    if (field_scoped_) {
+      auto field = spec.input(schema_input, "input").tensor_field(MultiTensorGraphFields::left);
+      configure(field);
+    } else {
+      configure(spec.input(input, "input"));
+    }
+  }
+  Contract contract() const override {
+    Contract result;
+    // Field-scoped malformed setup is rejected before this raw-input contract is inspected.
+    result.trigger(OnEach{input});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(std::move(sample).error());
+    const auto* data = sample->data.data_as<std::uint32_t>();
+    if (data == nullptr)
+      return make_unexpected(Error{ErrorCode::kFailure});
+    observed_->push_back(*data);
+    return {};
+  }
+  Input<Tensor> input;
+  Input<MultiTensorGraphSchema> schema_input;
+
+ private:
+  bool malformed_;
+  bool field_scoped_;
+  std::shared_ptr<std::vector<std::uint32_t>> observed_;
+};
+
+// Change allocation authority in both orders while preserving the original conflict diagnostic.
+// Used by FieldAllocationConflictsRetainFirstAuthorityAndFirstDiagnostic and
+// TensorDeclarationErrorsRejectAtomicallyAndFreshValidFlowExecutes.
+class ConflictingFieldTensorOutputOp final : public Operator<> {
+ public:
+  explicit ConflictingFieldTensorOutputOp(bool derived_first) : derived_first_(derived_first) {}
+  void setup(OperatorSpec& spec) override {
+    auto field = spec.output(output, "output").tensor_field(MultiTensorGraphFields::left);
+    const TensorOutputSpec derived{.representation = {.memory_kind = MemoryKind::kHost,
+                                                      .dtype = DLDataType{kDLUInt, 32U, 1U},
+                                                      .rank = 1U},
+                                   .storage = TensorOutputStorage::kRuntimePool};
+    auto literal = derived;
+    literal.bounds = tensor_bounds(32U);
+    if (derived_first_) {
+      field.produces_tensor(derived, tensor_byte_span(64U)).produces_tensor(literal);
+    } else {
+      field.produces_tensor(literal).produces_tensor(derived, tensor_byte_span(64U));
+    }
+    // A different later error must not replace the first conflicting-authority diagnostic.
+    field.produces_tensor(derived, TensorOutputDerivations{});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Output<MultiTensorGraphSchema> output;
+
+ private:
+  bool derived_first_;
+};
+
+// Emits one committed host tensor to distinguish rejected authoring from runtime failure.
+// Used by TensorDeclarationErrorsRejectAtomicallyAndFreshValidFlowExecutes.
+class DeclarationRecoveryTensorSource final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.output(output, "output")
+        .produces_tensor(TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kHost,
+                                                             .dtype = DLDataType{kDLUInt, 32U, 1U},
+                                                             .rank = 1U},
+                                          .bounds = tensor_bounds(16U),
+                                          .storage = TensorOutputStorage::kRuntimePool});
+    spec.spin_source(spin_, "activation").capacity(1U).clock(ClockKey::named("clock"));
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnSpin{.event = spin_}).complete_after(ComputeCalls{.limit = 1U});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    constexpr std::array<std::int64_t, 1U> shape{1};
+    auto loan = output.allocate_tensor(shape);
+    if (!loan)
+      return make_unexpected(std::move(loan).error());
+    auto writer = loan->write_host();
+    if (!writer)
+      return make_unexpected(std::move(writer).error());
+    auto* data = writer->data_as<std::uint32_t>();
+    if (data == nullptr)
+      return make_unexpected(Error{ErrorCode::kFailure});
+    *data = 42U;
+    auto committed = std::move(*writer).commit();
+    if (!committed)
+      return make_unexpected(std::move(committed).error());
+    return output.emit(std::move(*loan));
+  }
+  Output<Tensor> output;
+
+ private:
+  SpinSource spin_;
 };
 
 // Passes a descriptor-backed Image schema through an ordinary typed edge.
@@ -1156,6 +1286,62 @@ TEST(GraphComposition, SnapshotsDeepOwnNamesSchemaAndPodIdentityAfterGraphDestru
   EXPECT_EQ(saved.external_topics()[1].payload_identity.pod.value().fields[0].byte_offset, 0);
   // NOLINTEND(bugprone-unchecked-optional-access)
 }
+
+// REQ: GRAPH-034
+// REQ: SCHEMA-020
+TEST(GraphComposition, RuntimeSchemaNamesRejectMalformedUtf8AtomicallyAndOwnValidMetadata) {
+  // Key setup: Admit heap-backed UTF-8 metadata, mutate the caller storage, then try malformed
+  // names.
+  Graph graph{"runtime-schema-name"};
+  auto source = graph.op<TensorOp>("source");
+  const auto apply_name = [&](const std::string& name) {
+    auto identity = schema_identity<GraphSchemaPayload>();
+    identity.canonical_name = name;
+    identity.family_id = derive_schema_family_id(name, identity.compatibility_epoch);
+    PayloadOptions options;
+    options.schema = identity;
+    graph.configure(source->output).payload_options(options);
+  };
+
+  std::string name = "holoscan.test.\xC2\xA2\xE2\x82\xAC\xF0\x9F\x98\x80";
+  const std::string original = name;
+  apply_name(name);
+  const auto accepted = graph.view();
+  ASSERT_EQ(accepted.ports().size(), 1U);
+  ASSERT_TRUE(accepted.ports()[0].graph_override.payload_options);
+  ASSERT_TRUE(accepted.ports()[0].graph_override.payload_options->schema);
+  name.assign("mutated");
+  EXPECT_EQ(accepted.ports()[0].graph_override.payload_options->schema->canonical_name, original);
+
+  constexpr std::array malformed{"holoscan.test.\xC2",
+                                 "holoscan.test.\xE0\x80\xAF",
+                                 "holoscan.test.\xED\xA0\x80",
+                                 "holoscan.test.\xF4\x90\x80\x80",
+                                 "holoscan.test.\xE2(\xA1",
+                                 "holoscan.test.\xC2\x80",
+                                 "holoscan.test.\xC2\x9B",
+                                 "holoscan.test.\xC2\x9F",
+                                 "holoscan.test.\x7F"};
+  for (const auto* bytes : malformed) {
+    const std::string invalid_name{bytes};
+    const Error error = graph_error_from([&] { apply_name(invalid_name); });
+    EXPECT_EQ(error.code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(error.message, "GRAPH_SCHEMA_NAME_INVALID");
+    // Key assertion: Invalid names cannot replace the accepted deeply owned schema metadata.
+    EXPECT_EQ(graph.view().identity(), accepted.identity());
+    EXPECT_TRUE(source.graph_valid());
+  }
+
+  name = "holoscan.test.\xE6\x96\xB0";
+  apply_name(name);
+  const auto recovered = graph.view();
+  EXPECT_NE(recovered.identity(), accepted.identity());
+  ASSERT_TRUE(recovered.ports()[0].graph_override.payload_options);
+  ASSERT_TRUE(recovered.ports()[0].graph_override.payload_options->schema);
+  EXPECT_EQ(recovered.ports()[0].graph_override.payload_options->schema->canonical_name, name);
+  EXPECT_EQ(accepted.ports()[0].graph_override.payload_options->schema->canonical_name, original);
+}
+
 // REQ: GRAPH-024
 // REQ: CHAN-075
 // REQ: CHAN-120
@@ -1558,7 +1744,7 @@ TEST(GraphComposition, TensorPayloadPolicyIsNormalizedAcrossProducerAndBoundary)
 //   Non-Tensor layout/memory-conversion mutations on scalar/POD ports are rejected.
 TEST(GraphComposition, TensorLayoutMutationRecomputesEdgesAndRejectsNonTensorMutation) {
   Graph graph;
-  auto producer = graph.op<TensorPassOp>("producer");
+  auto producer = graph.op<UnplacedTensorOp>("producer");
   TopicOptions boundary_options;
   boundary_options.tensor = TensorBoundaryContract{
       .representation = TensorRepresentation{.memory_kind = MemoryKind::kPinnedHost},
@@ -1666,7 +1852,7 @@ TEST(GraphComposition, TensorEdgeLayoutsRejectRepresentationConflictsAtomically)
                                   const auto& input_contract) {
     // Key setup: producer and consumer both declare the accepted layout before the flow is added.
     Graph graph;
-    auto producer = graph.op<TensorOp>("producer");
+    auto producer = graph.op<UnplacedTensorOp>("producer");
     auto consumer = graph.op<TensorPassOp>("consumer");
     graph.configure(producer->output).produces_tensor(output_contract(accepted));
     graph.configure(consumer->input).expects_tensor(input_contract(accepted));
@@ -1687,7 +1873,7 @@ TEST(GraphComposition, TensorEdgeLayoutsRejectRepresentationConflictsAtomically)
     EXPECT_TRUE(flow.graph_valid());
 
     Graph rejected;
-    auto rejected_producer = rejected.op<TensorOp>("producer");
+    auto rejected_producer = rejected.op<UnplacedTensorOp>("producer");
     auto rejected_consumer = rejected.op<TensorPassOp>("consumer");
     rejected.configure(rejected_producer->output).produces_tensor(output_contract(accepted));
     rejected.configure(rejected_consumer->input).expects_tensor(input_contract(conflicting));
@@ -1907,6 +2093,77 @@ TEST(GraphComposition, SingleTensorSchemaPreservesUnqualifiedFieldAuthoring) {
   EXPECT_TRUE(flow.graph_valid());
 }
 
+// The Image data field accepts a family in setup and an application narrows it before wiring.
+class RefinedImageSource final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    constexpr TensorFieldSelector<schema::ImageT> kData{4U, 0U};
+    const std::array<DLDataType, 2U> dtypes{{{kDLUInt, 8U, 1U}, {kDLUInt, 16U, 1U}}};
+    spec.output(output, "output")
+        .tensor_field(kData)
+        .produces_tensor(TensorOutputSpec{
+            .representation = {.memory_kind = MemoryKind::kHost, .rank = 1U}, .dtypes = dtypes});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Output<schema::ImageT> output;
+};
+
+class RefinedImageSink final : public Operator<> {
+ public:
+  explicit RefinedImageSink(bool field_scoped) : field_scoped_(field_scoped) {}
+  void setup(OperatorSpec& spec) override {
+    const TensorInputSpec needed{.representation = {.memory_kind = MemoryKind::kHost,
+                                                    .dtype = DLDataType{kDLUInt, 8U, 1U},
+                                                    .rank = 1U}};
+    constexpr TensorFieldSelector<schema::ImageT> kData{4U, 0U};
+    if (field_scoped_)
+      spec.input(input, "input").tensor_field(kData).expects_tensor(needed);
+    else
+      spec.input(input, "input").expects_tensor(needed);
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<schema::ImageT> input;
+
+ private:
+  bool field_scoped_;
+};
+
+// REQ: COMPILE-114
+// REQ: GRAPH-031
+TEST(GraphComposition, SingularSchemaFieldCoverageUsesTheAcceptedOutputRefinement) {
+  for (const bool field_scoped : {false, true}) {
+    Graph graph{"refined-image"};
+    graph.set_default_clock(graph.add_clock<ManualClock>("clock"));
+    auto source = graph.op<RefinedImageSource>("source");
+    auto sink = graph.op<RefinedImageSink>("sink", field_scoped);
+    graph.configure(source->output)
+        .produces_tensor(TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kHost,
+                                                             .dtype = DLDataType{kDLUInt, 8U, 1U},
+                                                             .rank = 1U}});
+    ASSERT_NO_THROW(graph.add_flow(source->output, sink->input));
+    CompileOptions options;
+    options.missing_tensor_evidence = MissingEvidencePolicy::kReject;
+    const auto plan = compile(graph, options);
+    EXPECT_TRUE(plan.ok()) << plan.json();
+
+    // A family outside setup cannot become trusted evidence just because the field is singular.
+    const Error conflict = graph_error_from([&] {
+      graph.configure(source->output)
+          .produces_tensor(
+              TensorOutputSpec{.representation = {.dtype = DLDataType{kDLFloat, 32U, 1U}}});
+    });
+    EXPECT_EQ(conflict.code, ErrorCode::kIncompatible);
+    EXPECT_NE(conflict.message.find("GRAPH_TENSOR_OVERRIDE_CONFLICT"), std::string::npos);
+    const std::array<DLDataType, 3U> wider{
+        {{kDLUInt, 8U, 1U}, {kDLUInt, 16U, 1U}, {kDLFloat, 32U, 1U}}};
+    const Error widening = graph_error_from([&] {
+      graph.configure(source->output).produces_tensor(TensorOutputSpec{.dtypes = wider});
+    });
+    EXPECT_EQ(widening.code, ErrorCode::kIncompatible);
+    EXPECT_NE(widening.message.find("GRAPH_TENSOR_OVERRIDE_CONFLICT"), std::string::npos);
+  }
+}
+
 // REQ: OPERATOR-043
 // REQ: OPERATOR-047
 //   producer(SingleTensorQualifiedPassOp)
@@ -2115,6 +2372,110 @@ TEST(GraphComposition, TensorFieldConflictDoesNotClaimPortContractProvenance) {
   EXPECT_EQ(conflict.message.find("target spec="), std::string::npos);
   EXPECT_EQ(graph.view().identity().hash, before.hash);
   EXPECT_TRUE(graph.view().edges().empty());
+}
+
+// REQ: OPERATOR-047
+// REQ: OPERATOR-074
+TEST(TensorOperatorSpec, InvalidThenValidInputsPreserveTheFirstNormalizationError) {
+  // Key setup: Declare two different malformed input specs before a valid one in both scopes.
+  for (const bool field_scoped : {false, true}) {
+    SCOPED_TRACE(field_scoped);
+    RepairedTensorInputOp op{true, field_scoped};
+    OperatorSpec spec;
+    op.setup(spec);
+    const auto metadata = detail::OperatorSpecCompilerAccess::port(spec, 0U);
+    // Key assertion: A later declaration cannot erase the first normalization failure.
+    EXPECT_EQ(metadata.tensor_contract_error.code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(metadata.tensor_contract_error.message,
+              field_scoped ? "GRAPH_TENSOR_DTYPE_INVALID (field_id=1, tensor_index=0)"
+                           : "GRAPH_TENSOR_DTYPE_INVALID");
+    // The final valid call records usable facts, but must not repair the declaration error.
+    if (field_scoped) {
+      ASSERT_EQ(metadata.tensor_fields.size(), 1U);
+      ASSERT_TRUE(metadata.tensor_fields[0].configuration.tensor_contract);
+      EXPECT_EQ(metadata.tensor_fields[0].configuration.tensor_contract->representation.rank, 1U);
+    } else {
+      ASSERT_TRUE(metadata.tensor_contract);
+      EXPECT_EQ(metadata.tensor_contract->representation.rank, 1U);
+    }
+  }
+}
+
+// REQ: COMPILE-067
+// REQ: OPERATOR-047
+// REQ: OPERATOR-074
+TEST(TensorOperatorSpec, FieldAllocationConflictsRetainFirstAuthorityAndFirstDiagnostic) {
+  // Key setup: Declare conflicting field allocation authorities followed by a valid declaration.
+  for (const bool derived_first : {false, true}) {
+    SCOPED_TRACE(derived_first);
+    ConflictingFieldTensorOutputOp op{derived_first};
+    OperatorSpec spec;
+    op.setup(spec);
+    const auto metadata = detail::OperatorSpecCompilerAccess::port(spec, 0U);
+    // Key assertion: The first allocation authority and first diagnostic remain authoritative.
+    EXPECT_EQ(metadata.tensor_contract_error.code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(metadata.tensor_contract_error.message,
+              "GRAPH_TENSOR_BYTE_SPAN_SOURCE_CONFLICT (field_id=1, tensor_index=0)");
+    ASSERT_EQ(metadata.tensor_fields.size(), 1U);
+    const auto& field = metadata.tensor_fields[0].configuration;
+    ASSERT_TRUE(field.tensor_contract);
+    EXPECT_EQ(field.tensor_contract->representation.rank, 1U);
+    EXPECT_EQ(field.tensor_byte_span_expression.has_value(), derived_first);
+    EXPECT_EQ(field.tensor_allocation.has_value(), !derived_first);
+    if (derived_first) {
+      ASSERT_TRUE(field.tensor_byte_span_expression);
+      ASSERT_EQ(field.tensor_byte_span_expression->nodes.size(), 1U);
+      EXPECT_EQ(field.tensor_byte_span_expression->nodes[0].value, 64U);
+    } else {
+      ASSERT_TRUE(field.tensor_allocation);
+      EXPECT_EQ(field.tensor_allocation->max_byte_span, 32U);
+    }
+  }
+}
+
+// REQ: GRAPH-004
+// REQ: OPERATOR-047
+// REQ: OPERATOR-074
+// Graph: source --Tensor--> candidate
+TEST(GraphComposition, TensorDeclarationErrorsRejectAtomicallyAndFreshValidFlowExecutes) {
+  // Key setup: Reject a malformed registration, then reuse its name for a valid Tensor flow.
+  Graph graph{"tensor-declaration-recovery"};
+  auto source = graph.op<DeclarationRecoveryTensorSource>("source");
+  const auto before = graph.view();
+  for (const bool field_scoped : {false, true}) {
+    const auto error = graph_error_from(
+        [&] { (void)graph.op<RepairedTensorInputOp>("candidate", true, field_scoped); });
+    // Key assertion: Rejected registration leaves the graph unchanged and the fresh valid flow
+    // executes.
+    EXPECT_EQ(error.code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(error.message,
+              field_scoped ? "GRAPH_TENSOR_DTYPE_INVALID (field_id=1, tensor_index=0)"
+                           : "GRAPH_TENSOR_DTYPE_INVALID");
+    EXPECT_EQ(graph.view().identity(), before.identity());
+  }
+  for (const bool derived_first : {false, true}) {
+    const auto error = graph_error_from(
+        [&] { (void)graph.op<ConflictingFieldTensorOutputOp>("candidate", derived_first); });
+    EXPECT_EQ(error.code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(error.message, "GRAPH_TENSOR_BYTE_SPAN_SOURCE_CONFLICT (field_id=1, tensor_index=0)");
+    EXPECT_EQ(graph.view().identity(), before.identity());
+  }
+
+  auto observed = std::make_shared<std::vector<std::uint32_t>>();
+  auto sink = graph.op<RepairedTensorInputOp>("candidate", false, false, observed);
+  auto flow = graph.add_flow(source->output, sink->input);
+  EXPECT_TRUE(flow.graph_valid());
+  graph.partition("worker").add(source).add(sink);
+  graph.set_default_clock(graph.add_clock<ManualClock>("clock"));
+  CompileOptions options;
+  options.deployment.bind_thread_placement("worker",
+                                           ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  const auto plan = detail::RuntimeTestPlanAccess::enable_direct_once(compile(graph, options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto session = run_async(plan);
+  session.wait();
+  EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+  EXPECT_EQ(*observed, (std::vector<std::uint32_t>{42U}));
 }
 
 struct InvalidMultiTensorDeclarationCase {
@@ -2364,20 +2725,20 @@ TEST(GraphComposition, TensorConfiguratorIsStableAndOnlyTightensDeclaredAllocati
   auto& second = graph.configure(tensor->output);
   EXPECT_EQ(&first, &second);
   first.produces_tensor(TensorOutputSpec{
-      .representation = {.memory_kind = MemoryKind::kHost, .rank = 2U},
+      .representation = {.memory_kind = MemoryKind::kCudaDevice, .rank = 2U},
       .bounds = tensor_bounds(1024U),
       .storage = TensorOutputStorage::kRuntimePool,
   });
   EXPECT_THROW(first.late_joiner_history_depth(0), RuntimeError);
   EXPECT_THROW(first.produces_tensor(TensorOutputSpec{
-                   .representation = {.memory_kind = MemoryKind::kHost, .rank = 4U},
+                   .representation = {.memory_kind = MemoryKind::kCudaDevice, .rank = 4U},
                    .bounds = tensor_bounds(8192U),
                    .storage = TensorOutputStorage::kRuntimePool,
                }),
                RuntimeError);
 
   first.produces_tensor(TensorOutputSpec{
-      .representation = {.memory_kind = MemoryKind::kHost, .rank = 2U},
+      .representation = {.memory_kind = MemoryKind::kCudaDevice, .rank = 2U},
   });
   const GraphView pass_through = graph.view();
   ASSERT_EQ(pass_through.ports().size(), 1U);
@@ -2724,6 +3085,8 @@ class NestedProjectionInputGraph final : public Graph {
 // REQ: GRAPH-005
 // REQ: GRAPH-043
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(GraphComposition, ProjectionOptInChangesRejectParameterReplacementAtomically) {
   for (const bool accepts : {false, true}) {
     Graph graph;
@@ -2747,6 +3110,8 @@ TEST(GraphComposition, ProjectionOptInChangesRejectParameterReplacementAtomicall
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(GraphComposition, ProjectionResolvesDirectAndNestedInputAliases) {
   for (const bool nested : {false, true}) {
     for (const bool accepts : {false, true}) {
@@ -2775,6 +3140,8 @@ TEST(GraphComposition, ProjectionResolvesDirectAndNestedInputAliases) {
 
 // REQ: GRAPH-034
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(GraphComposition, ProjectionSelectionAndAcceptanceParticipateInCanonicalHash) {
   const auto selected_hash = [](auto field, bool reverse = false) {
     Graph graph;
@@ -2805,6 +3172,8 @@ TEST(GraphComposition, ProjectionSelectionAndAcceptanceParticipateInCanonicalHas
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(GraphComposition, SingleTensorSchemaOutputProjectsOntoOptedInTensorInput) {
   Graph graph;
   auto producer = graph.op<ImagePassOp>("producer");
@@ -2828,6 +3197,8 @@ TEST(GraphComposition, SingleTensorSchemaOutputProjectsOntoOptedInTensorInput) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(GraphComposition, SingleTensorSchemaOutputProjectsWhenTheFieldIsNamedExplicitly) {
   Graph graph;
   auto producer = graph.op<ImagePassOp>("producer");
@@ -2843,6 +3214,8 @@ TEST(GraphComposition, SingleTensorSchemaOutputProjectsWhenTheFieldIsNamedExplic
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(GraphComposition, MultiTensorSchemaOutputProjectsTheNamedField) {
   Graph graph;
   auto producer = graph.op<MultiTensorProjectionSourceOp>("producer");
@@ -2866,6 +3239,8 @@ TEST(GraphComposition, MultiTensorSchemaOutputProjectsTheNamedField) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(GraphComposition, ProjectedTensorEdgeRequiresConsumerOptIn) {
   Graph graph;
   auto producer = graph.op<ImagePassOp>("producer");
@@ -2879,6 +3254,8 @@ TEST(GraphComposition, ProjectedTensorEdgeRequiresConsumerOptIn) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(GraphComposition, ProjectedTensorEdgeRejectsAFieldOutsideTheSchemaInventory) {
   Graph graph;
   auto producer = graph.op<MultiTensorProjectionSourceOp>("producer");

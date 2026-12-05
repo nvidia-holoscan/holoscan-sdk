@@ -37,10 +37,18 @@ Usage (from the holoscan-sdk repo root):
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
 import sys
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
+
+from fix_generated_library_mdx import (
+    _EXPLICIT_HEADING_ANCHOR,
+    _fern_heading_slug,
+    _fern_route_segment,
+)
+from mdx_codeblock_links import CodeBlockLinkError, codeblock_link_maps
 
 SCRIPTS = Path(__file__).resolve().parent
 SCRIPT_DOCS_ROOT = SCRIPTS.parent
@@ -287,7 +295,11 @@ def _generated_pages(
             relative = mdx.relative_to(directory).with_suffix("")
             slug = _generated_slug(mdx)
             route_root = site_prefix if slug else site_path
-            route = slug.strip("/") if slug else "/".join(part.lower() for part in relative.parts)
+            route = (
+                slug.strip("/")
+                if slug
+                else "/".join(_fern_route_segment(part) for part in relative.parts)
+            )
             generated_path = f"{route_root}/{route}"
             known.add(generated_path)
             # Generated library navigation exposes intermediate directories as
@@ -325,24 +337,96 @@ def _archive_slug(path: Path) -> str:
     return f"{major}-{minor}"
 
 
-def _collect_anchors(lines: list[str]) -> set[str]:
+def _collect_anchors(lines: list[str], *, generated: bool = False) -> set[str]:
     """Collect every fragment the page provides: headings, anchors, and tab titles."""
     anchors: set[str] = set()
     seen: dict[str, int] = {}
     for line in lines:
         heading = _HEADING_RE.match(line)
         if heading:
-            base = _slug_from_heading(heading.group(1))
+            title = heading.group(1)
+            explicit = _EXPLICIT_HEADING_ANCHOR.search(title) if generated else None
+            base = (
+                explicit.group("anchor")
+                if explicit
+                else (_fern_heading_slug if generated else _slug_from_heading)(title)
+            )
             if base:
-                # Fern disambiguates repeated headings with a numeric suffix.
+                # Explicit IDs stay literal but reserve their slug for subsequent
+                # implicit headings, matching the generated API postprocessor.
                 count = seen.get(base, 0)
                 seen[base] = count + 1
-                anchors.add(base if count == 0 else f"{base}-{count}")
+                anchors.add(base if explicit or count == 0 else f"{base}-{count}")
         anchors.update(re.findall(r'\bid="([A-Za-z0-9][A-Za-z0-9_-]*)"', line))
         for component in _TITLED_COMPONENTS:
             for title in re.findall(rf'<{component}\b[^>]*\btitle="([^"]+)"', line):
                 anchors.add(_slug_from_heading(title))
     return anchors
+
+
+def _check_codeblock_links(
+    pages,
+    generated_by_path,
+    anchors,
+    known,
+    unchecked_prefixes,
+    redirect_sources,
+    prefix,
+    report_root,
+):
+    """Check literal maps on generated and authored pages, including relative API routes."""
+    findings = []
+    routes = pages | generated_by_path
+    targets = set(anchors) | known
+    for path, own in sorted(routes.items()):
+        text = path.read_text(encoding="utf-8")
+        try:
+            maps = codeblock_link_maps(text)
+        except CodeBlockLinkError as error:
+            findings.append(Finding(path.relative_to(report_root), error.line, str(error)))
+            continue
+        for mapping in maps:
+            for token, target in mapping.links.items():
+                parsed = urlsplit(target)
+                if parsed.scheme or parsed.netloc:
+                    if parsed.scheme not in ("", "https") or parsed.netloc != "docs.nvidia.com":
+                        continue
+                    if not parsed.path.startswith(DEFAULT_SITE_PREFIX + "/"):
+                        continue
+                page = unquote(parsed.path)
+                anchor = unquote(parsed.fragment)
+                resolved = (
+                    page.rstrip("/")
+                    if page.startswith("/")
+                    else posixpath.normpath(posixpath.join(posixpath.dirname(own), page))
+                    if page
+                    else own
+                )
+                if path in generated_by_path and page.endswith(".mdx") and not page.startswith("/"):
+                    # Python API maps use source-relative MDX files, including
+                    # index.mdx pages whose explicit slug represents a package.
+                    resolved = generated_by_path.get((path.parent / page).resolve(), resolved)
+                message = None
+                if not resolved.startswith(prefix + "/"):
+                    message = f"CodeBlock token '{token}' leaves this guide version: {target}"
+                elif any(
+                    resolved == unchecked or resolved.startswith(unchecked + "/")
+                    for unchecked in unchecked_prefixes
+                ):
+                    continue
+                elif resolved in redirect_sources:
+                    # Match Markdown behavior: redirect sources are valid, and
+                    # their destination is checked separately by navigation.
+                    continue
+                elif resolved not in targets:
+                    message = f"CodeBlock token '{token}' links to no such page: {target}"
+                elif anchor and anchor not in anchors.get(resolved, set()):
+                    message = (
+                        f"CodeBlock token '{token}' links to missing anchor '{anchor}': {target}"
+                    )
+                if message:
+                    findings.append(Finding(path.relative_to(report_root), mapping.line, message))
+    return findings
 
 
 def _link_targets(lines: list[str]) -> list[tuple[int, str]]:
@@ -376,7 +460,7 @@ def _markdown_sources(public_root: Path) -> list[Path]:
             if any(part in excluded_parts for part in relative.parts):
                 continue
             if any(
-                re.fullmatch(r"(?:build|install|gxf-build)(?:-.*)?", part)
+                re.fullmatch(r"(?:\.cache|build|install|gxf-build)(?:-.*)?", part)
                 for part in relative.parts
             ):
                 continue
@@ -473,6 +557,31 @@ def _check_navigation(
     }
 
     findings: list[Finding] = []
+    # Generated pages have their own supported relative-link semantics. Keep
+    # them out of the authored Markdown pass, but validate every CodeBlock map.
+    codeblock_anchors = dict(anchors_by_site_path)
+    codeblock_anchors.update(
+        {
+            site_path: _collect_anchors(
+                _strip_code(path.read_text(encoding="utf-8")), generated=True
+            )
+            for path, site_path in generated_by_path.items()
+        }
+    )
+    if not allow_legacy_links:
+        findings.extend(
+            _check_codeblock_links(
+                pages,
+                generated_by_path,
+                codeblock_anchors,
+                generated,
+                unchecked_prefixes,
+                redirect_sources,
+                prefix,
+                report_root.resolve(),
+            )
+        )
+
     for path in sources:
         rel = path.relative_to(report_root.resolve())
         own = pages.get(path.resolve())

@@ -6,10 +6,13 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <semaphore>
+#include <string>
 #include <string_view>
 
 #include <holomq/context.hpp>
@@ -23,6 +26,40 @@ namespace holoscan::channel_internal {
 // Source-tree-only access for preserving inherited transport-level tests and constructing the
 // subscriber peer used to verify catalog Tensor-loan publication. This header is not installed.
 struct TensorPublisherTestAccess {
+  struct StagingRetirementControl {
+    std::shared_ptr<void> state;
+    bool (*hold_after_copy)(void*, cudaStream_t) noexcept {};
+    // Idempotent: normal completion and the cleanup guard may both release the same gate.
+    void (*release)(void*) noexcept {};
+  };
+
+  enum class StagingCompletionTestCase {
+    kExportReadiness,
+    kUnprovenBeforeExport,
+    kUnprovenAfterExport,
+    kProvenCompletion,
+  };
+
+  struct StagingRetirementObservation {
+    bool quarantined{};
+    bool source_retained{};
+    bool claim_retained{};
+    bool reused_before_completion{};
+    std::optional<ErrorCode> held_error;
+    bool reused_after_completion{};
+  };
+
+  // Exercise the real staging pool with a gate between its copy and export. The owned control
+  // remains alive through cleanup, including a retained closure after an unexpected CUDA failure.
+  // Cleanup cases supply the result to the real ownership transition, not to a driver call.
+  // Any test-only quarantine extraction follows a real successful stream synchronization.
+  // This cold test entry is not attached to ordinary publishers and is not installed.
+  [[nodiscard]] HOLOSCAN_CORE_EXPORT static expected<StagingRetirementObservation, Error>
+  probe_device_staging_retirement(
+      ChannelRuntime& runtime, Tensor source, const TensorSchemaStagingOptions& options,
+      cudaStream_t stream, const StagingRetirementControl& control,
+      StagingCompletionTestCase test_case = StagingCompletionTestCase::kExportReadiness);
+
   struct RequiredPublisherWaitBarrier {
     std::binary_semaphore reached{0};
     std::binary_semaphore resume{0};
@@ -65,6 +102,13 @@ struct TensorPublisherTestAccess {
   create_catalog_clock_health_subscriber(ChannelRuntime& runtime,
                                          ChannelEndpointCatalog::EndpointView endpoint);
 
+  /// Count catalog Tensor publishers that are not yet freed, including destroyed publishers still
+  /// waiting for consumers to return published samples.
+  [[nodiscard]] HOLOSCAN_CORE_EXPORT static std::size_t live_catalog_publisher_count() noexcept;
+
+  /// Count completed closed-publisher polls for deterministic reclamation tests.
+  [[nodiscard]] HOLOSCAN_CORE_EXPORT static std::size_t completed_reclaimer_poll_count() noexcept;
+
   /// Pause one required-peer Tensor subscriber after construction and before connection refresh.
   HOLOSCAN_CORE_EXPORT static void pause_next_required_publisher_wait_for_test(
       RequiredPublisherWaitBarrier& barrier) noexcept;
@@ -101,6 +145,20 @@ struct TensorPublisherTestAccess {
   // public Channel publisher correctly rejects before transport.
   [[nodiscard]] static holomq::Context* transport_context(ChannelRuntime& runtime) noexcept {
     return runtime.impl_ ? &runtime.impl_->context_ : nullptr;
+  }
+
+  // A raw-envelope test peer must register the same sidecar recipient as a typed subscriber.
+  [[nodiscard]] static expected<std::shared_ptr<TensorSidecarStore>, Error> sidecar_store(
+      ChannelRuntime& runtime, const std::string_view name) {
+    if (!runtime.impl_) {
+      return make_unexpected(Error{ErrorCode::kClosed});
+    }
+    const std::lock_guard lock{runtime.impl_->tensor_sidecar_store_mutex_};
+    const auto found = runtime.impl_->tensor_sidecar_stores_.find(std::string{name});
+    if (found == runtime.impl_->tensor_sidecar_stores_.end()) {
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    }
+    return found->second;
   }
 };
 

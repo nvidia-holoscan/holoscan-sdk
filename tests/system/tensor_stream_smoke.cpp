@@ -482,10 +482,12 @@ void print_diagnostics(const holoscan::RunSession& session) {
 // REQ: OPERATOR-010
 // REQ: COMPILE-053
 // REQ: COMPILE-054
+// REQ: COMPILE-131
 // REQ: RUNTIME-027
 // REQ: COMPILE-048
 // REQ: OPERATOR-025
 // REQ: TENSOR-CORE-013
+// REQ: COMPILE-138
 //
 // Graph topology:
 //

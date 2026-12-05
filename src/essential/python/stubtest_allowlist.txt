@@ -1,0 +1,16 @@
+# Match Core's nanobind metaclass, disjoint-base, private enum capsule and native callable
+# allowances. Public method signatures and properties remain checked.
+holoscan.readiness.FDHangupPolicy.__nb_enum__
+holoscan.readiness.FDConsumptionPolicy.__nb_enum__
+holoscan.readiness.FDReadinessBinding
+holoscan.readiness.FDReadinessOptions
+holoscan.readiness.bind_fd
+
+holoscan.readiness.bind_resource_fd
+
+# Native metaclasses; emitter/registration are constructed only by typed SDK/provider factories.
+holoscan.readiness.CallbackEmitter
+holoscan.readiness.CallbackNotificationBinding
+holoscan.readiness.CallbackRegistration
+holoscan.readiness.CallbackEmitter.__init__
+holoscan.readiness.CallbackRegistration.__init__

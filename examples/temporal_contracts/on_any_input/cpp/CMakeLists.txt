@@ -14,6 +14,7 @@ target_link_libraries(contract_on_any_input PRIVATE holoscan::core)
 holoscan_configure_example_install(contract_on_any_input)
 
 if(BUILD_TESTING)
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     add_test(NAME EXAMPLE_CPP_CONTRACT_ON_ANY_INPUT_TEST COMMAND contract_on_any_input)
     set_tests_properties(EXAMPLE_CPP_CONTRACT_ON_ANY_INPUT_TEST

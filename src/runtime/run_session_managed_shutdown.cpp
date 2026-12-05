@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../core/run_bindings_internal.hpp"
 #include "run_session_internal.hpp"
 
 #include "runtime_cuda_graph_region_resources.hpp"
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -91,7 +93,8 @@ void publish_managed_signal_admission_failure(
         RunGenerationId{},
         diagnostics.diagnostics(),
         plan != nullptr ? plan->executable_factories.terminal_summary_sink.get() : nullptr,
-        source);
+        source,
+        ExecutionPlanAccess::make(plan).graph());
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   } catch (...) {
     // Admission remains fail closed even when bounded structural evidence cannot be allocated.
@@ -119,44 +122,73 @@ void publish_managed_signal_admission_failure(
 #endif
 }
 
-[[nodiscard]] int run_caller_managed(const ExecutionPlan& plan) {
-  RunSession session = run_async(plan);
+struct BindingAdmission {
+  std::unique_ptr<RunBindingState> state;
+  std::optional<Error> error;
+};
+
+[[nodiscard]] BindingAdmission consume_bindings(RunBindings* bindings) {
+  if (bindings == nullptr) {
+    return {};
+  }
+  auto consumed = RunBindingsAccess::consume(*bindings);
+  if (!consumed) {
+    return {.error = std::move(consumed.error())};
+  }
+  return {.state = std::move(*consumed)};
+}
+
+[[nodiscard]] int run_caller_managed(const ExecutionPlan& plan, RunBindings* bindings = nullptr) {
+  RunSession session =
+      bindings == nullptr ? run_async(plan) : run_async(plan, std::move(*bindings));
   session.wait();
   return termination_result(session);
 }
 
 #if defined(__linux__)
-[[nodiscard]] int run_with_default_managed_signals(const ExecutionPlan& plan) {
+[[nodiscard]] RunSession run_with_default_managed_signals(const ExecutionPlan& plan,
+                                                          RunBindings* bindings = nullptr) {
   plan.require_no_errors();
   const auto retained = ExecutionPlanAccess::retain(plan);
+  auto attachment = consume_bindings(bindings);
   auto prepared = prepare_default_managed_signal_binding(
       retained->executable_factories.test_managed_signal_control);
   if (!prepared) {
-    publish_managed_signal_admission_failure(retained, prepared.error());
-    return 1;
+    return managed_signal_admission_failure_session(retained, prepared.error());
   }
   auto controller = std::move(prepared).value().controller;
-  RunSession session =
-      start_run_session_retained(retained, std::nullopt, controller->terminal_participant());
+  RunSession session = start_run_session_retained(retained,
+                                                  std::nullopt,
+                                                  controller->terminal_participant(),
+                                                  {},
+                                                  std::move(attachment.state),
+                                                  std::move(attachment.error));
   if (controller->caller_drives()) {
     controller->drive();
   }
   session.wait();
-  return termination_result(session);
+  return session;
 }
 #endif
 
 [[nodiscard]] RunSession run_async_with_managed_signals(const ExecutionPlan& plan,
-                                                        ManagedShutdownSignals& signals) {
+                                                        ManagedShutdownSignals& signals,
+                                                        RunBindings* bindings = nullptr) {
   plan.require_no_errors();
   const auto retained = ExecutionPlanAccess::retain(plan);
+  auto attachment = consume_bindings(bindings);
   auto prepared = prepare_explicit_managed_signal_binding(
       signals, retained->executable_factories.test_managed_signal_control);
   if (!prepared) {
     return managed_signal_admission_failure_session(retained, prepared.error());
   }
   auto controller = std::move(prepared).value().controller;
-  return start_run_session_retained(retained, std::nullopt, controller->terminal_participant());
+  return start_run_session_retained(retained,
+                                    std::nullopt,
+                                    controller->terminal_participant(),
+                                    {},
+                                    std::move(attachment.state),
+                                    std::move(attachment.error));
 }
 
 }  // namespace
@@ -169,6 +201,7 @@ RunSessionState::RunSessionState(std::shared_ptr<const ExecutionPlanState> plan,
       diagnostic_buffer_(
           diagnostic_id("RUNTIME_DIAGNOSTIC_CAPACITY_EXHAUSTED"),
           DiagnosticSource{.graph_generation = plan_ != nullptr ? plan_->graph.generation() : 0U}) {
+  initialize_failed_gpu_resident_status();
   for_each_managed_signal_admission_diagnostic(failure,
                                                [&](const std::string_view token,
                                                    const RuntimeDiagnosticDetail& detail,
@@ -217,6 +250,7 @@ void RunSessionState::attach_terminal_participant(
 }
 
 void RunSessionState::fail_worker_start() noexcept {
+  run_bindings_.reset();
   append_diagnostic("RUNTIME_WORKER_START_FAILED");
   retire_parameter_control();
   if (terminal_participant_ != nullptr) {
@@ -264,6 +298,54 @@ RunSession run_async(const ExecutionPlan& plan, ManagedShutdownSignals& signals)
   return detail::run_async_with_managed_signals(plan, signals);
 }
 
+RunSession run_async(const ExecutionPlan& plan, RunBindings&& bindings,
+                     ManagedShutdownSignals& signals) {
+  return detail::run_async_with_managed_signals(plan, signals, &bindings);
+}
+
+int run(const ExecutionPlan& plan, RunBindings&& bindings) {
+  return run(plan, std::move(bindings), RunSignalPolicy::kManaged);
+}
+
+int run(const ExecutionPlan& plan, RunBindings&& bindings, const RunSignalPolicy signal_policy) {
+  switch (signal_policy) {
+    case RunSignalPolicy::kManaged:
+#if defined(__linux__)
+      return detail::termination_result(detail::run_with_default_managed_signals(plan, &bindings));
+#else
+      return detail::run_caller_managed(plan, &bindings);
+#endif
+    case RunSignalPolicy::kCallerManaged:
+      return detail::run_caller_managed(plan, &bindings);
+  }
+  static_cast<void>(detail::RunBindingsAccess::consume(bindings));
+  return 1;
+}
+
+RunSession run_and_wait(const ExecutionPlan& plan, const RunSignalPolicy signal_policy) {
+  switch (signal_policy) {
+    case RunSignalPolicy::kManaged:
+#if defined(__linux__)
+      return detail::run_with_default_managed_signals(plan);
+#else
+      break;
+#endif
+    case RunSignalPolicy::kCallerManaged:
+      break;
+    default:
+      throw std::invalid_argument("unsupported RunSignalPolicy");
+  }
+  auto session = run_async(plan);
+  session.wait();
+  return session;
+}
+
+RunSession run_and_wait(const ExecutionPlan& plan, ManagedShutdownSignals& signals) {
+  auto session = run_async(plan, signals);
+  session.wait();
+  return session;
+}
+
 int run(const ExecutionPlan& plan) {
   return run(plan, RunSignalPolicy::kManaged);
 }
@@ -272,7 +354,7 @@ int run(const ExecutionPlan& plan, const RunSignalPolicy signal_policy) {
   switch (signal_policy) {
     case RunSignalPolicy::kManaged:
 #if defined(__linux__)
-      return detail::run_with_default_managed_signals(plan);
+      return detail::termination_result(detail::run_with_default_managed_signals(plan));
 #else
       return detail::run_caller_managed(plan);
 #endif

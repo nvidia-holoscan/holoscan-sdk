@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -50,9 +51,22 @@ struct PhysicalTopologyFacts {
   std::vector<bool> drain_by_output;
   std::vector<bool> copy_by_output;
   std::vector<bool> reexport_by_output;
+  /// Final process-local delivery kind of every surviving payload edge, keyed by edge id, recorded
+  /// once after the delivery fixed point.
+  std::unordered_map<std::uint64_t, ProcessLocalChannelDeliveryKind> delivery_by_edge;
+  /// Final Operator pairs that some edge connects through HoloMQ. Delivery is already resolved in
+  /// delivery_by_edge; diagnostics read this to explain why an edge is not direct-retained.
   std::set<std::pair<std::uint64_t, std::uint64_t>> holomq_activation_pairs;
-  /// Source output ports whose whole drop-oldest fanout family uses direct retention.
-  std::unordered_set<std::uint64_t> direct_fanout_sources;
+
+  /// The final process-local delivery kind of a surviving payload edge. Every edge lowering
+  /// publishes has one; an unknown edge conservatively reads as HoloMQ.
+  [[nodiscard]] ProcessLocalChannelDeliveryKind delivery_kind(
+      const PayloadEdgePlanRecord& edge) const noexcept {
+    const auto found = delivery_by_edge.find(edge.edge.value);
+    assert(found != delivery_by_edge.end());
+    return found != delivery_by_edge.end() ? found->second
+                                           : ProcessLocalChannelDeliveryKind::kHoloMQ;
+  }
 };
 
 /// @brief Resolve the device for one Tensor storage obligation and consume explicit evidence.
@@ -87,12 +101,12 @@ struct PhysicalTopologyFacts {
     std::span<const ChannelEndpointRecord> catalog_endpoints,
     std::span<const VertexProcessPlacementPlanRecord> process_placements,
     std::span<const TensorDeviceBindingRecord> tensor_device_bindings,
-    bool force_holomq_process_local_inline, bool force_holomq_process_local_event_wake,
+    const ProcessLocalDeliveryControls& delivery,
     std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations,
     std::span<const ResolvedQueueSizing> resolved_queue_sizings,
-    bool force_holomq_process_local_fanout = false,
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets = {},
     std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures = {},
-    std::span<const TensorDeviceInheritanceRecord> tensor_device_inheritance = {});
+    std::span<const TensorDeviceInheritanceRecord> tensor_device_inheritance = {},
+    std::span<const TemporalTriggerPlanRecord> temporal_triggers = {});
 
 }  // namespace holoscan::detail

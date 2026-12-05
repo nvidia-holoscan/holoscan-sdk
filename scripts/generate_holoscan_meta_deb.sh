@@ -8,17 +8,29 @@ usage() {
     cat <<'EOF'
 Usage: generate_holoscan_meta_deb.sh --output-dir DIR [--version VERSION]
                                       [--package PAYLOAD.deb ...]
+                                      [--feature <name> ...]
 
-Build an empty holoscan Debian meta-package. When payload packages are supplied,
-their Package and Version fields determine the exact dependencies. Without
-payload packages, --version is required and all four Holoscan payload packages
-are used.
+Build an empty holoscan Debian meta-package. By default it depends on the
+release set: holoscan-core, holoscan-vision, holoscan-inference, and
+holoscan-visualization. When payload packages are supplied, their Package and
+Version fields determine the exact dependencies; holoscan-essential and
+holoscan-rdma-readiness payloads are ignored unless their features are
+selected. Without payload packages, --version is required.
+
+Arguments:
+  --feature <name> : Opt in to an optional feature. Repeat to combine features.
+        camera: Also depend on a compatible holoscan-camera, which the K2 and
+        L4T Camera packages both satisfy.
+        essential: Also depend on the development-only holoscan-essential.
+        rdma-readiness: Also depend on the development-only
+        holoscan-rdma-readiness.
 EOF
 }
 
 output_dir=
 requested_version=
 declare -a payload_packages=()
+declare -A features=()
 
 while (($#)); do
     case "$1" in
@@ -37,6 +49,17 @@ while (($#)); do
             payload_packages+=("$2")
             shift 2
             ;;
+        --feature)
+            case "${2-}" in
+                camera|essential|rdma-readiness) ;;
+                *)
+                    echo "ERROR: unsupported meta-package feature '${2-}'. Supported: camera, essential, rdma-readiness." >&2
+                    exit 2
+                    ;;
+            esac
+            features[$2]=1
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -52,13 +75,23 @@ done
 [[ -n "$output_dir" ]] || { echo "ERROR: --output-dir is required" >&2; exit 2; }
 command -v dpkg-deb >/dev/null || { echo "ERROR: dpkg-deb was not found" >&2; exit 1; }
 
-readonly -a required_packages=(
+readonly -a package_order=(
     holoscan-core
+    holoscan-essential
+    holoscan-rdma-readiness
     holoscan-vision
     holoscan-inference
     holoscan-visualization
 )
-readonly -a package_order=("${required_packages[@]}")
+declare -A included_packages=(
+    [holoscan-core]=1
+    [holoscan-vision]=1
+    [holoscan-inference]=1
+    [holoscan-visualization]=1
+)
+[[ -z "${features[essential]:-}" ]] || included_packages[holoscan-essential]=1
+[[ -z "${features[rdma-readiness]:-}" ]] || included_packages[holoscan-rdma-readiness]=1
+readonly camera_dependency="holoscan-camera (>= 1.1.0~), holoscan-camera (<< 1.2~)"
 declare -A selected_packages=()
 package_version=$requested_version
 
@@ -72,7 +105,7 @@ if ((${#payload_packages[@]})); then
         payload_name=$(dpkg-deb --field "$payload_package" Package)
         payload_version=$(dpkg-deb --field "$payload_package" Version)
         case "$payload_name" in
-            holoscan-core|holoscan-vision|holoscan-inference|holoscan-visualization) ;;
+            holoscan-core|holoscan-essential|holoscan-rdma-readiness|holoscan-vision|holoscan-inference|holoscan-visualization) ;;
             *)
                 echo "ERROR: unexpected payload package '$payload_name': $payload_package" >&2
                 exit 1
@@ -82,6 +115,7 @@ if ((${#payload_packages[@]})); then
             echo "ERROR: duplicate payload package: $payload_name" >&2
             exit 1
         fi
+        [[ -n "${included_packages[$payload_name]:-}" ]] || continue
         if [[ -n "$package_version" && "$payload_version" != "$package_version" ]]; then
             echo "ERROR: payload package versions do not match: $payload_name is $payload_version, expected $package_version" >&2
             exit 1
@@ -90,7 +124,7 @@ if ((${#payload_packages[@]})); then
         selected_packages[$payload_name]=1
     done
 
-    for package_name in "${required_packages[@]}"; do
+    for package_name in "${!included_packages[@]}"; do
         [[ -n "${selected_packages[$package_name]:-}" ]] || {
             echo "ERROR: granular payloads must include $package_name" >&2
             exit 1
@@ -101,7 +135,7 @@ else
         echo "ERROR: --version is required when no payload packages are supplied" >&2
         exit 2
     }
-    for package_name in "${package_order[@]}"; do
+    for package_name in "${!included_packages[@]}"; do
         selected_packages[$package_name]=1
     done
 fi
@@ -112,6 +146,9 @@ for package_name in "${package_order[@]}"; do
         dependencies+=("$package_name (= $package_version)")
     fi
 done
+if [[ -n "${features[camera]:-}" ]]; then
+    dependencies+=("$camera_dependency")
+fi
 dependency_list=
 for dependency in "${dependencies[@]}"; do
     [[ -z "$dependency_list" ]] || dependency_list+=", "

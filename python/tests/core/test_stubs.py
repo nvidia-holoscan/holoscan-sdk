@@ -39,6 +39,12 @@ def test_package_ships_typing_marker_and_public_facade_stubs():
     assert "def embed[HandleT](" in root_text
     assert "_registry_GraphType[HandleT]" in root_text
     assert "class RunSession:" in root_text
+    assert "class NotificationSender:" in root_text
+    lifecycle_text = (package_directory / "lifecycle.pyi").read_text(encoding="utf-8")
+    assert (
+        "def notification_sender(self, source: holoscan.NotificationSource)"
+        " -> holoscan.NotificationSender:" in lifecycle_text
+    )
     assert "holoscan._core" not in root_text
     assert "from . import registry as registry" in root_text
 

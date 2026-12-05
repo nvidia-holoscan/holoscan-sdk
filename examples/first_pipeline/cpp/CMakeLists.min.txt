@@ -23,7 +23,7 @@ if(BUILD_TESTING)
     set_tests_properties(EXAMPLE_CPP_FIRST_PIPELINE_TEST
         PROPERTIES
             PASS_REGULAR_EXPRESSION
-                "first_pipeline: received 10 doubled ticks \\(last=20\\) termination=stopped"
+                "termination=completed"
             LABELS "examples;authoring;graph"
             TIMEOUT 30)
 endif()

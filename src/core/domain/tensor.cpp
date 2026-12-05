@@ -20,6 +20,7 @@
 
 #include <holoscan/core/domain/tensor.hpp>
 
+#include "core/domain/dlpack_metadata_cache.hpp"
 #include "core/domain/tensor_access.hpp"
 #include "core/domain/tensor_layout_validation.hpp"
 
@@ -117,7 +118,10 @@ class ScopedCudaDevice final {
       break;
   }
   return make_unexpected(
-      Error{ErrorCode::kInvalidArgument, "Tensor copy target device is unsupported"});
+      Error{ErrorCode::kInvalidArgument,
+            fmt::format("Tensor copy target device is unsupported (type={}, id={})",
+                        static_cast<int>(target.device_type),
+                        target.device_id)});
 }
 
 // Export context used by to_dlpack(): owns an unversioned DLManagedTensor plus the memory
@@ -196,6 +200,7 @@ expected<Tensor, Error> make_tensor_from_dlpack(DLManagedTensor* dl_managed_tens
   // unversioned metadata starts at the current version; TensorAccess then records the independent
   // permanent read-only authority required for imported storage.
   copy_dl_tensor_with_owned_metadata(*context, dl_managed_tensor_ptr->dl_tensor);
+  detail::cache_implicit_dlpack_strides(*context);
   return detail::TensorAccess::from_context(std::move(context), detail::TensorAuthority::kReadOnly);
 }
 
@@ -219,6 +224,7 @@ expected<Tensor, Error> make_tensor_from_dlpack_versioned(
       std::make_shared<DLManagedMemoryBufferVersioned>(dl_managed_tensor_ver_ptr);
   // Preserve the source version and flags; the memory reference owns invoking the source deleter.
   copy_dl_tensor_with_owned_metadata(*context, *dl_managed_tensor_ver_ptr);
+  detail::cache_implicit_dlpack_strides(*context);
   return detail::TensorAccess::from_context(std::move(context), detail::TensorAuthority::kReadOnly);
 }
 
@@ -832,6 +838,9 @@ TensorConsumerScope::TensorConsumerScope(
       stream_(capturing ? std::nullopt : stream),
       lifetime_(capturing ? nullptr : lifetime),
       capturing_(capturing) {}
+TensorConsumerScope::TensorConsumerScope(const Mode mode) noexcept : TensorConsumerScope{} {
+  mode_ = mode;
+}
 TensorConsumerScope::~TensorConsumerScope() {
   tensor_consumer_scope() = previous_;
 }
@@ -840,6 +849,11 @@ std::optional<cudaStream_t> TensorConsumerScope::stream() noexcept {
 }
 bool TensorConsumerScope::active() noexcept {
   return tensor_consumer_scope() != nullptr;
+}
+
+bool TensorConsumerScope::may_introduce_untracked_use() noexcept {
+  return tensor_consumer_scope() != nullptr &&
+         tensor_consumer_scope()->mode_ == Mode::kUserCallback;
 }
 
 bool TensorConsumerScope::capturing() noexcept {

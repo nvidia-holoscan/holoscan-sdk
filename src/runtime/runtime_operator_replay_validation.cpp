@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,6 +30,7 @@
 #include "../compiler/closed_island_activation_plan.hpp"
 #include "../compiler/execution_plan_lookup.hpp"
 #include "../compiler/inline_partition_execution_plan.hpp"
+#include "../core/condition_internal.hpp"
 #include "../core/operator_runtime_access.hpp"
 #include "../core/operator_spec_compiler_access.hpp"
 #include "../core/plan_record_contracts.hpp"
@@ -80,7 +82,7 @@ void add_replay_time_point(StableHashBuilder& hash,
     const OperatorSpec& replay, RuntimeReplayMismatchCategory category,
     const TemporalContractSnapshot* temporal = nullptr) {
   StableHashBuilder hash;
-  hash.add("holoscan.runtime.operator-replay.observed/v2");
+  hash.add("holoscan.runtime.operator-replay.observed/v3");
   hash.add(category);
   hash.add(OperatorSpecCompilerAccess::declaration_error(replay).code);
   hash.add(OperatorSpecCompilerAccess::cuda_graph_capture_eligible(replay));
@@ -228,6 +230,8 @@ void add_replay_time_point(StableHashBuilder& hash,
   if (temporal->violation) {
     hash.add(*temporal->violation);
   }
+  hash.add(temporal->allow_continuation);
+  hash.add(temporal->seed_on_run_start);
   hash.add(temporal->synthesized_default);
   return hash.finish();
 }
@@ -263,7 +267,7 @@ void add_replay_time_point(StableHashBuilder& hash,
                                                VertexId owner) noexcept {
   return static_cast<std::size_t>(
       std::count_if(plan.readiness.begin(), plan.readiness.end(), [&](const auto& source) {
-        return source.owner == owner;
+        return source.owner == owner && source.kind != ReadinessSourceKind::kCondition;
       }));
 }
 
@@ -466,6 +470,25 @@ void add_replay_time_point(StableHashBuilder& hash,
          planned->limit == replay.compute_calls->limit;
 }
 
+[[nodiscard]] bool replayed_continuation_policy_matches(
+    const ExecutionPlanState& plan, OperatorInstanceId owner,
+    const TemporalContractSnapshot& replay) noexcept {
+  const auto planned = std::find_if(plan.operator_continuations.begin(),
+                                    plan.operator_continuations.end(),
+                                    [&](const auto& policy) { return policy.owner.id == owner; });
+  const std::size_t planned_count = static_cast<std::size_t>(
+      std::count_if(plan.operator_continuations.begin(),
+                    plan.operator_continuations.end(),
+                    [&](const auto& policy) { return policy.owner.id == owner; }));
+  if (!replay.allow_continuation) {
+    return planned_count == 0U && !replay.seed_on_run_start;
+  }
+  return planned_count == 1U && planned != plan.operator_continuations.end() &&
+         planned->owner.plan_generation == plan.plan_generation &&
+         planned->owner.run_generation == 0U &&
+         planned->seed_on_run_start == replay.seed_on_run_start;
+}
+
 [[nodiscard]] const PortRecord* planned_graph_port(const ExecutionPlanState& plan, VertexId owner,
                                                    PortDirection direction,
                                                    std::string_view name) noexcept {
@@ -509,6 +532,16 @@ void add_replay_time_point(StableHashBuilder& hash,
         return port.owner == owner && port.direction == PortDirection::kInput &&
                replay_input_connected(plan, port.id);
       }));
+}
+
+[[nodiscard]] std::string_view replay_single_connected_input(const ExecutionPlanState& plan,
+                                                             VertexId owner) {
+  const auto ports = plan.graph.ports();
+  const auto found = std::find_if(ports.begin(), ports.end(), [&](const auto& port) {
+    return port.owner == owner && port.direction == PortDirection::kInput &&
+           replay_input_connected(plan, port.id);
+  });
+  return found == ports.end() ? std::string_view{} : found->name;
 }
 
 [[nodiscard]] PortId replay_input_id(const ExecutionPlanState& plan, VertexId owner,
@@ -556,6 +589,7 @@ void add_replay_time_point(StableHashBuilder& hash,
     case TemporalRecordTriggerKind::kNotified:
     case TemporalRecordTriggerKind::kDoorbell:
     case TemporalRecordTriggerKind::kSpin:
+    case TemporalRecordTriggerKind::kCondition:
       return false;
   }
   return false;
@@ -629,7 +663,7 @@ void add_replay_time_point(StableHashBuilder& hash,
       trigger->kind == TemporalRecordTriggerKind::kWindow) {
     return input_backed_trigger_well_formed(plan, *trigger);
   }
-  const ReadinessPlanRecord* const source = find_readiness_by_owner(plan, record.vertex);
+  const ReadinessPlanRecord* const source = find_referenced_readiness_by_owner(plan, record.vertex);
   return source != nullptr && source->source_id == trigger->readiness_source &&
          source->referenced && source->materialized;
 }
@@ -848,10 +882,71 @@ void add_replay_time_point(StableHashBuilder& hash,
   });
 }
 
+[[nodiscard]] bool readiness_trigger_families_valid(const ExecutionPlanState& plan) noexcept {
+  for (const auto& source : plan.readiness) {
+    switch (source.kind) {
+      case ReadinessSourceKind::kReadable:
+      case ReadinessSourceKind::kNotification:
+      case ReadinessSourceKind::kDoorbell:
+      case ReadinessSourceKind::kSpin:
+      case ReadinessSourceKind::kCondition:
+        break;
+      default:
+        return false;
+    }
+    const bool condition = source.kind == ReadinessSourceKind::kCondition;
+    if (condition != source.condition.has_value() ||
+        condition != (source.binding.family == ReadinessBindingFamily::kCondition)) {
+      return false;
+    }
+  }
+  for (const auto& trigger : plan.temporal_triggers) {
+    ReadinessSourceKind kind{ReadinessSourceKind::kReadable};
+    switch (trigger.kind) {
+      case TemporalRecordTriggerKind::kReadable:
+        kind = ReadinessSourceKind::kReadable;
+        break;
+      case TemporalRecordTriggerKind::kNotified:
+        kind = ReadinessSourceKind::kNotification;
+        break;
+      case TemporalRecordTriggerKind::kDoorbell:
+        kind = ReadinessSourceKind::kDoorbell;
+        break;
+      case TemporalRecordTriggerKind::kSpin:
+        kind = ReadinessSourceKind::kSpin;
+        break;
+      case TemporalRecordTriggerKind::kCondition:
+        kind = ReadinessSourceKind::kCondition;
+        break;
+      case TemporalRecordTriggerKind::kAnyInput:
+      case TemporalRecordTriggerKind::kEach:
+      case TemporalRecordTriggerKind::kClock:
+      case TemporalRecordTriggerKind::kAligned:
+      case TemporalRecordTriggerKind::kWindow:
+      case TemporalRecordTriggerKind::kPredicate:
+        continue;
+      default:
+        return false;
+    }
+    const auto source = std::ranges::find(
+        plan.readiness, trigger.readiness_source, &ReadinessPlanRecord::source_id);
+    if (source == plan.readiness.end() || source->kind != kind) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Authenticate all plan-wide inventories before any operator replay consumes their relationships.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] expected<void, Error> validate_foundation_plan_impl(const ExecutionPlanState& plan,
                                                                   std::size_t operator_count) {
+  if (!readiness_trigger_families_valid(plan)) {
+    return make_unexpected(
+        operator_reconstruction_error(ErrorCode::kIncompatible,
+                                      "RUNTIME_OPERATOR_REPLAY_MISMATCH",
+                                      "readiness source and trigger families are inconsistent"));
+  }
   const ProfileManifest& profile = plan.profile_manifest;
   // Exact package/schema/policy/ABI/target/capability compatibility was already
   // established by match_runtime_package_capabilities(). Runtime consumes the
@@ -909,7 +1004,12 @@ void add_replay_time_point(StableHashBuilder& hash,
   if (operator_count != 0U) {
     const bool needs_physical_factory =
         std::any_of(plan.readiness.begin(), plan.readiness.end(), [](const auto& row) {
-          return row.referenced && row.kind != ReadinessSourceKind::kNotification;
+          return row.referenced && row.kind != ReadinessSourceKind::kNotification &&
+                 row.kind != ReadinessSourceKind::kCondition &&
+                 !(row.kind == ReadinessSourceKind::kReadable &&
+                   row.binding.family == ReadinessBindingFamily::kFD) &&
+                 !(row.kind == ReadinessSourceKind::kDoorbell &&
+                   row.binding.family == ReadinessBindingFamily::kRDMA);
         });
     // Source-tree Runtime tests may opt into the finite direct-witness backend through the
     // nonserialized executable inventory. Production plans still require an explicitly bound
@@ -941,18 +1041,20 @@ void add_replay_time_point(StableHashBuilder& hash,
 [[nodiscard]] bool replayed_source_matches(const ExecutionPlanState& plan,
                                            const ExecutableOperatorFactoryRecord& record,
                                            const OperatorSpec& replay) noexcept {
-  const auto replay_source = OperatorSpecCompilerAccess::source(replay, 0U);
-  const ReadinessPlanRecord* const source = find_readiness_by_owner(plan, record.vertex);
-  return source != nullptr &&
-         (source->kind == ReadinessSourceKind::kReadable ||
-          source->kind == ReadinessSourceKind::kNotification ||
-          source->kind == ReadinessSourceKind::kDoorbell ||
-          source->kind == ReadinessSourceKind::kSpin) &&
-         replay_source.kind == source->kind && replay_source.name == source->name &&
-         replay_source.capacity == source->requested_capacity &&
-         replay_source.sender_reference_capacity == source->requested_sender_reference_capacity &&
-         replay_source.clock == source->requested_clock && source->referenced &&
-         source->materialized;
+  for (std::size_t index = 0; index < OperatorSpecCompilerAccess::source_count(replay); ++index) {
+    const auto declaration = OperatorSpecCompilerAccess::source(replay, index);
+    const auto source = std::ranges::find_if(plan.readiness, [&](const auto& row) {
+      return row.owner == record.vertex && row.name == declaration.name;
+    });
+    if (declaration.declaration == nullptr || source == plan.readiness.end() ||
+        source->binding != declaration.binding || source->kind != declaration.kind ||
+        source->requested_capacity != declaration.capacity ||
+        source->requested_sender_reference_capacity != declaration.sender_reference_capacity ||
+        source->requested_clock != declaration.clock) {
+      return false;
+    }
+  }
+  return true;
 }
 
 [[nodiscard]] bool replay_clock_key_matches(const ExecutionPlanState& plan, VertexId owner,
@@ -1065,6 +1167,8 @@ void add_replay_time_point(StableHashBuilder& hash,
       return TemporalRecordTriggerKind::kDoorbell;
     case TemporalTriggerKind::kSpin:
       return TemporalRecordTriggerKind::kSpin;
+    case TemporalTriggerKind::kCondition:
+      return TemporalRecordTriggerKind::kCondition;
     case TemporalTriggerKind::kAligned:
       return TemporalRecordTriggerKind::kAligned;
     case TemporalTriggerKind::kWindow:
@@ -1241,6 +1345,7 @@ void add_replay_time_point(StableHashBuilder& hash,
     case TemporalRecordTriggerKind::kNotified:
     case TemporalRecordTriggerKind::kDoorbell:
     case TemporalRecordTriggerKind::kSpin:
+    case TemporalRecordTriggerKind::kCondition:
       return MaxStartDelaySourceCoordinateKind::kReadinessWitness;
     case TemporalRecordTriggerKind::kAligned:
       return MaxStartDelaySourceCoordinateKind::kAlignedHighOrClosureProof;
@@ -1406,7 +1511,8 @@ void add_replay_time_point(StableHashBuilder& hash,
       replay_trigger_kind(replay.trigger.kind) != trigger->kind ||
       replay.connected_input_count != replay_connected_input_count(plan, record.vertex) ||
       replay.synthesized_default != (trigger->origin == TemporalRecordOrigin::kCoreSynthesized) ||
-      replay.inputs.size() != trigger->declared_inputs.size()) {
+      replay.inputs.size() != trigger->declared_inputs.size() ||
+      !replayed_continuation_policy_matches(plan, record.operator_id, replay)) {
     return false;
   }
 
@@ -1522,96 +1628,93 @@ void capture_replay_error(RuntimeDiagnosticDetail* detail, VertexId vertex,
   detail->capture->append(error.code, error.message);
 }
 
+[[nodiscard]] expected<void, Error> bind_and_validate_condition(
+    const ExecutionPlanState& plan, const ExecutableOperatorFactoryRecord& record, OperatorBase& op,
+    const OperatorSpec& replay, const ReadinessPlanRecord& source,
+    TemporalContractSnapshot& normalized) {
+  if (!source.condition ||
+      condition_record(normalized.trigger.condition, normalized.trigger.condition_firing) !=
+          *source.condition ||
+      !replay_clock_key_matches(
+          plan, record.vertex, source.resolved_clock, normalized.trigger.clock)) {
+    return make_unexpected(
+        operator_reconstruction_error(ErrorCode::kFailure, "RUNTIME_OPERATOR_REPLAY_MISMATCH"));
+  }
+  const auto& current = ConditionBindingAccess::state(normalized.trigger.condition);
+  const auto& frozen = record.condition_binding;
+  if (!current || !frozen || bool(current->evaluator) != bool(frozen->evaluator) ||
+      current->cuda_kernel != frozen->cuda_kernel ||
+      (current->evaluator && !frozen->evaluator->matches(*current->evaluator)) ||
+      !valid_condition_receiver(normalized.trigger.condition, replay, op)) {
+    return make_unexpected(operator_reconstruction_error(ErrorCode::kIncompatible,
+                                                         "RUNTIME_OPERATOR_REPLAY_MISMATCH"));
+  }
+  normalized.trigger.source_id = source.source_id;
+  return {};
+}
+
+[[nodiscard]] bool direct_max_start_delay_plan_matches(const ExecutionPlanState& plan,
+                                                       const TemporalTriggerPlanRecord& trigger) {
+  const auto delay = std::find_if(plan.max_start_delays.begin(),
+                                  plan.max_start_delays.end(),
+                                  [&](const auto& row) { return row.owner == trigger.owner; });
+  const bool has_delay = trigger.max_start_delay_ns.has_value() && trigger.violation.has_value();
+  const std::size_t delay_count = static_cast<std::size_t>(std::count_if(
+      plan.max_start_delays.begin(), plan.max_start_delays.end(), [&](const auto& row) {
+        return row.owner == trigger.owner;
+      }));
+  return has_delay ? delay_count == 1U && delay != plan.max_start_delays.end() &&
+                         delay->budget_ns == *trigger.max_start_delay_ns &&
+                         delay->action == *trigger.violation &&
+                         delay->source_coordinate ==
+                             MaxStartDelaySourceCoordinateKind::kReadinessWitness &&
+                         delay->source_clock == trigger.reference_clock &&
+                         delay->conversion_id == trigger.conversion_id &&
+                         delay->callback_count_if_late ==
+                             (*trigger.violation == OnViolation::kFailRun ? 0U : 1U) &&
+                         delay->checked_addition && delay->exact_boundary_is_on_time &&
+                         delay->final_invocation_gate && delay->consumes_candidate_tag &&
+                         !delay->automatic_output && !delay->callback_state_rollback &&
+                         delay->duration_measurement_separate
+                   : delay_count == 0U && !trigger.max_start_delay_ns && !trigger.violation;
+}
+
 [[nodiscard]] expected<void, Error> bind_and_validate_direct_contract(
     const ExecutionPlanState& plan, const ExecutableOperatorFactoryRecord& record, OperatorBase& op,
-    const OperatorSpec& replay, RuntimeDiagnosticDetail* failure_detail) {
+    const OperatorSpec& replay, RuntimeDiagnosticDetail* failure_detail,
+    ConditionBinding* condition_binding, std::optional<TemporalContractSnapshot>& observed) {
   const TemporalTriggerPlanRecord* const trigger =
       find_temporal_trigger_by_owner(plan, record.operator_id);
-  const ReadinessPlanRecord* const source = find_readiness_by_owner(plan, record.vertex);
+  const ReadinessPlanRecord* const source = find_referenced_readiness_by_owner(plan, record.vertex);
   if (trigger == nullptr || source == nullptr ||
       (source->kind != ReadinessSourceKind::kReadable &&
        source->kind != ReadinessSourceKind::kNotification &&
        source->kind != ReadinessSourceKind::kDoorbell &&
-       source->kind != ReadinessSourceKind::kSpin) ||
+       source->kind != ReadinessSourceKind::kSpin &&
+       source->kind != ReadinessSourceKind::kCondition) ||
       !source->source_id || !source->referenced || !source->materialized) {
     return make_unexpected(
         operator_reconstruction_error(ErrorCode::kFailure, "RUNTIME_OPERATOR_REPLAY_MISMATCH"));
   }
 
-  const auto max_start_delay = std::find_if(
-      plan.max_start_delays.begin(), plan.max_start_delays.end(), [&](const auto& row) {
-        return row.owner == trigger->owner;
-      });
-  const bool has_max_start_delay =
-      trigger->max_start_delay_ns.has_value() && trigger->violation.has_value();
-  const std::size_t max_start_delay_count = static_cast<std::size_t>(std::count_if(
-      plan.max_start_delays.begin(), plan.max_start_delays.end(), [&](const auto& row) {
-        return row.owner == trigger->owner;
-      }));
-  const bool max_start_delay_plan_matches =
-      has_max_start_delay
-          ? max_start_delay_count == 1U && max_start_delay != plan.max_start_delays.end() &&
-                max_start_delay->budget_ns == *trigger->max_start_delay_ns &&
-                max_start_delay->action == *trigger->violation &&
-                max_start_delay->source_coordinate ==
-                    MaxStartDelaySourceCoordinateKind::kReadinessWitness &&
-                max_start_delay->source_clock == trigger->reference_clock &&
-                max_start_delay->conversion_id == trigger->conversion_id &&
-                max_start_delay->callback_count_if_late ==
-                    (*trigger->violation == OnViolation::kFailRun ? 0U : 1U) &&
-                max_start_delay->checked_addition && max_start_delay->exact_boundary_is_on_time &&
-                max_start_delay->final_invocation_gate && max_start_delay->consumes_candidate_tag &&
-                !max_start_delay->automatic_output && !max_start_delay->callback_state_rollback &&
-                max_start_delay->duration_measurement_separate
-          : max_start_delay_count == 0U && !trigger->max_start_delay_ns && !trigger->violation;
-  if (!max_start_delay_plan_matches) {
+  if (!direct_max_start_delay_plan_matches(plan, *trigger)) {
     return make_unexpected(
         operator_reconstruction_error(ErrorCode::kFailure, "RUNTIME_OPERATOR_REPLAY_MISMATCH"));
-  }
-
-  const auto replay_source = OperatorSpecCompilerAccess::source(replay, 0U);
-  if (replay_source.kind != source->kind || replay_source.declaration == nullptr) {
-    return make_unexpected(
-        operator_reconstruction_error(ErrorCode::kFailure, "RUNTIME_OPERATOR_REPLAY_MISMATCH"));
-  }
-  switch (source->kind) {
-    case ReadinessSourceKind::kReadable: {
-      auto& readable = *static_cast<ReadableSource*>(const_cast<void*>(replay_source.declaration));
-      ReadinessSourceAccess::bind(readable,
-                                  ReadinessSourceAccess::make_ref<ReadinessSourceKind::kReadable>(
-                                      source->source_id, plan.plan_generation));
-      break;
-    }
-    case ReadinessSourceKind::kNotification: {
-      auto& notification =
-          *static_cast<NotificationSource*>(const_cast<void*>(replay_source.declaration));
-      ReadinessSourceAccess::bind(
-          notification,
-          ReadinessSourceAccess::make_ref<ReadinessSourceKind::kNotification>(
-              source->source_id, plan.plan_generation));
-      break;
-    }
-    case ReadinessSourceKind::kDoorbell: {
-      auto& doorbell = *static_cast<DoorbellSource*>(const_cast<void*>(replay_source.declaration));
-      ReadinessSourceAccess::bind(doorbell,
-                                  ReadinessSourceAccess::make_ref<ReadinessSourceKind::kDoorbell>(
-                                      source->source_id, plan.plan_generation));
-      break;
-    }
-    case ReadinessSourceKind::kSpin: {
-      auto& spin = *static_cast<SpinSource*>(const_cast<void*>(replay_source.declaration));
-      ReadinessSourceAccess::bind(spin,
-                                  ReadinessSourceAccess::make_ref<ReadinessSourceKind::kSpin>(
-                                      source->source_id, plan.plan_generation));
-      break;
-    }
   }
 
   const std::size_t connected_input_count = replay_connected_input_count(plan, record.vertex);
-  auto normalized = ContractTestAccess::normalize(op.contract(), connected_input_count);
+  auto normalized = TemporalContractAccess::normalize(
+      op.contract(), connected_input_count, replay_single_connected_input(plan, record.vertex));
   if (!normalized) {
     capture_replay_error(
         failure_detail, record.vertex, DiagnosticOperation::kContract, normalized.error());
+  }
+  if (normalized && normalized->trigger.kind == TemporalTriggerKind::kCondition) {
+    auto bound = bind_and_validate_condition(plan, record, op, replay, *source, *normalized);
+    if (!bound) {
+      observed = std::move(*normalized);
+      return bound;
+    }
   }
   const auto normalized_max_start_delay =
       normalized ? normalized->max_start_delay.value_or(std::chrono::nanoseconds{})
@@ -1627,9 +1730,14 @@ void capture_replay_error(RuntimeDiagnosticDetail* detail, VertexId vertex,
       (normalized->max_start_delay &&
        normalized_max_start_delay.count() != planned_max_start_delay) ||
       normalized->violation != trigger->violation || normalized->synthesized_default) {
+    if (normalized) {
+      observed = std::move(*normalized);
+    }
     return make_unexpected(
         operator_reconstruction_error(ErrorCode::kFailure, "RUNTIME_OPERATOR_REPLAY_MISMATCH"));
   }
+  if (condition_binding != nullptr && normalized->trigger.kind == TemporalTriggerKind::kCondition)
+    *condition_binding = normalized->trigger.condition;
   return {};
 }
 
@@ -1639,7 +1747,8 @@ void capture_replay_error(RuntimeDiagnosticDetail* detail, VertexId vertex,
 [[nodiscard]] expected<void, Error> validate_replayed_operator_impl(
     const ExecutionPlanState& plan, const ExecutableOperatorFactoryRecord& record, OperatorBase& op,
     const OperatorSpec& replay, std::uint32_t factory_slot,
-    RuntimeReplayMismatchDetail* replay_mismatch, RuntimeDiagnosticDetail* failure_detail) {
+    RuntimeReplayMismatchDetail* replay_mismatch, RuntimeDiagnosticDetail* failure_detail,
+    ConditionBinding* condition_binding) {
   const auto mismatch = [&](RuntimeReplayMismatchCategory category,
                             ErrorCode code = ErrorCode::kFailure,
                             const char* token = "RUNTIME_OPERATOR_REPLAY_MISMATCH",
@@ -1659,6 +1768,13 @@ void capture_replay_error(RuntimeDiagnosticDetail* detail, VertexId vertex,
     return mismatch(RuntimeReplayMismatchCategory::kDeclaration);
   }
 
+  const auto resource_vertex =
+      std::ranges::find(plan.graph.vertices(), record.vertex, &VertexRecord::id);
+  if (resource_vertex == plan.graph.vertices().end() ||
+      resource_vertex->resources != OperatorSpecCompilerAccess::resource_facts(replay) ||
+      !OperatorSpecCompilerAccess::resource_bindings_match(record.resource_bindings, replay)) {
+    return mismatch(RuntimeReplayMismatchCategory::kDeclaration);
+  }
   const std::size_t replay_ports = OperatorSpecCompilerAccess::port_count(replay);
   if (replay_ports != planned_port_count(plan, record.vertex)) {
     return mismatch(RuntimeReplayMismatchCategory::kPorts);
@@ -1687,18 +1803,52 @@ void capture_replay_error(RuntimeDiagnosticDetail* detail, VertexId vertex,
   const bool direct_source = trigger->kind == TemporalRecordTriggerKind::kReadable ||
                              trigger->kind == TemporalRecordTriggerKind::kNotified ||
                              trigger->kind == TemporalRecordTriggerKind::kDoorbell ||
-                             trigger->kind == TemporalRecordTriggerKind::kSpin;
+                             trigger->kind == TemporalRecordTriggerKind::kSpin ||
+                             trigger->kind == TemporalRecordTriggerKind::kCondition;
   const bool input_source =
       trigger->kind == TemporalRecordTriggerKind::kAnyInput ||
       trigger->kind == TemporalRecordTriggerKind::kEach ||
       trigger->kind == TemporalRecordTriggerKind::kAligned ||
       trigger->kind == TemporalRecordTriggerKind::kWindow ||
       (predicate != nullptr && predicate->source == PredicateEvaluationSourceKind::kInputUpdate);
-  if (((clock_source || input_source) && replay_sources != 0U) ||
-      (direct_source && (replay_sources != planned_source_count(plan, record.vertex) ||
-                         replay_sources != 1U || !replayed_source_matches(plan, record, replay))) ||
+  if (replay_sources != planned_source_count(plan, record.vertex) ||
+      !replayed_source_matches(plan, record, replay) ||
       (!clock_source && !direct_source && !input_source)) {
     return mismatch(RuntimeReplayMismatchCategory::kReadiness);
+  }
+  // Bind the complete validated inventory, including declarations whose frozen trigger does
+  // not materialize an observer. Lifecycle supply and attachment checks still use exact identities.
+  for (std::size_t index = 0; index < replay_sources; ++index) {
+    const auto declaration = OperatorSpecCompilerAccess::source(replay, index);
+    const auto source = std::ranges::find_if(plan.readiness, [&](const auto& row) {
+      return row.owner == record.vertex && row.name == declaration.name;
+    });
+    void* value = const_cast<void*>(declaration.declaration);
+    switch (declaration.kind) {
+      case ReadinessSourceKind::kReadable:
+        ReadinessSourceAccess::bind(*static_cast<ReadableSource*>(value),
+                                    ReadinessSourceAccess::make_ref<ReadinessSourceKind::kReadable>(
+                                        source->source_id, plan.plan_generation));
+        break;
+      case ReadinessSourceKind::kNotification:
+        ReadinessSourceAccess::bind(
+            *static_cast<NotificationSource*>(value),
+            ReadinessSourceAccess::make_ref<ReadinessSourceKind::kNotification>(
+                source->source_id, plan.plan_generation));
+        break;
+      case ReadinessSourceKind::kDoorbell:
+        ReadinessSourceAccess::bind(*static_cast<DoorbellSource*>(value),
+                                    ReadinessSourceAccess::make_ref<ReadinessSourceKind::kDoorbell>(
+                                        source->source_id, plan.plan_generation));
+        break;
+      case ReadinessSourceKind::kSpin:
+        ReadinessSourceAccess::bind(*static_cast<SpinSource*>(value),
+                                    ReadinessSourceAccess::make_ref<ReadinessSourceKind::kSpin>(
+                                        source->source_id, plan.plan_generation));
+        break;
+      case ReadinessSourceKind::kCondition:
+        break;
+    }
   }
   std::array<std::optional<OperatorSpecCompilerAccess::LifecycleCallbackMetadata>, 8U>
       replayed_callbacks;
@@ -1773,7 +1923,8 @@ void capture_replay_error(RuntimeDiagnosticDetail* detail, VertexId vertex,
   }
   if (clock_source || input_source) {
     const std::size_t connected_input_count = replay_connected_input_count(plan, record.vertex);
-    auto normalized = ContractTestAccess::normalize(op.contract(), connected_input_count);
+    auto normalized = TemporalContractAccess::normalize(
+        op.contract(), connected_input_count, replay_single_connected_input(plan, record.vertex));
     if (!normalized) {
       capture_replay_error(
           failure_detail, record.vertex, DiagnosticOperation::kContract, normalized.error());
@@ -1796,11 +1947,14 @@ void capture_replay_error(RuntimeDiagnosticDetail* detail, VertexId vertex,
                       &*normalized);
     }
   } else {
-    if (auto contract = bind_and_validate_direct_contract(plan, record, op, replay, failure_detail);
+    std::optional<TemporalContractSnapshot> observed;
+    if (auto contract = bind_and_validate_direct_contract(
+            plan, record, op, replay, failure_detail, condition_binding, observed);
         !contract) {
       return mismatch(RuntimeReplayMismatchCategory::kTemporalContract,
                       contract.error().code,
-                      "RUNTIME_OPERATOR_REPLAY_MISMATCH");
+                      "RUNTIME_OPERATOR_REPLAY_MISMATCH",
+                      observed ? &*observed : nullptr);
     }
   }
   if (!parameter_contract_matches_plan(plan, record, op)) {
@@ -1824,9 +1978,10 @@ expected<void, Error> validate_replayed_operator(const ExecutionPlanState& plan,
                                                  OperatorBase& op, const OperatorSpec& replay,
                                                  std::uint32_t factory_slot,
                                                  RuntimeReplayMismatchDetail* replay_mismatch,
-                                                 RuntimeDiagnosticDetail* failure_detail) {
+                                                 RuntimeDiagnosticDetail* failure_detail,
+                                                 ConditionBinding* condition_binding) {
   return validate_replayed_operator_impl(
-      plan, record, op, replay, factory_slot, replay_mismatch, failure_detail);
+      plan, record, op, replay, factory_slot, replay_mismatch, failure_detail, condition_binding);
 }
 
 }  // namespace holoscan::detail

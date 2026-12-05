@@ -25,6 +25,19 @@
 namespace holoscan::detail {
 namespace {
 
+// Metadata slots of a pool whose byte span the compiler derives; declared capacity takes priority
+// over the logical rank bound.
+[[nodiscard]] std::uint32_t pool_rank(
+    const std::optional<TensorContractRecord>& contract) noexcept {
+  if (!contract) {
+    return 0U;
+  }
+  if (contract->capacity && contract->capacity->max_rank) {
+    return *contract->capacity->max_rank;
+  }
+  return contract->max_rank.value_or(0U);
+}
+
 constexpr std::string_view kTensorWidening{"PHYSICAL_TENSOR_ALLOCATION_WIDENING"};
 constexpr std::string_view kTensorAllocationBoundsInvalid{
     "PHYSICAL_TENSOR_ALLOCATION_BOUNDS_INVALID"};
@@ -137,8 +150,7 @@ void lower_output_storage(
     std::span<const InputSelectionPlanRecord> input_selections,
     std::span<const BracketedWindowPlanRecord> bracketed_windows,
     std::span<const ResolvedQueueSizing> resolved_queue_sizings,
-    std::span<const QueueSizingRecipePlanRecord> queue_sizing_recipes,
-    bool force_holomq_process_local_inline) {
+    std::span<const QueueSizingRecipePlanRecord> queue_sizing_recipes) {
   const auto& delivery_by_output = topology.delivery_by_output;
   const auto& transport_retention_by_output = topology.transport_retention_by_output;
   const auto& transport_retention_edges = topology.transport_retention_edges;
@@ -530,16 +542,13 @@ void lower_output_storage(
         const auto& field = *field_ptr;
         const auto* field_derivation =
             find_tensor_byte_span_derivation(tensor_byte_span_derivations, port.id, field.field_id);
-        const auto field_bounds =
-            field_derivation != nullptr
-                ? std::optional<TensorPoolBounds>{TensorPoolBounds{
-                      .max_rank = field.tensor_contract && field.tensor_contract->max_rank
-                                      ? *field.tensor_contract->max_rank
-                                      : 0U,
-                      .max_byte_span =
-                          static_cast<std::size_t>(field_derivation->resolved_max_byte_span),
-                  }}
-                : field.tensor_allocation;
+        const auto field_bounds = field_derivation != nullptr
+                                      ? std::optional<TensorPoolBounds>{TensorPoolBounds{
+                                            .max_rank = pool_rank(field.tensor_contract),
+                                            .max_byte_span = static_cast<std::size_t>(
+                                                field_derivation->resolved_max_byte_span),
+                                        }}
+                                      : field.tensor_allocation;
         const auto field_pointer =
             port_pointer(port.id, "/tensor_fields/" + std::to_string(field.field_id));
         if (field.payload_options &&
@@ -723,10 +732,7 @@ void lower_output_storage(
     }
     const TensorPoolBounds bounds = derivation != nullptr
                                         ? TensorPoolBounds{
-                                              .max_rank = port.tensor_contract &&
-                                                                  port.tensor_contract->max_rank
-                                                              ? *port.tensor_contract->max_rank
-                                                              : 0U,
+                                              .max_rank = pool_rank(port.tensor_contract),
                                               .max_byte_span = static_cast<std::size_t>(
                                                   derivation->resolved_max_byte_span),
                                           }
@@ -823,13 +829,7 @@ void lower_output_storage(
             const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
             return edge.locality == ChannelLocalityKind::kProcessLocal &&
                    edge.queue_policy == QueuePolicy::kBlocking && target != nullptr &&
-                   physical_process_local_delivery_kind(topology.holomq_activation_pairs,
-                                                        topology.direct_fanout_sources,
-                                                        edge,
-                                                        authored,
-                                                        *target,
-                                                        force_holomq_process_local_inline) ==
-                       ProcessLocalChannelDeliveryKind::kDirectRetained;
+                   topology.delivery_kind(edge) == ProcessLocalChannelDeliveryKind::kDirectRetained;
           });
       if (!supported_direct_host) {
         reject_physical_plan(result,

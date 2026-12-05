@@ -15,6 +15,8 @@ import pytest
 
 import holoscan as hs
 from holoscan.graphs import ScalePairGraph, WrappedScaleGraph
+from holoscan.schema import Image
+from holoscan.schema.image import ImageEncoding
 
 COUNTER = "holoscan.test.CounterSource"
 DOUBLER = "holoscan.test.DoubleIt"
@@ -587,6 +589,86 @@ def test_tensor_interface_descriptor_uses_registered_payload_token():
 
     # Key assertion: The documented token form constructs without requiring a graph provider.
     assert TensorInterfaceGraph.input.payload_type == hs.payload.TensorType
+
+
+OPERATOR_ONLY_FACETS = {
+    "input tensor_spec": (
+        "tensor_spec",
+        lambda: hs.Input(hs.payload.Tensor, tensor_spec=hs.tensor.InputSpec(dtype="uint8")),
+    ),
+    "input fields": (
+        "field_values",
+        lambda: hs.Input(Image, field_values={"encoding": ImageEncoding.RGB8}),
+    ),
+    "output fields": (
+        "field_values",
+        lambda: hs.Output(Image, field_values={"encoding": ImageEncoding.RGB8}),
+    ),
+    "input discover_facts": (
+        "discover_facts",
+        lambda: hs.Input(hs.payload.Tensor, discover_facts=hs.tensor.TensorFact.DTYPE),
+    ),
+    "output discover_facts": (
+        "discover_facts",
+        lambda: hs.Output(hs.payload.Tensor, discover_facts=hs.tensor.TensorFact.DTYPE),
+    ),
+    "output preserves": (
+        "preserves",
+        lambda: hs.Output(
+            hs.payload.Tensor,
+            preserves=hs.Preserve("frames", hs.tensor.TensorFact.DTYPE),
+        ),
+    ),
+}
+
+
+def facet_graph(name, port):
+    """Build a Graph class whose only interface is ``port``."""
+
+    return type(name, (hs.Graph,), {"port": port, "compose": lambda _self: None})
+
+
+# REQ: PY-OP-022
+@pytest.mark.parametrize("case", sorted(OPERATOR_ONLY_FACETS))
+def test_graph_interface_rejects_operator_only_port_facets(case):
+    keyword, make_port = OPERATOR_ONLY_FACETS[case]
+    child = facet_graph("FacetGraph", make_port())
+
+    # Key assertion: The facet is rejected when the Graph is embedded or composed at top
+    # level, naming the interface and keyword, rather than accepted and never enforced.
+    message = (
+        rf"Graph interface FacetGraph\.port sets {keyword}=, which applies only to "
+        r"Operator ports; declare it on the Operator port that compose\(\) exports"
+    )
+    with pytest.raises(TypeError, match=message):
+        hs.Graph("parent").embed(child, "child")
+    with pytest.raises(TypeError, match=message):
+        hs.compile(child("top-level"))
+
+
+# REQ: PY-OP-022
+def test_graph_interface_facets_follow_inheritance():
+    class FacetBase(hs.Graph):
+        """Declare a field requirement on an inherited Graph interface."""
+
+        frames = hs.Input(Image, field_values={"encoding": ImageEncoding.RGB8})
+
+        def compose(self):
+            pass
+
+    class Inherited(FacetBase):
+        """Inherit the base interface unchanged."""
+
+    class Redeclared(FacetBase):
+        """Redeclare the base interface without the field requirement."""
+
+        frames = hs.Input(Image)
+
+    # Key assertion: An inherited facet is rejected under the subclass name; a subclass that
+    # redeclares the interface without it is accepted.
+    with pytest.raises(TypeError, match=r"Graph interface Inherited\.frames sets field_values="):
+        hs.Graph("parent").embed(Inherited, "child")
+    hs.Graph("parent").embed(Redeclared, "child")
 
 
 def reusable_graph_plan(*, bind_direct_clock):

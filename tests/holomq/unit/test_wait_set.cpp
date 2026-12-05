@@ -25,7 +25,7 @@
 #if HOLOMQ_HAS_NATIVE_DESCRIPTOR_READINESS
 #include <poll.h>
 #endif
-#include <unistd.h>
+#include "../../support/host_unique_test_name.hpp"
 
 namespace {
 
@@ -33,15 +33,16 @@ struct WaitSetTestPayload {
   std::uint64_t sequence{0};
 };
 
-std::atomic<std::uint64_t> g_topic_counter{0};
-
 [[nodiscard]] std::string make_unique_topic() {
-  return "holomq_wait_set_test_" + std::to_string(static_cast<long>(::getpid())) + "_" +
-         std::to_string(g_topic_counter.fetch_add(1U));
+  return holoscan::test::make_host_unique_test_name("holomq_wait_set_test");
 }
 
 [[nodiscard]] auto make_context() {
+#if defined(_WIN32)
+  return holomq::ContextBuilder().with_vmm_fd_export(false).create();
+#else
   return holomq::ContextBuilder().create();
+#endif
 }
 
 [[nodiscard]] bool wait_for_subscribers(holomq::Publisher<WaitSetTestPayload>& publisher,

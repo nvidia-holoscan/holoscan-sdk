@@ -71,6 +71,17 @@ class SystemPlacementPlatformProbe final : public PlacementPlatformProbe {
  public:
   [[nodiscard]] PlacementPlatformProbeResult inspect(
       const ThreadPlacement& placement) const override {
+#ifndef __linux__
+    // A neutral request leaves OS affinity and scheduling unchanged at Runtime.
+    if (!placement.affinity && placement.scheduling.policy == SchedulingPolicy::kOther &&
+        !placement.scheduling.priority && !placement.scheduling.deadline &&
+        placement.irq_isolation == IRQIsolation::kNotRequested) {
+      return PlacementPlatformProbeResult{
+          .disposition = PlacementPlatformProbeDisposition::kPassed,
+          .evidence_id = "holoscan.platform.neutral.thread_placement/v1",
+      };
+    }
+#endif
     auto observation = LinuxThreadController::probe(placement);
     if (!observation) {
       return PlacementPlatformProbeResult{

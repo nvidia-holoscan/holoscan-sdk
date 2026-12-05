@@ -78,7 +78,7 @@ contiguous_byte_strides(std::span<const std::int64_t> shape, DLDataType dtype);
     const void* data, std::span<const std::int64_t> shape,
     std::span<const std::int64_t> byte_strides, DLDataType dtype, const char* layout);
 
-// Cold-only NVCV 0.18 metadata-handle warmup; does not submit work or touch pixel storage.
+// Cold-only NVCV 0.19 metadata-handle warmup; does not submit work or touch pixel storage.
 // Create count simultaneous handles (1..3), then release them without changing the global
 // pool policy. This is not a reservation against concurrent users or later pool growth.
 [[nodiscard]] expected<void, Error> prepare_nvcv_tensor_handles(std::size_t count) noexcept;

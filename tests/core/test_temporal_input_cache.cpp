@@ -1179,6 +1179,9 @@ TEST(TemporalInputCache, ClockScheduleUsesFullUint64IndexAcrossNegativePhase) {
 
 // REQ: CONTRACT-012
 // REQ: CONTRACT-023
+// REQ: CONTRACT-027
+// REQ: CONTRACT-036
+// REQ: CONTRACT-037
 TEST(TemporalInputCache, MaxStartDelayGateUsesInclusiveBoundaryAndClosedViolationActions) {
   // Key setup: reference t=10 with slack 5ns; arrival at t=15 is exactly on the boundary
   // (inclusive pass), arrival at t=16 violates it. Each OnViolation policy maps to a

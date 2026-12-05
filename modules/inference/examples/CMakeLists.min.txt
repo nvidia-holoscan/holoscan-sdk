@@ -26,9 +26,10 @@ target_link_libraries(holoinfer_example
 )
 
 include(CTest)
-option(HOLOSCAN_BUILD_TESTS ${BUILD_TESTING})
+option(HOLOSCAN_BUILD_TESTS "Build inference example tests" ${BUILD_TESTING})
+include(HoloscanInferenceExampleHelper)
+holoscan_inference_configure_python_example()
 if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
-    include(HoloscanInferenceExampleHelper)
     holoscan_inference_add_example_test("01_single_model.yaml")
     holoscan_inference_add_example_test("02_multi_model_independent.yaml")
     holoscan_inference_add_example_test("03_multi_model_chained.yaml")

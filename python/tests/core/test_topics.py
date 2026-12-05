@@ -818,10 +818,12 @@ def test_descriptor_tensor_topic_interoperates_with_cpp_peer(tmp_path):
             text=True,
             timeout=20,
         )
+        assert client.returncode == 0, client.stderr
+        assert "descriptor Tensor external-topic client complete" in client.stdout
+        # Wait for EOS propagation before context-manager cleanup can request stop.
+        assert session.wait(timeout=10.0)
 
-    assert client.returncode == 0, client.stderr
-    assert "descriptor Tensor external-topic client complete" in client.stdout
-    assert session.termination is hs.RunTermination.STOPPED
+    assert session.termination is hs.RunTermination.COMPLETED
     assert session.diagnostics == []
 
 

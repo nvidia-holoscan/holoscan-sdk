@@ -237,7 +237,7 @@ class RuntimeTensorFanoutExperimentSinkOperator final : public Operator<> {
   Input<Tensor> input;
 };
 
-enum class TensorFanoutArm : std::uint8_t { kPump, kEmit, kEmitConcurrent };
+enum class TensorFanoutArm : std::uint8_t { kPump, kEmit };
 
 [[nodiscard]] ExecutionPlan make_runtime_tensor_fanout_experiment_plan(
     const TensorFanoutArm arm, const std::uint32_t queue_depth,
@@ -261,13 +261,7 @@ enum class TensorFanoutArm : std::uint8_t { kPump, kEmit, kEmitConcurrent };
   if (!plan.ok()) {
     return plan;
   }
-  plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
-  if (arm == TensorFanoutArm::kEmitConcurrent) {
-    auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
-    control->concurrent_admission = true;
-    plan = detail::RuntimeTestPlanAccess::with_fanout_test_control(plan, std::move(control));
-  }
-  return plan;
+  return detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
 }
 
 class RuntimeTensorFanoutExperiment : public ::testing::TestWithParam<TensorFanoutArm> {
@@ -404,16 +398,13 @@ TEST_P(RuntimeTensorFanoutExperiment, DepthOnePressureReportsTheBlockedPublicati
 
 // Arm names give each case a readable test identity.
 INSTANTIATE_TEST_SUITE_P(Arms, RuntimeTensorFanoutExperiment,
-                         ::testing::Values(TensorFanoutArm::kPump, TensorFanoutArm::kEmit,
-                                           TensorFanoutArm::kEmitConcurrent),
+                         ::testing::Values(TensorFanoutArm::kPump, TensorFanoutArm::kEmit),
                          [](const ::testing::TestParamInfo<TensorFanoutArm>& info) {
                            switch (info.param) {
                              case TensorFanoutArm::kPump:
                                return std::string{"Pump"};
                              case TensorFanoutArm::kEmit:
                                return std::string{"Emit"};
-                             case TensorFanoutArm::kEmitConcurrent:
-                               return std::string{"EmitConcurrent"};
                            }
                            return std::string{"Unknown"};
                          });
@@ -584,7 +575,7 @@ class RuntimeTensorFanoutCreditSinkOperator final : public Operator<> {
 template <std::uint64_t kStallAtValue = 0U>
 [[nodiscard]] ExecutionPlan make_runtime_tensor_fanout_credit_plan(
     const TensorFanoutArm arm, const std::shared_ptr<detail::RuntimePhaseCounters>& counters,
-    const bool disable_publication_credits = false) {
+    const bool disable_publication_credits = false, const bool cross_operator_restart = false) {
   Graph graph{unique_runtime_graph_name("runtime-tensor-fanout-experiment")};
   auto source = graph.op<RuntimeTensorFanoutCreditSourceOperator>("source");
   auto fast = graph.op<RuntimeTensorFanoutCreditSinkOperator<0U, false>>("fast");
@@ -596,19 +587,34 @@ template <std::uint64_t kStallAtValue = 0U>
   graph.partition("slow-partition").add(slow);
   const ClockKey clock = graph.add_clock<RealtimeClock>("runtime-test-clock");
   graph.set_default_clock(clock);
+  CompileOptions options;
+  if (cross_operator_restart) {
+    // Only cross-operator authority: the fast sink may request a restart of the source.
+    graph.lifecycle().allow_restart_request(fast, source);
+    options.lifecycle_transactions = LifecycleTransactionOptions{
+        .max_pending_requests = 4U,
+        .max_pending_transactions = 4U,
+        .max_receipts = 8U,
+        .max_fenced_operators = 8U,
+        .max_candidate_generations = 8U,
+        .max_events = 64U,
+        .max_audit_records = 16U,
+        .max_quiesce_records = 16U,
+        .max_rollback_records = 32U,
+    };
+  }
   ExecutionPlan plan =
       arm == TensorFanoutArm::kPump
-          ? detail::compile_with_process_local_pump_delivery(graph, CompileOptions{})
+          ? detail::compile_with_process_local_pump_delivery(graph, std::move(options))
           : detail::compile_with_process_local_fanout_experiment(
-                graph, CompileOptions{}, detail::ProcessLocalFanoutExperiment::kEmitRecipients);
+                graph, std::move(options), detail::ProcessLocalFanoutExperiment::kEmitRecipients);
   if (!plan.ok()) {
     return plan;
   }
   plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
-  if (arm == TensorFanoutArm::kEmitConcurrent || disable_publication_credits) {
+  if (disable_publication_credits) {
     auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
-    control->concurrent_admission = arm == TensorFanoutArm::kEmitConcurrent;
-    control->disable_publication_credits = disable_publication_credits;
+    control->disable_publication_credits = true;
     plan = detail::RuntimeTestPlanAccess::with_fanout_test_control(plan, std::move(control));
   }
   return plan;
@@ -696,17 +702,53 @@ TEST_P(RuntimeTensorFanoutCredits, StalledRecipientFailsTheRunWithoutCredits) {
             0U);
 }
 
+// Restart authority turns publication credits off for the plan, because a restart resets the
+// publication sequences that credits compare. Permission for one operator to request a restart of
+// another is restart authority too, so the stalled recipient takes the bounded HoloMQ retry,
+// exactly as with credits turned off, and no publication ever waits for credit.
+// REQ: CHAN-166
+TEST(RunSessionTest, CrossOperatorRestartAuthorityKeepsTheBoundedHoloMQRetry) {
+  using Probe = RuntimeTensorFanoutCreditProbe;
+  Probe::reset();
+  const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  const ExecutionPlan plan =
+      make_runtime_tensor_fanout_credit_plan<10U>(TensorFanoutArm::kPump, counters, false, true);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  RunSession session = run_async(plan);
+  if (!session.wait_for(10s)) {
+    ADD_FAILURE() << "session did not fail on the blocked publication";
+    session.request_stop();
+  }
+  session.wait();
+
+  // Key assertion: no publication waited for or was rejected by publication credit.
+  const auto snapshot = counters->snapshot();
+  const auto count = [&](const detail::RuntimePhaseCounter counter) {
+    return snapshot[detail::RuntimePhaseCounters::index(counter)];
+  };
+  EXPECT_EQ(count(detail::RuntimePhaseCounter::kChannelPublicationCreditWaits), 0U);
+  EXPECT_EQ(count(detail::RuntimePhaseCounter::kChannelPublicationCreditRejections), 0U);
+  // The stall then ends as it does without credits: HoloMQ gives up on the slow recipient after
+  // the fast one accepted, and the partial publication fails the run.
+  const int publication_error = Probe::publication_error.load();
+  EXPECT_EQ(session.termination(), RunTermination::kFailed);
+  ASSERT_FALSE(session.diagnostics().empty());
+  EXPECT_EQ(session.diagnostics().front().token, "RUNTIME_OPERATOR_CALLBACK_FAILED");
+  EXPECT_TRUE(publication_error == static_cast<int>(ErrorCode::kPublicationPartial) ||
+              publication_error == static_cast<int>(ErrorCode::kPublicationIndeterminate))
+      << "publication_error=" << publication_error;
+  EXPECT_FALSE(Probe::order_violation.load());
+}
+
 INSTANTIATE_TEST_SUITE_P(Arms, RuntimeTensorFanoutCredits,
-                         ::testing::Values(TensorFanoutArm::kPump, TensorFanoutArm::kEmit,
-                                           TensorFanoutArm::kEmitConcurrent),
+                         ::testing::Values(TensorFanoutArm::kPump, TensorFanoutArm::kEmit),
                          [](const ::testing::TestParamInfo<TensorFanoutArm>& info) {
                            switch (info.param) {
                              case TensorFanoutArm::kPump:
                                return std::string{"Pump"};
                              case TensorFanoutArm::kEmit:
                                return std::string{"Emit"};
-                             case TensorFanoutArm::kEmitConcurrent:
-                               return std::string{"EmitConcurrent"};
                            }
                            return std::string{"Unknown"};
                          });

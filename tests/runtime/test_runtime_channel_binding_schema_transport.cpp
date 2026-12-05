@@ -929,9 +929,10 @@ TEST(ChannelBindingParityTest,
   const auto reservations =
       RuntimeChannelSessionTestAccess::typed_ingress_reservations(**session, PortId{2U});
   const auto retained = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
-  const auto blocked_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
+  const auto blocked_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
   RuntimeEvent blocked_event;
-  const auto blocked_drain = (*binding)->drain(std::span<RuntimeEvent>{&blocked_event, 1U});
+  const auto blocked_drain =
+      (*binding)->drain(std::span<RuntimeEvent>{&blocked_event, 1U}, nullptr);
   observer.release.store(true, std::memory_order_release);
   ASSERT_TRUE(observer.entered.load(std::memory_order_acquire));
   ASSERT_TRUE(reservations) << runtime_error_message(reservations.error());
@@ -987,6 +988,7 @@ TEST(RuntimeChannelBinding, RejectsCorruptedDirectRetainedSchemaEnvelopeBeforeTy
       CatalogSchemaFrameCorruption::kEndpointGeneration,
       CatalogSchemaFrameCorruption::kPayloadVerifier,
       CatalogSchemaFrameCorruption::kEnvelopeAbi,
+      CatalogSchemaFrameCorruption::kTruncatedPayload,
   };
 
   for (const auto corruption : kCorruptions) {
@@ -1026,7 +1028,7 @@ TEST(RuntimeChannelBinding, RejectsCorruptedDirectRetainedSchemaEnvelopeBeforeTy
     ASSERT_TRUE(retained) << runtime_error_message(retained.error());
     EXPECT_EQ(retained->occupied_samples, 0U);
     RuntimeEvent unexpected;
-    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&unexpected, 1U});
+    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&unexpected, 1U}, nullptr);
     ASSERT_TRUE(drained) << runtime_error_message(drained.error());
     EXPECT_EQ(*drained, 0U);
 
@@ -1102,6 +1104,7 @@ TEST(RuntimeChannelBinding, RejectsCorruptedProcessLocalSchemaEnvelopeBeforeType
       CatalogSchemaFrameCorruption::kEndpointGeneration,
       CatalogSchemaFrameCorruption::kPayloadVerifier,
       CatalogSchemaFrameCorruption::kEnvelopeAbi,
+      CatalogSchemaFrameCorruption::kTruncatedPayload,
   };
 
   for (const auto corruption : kCorruptions) {
@@ -1139,7 +1142,7 @@ TEST(RuntimeChannelBinding, RejectsCorruptedProcessLocalSchemaEnvelopeBeforeType
     ASSERT_TRUE(retained) << runtime_error_message(retained.error());
     EXPECT_EQ(retained->occupied_samples, 0U);
     RuntimeEvent unexpected;
-    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&unexpected, 1U});
+    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&unexpected, 1U}, nullptr);
     ASSERT_TRUE(drained) << runtime_error_message(drained.error());
     EXPECT_EQ(*drained, 0U);
 

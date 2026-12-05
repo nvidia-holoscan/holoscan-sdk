@@ -990,6 +990,23 @@ TEST(RuntimeChannelBinding, TensorPumpUsesEventWakeBeforeTheTimedFallback) {
                             return record.point ==
                                    RuntimePhaseTracePoint::kChannelTransportWaitReturned;
                           }));
+  // Key assertion: typed Tensor ingress records its retention once, as scalar ingress does, after
+  // the transport wait returned.
+  const auto trace = counters->trace_records();
+  const auto has_point = [](const RuntimePhaseTracePoint point) {
+    return [point](const RuntimePhaseTraceRecord& record) { return record.point == point; };
+  };
+  const auto wait_returned = std::find_if(
+      trace.begin(), trace.end(), has_point(RuntimePhaseTracePoint::kChannelTransportWaitReturned));
+  const auto retained = std::find_if(
+      trace.begin(), trace.end(), has_point(RuntimePhaseTracePoint::kChannelIngressRetained));
+  ASSERT_NE(retained, trace.end());
+  EXPECT_EQ(retained->source_sequence, 1U);
+  EXPECT_LT(wait_returned, retained);
+  EXPECT_EQ(
+      std::count_if(
+          trace.begin(), trace.end(), has_point(RuntimePhaseTracePoint::kChannelIngressRetained)),
+      1);
   constexpr std::array kTensorEmitPoints{
       RuntimePhaseTracePoint::kTensorEmitStarted,
       RuntimePhaseTracePoint::kTensorEmitValidated,
@@ -1021,10 +1038,14 @@ TEST(RuntimeChannelBinding, TensorPumpUsesEventWakeBeforeTheTimedFallback) {
 // BufferHandle transfer arm. A pass-through source owns no fabricated allocation pool.
 // REQ: CHAN-085
 // REQ: CHAN-088
+// REQ: RUNTIME-100
 TEST(ChannelBindingParityTest, CrossProcessTensorPassThroughConstructsBufferHandleEndpoints) {
+  test::skip_without_cuda_device();
   TensorSessionFixture fixture;
   fixture.use_cross_process_edge();
 
+  auto counters = std::make_shared<RuntimePhaseCounters>();
+  fixture.base.plan.executable_factories.phase_counters = counters;
   auto session = RuntimeChannelSession::create(fixture.base.plan, fixture.replay);
   ASSERT_TRUE(session) << runtime_error_message(session.error());
   auto transfer =
@@ -1034,8 +1055,21 @@ TEST(ChannelBindingParityTest, CrossProcessTensorPassThroughConstructsBufferHand
   EXPECT_EQ(transfer->inline_publishers, 0U);
   EXPECT_TRUE(transfer->buffer_handle_subscriber);
   EXPECT_FALSE(transfer->inline_subscriber);
+  auto eligible = RuntimeChannelSessionTestAccess::publisher_maintenance_endpoint_count(**session);
+  ASSERT_TRUE(eligible);
+  EXPECT_EQ(*eligible, 1U);
+  ASSERT_TRUE((*session)->refresh_connections());
+  ASSERT_TRUE((*session)->arm());
   (*session)->cancel();
   EXPECT_TRUE((*session)->join());
+  const auto usage = counters->thread_usage_snapshot();
+  EXPECT_EQ(
+      usage[RuntimePhaseCounters::thread_usage_index(RuntimeThreadUsageRole::kPublisherMaintenance)]
+          .samples,
+      1U);
+  EXPECT_EQ(
+      usage[RuntimePhaseCounters::thread_usage_index(RuntimeThreadUsageRole::kChannelPump)].samples,
+      1U);
 }
 
 // An unpooled source cannot prove its concrete Tensor layout at compile time. The target's frozen
@@ -1257,6 +1291,120 @@ TEST(ChannelBindingParityTest, PassThroughTensorEnforcesProducerAxisBoundsBefore
   ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
   (*session)->cancel();
   ASSERT_TRUE((*session)->join());
+}
+
+// Tensor and descriptor-schema ingress validate the same header and clocks as scalar ingress, in
+// the same order, and each cause carries its own message naming the port and the offending value.
+// REQ: RUNTIME-017
+// REQ: RUNTIME-037
+TEST(ChannelBindingParityTest, TensorIngressNamesEachMalformedMetadataCause) {
+  TensorSessionFixture fixture;
+  fixture.base.require_direct_capture_conversion();
+  auto session = RuntimeChannelSession::create(fixture.base.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  const PortId input{2U};
+  constexpr std::array<std::int64_t, 2U> shape_2x2{2, 2};
+  const SampleMetadata canonical{
+      .sequence = 1U,
+      .byte_size = 32U,
+      .payload_kind = PayloadKind::kDescriptorBacked,
+  };
+  const auto expect_rejected = [&](const SampleMetadata metadata, const std::string_view message) {
+    auto tensor = make_contract_test_tensor(shape_2x2, DLDataType{kDLUInt, 64U, 1U});
+    ASSERT_TRUE(tensor) << runtime_error_message(tensor.error());
+    auto rejected = RuntimeChannelSessionTestAccess::inject_received_tensor(
+        **session, input, Sample<Tensor>{std::move(*tensor), metadata});
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kProtocolError);
+    EXPECT_EQ(rejected.error().message, message);
+  };
+
+  auto malformed = canonical;
+  malformed.version.minor = 1U;
+  expect_rejected(malformed,
+                  "Tensor Channel sample on port 2 carried metadata version 1.1; expected 1.0");
+  malformed = canonical;
+  malformed.sequence = 0U;
+  expect_rejected(malformed, "Tensor Channel sample on port 2 carried producer sequence 0");
+  malformed = canonical;
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  malformed.flags = static_cast<SampleFlags>(8U);
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  expect_rejected(malformed, "Tensor Channel sample on port 2 carried undefined flags 0x8");
+  malformed = canonical;
+  malformed.byte_size = 16U;
+  expect_rejected(
+      malformed,
+      "Tensor Channel sample on port 2 declared 16 payload bytes; its frozen payload admits 32");
+  malformed = canonical;
+  malformed.capture_timestamp_ns = 5;
+  expect_rejected(malformed,
+                  "Tensor Channel sample on port 2 carried capture timestamp 5 without a clock");
+  malformed = canonical;
+  malformed.capture_timestamp_ns = 5;
+  malformed.source_clock_id = ClockId{3U};
+  expect_rejected(
+      malformed,
+      "Tensor Channel sample on port 2 carried capture clock 3; the input's capture clock is 1");
+}
+
+// REQ: RUNTIME-017
+// REQ: RUNTIME-037
+TEST(ChannelBindingParityTest, TensorSchemaIngressNamesEachMalformedMetadataCause) {
+  ImageSessionFixture fixture;
+  fixture.base.require_direct_capture_conversion();
+  auto session = RuntimeChannelSession::create(fixture.base.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  const PortId input{2U};
+  constexpr std::array<std::int64_t, 2U> shape_2x2{2, 2};
+  const SampleMetadata canonical{
+      .sequence = 1U,
+      .byte_size = 32U,
+      .payload_kind = PayloadKind::kDescriptorBacked,
+  };
+  const auto expect_rejected = [&](const SampleMetadata metadata,
+                                   const std::size_t tensor_count,
+                                   const std::string_view message) {
+    std::vector<Tensor> tensors;
+    for (std::size_t index = 0U; index < tensor_count; ++index) {
+      auto tensor = make_contract_test_tensor(shape_2x2, DLDataType{kDLUInt, 64U, 1U});
+      ASSERT_TRUE(tensor) << runtime_error_message(tensor.error());
+      tensors.push_back(std::move(*tensor));
+    }
+    auto rejected = RuntimeChannelSessionTestAccess::inject_received_tensor_schema(
+        **session, input, tensors, metadata);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kProtocolError);
+    EXPECT_EQ(rejected.error().message, message);
+  };
+
+  expect_rejected(
+      canonical,
+      2U,
+      "Tensor-bearing schema sample on port 2 carried 2 Tensors; its schema declares 1");
+  auto malformed = canonical;
+  malformed.version.major = 3U;
+  expect_rejected(
+      malformed,
+      1U,
+      "Tensor-bearing schema sample on port 2 carried metadata version 3.0; expected 1.0");
+  malformed = canonical;
+  malformed.sequence = 0U;
+  expect_rejected(
+      malformed, 1U, "Tensor-bearing schema sample on port 2 carried producer sequence 0");
+  malformed = canonical;
+  malformed.byte_size = 8U;
+  expect_rejected(malformed,
+                  1U,
+                  "Tensor-bearing schema sample on port 2 declared 8 payload bytes; its frozen "
+                  "payload admits 32");
+  malformed = canonical;
+  malformed.capture_timestamp_ns = 5;
+  malformed.source_clock_id = ClockId{3U};
+  expect_rejected(malformed,
+                  1U,
+                  "Tensor-bearing schema sample on port 2 carried capture clock 3; the input's "
+                  "capture clock is 1");
 }
 
 // A catalog Tensor import retains the complete normalized logical record, not only its physical
@@ -1571,9 +1719,10 @@ TEST(ChannelBindingParityTest, RawTensorIngressRetainsExactLossyDestinationAcros
     const auto reservations =
         RuntimeChannelSessionTestAccess::typed_ingress_reservations(**session, input->id);
     const auto retained = RuntimeChannelSessionTestAccess::input_reset_state(**session, input->id);
-    const auto blocked_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
+    const auto blocked_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
     RuntimeEvent blocked_event;
-    const auto blocked_drain = (*binding)->drain(std::span<RuntimeEvent>{&blocked_event, 1U});
+    const auto blocked_drain =
+        (*binding)->drain(std::span<RuntimeEvent>{&blocked_event, 1U}, nullptr);
     const bool retry_remains_visible = (*binding)->poll_target().has_value();
     const auto terminal_probe_start_status = terminal_probe_started.wait_for(2s);
     const auto terminal_probe_status_before_release =
@@ -1606,9 +1755,9 @@ TEST(ChannelBindingParityTest, RawTensorIngressRetainsExactLossyDestinationAcros
     ASSERT_TRUE(released) << runtime_error_message(released.error());
     EXPECT_EQ(*released, 0U);
 
-    ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+    ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
     RuntimeEvent event;
-    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
     ASSERT_TRUE(drained) << runtime_error_message(drained.error());
     ASSERT_EQ(*drained, 1U);
     auto record = (*session)->temporal_sample(event.port, event.source_sequence);

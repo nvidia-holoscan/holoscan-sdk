@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <sys/un.h>
+#include <holomq/detail/buffer_pool/socket_path_capacity.hpp>
 
 namespace holomq::detail::host {
 
@@ -42,7 +42,7 @@ namespace holomq::detail::host {
 ///
 struct BufferHandleData {
   /// \c sizeof(\c sockaddr_un::sun_path) for this compile target (typically 108 on Linux).
-  static constexpr std::size_t fd_pass_socket_path_max = sizeof(::sockaddr_un::sun_path);
+  static constexpr std::size_t fd_pass_socket_path_max = kFdPassSocketPathMax;
 
   /// Creator process id; with \c shm_pool_id / \c shm_ref_count_id derives POSIX SHM attach names.
   std::uint32_t owner_pid{};
@@ -65,7 +65,7 @@ struct BufferHandleData {
   // Split generation VMM pool (zero \c gen_pool_cookie selects devicemap interleaved).
 
   /// Opaque generation VMM pool id for fd-pass import (per-pool id from \ref VmmExportedPool;
-  /// \c buffer_pool/splitmix64_id.hpp).
+  /// CSPRNG-generated capability token, see \c buffer_pool/csprng_id.hpp).
   std::uint64_t gen_pool_cookie{};
   /// Byte stride between generation words in the gen pool (typically \c
   /// k_slot_gpu_generation_bytes).

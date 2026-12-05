@@ -60,6 +60,7 @@
 #include "native_io.hpp"
 #include "native_operator.hpp"
 #include "payload.hpp"
+#include "tensor_authoring.hpp"
 #include "time.hpp"
 #include "topics.hpp"
 
@@ -624,20 +625,9 @@ PyTensorProjection PyPort::project(std::string field_name) const {
   return PyTensorProjection{*this, std::move(field_name)};
 }
 
-bool python_keyword(std::string_view name) {
-  const nb::str value{name.data(), name.size()};
-  return nb::cast<bool>(nb::module_::import_("keyword").attr("iskeyword")(value));
-}
 bool valid_port_attribute(std::string_view name) {
   const nb::str value{name.data(), name.size()};
   return nb::cast<bool>(value.attr("isidentifier")()) && !python_keyword(name);
-}
-
-std::string keyword_port_name(std::string_view name) {
-  if (name.size() > 1U && name.back() == '_' && python_keyword(name.substr(0U, name.size() - 1U))) {
-    return std::string{name.substr(0U, name.size() - 1U)};
-  }
-  return std::string{name};
 }
 
 // Represents one graph-owned registered Operator instance and exposes its reflected ports and
@@ -658,12 +648,14 @@ class PyOperator {
 
   PyOperator(authoring::OpaqueOperatorRef reference, Graph* graph, std::vector<PortRecord> ports,
              std::string instance_name, std::string type_name,
-             HostedParameterSnapshot hosted_parameters, nb::dict params)
+             HostedParameterSnapshot hosted_parameters, nb::dict params,
+             std::vector<std::pair<std::string, std::string>> aliases)
       : reference_(std::move(reference)),
         graph_(graph),
         ports_(std::make_shared<std::vector<PortRecord>>(std::move(ports))),
         instance_name_(std::move(instance_name)),
         type_name_(std::move(type_name)),
+        port_aliases_(std::move(aliases)),
         hosted_parameters_(std::move(hosted_parameters)),
         param_schema_(hosted_parameters_.schema()),
         params_(std::move(params)) {}
@@ -726,6 +718,13 @@ class PyOperator {
         *ports_, [&](const PortRecord& port_record) { return port_record.name == name; });
     const std::string port_name = exact ? name : keyword_port_name(name);
     const PortRecord* found = find_port(port_name);
+    if (found == nullptr) {
+      const auto alias =
+          std::ranges::find_if(port_aliases_, [&](const auto& item) { return item.first == name; });
+      if (alias != port_aliases_.end()) {
+        found = find_port(alias->second);
+      }
+    }
     if (found == nullptr) {
       PyErr_Format(PyExc_AttributeError,
                    "OperatorHandle '%.*s' has no port attribute '%.*s'",
@@ -807,6 +806,7 @@ class PyOperator {
   std::shared_ptr<std::vector<PortRecord>> ports_;
   std::string instance_name_;
   std::string type_name_;
+  std::vector<std::pair<std::string, std::string>> port_aliases_;
   HostedParameterSnapshot hosted_parameters_;
   const ParamSchemaDescriptor* param_schema_{};
   nb::dict params_;
@@ -835,8 +835,9 @@ std::vector<authoring::OpaqueOperatorRef> operator_references(const nb::args& op
 // Adapts the erased C++ port configurator to Python's fluent mutation surface.
 class PyPortConfigurator {
  public:
-  explicit PyPortConfigurator(authoring::OpaquePortConfigurator configurator)
-      : configurator_(std::move(configurator)) {}
+  PyPortConfigurator(authoring::OpaquePortConfigurator configurator,
+                     const authoring::RegisteredPayloadType* payload)
+      : configurator_(std::move(configurator)), payload_(payload) {}
   PyPortConfigurator& queue_depth(std::uint32_t depth) {
     configurator_.queue_depth(depth);
     return *this;
@@ -853,9 +854,30 @@ class PyPortConfigurator {
     configurator_.diagnostic_alias(alias);
     return *this;
   }
+  PyPortConfigurator& expects_tensor(const PyTensorInputSpec& spec) {
+    configurator_.expects_tensor(spec.value());
+    return *this;
+  }
+  PyPortConfigurator& produces_tensor(const PyTensorOutputSpec& spec) {
+    configurator_.produces_tensor(spec.value());
+    return *this;
+  }
+  PyPortConfigurator& produces_field(const std::string& field, nb::handle values) {
+    if (payload_ == nullptr || payload_->author_field_constraint == nullptr) {
+      throw RuntimeError{Error{ErrorCode::kNotSupported, "AUTHORING_PAYLOAD_TYPE_UNSUPPORTED"}};
+    }
+    const auto listed = field_value_list(values, "GRAPH_FIELD_CONSTRAINT_INVALID");
+    auto authored = payload_->author_field_constraint(field, listed);
+    if (!authored) {
+      throw RuntimeError{authored.error()};
+    }
+    configurator_.produces_field(*authored);
+    return *this;
+  }
 
  private:
   authoring::OpaquePortConfigurator configurator_;
+  const authoring::RegisteredPayloadType* payload_{};
 };
 
 // Adapts the erased C++ flow reference to Python's fluent edge-policy surface.
@@ -1022,21 +1044,39 @@ class ConnectionOptionsStorage {
   std::optional<std::string> topic_name_;
 };
 
+nb::object construct_prepared_native_operator(Graph& graph, const std::string& instance_name,
+                                              PreparedNativeOperator& prepared,
+                                              nb::handle callback_owner) {
+  PythonCallbackOwners* owners{};
+  if (!prepared.providers->empty()) {
+    if (!callback_owner.is_valid())
+      throw RuntimeError{Error{ErrorCode::kInvalidArgument, "RESOURCE_PROVIDER_OWNER_REQUIRED"}};
+    owners = python_callback_owners(callback_owner, true);
+    owners->reserve_all(*prepared.providers, PreparedNativeOperator::kMaximumPrototypeObjects);
+  }
+  // As for registry rows, prepare the wrapper before mutation and publish after commit.
+  nb::object result = nb::cast(PyOperator{authoring::OpaqueOperatorRef{},
+                                          &graph,
+                                          {},
+                                          instance_name,
+                                          std::move(prepared.type_name),
+                                          std::move(prepared.parameters),
+                                          std::move(prepared.values),
+                                          std::move(prepared.port_aliases)},
+                               nb::rv_policy::move);
+  nb::inst_ptr<PyOperator>(result)->publish(
+      add_native_operator(graph, instance_name, prepared, *owners));
+  if (owners != nullptr)
+    owners->adopt_reserved(*prepared.providers);
+  return result;
+}
+
 nb::object construct_python_operator(Graph& graph, nb::handle type_or_name,
                                      const std::string& instance_name, const nb::kwargs& params,
-                                     nb::handle callback_owner = {}) {
+                                     nb::handle callback_owner = {},
+                                     bool allow_constructor_callbacks = true) {
   if (auto prepared = prepare_native_operator(type_or_name, params)) {
-    // As for registry rows, prepare the wrapper before mutation and publish after commit.
-    nb::object result = nb::cast(PyOperator{authoring::OpaqueOperatorRef{},
-                                            &graph,
-                                            {},
-                                            instance_name,
-                                            std::move(prepared->type_name),
-                                            std::move(prepared->parameters),
-                                            std::move(prepared->values)},
-                                 nb::rv_policy::move);
-    nb::inst_ptr<PyOperator>(result)->publish(add_native_operator(graph, instance_name, *prepared));
-    return result;
+    return construct_prepared_native_operator(graph, instance_name, *prepared, callback_owner);
   }
   const std::string type_name = registry_name(type_or_name, "OPERATOR");
   auto row_result = authoring::authoring_registry().operator_type(type_name);
@@ -1100,7 +1140,7 @@ nb::object construct_python_operator(Graph& graph, nb::handle type_or_name,
   // This Graph object owns adapted Python callbacks where cyclic GC can see them.
   PythonCallbackOwners* callback_owners = nullptr;
   if (!callback_states.empty()) {
-    if (!callback_owner.is_valid()) {
+    if (!allow_constructor_callbacks || !callback_owner.is_valid()) {
       throw RuntimeError{
           Error{ErrorCode::kNotSupported, "PYTHON_CONSTRUCTOR_CALLBACK_OWNER_REQUIRED"}};
     }
@@ -1280,9 +1320,10 @@ class PyGraph {
     }
     mark_local_authoring();
     if (port.direction() == PortDirection::kInput) {
-      return PyPortConfigurator{payload->get().configure_input(graph(), reference)};
+      return PyPortConfigurator{payload->get().configure_input(graph(), reference),
+                                &payload->get()};
     }
-    return PyPortConfigurator{payload->get().configure_output(graph(), reference)};
+    return PyPortConfigurator{payload->get().configure_output(graph(), reference), &payload->get()};
   }
   [[nodiscard]] PyFlowConfigurator configure(const PyFlow& flow) {
     flow.flow_.validate_owner(graph());
@@ -1537,7 +1578,25 @@ struct HostedInterfaceDefinition {
   PortDirection direction{PortDirection::kInput};
   const RegisteredPayloadType* payload{};
   std::string port_name;
+  const char* operator_only_keyword{};  ///< First Operator-only keyword the descriptor sets.
 };
+
+// Names the first port-contract keyword a descriptor sets; Graph interfaces accept none of them.
+const char* operator_only_keyword(const NativePortDefinition& port) {
+  if (!port.tensor_spec.borrow().is_none()) {
+    return "tensor_spec";
+  }
+  if (!port.preserves.borrow().is_none()) {
+    return "preserves";
+  }
+  if (port.discover_facts) {
+    return "discover_facts";
+  }
+  if (!port.field_values.borrow().is_none()) {
+    return "field_values";
+  }
+  return nullptr;
+}
 
 // Collects inherited Python port descriptors and builds the shared interface table used by the
 // hosted Graph, its Python instance, and every weak GraphHandle wrapper.
@@ -1553,8 +1612,9 @@ std::shared_ptr<HostedGraphControl> make_hosted_control(nb::handle instance) {
       const std::string attribute_name = nb::cast<std::string>(item[0]);
       const nb::handle value = item[1];
       if (auto port = native_port_definition(value, attribute_name)) {
-        attributes[attribute_name] =
-            HostedInterfaceDefinition{port->direction, port->payload, std::move(port->port_name)};
+        const char* keyword = operator_only_keyword(*port);
+        attributes[attribute_name] = HostedInterfaceDefinition{
+            port->direction, port->payload, std::move(port->port_name), keyword};
       } else {
         attributes.erase(attribute_name);
       }
@@ -1563,6 +1623,21 @@ std::shared_ptr<HostedGraphControl> make_hosted_control(nb::handle instance) {
 
   auto control = std::make_shared<HostedGraphControl>();
   control->type_name = nb::cast<std::string>(python_type.attr("__name__"));
+  // A Graph interface takes its contract from the member port compose() exports through it.
+  // Checked after the MRO walk, so a subclass that redeclares the interface without the keyword
+  // is accepted.
+  for (const auto& [attribute_name, definition] : attributes) {
+    if (definition.operator_only_keyword != nullptr) {
+      throw nb::type_error(
+          fmt::format("Graph interface {}.{} sets {}=, which applies only to Operator ports; "
+                      "declare it on the Operator port that compose() exports through this "
+                      "interface",
+                      control->type_name,
+                      attribute_name,
+                      definition.operator_only_keyword)
+              .c_str());
+    }
+  }
   for (const auto& [attribute_name, definition] : attributes) {
     auto [_, inserted] = control->interfaces.try_emplace(
         definition.port_name,
@@ -1912,9 +1987,10 @@ PyGraph& PyGraph::bind_clock(const PyEmbeddedGraph& child, const PyClockKey& chi
 }  // namespace
 
 authoring::OpaqueOperatorRef add_python_operator(Graph& graph, nb::handle type,
-                                                 std::string_view name, const nb::dict& params) {
-  const nb::object result =
-      construct_python_operator(graph, type, std::string{name}, nb::borrow<nb::kwargs>(params));
+                                                 std::string_view name, const nb::dict& params,
+                                                 nb::handle carrier) {
+  const nb::object result = construct_python_operator(
+      graph, type, std::string{name}, nb::borrow<nb::kwargs>(params), carrier, false);
   return nb::inst_ptr<PyOperator>(result)->reference();
 }
 
@@ -2009,6 +2085,13 @@ void python_lifecycle_allow_restart_request(GraphLifecycleBuilder& lifecycle, nb
                                             nb::handle target) {
   nb::cast<const PyOperator&>(requester).lifecycle_allow_restart_request(
       lifecycle, nb::cast<const PyOperator&>(target));
+}
+
+authoring::OpaqueOperatorRef python_operator_reference(nb::handle value) {
+  if (!nb::isinstance<PyOperator>(value)) {
+    throw nb::type_error("BINDING_OPERATOR_REQUIRED");
+  }
+  return nb::cast<const PyOperator&>(value).reference();
 }
 
 std::string python_operator_name(nb::handle value) {
@@ -2143,7 +2226,25 @@ void init_graph(nb::module_& module) {
       .def("diagnostic_alias",
            &PyPortConfigurator::diagnostic_alias,
            nb::arg("alias"),
-           nb::rv_policy::reference_internal);
+           nb::rv_policy::reference_internal)
+      .def("expects_tensor",
+           &PyPortConfigurator::expects_tensor,
+           nb::arg("spec"),
+           nb::rv_policy::reference_internal,
+           doc::graph::kPortConfiguratorExpectsTensor)
+      .def("produces_tensor",
+           &PyPortConfigurator::produces_tensor,
+           nb::arg("spec"),
+           nb::rv_policy::reference_internal,
+           doc::graph::kPortConfiguratorProducesTensor)
+      .def("produces_field",
+           &PyPortConfigurator::produces_field,
+           nb::arg("field"),
+           nb::arg("values"),
+           nb::sig("def produces_field(self, field: str, values: int | "
+                   "collections.abc.Iterable[int]) -> holoscan.PortConfigurator"),
+           nb::rv_policy::reference_internal,
+           doc::graph::kPortConfiguratorProducesField);
 
   auto flow_configurator_type = python::bind_class_in_module<PyFlowConfigurator>(
       module, "holoscan", "FlowConfigurator", doc::graph::kFlowConfigurator);

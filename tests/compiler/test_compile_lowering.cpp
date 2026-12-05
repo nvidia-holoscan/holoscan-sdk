@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -17,12 +18,14 @@
 #include <utility>
 
 #include <holoscan/time/manual_clock.hpp>
+#include <holoscan/time/realtime_clock.hpp>
 
 #include "artifact_test_support.hpp"
 #include "compile_test_graph.hpp"
 #include "compiler/execution_plan_state.hpp"
 #include "compiler/plan_artifact_serialization.hpp"
 #include "compiler/plan_generation.hpp"
+#include "core/diagnostic_registry.hpp"
 
 namespace holoscan {
 namespace {
@@ -38,6 +41,33 @@ class DefaultClockReadinessOperator : public Operator<> {
   expected<void, Error> compute(ExecutionContext&) override { return {}; }
 
   NotificationSource notification;
+};
+
+class SelectedClockReadinessOperator final : public Operator<> {
+ public:
+  explicit SelectedClockReadinessOperator(ClockKey clock) : clock_(std::move(clock)) {}
+  void setup(OperatorSpec& spec) override {
+    spec.notification_source(notification_, "ready").capacity(1).clock(clock_);
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+ private:
+  ClockKey clock_;
+  NotificationSource notification_;
+};
+
+class ReferencedReadinessOperator final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.notification_source(active_, "active").capacity(1);
+    spec.notification_source(unused_, "unused").capacity(1);
+  }
+  Contract contract() const override { return Contract{}.trigger(OnNotified{active_}); }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+ private:
+  NotificationSource active_;
+  NotificationSource unused_;
 };
 
 class CudaGraphCaptureEligibleOperator : public Operator<> {
@@ -330,6 +360,33 @@ TEST(CompileLowering, CanonicalizesTopologyReadinessAndClockDomains) {
 }
 
 // REQ: COMPILE-007
+TEST(CompileLowering, ReadinessDispositionTracksResolvedContractUse) {
+  Graph graph{"readiness-disposition"};
+  graph.op<ReferencedReadinessOperator>("source");
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto readiness = plan.readiness();
+  ASSERT_EQ(readiness.size(), 2U);
+  const auto active = std::ranges::find(readiness, "active", &ReadinessPlanRecord::name);
+  const auto unused = std::ranges::find(readiness, "unused", &ReadinessPlanRecord::name);
+  ASSERT_NE(active, readiness.end());
+  ASSERT_NE(unused, readiness.end());
+  EXPECT_TRUE(active->referenced);
+  EXPECT_TRUE(active->materialized);
+  EXPECT_EQ(active->disposition_reason, DiagnosticId{});
+  EXPECT_FALSE(unused->referenced);
+  EXPECT_FALSE(unused->materialized);
+  EXPECT_EQ(unused->disposition_reason, detail::diagnostic_id("READINESS_SOURCE_UNUSED"));
+  ASSERT_EQ(plan.diagnostics().size(), 1U);
+  const auto& warning = plan.diagnostics().front();
+  EXPECT_EQ(warning.id, unused->disposition_reason);
+  EXPECT_EQ(warning.token, "READINESS_SOURCE_UNUSED");
+  EXPECT_EQ(warning.severity, DiagnosticSeverity::kWarning);
+  EXPECT_EQ(warning.source.vertex, unused->owner);
+}
+
+// REQ: COMPILE-007
 TEST(CompileLowering, RejectsMissingReadinessClockDeclarations) {
   Graph graph{"missing-clock"};
   (void)graph.op<test::CompileReadinessOperator>("ready");
@@ -338,6 +395,37 @@ TEST(CompileLowering, RejectsMissingReadinessClockDeclarations) {
   EXPECT_TRUE(test::has_diagnostic(plan, "READINESS_CLOCK_UNDECLARED"));
   EXPECT_TRUE(plan.clock_catalog().clocks.empty());
   EXPECT_TRUE(plan.readiness().empty());
+}
+
+// REQ: COMPILE-007
+TEST(CompileLowering, MissingReadinessClockIdentifiesTheAffectedOwnerSourceAndRemedy) {
+  for (const bool missing_default : {false, true}) {
+    SCOPED_TRACE(missing_default);
+    Graph graph{"clock-diagnostic"};
+    const auto clock = graph.add_clock<RealtimeClock>("present");
+    graph.op<SelectedClockReadinessOperator>("first", clock);
+    graph.op<SelectedClockReadinessOperator>(
+        "second", missing_default ? ClockKey{} : ClockKey::named("missing"));
+    // Key setup: both owners declare a local source named ready. Only second lacks its clock.
+    const auto plan = compile(graph);
+    ASSERT_FALSE(plan.ok());
+    const std::string_view token =
+        missing_default ? "READINESS_DEFAULT_CLOCK_UNDECLARED" : "READINESS_CLOCK_UNDECLARED";
+    const auto diagnostic = std::ranges::find_if(
+        plan.diagnostics(), [&](const auto& row) { return row.token == token; });
+    ASSERT_NE(diagnostic, plan.diagnostics().end());
+    ASSERT_TRUE(diagnostic->detail.has_value());
+    EXPECT_EQ(diagnostic->detail->operator_path, "second");
+    EXPECT_NE(diagnostic->source.vertex.value, 0U);
+    EXPECT_EQ(diagnostic->detail->error.code, ErrorCode::kNotFound);
+    EXPECT_NE(diagnostic->detail->error.message.find("source=ready"), std::string::npos);
+    EXPECT_NE(diagnostic->detail->error.message.find(missing_default ? "default" : "missing"),
+              std::string::npos);
+    EXPECT_NE(diagnostic->detail->error.message.find("remedy="), std::string::npos);
+    EXPECT_FALSE(diagnostic->required.empty());
+    EXPECT_FALSE(diagnostic->provided.empty());
+    EXPECT_TRUE(plan.readiness().empty());
+  }
 }
 
 // Accepted graph calls set_default_clock; rejected graph declares a clock but never
@@ -489,7 +577,7 @@ TEST(CompileLowering, PublishesValidatedCUDAGraphCapturePlan) {
   ASSERT_FALSE(plan.ok());
   EXPECT_TRUE(test::has_diagnostic(plan, "CUDA_GRAPH_EXECUTION_REGION_INVALID"));
   EXPECT_FALSE(test::has_diagnostic(plan, "CUDA_GRAPH_REGION_INVALID"));
-  EXPECT_FALSE(test::has_diagnostic(plan, "SPIN_UNPLACED"));
+  EXPECT_FALSE(test::has_diagnostic(plan, "CONDITION_POLL_PLACEMENT_INVALID"));
   const auto* state = detail::ExecutionPlanAccess::state(plan);
   ASSERT_NE(state, nullptr);
   ASSERT_EQ(state->cuda_graph_capture_plans.size(), 1U);
@@ -522,7 +610,7 @@ TEST(CompileLowering, CudaGraphDeclarationArtifactMatchesNormalizedBaseline) {
   const ExecutionPlan normalized_plan = detail::ExecutionPlanAccess::make(std::move(normalized));
 
   const std::string golden_path =
-      std::string(HOLOSCAN_COMPILER_TEST_DATA_DIR) + "/cuda_graph_declaration.v9.normalized.json";
+      std::string(HOLOSCAN_COMPILER_TEST_DATA_DIR) + "/cuda_graph_declaration.v14.normalized.json";
   std::ifstream golden_stream{golden_path, std::ios::binary};
   ASSERT_TRUE(golden_stream.is_open()) << golden_path;
   const std::string golden{std::istreambuf_iterator<char>{golden_stream},

@@ -135,7 +135,9 @@ namespace holoscan::detail {
                                                    aggregate.restart.aggregate_vertices);
 }
 
-[[nodiscard]] bool RunSessionState::fence_runtime_restart_state(ReadyRunState& state) noexcept {
+// Retirement is destructive: preserve frozen candidates until forward lifecycle succeeds.
+[[nodiscard]] bool RunSessionState::retire_restart_frozen_candidates(
+    ReadyRunState& state) noexcept {
   for (const std::size_t receiver : state.restart.receivers) {
     auto canceled = state.dispatcher->cancel_receiver(receiver);
     if (!canceled) {
@@ -152,7 +154,7 @@ namespace holoscan::detail {
       ++retired;
     }
     // Every active Dispatcher slot has exactly one coordinator witness. A mismatch means the
-    // restart fence could not establish an exact-once retirement boundary.
+    // restart publication could not establish an exact-once retirement boundary.
     if (retired != *canceled) {
       return false;
     }
@@ -163,6 +165,11 @@ namespace holoscan::detail {
 [[nodiscard]] bool RunSessionState::fence_runtime_restart(
     GraphExec& exec, std::span<ReadyRunState> states, std::span<const OperatorInstanceId> members,
     LifecycleStage from_stage, bool& channels_quiesced) noexcept {
+  const RuntimeLifecycleProgressScope restart_fence{
+      lifecycle_progress_.get(),
+      {.kind = RuntimeLifecycleProgressKind::kRetirementFence,
+       .fence = RuntimeLifecycleFence::kRestart,
+       .phase = LifecycleTransitionPhase::kPreRestartTeardown}};
   channels_quiesced = false;
   // A lifecycle request can become visible immediately after an input EOS witness retires,
   // before the ordinary owner loop gets another chance to finish its terminal drain.  Complete
@@ -179,9 +186,15 @@ namespace holoscan::detail {
     return false;
   }
   ReadyRunState& aggregate = states.front();
+  if (aggregate.notifications != nullptr &&
+      aggregate.notifications->has_ended_source(aggregate.restart.aggregate_vertices)) {
+    return false;
+  }
   if (aggregate.notifications != nullptr) {
     aggregate.notifications->begin_restart(aggregate.restart.aggregate_vertices);
   }
+  if (readiness_registry_)
+    readiness_registry_->fence_callbacks(aggregate.restart.aggregate_vertices);
   const auto fail_restart_fence = [&]() noexcept {
     if (aggregate.notifications != nullptr) {
       aggregate.notifications->rollback_restart(aggregate.restart.aggregate_vertices);
@@ -218,11 +231,6 @@ namespace holoscan::detail {
     }
     channels_quiesced = true;
   }
-  for (ReadyRunState& state : states) {
-    if (!fence_runtime_restart_state(state)) {
-      return fail_restart_fence();
-    }
-  }
   if (tensor_resources_ != nullptr) {
     auto fenced = tensor_resources_->begin_restart(members, from_stage);
     if (!fenced) {
@@ -244,8 +252,12 @@ namespace holoscan::detail {
     for (std::size_t index = 0U; index < *canceled; ++index) {
       const RuntimeEvent& event = state.restart.events[index];
       PortBinding* const binding = physical_binding_for(state, event.source);
-      if (binding != nullptr && !binding->retire(event.source_sequence)) {
-        return false;
+      if (binding != nullptr) {
+        if (auto retired = binding->retire(event.source_sequence); !retired) {
+          if (readiness_registry_)
+            readiness_registry_->latch_retirement_failure(event.source, retired.error());
+          return false;
+        }
       }
     }
   }
@@ -266,14 +278,16 @@ namespace holoscan::detail {
     }
     RuntimeEvent event;
     for (;;) {
-      auto drained = binding->drain({&event, 1U});
+      auto drained = binding->drain({&event, 1U}, nullptr);
       if (!drained || *drained > 1U) {
         return false;
       }
       if (*drained == 0U) {
         break;
       }
-      if (!binding->retire(event.source_sequence)) {
+      if (auto retired = binding->retire(event.source_sequence); !retired) {
+        if (readiness_registry_)
+          readiness_registry_->latch_retirement_failure(event.source, retired.error());
         return false;
       }
     }
@@ -355,6 +369,12 @@ namespace holoscan::detail {
         input_terminal_receiver_state(state, receiver);
     if (terminal != nullptr) {
       terminal->phase = InputTerminalDrainPhase::kOpen;
+      const auto active = std::find(state.active_input_terminal_receivers.begin(),
+                                    state.active_input_terminal_receivers.end(),
+                                    receiver);
+      if (active != state.active_input_terminal_receivers.end()) {
+        state.active_input_terminal_receivers.erase(active);
+      }
       const auto closed = std::find(state.closed_input_terminal_receivers.begin(),
                                     state.closed_input_terminal_receivers.end(),
                                     receiver);
@@ -392,7 +412,12 @@ namespace holoscan::detail {
                 target_instance->vertex) == aggregate.restart.aggregate_member_vertices.end()) {
     return false;
   }
+  // Forward lifecycle succeeded. The first frozen-candidate retirement begins irreversible
+  // publication, before Channel transport commit. Every failure from here is fail-stopped.
   for (ReadyRunState& state : states) {
+    if (!retire_restart_frozen_candidates(state)) {
+      return false;
+    }
     if (!retire_restart_witnesses(state)) {
       return false;
     }
@@ -409,10 +434,9 @@ namespace holoscan::detail {
     return false;
   }
   if (channels_quiesced) {
-    // Channel commit is the irreversible transport-discard boundary. Every failure after this
-    // point is fail-stopped by process_pending_restarts(); no runner may resume an activation
-    // against a partially published generation, and rollback must not resurrect discarded
-    // ingress.
+    // Frozen retirement already crossed the irreversible publication boundary. Channel commit
+    // now discards the bounded old transport prefix; a failure still fail-stops, never restoring
+    // consumed witnesses or ingress through rollback.
     auto committed = aggregate.channels->commit_restart(aggregate.restart.aggregate_member_vertices,
                                                         aggregate.restart.aggregate_vertices);
     // `restart_scope_uses_channels()` proved that this lifecycle incident owns at least one
@@ -452,6 +476,12 @@ namespace holoscan::detail {
       !aggregate.notifications->publish_restart(aggregate.restart.aggregate_vertices)) {
     return false;
   }
+  if (readiness_registry_)
+    readiness_registry_->publish_restart(aggregate.restart.aggregate_vertices);
+  if (!install_callback_registrations(aggregate.notifications,
+                                      aggregate.restart.aggregate_vertices,
+                                      LifecycleTransitionPhase::kRestartForward))
+    return false;
   return static_cast<bool>(rate_state_->publish_candidate());
 }
 
@@ -468,17 +498,22 @@ namespace holoscan::detail {
   if (aggregate.notifications != nullptr) {
     aggregate.notifications->rollback_restart(aggregate.restart.aggregate_vertices);
   }
+  const bool callbacks_restored =
+      install_callback_registrations(aggregate.notifications,
+                                     aggregate.restart.aggregate_vertices,
+                                     LifecycleTransitionPhase::kRestoreOld);
   if (channel_session_ != nullptr) {
     channel_session_->discard_rate_candidate_active_depths();
   }
   discard_rate_candidate_temporal_depths(states);
-  return tensor_rolled_back && channels_rearmed;
+  return tensor_rolled_back && channels_rearmed && callbacks_restored;
 }
 
 // Restart processing is one rollback-capable transaction across all runtime subsystems.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] bool RunSessionState::process_pending_restarts(
     GraphExec& exec, std::span<ReadyRunState> states) noexcept {
+  lifecycle_control_->progress_drains();
   if (states.empty()) {
     return false;
   }

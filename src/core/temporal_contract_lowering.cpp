@@ -4,6 +4,7 @@
  */
 
 #include "temporal_contract_lowering.hpp"
+#include "condition_internal.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -34,6 +35,7 @@ namespace {
     case TemporalTriggerKind::kNotified:
     case TemporalTriggerKind::kDoorbell:
     case TemporalTriggerKind::kSpin:
+    case TemporalTriggerKind::kCondition:
       return TemporalRecordReferenceKind::kReadinessWitness;
     case TemporalTriggerKind::kAligned:
       return TemporalRecordReferenceKind::kAlignedHigh;
@@ -64,6 +66,8 @@ namespace {
       return TemporalRecordTriggerKind::kDoorbell;
     case TemporalTriggerKind::kSpin:
       return TemporalRecordTriggerKind::kSpin;
+    case TemporalTriggerKind::kCondition:
+      return TemporalRecordTriggerKind::kCondition;
     case TemporalTriggerKind::kAligned:
       return TemporalRecordTriggerKind::kAligned;
     case TemporalTriggerKind::kWindow:
@@ -293,6 +297,11 @@ expected<LoweredTemporalRecords, Error> lower_temporal_contract_records(
     case TemporalTriggerKind::kNotified:
     case TemporalTriggerKind::kDoorbell:
     case TemporalTriggerKind::kSpin:
+    case TemporalTriggerKind::kCondition:
+      if (snapshot.trigger.kind == TemporalTriggerKind::kCondition) {
+        lowered.contract.condition =
+            condition_record(snapshot.trigger.condition, snapshot.trigger.condition_firing);
+      }
       lowered.contract.trigger_source = snapshot.trigger.source_id;
       lowered.contract.source_provenance = context.source_provenance;
       break;

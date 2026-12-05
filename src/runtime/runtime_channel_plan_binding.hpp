@@ -77,7 +77,7 @@ find_inline_descriptor_tensor_contract(
     const RuntimePortTypeOps* ops, const PortPlanRecord& port,
     const ChannelServiceStaticPlanRecord& service, const ChannelEndpointRecord& endpoint) noexcept;
 
-[[nodiscard]] bool runtime_external_tensor_uses_unsupported_strides(
+[[nodiscard]] bool runtime_external_tensor_requires_unsupported_strided_copy(
     const RuntimePortTypeOps* ops, const PortPlanRecord& port,
     const ChannelServiceStaticPlanRecord& service, const ChannelEndpointRecord& endpoint) noexcept;
 

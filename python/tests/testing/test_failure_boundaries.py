@@ -61,7 +61,7 @@ def test_hosted_startup_and_cleanup_failures_preserve_result_and_allow_fresh_ret
         assert all(error.code == hs.errors.ErrorCode.INVALID_ARGUMENT for error in errors)
         assert all("test_failure_boundaries.py" in error.message for error in errors)
         observed_calls = list(calls)
-        assert f"testing {callback} failure" in result.describe_failure()
+        assert f"testing {callback} failure" in " ".join(result.describe_failure().split())
         assert result.values("out") == prefix
         assert calls == observed_calls
 

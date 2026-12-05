@@ -13,12 +13,15 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -53,7 +56,13 @@ constexpr std::chrono::seconds kRunTimeout = 30s;
 constexpr std::size_t kTicks = 3U;
 constexpr DLDataType kUInt8{kDLUInt, 8U, 1U};
 
-// Fixture describing one synthetic ImageT frame.
+// Explicit Tensor layout for Nv12_StridedBacking_Accepted.
+struct StridedBacking {
+  std::array<int64_t, 2> shape;
+  std::array<int64_t, 2> byte_strides;
+};
+
+// Fixture describing a synthetic ImageT frame, for example Nv12_Bt601_ProducesExpectedShape.
 struct ImageFrame {
   schema::ImageEncoding encoding{schema::ImageEncoding_CUSTOM};
   schema::ColorSpace color_space{schema::ColorSpace_UNSPECIFIED};
@@ -61,6 +70,7 @@ struct ImageFrame {
   int32_t height{};
   std::vector<std::uint8_t> host_bytes;                 // Raw byte layout of the frame.
   std::vector<schema::ImagePlaneLayout> plane_layouts;  // Empty for single-plane encodings.
+  std::optional<StridedBacking> strided_backing;
 };
 
 // Build a uniform NV12 frame: Y plane filled with `y_value`, CbCr plane filled with `chroma_value`.
@@ -110,7 +120,8 @@ struct ImageFrame {
   return frame;
 }
 
-// Emits `kTicks` copies of a fixed ImageT frame onto its Output<schema::ImageT> port.
+// Emits a fixed ImageT frame for Nv12_Bt601_ProducesExpectedShape and the other image runtime
+// tests.
 class ImageFeeder final : public holoscan::Operator<> {
  public:
   ImageFeeder(std::string port_name, ImageFrame frame, std::size_t ticks)
@@ -118,15 +129,26 @@ class ImageFeeder final : public holoscan::Operator<> {
 
   void setup(holoscan::OperatorSpec& spec) override {
     const std::size_t max_bytes = frame_.host_bytes.size();
+    holoscan::TensorRepresentation representation{.memory_kind = holoscan::MemoryKind::kCudaDevice,
+                                                  .dtype = kUInt8};
+    holoscan::TensorBounds bounds{.max_rank = 3U, .max_byte_span = max_bytes};
+    std::array<holoscan::TensorAxisBounds, 2> axes{};
+    if (const auto& backing = frame_.strided_backing) {
+      for (std::size_t axis = 0; axis < axes.size(); ++axis) {
+        axes[axis] = {static_cast<std::uint64_t>(backing->shape[axis]),
+                      static_cast<std::uint64_t>(backing->byte_strides[axis])};
+      }
+      representation.rank = static_cast<std::uint32_t>(axes.size());
+      representation.strides = holoscan::TensorStridePolicy::kBoundedStrided;
+      bounds.max_rank = representation.rank;
+      bounds.axes = axes;
+    }
     spec.output(output_, port_name_)
+        .produces_field(holoscan::schema::ImageFields::encoding, {frame_.encoding})
         .tensor_field(holoscan::schema::ImageTensorFields::data)
         .produces_tensor(holoscan::TensorOutputSpec{
-            .representation =
-                holoscan::TensorRepresentation{
-                    .memory_kind = holoscan::MemoryKind::kCudaDevice,
-                    .dtype = kUInt8,
-                },
-            .bounds = holoscan::TensorBounds{.max_rank = 3U, .max_byte_span = max_bytes},
+            .representation = representation,
+            .bounds = bounds,
             .storage = holoscan::TensorOutputStorage::kRuntimePool,
         });
   }
@@ -146,23 +168,28 @@ class ImageFeeder final : public holoscan::Operator<> {
     if (stream == nullptr) {
       return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kNotSupported});
     }
-    // RGB8 emits rank-3 [H, W, 3] so a downstream `Input<Tensor>` projection can decode
-    // the tensor without needing ImageT metadata for geometry. NV12/I420 have no such rank-3
-    // layout and emit a flat byte buffer whose planes are found via ImageT.plane_layouts.
-    std::vector<int64_t> shape;
-    if (frame_.encoding == holoscan::schema::ImageEncoding_RGB8) {
-      shape = {frame_.height, frame_.width, 3};
-    } else {
-      shape = {static_cast<int64_t>(frame_.host_bytes.size())};
+    // RGB8 has a packed rank-3 representation for projected Tensor inputs. Multi-plane formats
+    // use a flat byte buffer by default or a strided Tensor when the test specifies one.
+    const std::array<int64_t, 3> rgb_shape{frame_.height, frame_.width, 3};
+    const std::array<int64_t, 1> flat_shape{static_cast<int64_t>(frame_.host_bytes.size())};
+    holoscan::TensorLoanRequest request{.shape = flat_shape, .dtype = kUInt8};
+    if (const auto& backing = frame_.strided_backing) {
+      request.shape = backing->shape;
+      request.byte_strides = holoscan::TensorByteStridesSpan{backing->byte_strides};
+    } else if (frame_.encoding == holoscan::schema::ImageEncoding_RGB8) {
+      request.shape = rgb_shape;
     }
-    auto loan =
-        output_.allocate_tensor(holoscan::TensorLoanRequest{.shape = shape, .dtype = kUInt8});
+    auto loan = output_.allocate_tensor(request);
     if (!loan) {
       return holoscan::make_unexpected(std::move(loan).error());
     }
     auto writer = loan->write(context.cuda_stream());
     if (!writer) {
       return holoscan::make_unexpected(std::move(writer).error());
+    }
+    if (writer->byte_size() != frame_.host_bytes.size()) {
+      return holoscan::make_unexpected(
+          holoscan::Error{holoscan::ErrorCode::kFailure, "unexpected ImageT backing span"});
     }
     if (cudaMemcpyAsync(writer->data(),
                         frame_.host_bytes.data(),
@@ -232,6 +259,7 @@ struct Observation {
   static inline std::vector<std::uint8_t> last_host_bytes;
 };
 
+// Captures the generated CUDA Tensor for Nv12_UniformGray_ReferenceValues and related cases.
 class Recorder final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
@@ -285,10 +313,12 @@ class Recorder final : public holoscan::Operator<> {
 // operator's `.accepts_projected_tensor()`-annotated `Input<Tensor>` port. Otherwise the
 // `Input<schema::ImageT>` port is used directly.
 [[nodiscard]] bool run_image_pipeline(const TensorPreprocessorOpParams& params,
-                                      const ImageFrame& frame, std::string& err_message) {
+                                      const ImageFrame& frame, std::string& err_message,
+                                      std::string_view expected_rejection = {}) {
   Observation::reset();
   const bool use_projection = params.input_kind == "tensor";
   try {
+    // feeder --ImageT (or projected CUDA Tensor)--> pre --RGB Tensor--> sink
     holoscan::Graph graph{"tensor-preprocessor-image-test"};
     const auto pre = graph.op<TensorPreprocessorOp>("pre", params);
     const auto feeder = graph.op<ImageFeeder>("feeder", params.input_port_name, frame, kTicks);
@@ -311,6 +341,10 @@ class Recorder final : public holoscan::Operator<> {
     graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
 
     holoscan::CompileOptions options;
+
+    options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+    options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
     options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
         .operator_path = "feeder",
         .output_port = params.input_port_name,
@@ -328,6 +362,26 @@ class Recorder final : public holoscan::Operator<> {
       return false;
     }
     holoscan::RunSession session = holoscan::run_async(plan);
+    if (!expected_rejection.empty()) {
+      if (!session.wait_for(kRunTimeout)) {
+        session.request_stop();
+        session.wait();
+        err_message = "session did not terminate after receiving the image";
+        return false;
+      }
+      const bool rejected =
+          session.termination() == holoscan::RunTermination::kFailed &&
+          std::ranges::any_of(session.diagnostics(), [&](const holoscan::Diagnostic& diagnostic) {
+            return diagnostic.token == "RUNTIME_OPERATOR_CALLBACK_FAILED" && diagnostic.detail &&
+                   diagnostic.detail->operator_path == "pre" &&
+                   diagnostic.detail->error.code == holoscan::ErrorCode::kNotSupported &&
+                   diagnostic.detail->error.message.find(expected_rejection) != std::string::npos;
+          });
+      if (!rejected) {
+        err_message = "expected the preprocessor to reject the image layout";
+      }
+      return rejected;
+    }
     const bool complete = Observation::wait_for(kTicks);
     session.request_stop();
     session.wait();
@@ -348,6 +402,7 @@ class Recorder final : public holoscan::Operator<> {
 // NV12 via ImageT, BT.601 (default NPP dispatcher)
 // ---------------------------------------------------------------------------------------------
 
+// REQ: COMPILE-119
 TEST(TensorPreprocessorImageRuntime, Nv12_Bt601_ProducesExpectedShape) {
   TensorPreprocessorOpParams params;
   params.input_kind = "image";
@@ -371,10 +426,111 @@ TEST(TensorPreprocessorImageRuntime, Nv12_Bt601_ProducesExpectedShape) {
   EXPECT_EQ(Observation::last_dtype.bits, 8U);
 }
 
+TEST(TensorPreprocessorImageRuntime, Nv12_UnequalPlanePitches_AreRejected) {
+  // Key setup: the schema admits the two planes with independent strides.
+  constexpr int32_t kWidth = 64;
+  constexpr int32_t kHeight = 64;
+  constexpr std::uint32_t kYPitch = 128U;
+  constexpr std::uint32_t kCbCrPitch = 64U;
+  const std::size_t y_bytes = static_cast<std::size_t>(kYPitch) * kHeight;
+  const std::size_t cbcr_bytes = static_cast<std::size_t>(kCbCrPitch) * (kHeight / 2);
+
+  ImageFrame frame = uniform_nv12(kWidth, kHeight, 128U, 128U, schema::ColorSpace_REC601);
+  frame.host_bytes.assign(y_bytes + cbcr_bytes, 128U);
+  frame.plane_layouts.clear();
+  frame.plane_layouts.push_back(schema::ImagePlaneLayout{0U, kYPitch, y_bytes});
+  frame.plane_layouts.push_back(schema::ImagePlaneLayout{y_bytes, kCbCrPitch, cbcr_bytes});
+
+  TensorPreprocessorOpParams params;
+  params.input_kind = "image";
+  params.output_width = 64;
+  params.output_height = 64;
+  params.output_pix_fmt = "rgb_u8";
+  params.output_layout = "nhwc";
+  params.prepend_batch_dim = false;
+  params.yuv_matrix = "bt601";
+
+  std::string err;
+  // Key assertions: the preprocessor reports the pitch mismatch before producing any output.
+  ASSERT_TRUE(run_image_pipeline(params, frame, err, "NV12 ImageT requires equal Y and CbCr"))
+      << err;
+  const std::lock_guard lock(Observation::mutex);
+  EXPECT_EQ(Observation::ticks, 0U);
+}
+
+// A padded NV12 frame: both planes use a 80-byte pitch for 64-byte rows. Each plane's last row
+// ends at its last readable byte, with no trailing padding, which the schema accepts. The op must
+// not require stride * rows bytes for these planes.
+TEST(TensorPreprocessorImageRuntime, Nv12_PaddedPlanes_LastRowWithoutPadding_Accepted) {
+  constexpr int32_t kWidth = 64;
+  constexpr int32_t kHeight = 64;
+  constexpr std::size_t kRows = 64U;
+  constexpr std::size_t kChromaRows = kRows / 2U;
+  constexpr std::size_t kPitch = 80U;
+  constexpr std::size_t kRowBytes = 64U;
+  const std::size_t y_size = (kRows - 1U) * kPitch + kRowBytes;
+  const std::size_t uv_size = (kChromaRows - 1U) * kPitch + kRowBytes;
+  const std::size_t uv_offset = kPitch * kRows;
+
+  ImageFrame frame = uniform_nv12(kWidth, kHeight, 128U, 128U, schema::ColorSpace_REC601);
+  frame.host_bytes.assign(uv_offset + uv_size, 128U);
+  frame.plane_layouts.clear();
+  frame.plane_layouts.push_back(schema::ImagePlaneLayout{0U, kPitch, y_size});
+  frame.plane_layouts.push_back(schema::ImagePlaneLayout{uv_offset, kPitch, uv_size});
+
+  TensorPreprocessorOpParams params;
+  params.input_kind = "image";
+  params.output_width = 64;
+  params.output_height = 64;
+  params.output_pix_fmt = "rgb_u8";
+  params.output_layout = "nhwc";
+  params.prepend_batch_dim = false;
+  params.yuv_matrix = "bt601";
+
+  std::string err;
+  ASSERT_TRUE(run_image_pipeline(params, frame, err)) << err;
+  const std::lock_guard lock(Observation::mutex);
+  EXPECT_EQ(Observation::ticks, kTicks);
+}
+
+// feeder --ImageT (strided CUDA Tensor)--> pre --RGB Tensor--> sink
+TEST(TensorPreprocessorImageRuntime, Nv12_StridedBacking_Accepted) {
+  constexpr int32_t kWidth = 64;
+  constexpr int32_t kHeight = 64;
+  constexpr int64_t kPitch = 80;
+  constexpr int64_t kChromaRows = kHeight / 2;
+  constexpr int64_t kCbCrOffset = kHeight * kPitch;
+  constexpr int64_t kYSpan = (kHeight - 1) * kPitch + kWidth;
+  constexpr int64_t kCbCrSpan = (kChromaRows - 1) * kPitch + kWidth;
+
+  // Key setup: the Tensor's logical bytes stop before the final chroma row. Its strided byte
+  // span reaches that row exactly. The other padded-frame test uses a flat Tensor backing.
+  ImageFrame frame = uniform_nv12(kWidth, kHeight, 128U, 128U, schema::ColorSpace_REC601);
+  frame.strided_backing = StridedBacking{{kHeight + kChromaRows, kWidth}, {kPitch, 1}};
+  frame.host_bytes.assign(kCbCrOffset + kCbCrSpan, 128U);
+  frame.plane_layouts = {{0U, kPitch, kYSpan}, {kCbCrOffset, kPitch, kCbCrSpan}};
+
+  TensorPreprocessorOpParams params;
+  params.input_kind = "image";
+  params.output_width = kWidth;
+  params.output_height = kHeight;
+  params.output_pix_fmt = "rgb_u8";
+  params.output_layout = "nhwc";
+  params.prepend_batch_dim = false;
+
+  std::string err;
+  ASSERT_TRUE(run_image_pipeline(params, frame, err)) << err;
+  const std::lock_guard lock(Observation::mutex);
+  // Key assertions: the true backing span is admitted and the converter consumes the frame.
+  EXPECT_EQ(Observation::ticks, kTicks);
+  EXPECT_EQ(Observation::last_shape, (std::vector<int64_t>{kHeight, kWidth, 3}));
+}
+
 // ---------------------------------------------------------------------------------------------
 // NV12 via ImageT, BT.709 (nppiNV12ToRGB_709CSC_... variant)
 // ---------------------------------------------------------------------------------------------
 
+// REQ: COMPILE-119
 TEST(TensorPreprocessorImageRuntime, Nv12_Bt709_ProducesExpectedShape) {
   TensorPreprocessorOpParams params;
   params.input_kind = "image";
@@ -401,6 +557,7 @@ TEST(TensorPreprocessorImageRuntime, Nv12_Bt709_ProducesExpectedShape) {
 // I420 via ImageT, BT.601
 // ---------------------------------------------------------------------------------------------
 
+// REQ: COMPILE-119
 TEST(TensorPreprocessorImageRuntime, I420_Bt601_ProducesExpectedShape) {
   TensorPreprocessorOpParams params;
   params.input_kind = "image";
@@ -425,6 +582,7 @@ TEST(TensorPreprocessorImageRuntime, I420_Bt601_ProducesExpectedShape) {
 // matrix-agnostic. Tolerance covers rounding + bilinear-resize interpolation noise.
 // ---------------------------------------------------------------------------------------------
 
+// REQ: COMPILE-119
 TEST(TensorPreprocessorImageRuntime, Nv12_UniformGray_ReferenceValues) {
   TensorPreprocessorOpParams params;
   params.input_kind = "image";
@@ -482,6 +640,7 @@ namespace {
 
 }  // namespace
 
+// REQ: COMPILE-119
 TEST(TensorPreprocessorImageRuntime, Rgb8_Projection_ProducesExpectedShape) {
   TensorPreprocessorOpParams params;
   params.input_kind = "tensor";  // Selects the projection path with .accepts_projected_tensor().

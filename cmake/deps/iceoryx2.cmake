@@ -49,38 +49,123 @@ if(TARGET ${_holomq_iceoryx2_cxx_target})
 endif()
 
 set(HOLOMQ_ICEORYX2_CXX_VERSION "0.9.3" CACHE STRING "iceoryx2-cxx package version required by HoloMQ")
-set(HOLOMQ_ICEORYX2_REPOSITORY "https://github.com/eclipse-iceoryx/iceoryx2.git")
-set(HOLOMQ_ICEORYX2_GIT_TAG "6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4")
-set(HOLOMQ_ICEORYX2_PATCH_DIR "${CMAKE_CURRENT_LIST_DIR}/patches/iceoryx2")
-set(HOLOMQ_ICEORYX2_PATCHES
-    "${HOLOMQ_ICEORYX2_PATCH_DIR}/0001-add-sample-released-handler.patch"
-    "${HOLOMQ_ICEORYX2_PATCH_DIR}/0002-add-sample-replaced-handler.patch"
-    "${HOLOMQ_ICEORYX2_PATCH_DIR}/0003-defer-blocking-send-wait-setup.patch"
-    "${HOLOMQ_ICEORYX2_PATCH_DIR}/0004-name-library-install-component.patch"
-    "${HOLOMQ_ICEORYX2_PATCH_DIR}/0005-clean-cargo-target-directory.patch"
-    "${HOLOMQ_ICEORYX2_PATCH_DIR}/0006-accept-cargo-source-build.patch"
-    "${HOLOMQ_ICEORYX2_PATCH_DIR}/0007-add-soname-to-iceoryx2-ffi.patch"
-)
+set(HOLOMQ_ICEORYX2_REPOSITORY
+    "https://github.com/nvidia-holoscan/iceoryx2.git")
+set(HOLOMQ_ICEORYX2_GIT_TAG "e9e9cfc6d9d05b6529e936079f896f451d98a77f")
 
-find_package(iceoryx2-cxx ${HOLOMQ_ICEORYX2_CXX_VERSION} CONFIG QUIET
-    HINTS
-        "${HOLOMQ_ICEORYX2_PREFIX}"
-        "$ENV{HOLOMQ_ICEORYX2_PREFIX}"
-    NO_DEFAULT_PATH
-)
+# Load one installation at a time. Package configs can create imported targets,
+# so an incomplete or mixed family must fail rather than retry after loading it.
+function(_holoscan_find_iceoryx2_package prefix)
+    set(CMAKE_REQUIRE_FIND_PACKAGE_iceoryx2-cxx OFF)
+    if(prefix)
+        list(PREPEND CMAKE_PREFIX_PATH "${prefix}")
+        foreach(package IN ITEMS iceoryx2-cxx iceoryx2-bb-cxx iceoryx2-c)
+            set(${package}_DIR "${package}_DIR-NOTFOUND")
+            set(${package}_ROOT "${prefix}")
+        endforeach()
+    endif()
+    find_package(iceoryx2-cxx ${HOLOMQ_ICEORYX2_CXX_VERSION} EXACT CONFIG QUIET
+        HINTS "${prefix}" NO_DEFAULT_PATH)
+    if(NOT TARGET ${_holomq_iceoryx2_cxx_target})
+        if(iceoryx2-cxx_FOUND OR TARGET iceoryx2-cxx::static-lib-cxx OR
+           TARGET iceoryx2-cxx::shared-lib-cxx OR TARGET iceoryx2-c::static-lib OR
+           TARGET iceoryx2-c::shared-lib OR TARGET iceoryx2-bb-cxx::iceoryx2-bb-cxx)
+            message(FATAL_ERROR
+                "The selected iceoryx2 installation is incomplete or does not provide "
+                "${_holomq_iceoryx2_cxx_target}. Select a complete matching installation.")
+        endif()
+        return()
+    endif()
+
+    # Explicit prefixes bound every sibling lookup. A cached package without an
+    # explicit prefix uses the fork's sibling config layout. Check versions too:
+    # unversioned find_dependency permits newer packages.
+    file(REAL_PATH "${iceoryx2-cxx_DIR}/.." config_parent)
+    if(prefix)
+        file(REAL_PATH "${prefix}" install_root)
+        file(REAL_PATH "${iceoryx2-cxx_DIR}" cxx_config_dir)
+        cmake_path(IS_PREFIX install_root "${cxx_config_dir}" NORMALIZE inside_prefix)
+        # A toolchain can resolve a logical prefix such as /usr inside a sysroot.
+        # Match the physical prefix to the package CMake actually selected.
+        if(NOT inside_prefix AND IS_ABSOLUTE "${prefix}" AND
+           NOT CMAKE_FIND_ROOT_PATH_MODE_PACKAGE STREQUAL "NEVER")
+            cmake_path(GET prefix RELATIVE_PART relative_prefix)
+            foreach(root IN LISTS CMAKE_FIND_ROOT_PATH CMAKE_SYSROOT)
+                if(root)
+                    file(REAL_PATH "${root}/${relative_prefix}" rooted_prefix)
+                    cmake_path(IS_PREFIX rooted_prefix "${cxx_config_dir}" NORMALIZE inside_root)
+                    if(inside_root)
+                        set(install_root "${rooted_prefix}")
+                        break()
+                    endif()
+                endif()
+            endforeach()
+        endif()
+    endif()
+    foreach(package IN ITEMS iceoryx2-cxx iceoryx2-bb-cxx iceoryx2-c)
+        file(REAL_PATH "${${package}_DIR}/.." package_parent)
+        if((NOT prefix AND NOT package_parent STREQUAL config_parent) OR
+           NOT "${${package}_VERSION}" VERSION_EQUAL HOLOMQ_ICEORYX2_CXX_VERSION)
+            message(FATAL_ERROR
+                "${package} ${${package}_VERSION} at ${${package}_DIR} does not belong to "
+                "the selected iceoryx2 ${HOLOMQ_ICEORYX2_CXX_VERSION} package family at "
+                "${iceoryx2-cxx_DIR}. Select a complete matching installation.")
+        endif()
+        if(prefix)
+            file(REAL_PATH "${${package}_DIR}" package_dir)
+            cmake_path(IS_PREFIX install_root "${package_dir}" NORMALIZE inside_prefix)
+            if(NOT inside_prefix)
+                message(FATAL_ERROR "${package} resolved outside selected prefix ${install_root}")
+            endif()
+        endif()
+    endforeach()
+    if(prefix)
+        set_property(GLOBAL PROPERTY HOLOMQ_SELECTED_ICEORYX2_PREFIX "${install_root}")
+    endif()
+endfunction()
+
+set(_holomq_iceoryx2_prefixes "${HOLOMQ_ICEORYX2_PREFIX}" "$ENV{HOLOMQ_ICEORYX2_PREFIX}")
+list(FILTER _holomq_iceoryx2_prefixes EXCLUDE REGEX "^$")
+list(REMOVE_DUPLICATES _holomq_iceoryx2_prefixes)
+if(CPM_iceoryx2-cxx_SOURCE AND CMAKE_REQUIRE_FIND_PACKAGE_iceoryx2-cxx)
+    message(FATAL_ERROR
+        "An explicit iceoryx2 source checkout conflicts with required installed-package mode. "
+        "Select either CPM_iceoryx2-cxx_SOURCE or CMAKE_REQUIRE_FIND_PACKAGE_iceoryx2-cxx.")
+endif()
+if(_holomq_iceoryx2_prefixes)
+    foreach(_holomq_iceoryx2_prefix IN LISTS _holomq_iceoryx2_prefixes)
+        _holoscan_find_iceoryx2_package("${_holomq_iceoryx2_prefix}")
+        if(TARGET ${_holomq_iceoryx2_cxx_target})
+            break()
+        endif()
+    endforeach()
+elseif(NOT CPM_iceoryx2-cxx_SOURCE)
+    _holoscan_find_iceoryx2_package("")
+endif()
+unset(_holomq_iceoryx2_prefixes)
+unset(_holomq_iceoryx2_prefix)
 
 if(TARGET ${_holomq_iceoryx2_cxx_target})
     unset(_holomq_iceoryx2_cxx_target)
     unset(_holomq_iceoryx2_cxx_unqualified_target)
     return()
 endif()
+if(CMAKE_REQUIRE_FIND_PACKAGE_iceoryx2-cxx)
+    message(FATAL_ERROR
+        "Required iceoryx2-cxx ${HOLOMQ_ICEORYX2_CXX_VERSION} installation was not found "
+        "with target ${_holomq_iceoryx2_cxx_target}.")
+endif()
+if(CPM_LOCAL_PACKAGES_ONLY AND NOT CPM_iceoryx2-cxx_SOURCE)
+    message(FATAL_ERROR
+        "Local-only mode requires a compatible iceoryx2 installation or explicit source checkout.")
+endif()
 
-foreach(_holomq_iceoryx2_patch IN LISTS HOLOMQ_ICEORYX2_PATCHES)
-    if(NOT EXISTS "${_holomq_iceoryx2_patch}")
-        message(FATAL_ERROR "HoloMQ iceoryx2 patch not found: ${_holomq_iceoryx2_patch}")
-    endif()
-endforeach()
-unset(_holomq_iceoryx2_patch)
+if(NOT CPM_iceoryx2-cxx_SOURCE AND
+   NOT HOLOMQ_ICEORYX2_CXX_VERSION VERSION_EQUAL "0.9.3")
+    message(FATAL_ERROR
+        "The default iceoryx2 source snapshot provides 0.9.3, but the requested package version "
+        "is ${HOLOMQ_ICEORYX2_CXX_VERSION}. Supply a matching patched install prefix or source checkout.")
+endif()
 
 find_program(CARGO_EXECUTABLE cargo)
 if(NOT CARGO_EXECUTABLE)
@@ -90,9 +175,19 @@ if(NOT CARGO_EXECUTABLE)
         "provides iceoryx2-cxx ${HOLOMQ_ICEORYX2_CXX_VERSION}, or install a Rust toolchain.")
 endif()
 
-holoscan_generate_dependency_patch_command(_holomq_iceoryx2_patch_command
-    PATCHES ${HOLOMQ_ICEORYX2_PATCHES})
-
+# Both CPM lookup stages must use the selected source fallback. Keep the
+# caller's package policy intact for dependencies configured after iceoryx2.
+foreach(_holomq_policy IN ITEMS
+        CPM_DOWNLOAD_iceoryx2-cxx CPM_USE_LOCAL_PACKAGES CPM_LOCAL_PACKAGES_ONLY)
+    set(_holomq_${_holomq_policy}_defined FALSE)
+    if(DEFINED ${_holomq_policy})
+        set(_holomq_${_holomq_policy}_defined TRUE)
+        set(_holomq_${_holomq_policy}_saved "${${_holomq_policy}}")
+    endif()
+endforeach()
+set(CPM_DOWNLOAD_iceoryx2-cxx ON)
+set(CPM_USE_LOCAL_PACKAGES OFF)
+set(CPM_LOCAL_PACKAGES_ONLY OFF)
 rapids_cpm_find(iceoryx2-cxx ${HOLOMQ_ICEORYX2_CXX_VERSION}
     GLOBAL_TARGETS
         ${_holomq_iceoryx2_cxx_target}
@@ -100,7 +195,6 @@ rapids_cpm_find(iceoryx2-cxx ${HOLOMQ_ICEORYX2_CXX_VERSION}
         GIT_REPOSITORY ${HOLOMQ_ICEORYX2_REPOSITORY}
         GIT_TAG ${HOLOMQ_ICEORYX2_GIT_TAG}
         GIT_SHALLOW FALSE
-        PATCH_COMMAND ${_holomq_iceoryx2_patch_command}
         EXCLUDE_FROM_ALL OFF
         OVERRIDE_FIND_PACKAGE
     OPTIONS
@@ -108,7 +202,17 @@ rapids_cpm_find(iceoryx2-cxx ${HOLOMQ_ICEORYX2_CXX_VERSION}
         "BUILD_TESTING OFF"
         "BUILD_CXX ON"
 )
-unset(_holomq_iceoryx2_patch_command)
+foreach(_holomq_policy IN ITEMS
+        CPM_DOWNLOAD_iceoryx2-cxx CPM_USE_LOCAL_PACKAGES CPM_LOCAL_PACKAGES_ONLY)
+    if(_holomq_${_holomq_policy}_defined)
+        set(${_holomq_policy} "${_holomq_${_holomq_policy}_saved}")
+    else()
+        unset(${_holomq_policy})
+    endif()
+    unset(_holomq_${_holomq_policy}_defined)
+    unset(_holomq_${_holomq_policy}_saved)
+endforeach()
+unset(_holomq_policy)
 
 if(NOT TARGET ${_holomq_iceoryx2_cxx_target} AND TARGET ${_holomq_iceoryx2_cxx_unqualified_target})
     add_library(${_holomq_iceoryx2_cxx_target} ALIAS ${_holomq_iceoryx2_cxx_unqualified_target})
@@ -118,6 +222,19 @@ if(NOT TARGET ${_holomq_iceoryx2_cxx_target})
     message(FATAL_ERROR
         "iceoryx2-cxx dependency must provide ${_holomq_iceoryx2_cxx_target} "
         "when BUILD_SHARED_LIBS=${BUILD_SHARED_LIBS}")
+endif()
+
+if(CPM_iceoryx2-cxx_SOURCE)
+    get_target_property(_holomq_source_dir ${_holomq_iceoryx2_cxx_target} SOURCE_DIR)
+    get_directory_property(_holomq_source_version DIRECTORY "${_holomq_source_dir}"
+        DEFINITION PROJECT_VERSION)
+    if(NOT _holomq_source_version VERSION_EQUAL HOLOMQ_ICEORYX2_CXX_VERSION)
+        message(FATAL_ERROR
+            "iceoryx2 source provides version '${_holomq_source_version}', requested "
+            "${HOLOMQ_ICEORYX2_CXX_VERSION}. Select a matching checkout or requested version.")
+    endif()
+    unset(_holomq_source_dir)
+    unset(_holomq_source_version)
 endif()
 
 unset(_holomq_iceoryx2_cxx_target)

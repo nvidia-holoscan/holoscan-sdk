@@ -22,6 +22,7 @@
 #include "../compiler/execution_plan_state.hpp"
 #include "../core/lifecycle_transaction_kernel.hpp"
 #include "lifecycle_executor.hpp"
+#include "lifecycle_restart_intents.hpp"
 #include "parameter_update_coordinator.hpp"
 #include "runtime_diagnostic_sink.hpp"
 
@@ -36,6 +37,15 @@ enum class LifecycleRuntimeRequestOrigin : std::uint8_t {
 
 using LifecycleRestartExecutor =
     LifecycleRestartExecutionOutcome (*)(void*, const LifecycleRestartExecutionRequest&) noexcept;
+
+/// Run-owned finite drain resources. Callbacks are nonwaiting Runtime operations, never user code.
+/// Caller holds the lifecycle/admission mutex; clear before resource owners are destroyed.
+struct LifecycleDrainBinding {
+  void* state{};
+  expected<void, Error> (*cut)(void*, std::span<const VertexId>, LifecycleFenceId) noexcept {};
+  expected<bool, Error> (*drained)(void*, std::span<const VertexId>, LifecycleFenceId) noexcept {};
+  void (*release)(void*, std::span<const VertexId>, LifecycleFenceId) noexcept {};
+};
 
 /// Session-local lifecycle ingress, bounded transaction kernel, and tombstone.
 class LifecycleControlState final : public std::enable_shared_from_this<LifecycleControlState> {
@@ -53,6 +63,25 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
       LifecycleRuntimeRequestOrigin origin, OperatorRef requester, OperatorRef target,
       LifecycleRestartOptions options, const void* policy) noexcept;
 
+  [[nodiscard]] expected<LifecycleRestartReceipt, Error> submit_admission(
+      LifecycleRuntimeRequestOrigin origin, OperatorRef requester, OperatorRef target,
+      LifecycleRestartAdmissionOptions options, const void* policy) noexcept;
+  [[nodiscard]] expected<LifecycleRestartAdmissionView, Error> inspect_admission(
+      LifecycleRestartReceipt receipt) const noexcept;
+  [[nodiscard]] expected<void, Error> withdraw(LifecycleRestartReceipt receipt,
+                                               LifecycleRestartAuthority authority) noexcept;
+  void bind_drain_resources(LifecycleDrainBinding binding) noexcept;
+  [[nodiscard]] expected<void, Error> withdraw_compute(LifecycleRestartReceipt receipt,
+                                                       OperatorRef requester) noexcept;
+  void clear_drain_resources() noexcept;
+  void progress_drains() noexcept {
+    // Keep inactive checks out of the active drain body's stack setup.
+    if (draining_.load(std::memory_order_acquire))
+      progress_active_drains();
+  }
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> next_drain_deadline()
+      const noexcept;
+
   /// Return the private callback binding used by the run-owned Parameter coordinator.
   [[nodiscard]] ParameterLifecycleSubmitBinding parameter_submit_binding() noexcept;
   [[nodiscard]] expected<LifecycleRestartReceiptView, Error> inspect(
@@ -67,7 +96,9 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
   void bind_wake(void* state, void (*wake)(void*) noexcept) noexcept;
 
   /// Return whether accepted lifecycle work requires a control safe point.
-  [[nodiscard]] bool has_pending() const noexcept {
+  [[nodiscard]] bool has_pending() noexcept {
+    if (draining_.load(std::memory_order_acquire))
+      progress_drains();
     return pending_.load(std::memory_order_acquire);
   }
 
@@ -88,6 +119,24 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
   [[nodiscard]] std::size_t copy_diagnostic_records(
       std::span<RuntimeLifecycleReceiptDiagnostic> destination) const noexcept;
 
+  /// Short work-admission critical section; absent on graphs without continuation.
+  [[nodiscard]] bool work_admission_enabled() const noexcept { return !work_admission_.empty(); }
+  [[nodiscard]] std::unique_lock<std::mutex> lock_work_admission() noexcept {
+    return work_admission_enabled() ? std::unique_lock<std::mutex>{mutex_}
+                                    : std::unique_lock<std::mutex>{};
+  }
+  /// Immutable cold topology query; owners outside admitted continuation restart domains
+  /// never need a work claim. Cache the result in partition-owned state before dispatch.
+  [[nodiscard]] bool requires_work_admission(VertexId owner) const noexcept;
+  [[nodiscard]] bool work_blocked_locked(VertexId owner) const noexcept;
+  [[nodiscard]] bool claim_work_locked(VertexId owner) noexcept;
+  void release_work(VertexId owner) noexcept {
+    if (work_admission_enabled())
+      release_admitted_work(owner);
+  }
+  void mark_source_ended(VertexId owner) noexcept;
+  void mark_compute_calls_complete(VertexId owner) noexcept;
+
   [[nodiscard]] bool enabled() const noexcept { return enabled_; }
   [[nodiscard]] RunGenerationId run_generation() const noexcept { return run_generation_; }
 
@@ -95,6 +144,7 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
   struct NormalizedPolicy {
     std::vector<OperatorRef> targets;
     std::vector<LifecycleStage> stages;
+    std::uint64_t authority{};
   };
 
   struct AcceptedWork {
@@ -104,6 +154,7 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
     LifecycleTransactionGate gate{LifecycleTransactionGate::kControlSafePoint};
     ParamGeneration parameter_generation{};
     bool processed{};
+    bool deferred{};
   };
 
   struct TargetEpoch {
@@ -113,6 +164,8 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
 
   struct RestartTarget {
     OperatorRef target{};
+    std::array<char, 129> diagnostic_path{};
+    bool diagnostic_path_truncated{};
     std::optional<Profile> effective_profile;
     bool self_allowed{};
     bool external_control_allowed{};
@@ -122,11 +175,102 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
   };
 
   struct RestartClosure {
+    enum class DrainFailure : std::uint8_t {
+      kNone,
+      kNoContinuation,
+      kMultipleRestartMembers,
+      kMissingSubscriber,
+      kMissingSource,
+      kInputfulUpstream,
+      kMissingService,
+      kNonDirectDelivery,
+      kNonBlockingQueue,
+      kTensorFields,
+      kNonterminalRecipient,
+      kRecipientCount,
+    };
     OperatorRef target{};
     std::vector<OperatorInstanceId> closure;
+    std::vector<OperatorInstanceId> affected;
+    bool continuation_affected{};
+    DrainFailure drain_failure{DrainFailure::kNoContinuation};
+    bool drain_tensor_pool{};
+    std::uint64_t overlap_domain{};
+    std::vector<OperatorInstanceId> upstream;
+    std::vector<OperatorInstanceId> domain;
+    std::vector<VertexId> affected_vertices;
     std::uint8_t valid_requested_stage_mask{};
     std::array<LifecycleRestartStageResolutionPlanRecord, 6> stage_resolutions{};
+
+    void reject_drain(DrainFailure failure) noexcept {
+      if (drain_failure == DrainFailure::kNone)
+        drain_failure = failure;
+    }
+    [[nodiscard]] const char* drain_failure_cause() const noexcept;
   };
+
+  void progress_active_drains() noexcept;
+  void release_admitted_work(VertexId owner) noexcept;
+  void initialize_work_admission(const ExecutionPlanState& plan, ProcessGroupId process_group);
+  void initialize_continuation_closure(const ExecutionPlanState& plan, RestartClosure& closure);
+  [[nodiscard]] OperatorInstanceId operator_id_for_vertex(VertexId vertex) const noexcept;
+  void append_drain_input(const ExecutionPlanState& plan, RestartClosure& closure, PortId input);
+  void initialize_drain_closure(const ExecutionPlanState& plan, RestartClosure& closure,
+                                std::size_t index);
+  void initialize_drain_overlap_domains();
+  void initialize_work_admission_relevance();
+  void initialize_restart_admission_topology(const ExecutionPlanState& plan,
+                                             const LifecycleTransactionCapacityValues& configured);
+
+  struct WorkAdmission {
+    VertexId owner{};
+    OperatorInstanceId operator_id{};
+    bool relevant{};  // Immutable after complete restart/drain topology construction.
+    bool active{};
+    bool source_ended{};
+    bool compute_calls_complete{};
+  };
+  [[nodiscard]] Error work_admission_error(ErrorCode code, const char* token, OperatorRef target,
+                                           const char* remedy,
+                                           OperatorInstanceId blocking_owner = 0U,
+                                           const char* blocking_role = "affected_member",
+                                           const char* cause = "none") const noexcept;
+  [[nodiscard]] expected<void, Error> validate_withdrawal_receipt_locked(
+      LifecycleRestartReceipt receipt) const noexcept;
+  [[nodiscard]] expected<void, Error> check_default_work_admission_locked(
+      const RestartClosure& closure) const noexcept;
+
+  struct DrainTransaction {
+    LifecycleRestartIntentKey key{};
+    LifecycleTransactionId transaction{};
+    LifecycleFenceId cut{};
+    std::size_t closure_index{};
+    bool occupied{};
+    bool entered{};
+  };
+  struct DrainRequest {
+    const RestartTarget* target{};
+    const RestartClosure* closure{};
+  };
+  [[nodiscard]] expected<DrainRequest, Error> validate_drain_request_locked(
+      LifecycleRuntimeRequestOrigin origin, OperatorRef requester, OperatorRef target,
+      LifecycleRestartOptions options, const NormalizedPolicy* policy) const noexcept;
+  [[nodiscard]] expected<void, Error> check_drain_work_locked(
+      const RestartClosure& closure) const noexcept;
+  [[nodiscard]] expected<void, Error> check_drain_support_locked(const RestartClosure& closure,
+                                                                 std::chrono::nanoseconds timeout,
+                                                                 std::int64_t now) const noexcept;
+  [[nodiscard]] expected<DrainTransaction*, Error> select_drain_locked(
+      const LifecycleRestartIntentKey& key) noexcept;
+  [[nodiscard]] expected<LifecycleRestartReceipt, Error> submit_drain_locked(
+      LifecycleRuntimeRequestOrigin origin, OperatorRef requester, OperatorRef target,
+      LifecycleRestartAdmissionOptions options, const NormalizedPolicy* policy) noexcept;
+  void synchronize_drain_receipts_locked() noexcept;
+  void synchronize_drains_locked() noexcept;
+  [[nodiscard]] bool drain_overlap_locked(const RestartClosure& closure) const noexcept;
+  [[nodiscard]] LifecycleRestartAuthority restart_authority_locked(
+      LifecycleRuntimeRequestOrigin origin, OperatorRef requester,
+      const NormalizedPolicy* policy) const noexcept;
 
   struct RestartPermission {
     OperatorInstanceId requester{};
@@ -144,7 +288,7 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
   friend class ::holoscan::LifecycleControlHandle;
 
   [[nodiscard]] expected<std::shared_ptr<const NormalizedPolicy>, Error> normalize_policy(
-      const LifecycleAccessPolicy& policy, const NormalizedPolicy* parent = nullptr) const noexcept;
+      const LifecycleAccessPolicy& policy, const NormalizedPolicy* parent = nullptr) noexcept;
   [[nodiscard]] expected<void, Error> normalize_policy_targets(const LifecycleAccessPolicy& policy,
                                                                const NormalizedPolicy* parent,
                                                                NormalizedPolicy& normalized) const;
@@ -194,8 +338,17 @@ class LifecycleControlState final : public std::enable_shared_from_this<Lifecycl
   std::vector<RestartTarget> restart_targets_;
   std::vector<RestartClosure> restart_closures_;
   std::vector<RestartPermission> restart_permissions_;
+  std::vector<WorkAdmission> work_admission_;
+  std::uint64_t next_authority_{1U};
+  std::unique_ptr<LifecycleRestartIntents> drain_intents_;
+  std::vector<DrainTransaction> drains_;
+  std::vector<LifecycleRestartCutRelease> cut_release_scratch_;
+  LifecycleDrainBinding drain_binding_{};
+  std::atomic_bool draining_{false};
+  std::atomic<std::int64_t> drain_deadline_ns_{0};
   std::shared_ptr<RuntimeStructuralDiagnosticSink> diagnostic_sink_;
-  mutable std::mutex mutex_;
+  // Keep lock writes off the cache line holding the read-mostly drain state above.
+  alignas(64) mutable std::mutex mutex_;
   mutable std::condition_variable changed_;
   std::unique_ptr<LifecycleTransactionKernel> kernel_;
   std::vector<AcceptedWork> accepted_;

@@ -9,12 +9,14 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include <holoscan/core/expected_macros.hpp>
+#include <holoscan/core/tensor_contract.hpp>
 
 #include "common/allocation_counter.hpp"
 #include "core/operator_spec_compiler_access.hpp"
@@ -416,4 +418,94 @@ TEST_P(PreparedDescriptorIngress, ReuseLastKeepsBackingButMetadataScratchDoesNot
 INSTANTIATE_TEST_SUITE_P(PreparedPaths, PreparedDescriptorIngress, ::testing::Bool());
 
 }  // namespace
+
+// REQ: COMPILE-114
+// REQ: RUNTIME-044
+TEST(PreparedDescriptorIngressContracts, RejectedConsumerFieldLeavesTheIncumbentUnchanged) {
+  DescriptorSessionFixture fixture;
+  fixture.base.enable_reuse_last();
+  fixture.base.use_one_slot_drop_oldest_queue();
+  fixture.base.use_direct_retained_delivery();
+  constexpr std::array dtypes{DLDataType{kDLUInt, 8U, 1U}, DLDataType{kDLUInt, 16U, 1U}};
+  const std::array forms{TensorAlternative{
+      .representation = {.memory_kind = MemoryKind::kHost, .rank = 1U}, .dtypes = dtypes}};
+  auto contract = normalize_tensor_input_spec(TensorInputSpec{.alternatives = forms});
+  ASSERT_TRUE(contract);
+  fixture.base.plan.resolved_tensor_field_contracts.push_back(
+      {PortId{2},
+       TensorFieldConfigurationRecord{
+           .field_id = test::prepared_descriptor::Fields::second.field_id,
+           .tensor_index = 1U,
+           .tensor_contract = *contract}});
+  auto session = RuntimeChannelSession::create(fixture.base.plan, fixture.replay);
+  ASSERT_TRUE(session);
+  ASSERT_TRUE((*session)->refresh_connections());
+  ASSERT_TRUE((*session)->prepare_activation(VertexId{1}, 1U, {}));
+  constexpr std::array<std::int64_t, 1> shape{1};
+  auto first = make_contract_test_tensor(shape, DLDataType{kDLUInt, 64U, 1U});
+  auto second = make_contract_test_tensor(shape, DLDataType{kDLUInt, 8U, 1U});
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  auto incumbent = test::prepared_descriptor::make_metadata(0);
+  incumbent.sequence = 7U;
+  incumbent.first = std::make_shared<Tensor>(std::move(*first));
+  incumbent.second = std::make_shared<Tensor>(std::move(*second));
+  ASSERT_TRUE(
+      fixture.source.output.emit(std::move(incumbent), {.capture_time = TimePoint{5, ClockId{1}}}));
+  const auto before = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2});
+  ASSERT_TRUE(before);
+  ASSERT_EQ(before->occupied_samples, 1U);
+  auto first_bad = make_contract_test_tensor(shape, DLDataType{kDLUInt, 64U, 1U});
+  auto second_bad = make_contract_test_tensor(shape, DLDataType{kDLFloat, 32U, 1U});
+  ASSERT_TRUE(first_bad);
+  ASSERT_TRUE(second_bad);
+  std::array tensors{std::move(*first_bad), std::move(*second_bad)};
+  SampleMetadata metadata;
+  metadata.sequence = 2U;
+  metadata.byte_size = 12U;
+  metadata.payload_kind = PayloadKind::kDescriptorBacked;
+  metadata.source_clock_id = ClockId{1};
+  metadata.capture_timestamp_ns = 10;
+  auto rejected = RuntimeChannelSessionTestAccess::inject_received_tensor_schema(
+      **session, PortId{2}, tensors, metadata);
+  ASSERT_FALSE(rejected);
+  EXPECT_NE(rejected.error().message.find("frozen Tensor field contract"), std::string::npos);
+  const auto after = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2});
+  ASSERT_TRUE(after);
+  EXPECT_EQ(after->occupied_samples, before->occupied_samples);
+  EXPECT_EQ(after->last_producer_sequence, before->last_producer_sequence);
+  EXPECT_EQ(after->next_arrival_sequence, before->next_arrival_sequence);
+  auto binding = make_binding(fixture, **session);
+  ASSERT_TRUE(binding);
+  ASSERT_TRUE((*session)->arm());
+  auto event = wait_for_event(**session, **binding);
+  ASSERT_TRUE(event);
+  auto record = (*session)->temporal_sample(event->port, event->source_sequence);
+  ASSERT_TRUE(record);
+  auto selection = RuntimeInputSelectionState::create(fixture.base.plan.input_selections[0]);
+  ASSERT_TRUE(selection);
+  ASSERT_TRUE(selection->push(*record));
+  auto selected =
+      selection->begin(TimePoint{5, ClockId{1}}, record->arrival_sequence, record->producer_epoch);
+  ASSERT_TRUE(selected);
+  const std::array activation{RuntimeChannelActivationSelection{.port = PortId{2},
+                                                                .selection = selected->selection(),
+                                                                .samples = selected->selected(),
+                                                                .batch = false,
+                                                                .destructive = true}};
+  ASSERT_TRUE((*session)->prepare_activation(VertexId{2}, 1U, activation));
+  ASSERT_TRUE((*session)->prepare_tensor_access(VertexId{2}, 1U, nullptr));
+  auto retained = fixture.sink.input.selected_sample();
+  ASSERT_TRUE(retained);
+  EXPECT_EQ(retained->data().sequence, 7U);
+  ASSERT_TRUE(retained->data().second);
+  EXPECT_EQ(retained->data().second->dtype().code, kDLUInt);
+  EXPECT_EQ(retained->data().second->dtype().bits, 8U);
+  ASSERT_TRUE((*binding)->retire(event->source_sequence));
+  ASSERT_TRUE(selected->finish(true));
+  ASSERT_TRUE((*session)->retire_activation(VertexId{2}, 1U, true));
+  (*session)->cancel();
+  ASSERT_TRUE((*session)->join());
+}
+
 }  // namespace holoscan::detail

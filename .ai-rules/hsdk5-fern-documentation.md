@@ -1,6 +1,6 @@
 ---
-description: Use when authoring or editing Fern User Guide or API documentation, including Fern navigation/configuration, redirects, assets, diagrams, or documentation tooling.
-globs: docs/**/*.mdx,docs/fern/**/*.yml,docs/fern/**/*.yaml,docs/fern/**/*.json,docs/scripts/*.py,docs/Dockerfile,docs/README.md,public/docs/**/*.mdx,public/docs/fern/**/*.yml,public/docs/fern/**/*.yaml,public/docs/fern/**/*.json,public/docs/scripts/*.py,public/docs/Dockerfile,public/docs/README.md
+description: Use when authoring or editing Fern documentation and tooling, or maintaining shared SDK claims in the SDK README.
+globs: README.md,public/README.md,docs/**/*.mdx,docs/fern/**/*.yml,docs/fern/**/*.yaml,docs/fern/**/*.json,docs/scripts/*.py,docs/Dockerfile,docs/README.md,public/docs/**/*.mdx,public/docs/fern/**/*.yml,public/docs/fern/**/*.yaml,public/docs/fern/**/*.json,public/docs/scripts/*.py,public/docs/Dockerfile,public/docs/README.md
 alwaysApply: false
 ---
 
@@ -13,6 +13,10 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Status and Scope
 
+- For the SDK `README.md`, apply the shared-fact consistency guidance below.
+  The README keeps Markdown headings, code blocks, and repository-relative links.
+  MDX page templates, Fern components, and published-route link syntax apply to
+  authored Fern pages only.
 - The Fern documentation system **is live**: the user guide is authored as committed `.mdx` pages
   under `docs/`. Fern configuration lives in `docs/fern/` (`docs.yml`, `index.yml`,
   `fern.config.json`, `assets/`, `dist/`, `versions/`); the build/preview/publish pipeline is
@@ -39,11 +43,32 @@ SPDX-License-Identifier: Apache-2.0
   "Missing redirects check skipped" warning and the NVIDIA-green contrast-ratio warning. Treat
   navigation errors, broken links, MDX parse failures, and Library Reference failures as blocking.
   Never claim validation passed without running one of the commands above.
-- `FERN_TOKEN` is needed only to publish (preview or production), not for local `fern check`.
-  With `FERN_TOKEN` set, the script **auto-enables** C++ API generation unless
-  `--skip-library-mdx` is passed.
+- Fern credentials are needed for remote preview, production publication, and preview
+  deletion. Local validation and Docker-based API generation work without Fern login.
+  The default reuses existing API output, or omits missing API sections from local
+  validation and preview, regardless of credentials. Pass `--with-library-mdx` to
+  generate fresh APIs; `--skip-library-mdx` takes precedence when both flags are present.
+  CI and publishing callsites request generation explicitly.
 - If `fern docs dev` dies with `ENOSPC ... file watchers`, raise the host limit
   (`sudo sysctl fs.inotify.max_user_watches=1048576`); it is an environment issue.
+
+## Reader purpose and shared facts
+
+- Choose the page's primary reader need before editing: learning through a guided
+  experience, completing a known task, understanding reasoning, or looking up
+  interfaces and contracts. Improve the content for that need before changing
+  directories or navigation.
+- Tutorials and procedures state prerequisites, a bounded outcome, usable steps,
+  and observable success. Link to substantial explanation or reference material
+  where the reader needs it.
+- When changing the SDK `README.md` or `docs/overview.mdx`, review their shared
+  claims about capabilities, language support, modules, platforms, packaging,
+  compatibility, and measured performance. Update the other entry point when a
+  shared fact changes. Keep each page focused on its reader's task; their wording
+  and section coverage can differ.
+- Keep one canonical home for detailed procedures and contracts. Link to it from
+  entry pages instead of repeating the instructions. Tutorials may repeat the
+  essential setup needed for a self-contained learning experience.
 
 ## Page template
 

@@ -362,6 +362,10 @@ template <typename Entry>
       return ParamUpdateState::kFailedStopped;
     case LifecycleTransactionState::kAcceptedNoChange:
       return ParamUpdateState::kAcceptedNoChange;
+    // Parameter-origin transactions use ordinary admission, never drain-only receipt states.
+    case LifecycleTransactionState::kWaitingForDrain:
+    case LifecycleTransactionState::kWithdrawn:
+    case LifecycleTransactionState::kDrainExpired:
     case LifecycleTransactionState::kRejected:
       return std::nullopt;
   }
@@ -3169,6 +3173,12 @@ ParamSubmitResult ParameterUpdateCoordinator::try_submit_from_compute(
   if (state_->close_requested.load(std::memory_order_acquire)) {
     return ParamSubmitResult{
         .status = ParamUpdateStatus::kClosed,
+        .state = ParamUpdateState::kRejected,
+    };
+  }
+  if (state_->compute_ingress_capacity == 0U) {
+    return ParamSubmitResult{
+        .status = ParamUpdateStatus::kUpdatesDisabled,
         .state = ParamUpdateState::kRejected,
     };
   }

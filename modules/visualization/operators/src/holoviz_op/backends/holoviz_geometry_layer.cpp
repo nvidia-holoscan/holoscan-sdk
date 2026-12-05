@@ -80,6 +80,16 @@ expected<HolovizGeometryLayerState> allocate_holoviz_geometry_layer(holoviz::Dev
               .message = "[holoviz] GeometryLayerDesc needs a nonzero max_primitives and at "
                          "least one declared topology."});
   }
+  if (!is_unit_interval(desc.opacity)) {
+    return make_unexpected(
+        Error{.code = ErrorCode::kInvalidArgument,
+              .message = "[holoviz] GeometryLayerDesc::opacity must be in [0, 1]."});
+  }
+  if (!std::ranges::all_of(desc.color, is_unit_interval)) {
+    return make_unexpected(
+        Error{.code = ErrorCode::kInvalidArgument,
+              .message = "[holoviz] GeometryLayerDesc::color components must be in [0, 1]."});
+  }
 
   HolovizGeometryLayerState state;
   state.desc = desc;
@@ -268,7 +278,8 @@ expected<void> record_holoviz_geometry_layer(HolovizGeometryLayerState& state,
     VIZ_FORWARD_ERROR(cmd.bind_descriptor(pipeline->per_slot[slot]));
 
     const shader::PushConstants push{
-        shader::float4(batch.color[0], batch.color[1], batch.color[2], batch.color[3]),
+        shader::float4(
+            batch.color[0], batch.color[1], batch.color[2], batch.color[3] * state.desc.opacity),
         shader::float2(static_cast<float>(extent.width), static_cast<float>(extent.height)),
         batch.line_width > 0.0F ? batch.line_width : state.desc.default_line_width,
         base_float,

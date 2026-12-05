@@ -1,0 +1,33 @@
+From fac9801cb6acb0198cc1df735a324950d378c67e Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Fri, 6 Nov 2026 12:09:43 -0800
+Subject: [PATCH] fix(cmake): fix missing Holoscan SDK dependency in
+ "find_package(Hololink)"
+
+Holoscan Sensor Bridge exports targets that link holoscan::core and
+holoscan::visualization targets, but HololinkConfig.cmake does not find
+the Holoscan SDK. A consumer that calls only find_package(Hololink) fails
+at configure time with missing holoscan:: imported targets.
+
+Find the Holoscan SDK core and visualization components from
+HololinkConfig.cmake, except in native-only builds, which export no
+Holoscan-dependent targets.
+
+Assisted-by: Devin AI
+Upstream-Status: Pending [accepted for the next Holoscan Sensor Bridge release]
+
+diff --git a/cmake/HololinkConfig.cmake.in b/cmake/HololinkConfig.cmake.in
+index 07b824c4..b584a6f5 100644
+--- a/cmake/HololinkConfig.cmake.in
++++ b/cmake/HololinkConfig.cmake.in
+@@ -5,6 +5,10 @@
+ 
+ include(CMakeFindDependencyMacro)
+ find_dependency(ZLIB)
++# Native-only builds export no Holoscan-dependent targets.
++if(NOT @HOLOLINK_BUILD_ONLY_NATIVE@)
++  find_dependency(holoscan 5.0 COMPONENTS core visualization)
++endif()
+ 
+ # Hololink config: provides imported targets under the hololink:: namespace
+ 

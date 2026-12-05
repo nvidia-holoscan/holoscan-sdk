@@ -554,7 +554,8 @@ TEST(ChannelBindingParityTest, MissingExternalCaptureTimeFailsWithRegisteredProt
       &terminal_diagnostic);
   ASSERT_FALSE(rejected);
   EXPECT_EQ(rejected.error().code, ErrorCode::kProtocolError);
-  EXPECT_TRUE(rejected.error().message.empty());
+  EXPECT_EQ(rejected.error().message,
+            "External Channel sample on port 2 omitted promised capture clock 1");
   EXPECT_EQ(terminal_diagnostic, StructuralDiagnosticId::kTemporalCaptureTimeRequired);
   const auto after = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
   ASSERT_TRUE(after) << runtime_error_message(after.error());
@@ -1238,7 +1239,7 @@ TEST(RuntimeChannelBinding, EnqueuesBoundedWindowTimeoutWitnessWithoutPayloadLoo
   EXPECT_EQ(full.error().code, ErrorCode::kBackpressured);
 
   std::array<RuntimeEvent, 2U> events;
-  auto drained = (*binding)->drain(events);
+  auto drained = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(drained);
   ASSERT_EQ(*drained, events.size());
   EXPECT_EQ(events[0].kind, RuntimeEventKind::kWindowTimeout);
@@ -1848,8 +1849,8 @@ TEST(RuntimeChannelBinding, ContendedInputCannotBeOvertakenByLaterArrival) {
   expected<std::size_t, Error> blocked_drain = make_unexpected(Error{ErrorCode::kNotReady});
   if (held.acquired.load(std::memory_order_acquire)) {
     EXPECT_TRUE((*binding)->poll_target().has_value());
-    blocked_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
-    blocked_drain = (*binding)->drain(events);
+    blocked_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
+    blocked_drain = (*binding)->drain(events, nullptr);
   }
 
   held.release.store(true, std::memory_order_release);
@@ -1861,9 +1862,9 @@ TEST(RuntimeChannelBinding, ContendedInputCannotBeOvertakenByLaterArrival) {
   // Key assertion: drain returns 0 while the lock is held — later arrival cannot overtake.
   EXPECT_EQ(*blocked_drain, 0U);
   EXPECT_TRUE((*binding)->poll_target().has_value());
-  ASSERT_TRUE((*binding)->poll(TimePoint{2, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{2, ClockId{1U}}, nullptr));
   EXPECT_FALSE((*binding)->poll_target().has_value());
-  auto ordered_drain = (*binding)->drain(events);
+  auto ordered_drain = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(ordered_drain);
   ASSERT_EQ(*ordered_drain, 2U);
   EXPECT_EQ(events[0].port, PortId{2U});
@@ -1882,6 +1883,7 @@ TEST(RuntimeChannelBinding, ContendedInputCannotBeOvertakenByLaterArrival) {
 // converts the revision, and fails the incomplete-decline assertions.
 // REQ: RUNTIME-025
 // REQ: RUNTIME-026
+// REQ: RUNTIME-105
 TEST(RuntimeChannelBinding, ContentionRetryExpiresOnHeldInputLockAndRetainsDirtyRevision) {
   SessionFixture fixture;
   auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
@@ -1929,16 +1931,16 @@ TEST(RuntimeChannelBinding, ContentionRetryExpiresOnHeldInputLockAndRetainsDirty
   std::chrono::steady_clock::duration retry_elapsed{};
   std::array<RuntimeEvent, 2U> events{};
   if (held.acquired.load(std::memory_order_acquire)) {
-    contended_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
+    contended_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
     contended_poll_incomplete = (*binding)->last_poll_incomplete();
     contended_poll_lock_contended = (*binding)->last_poll_lock_contended();
     const auto retry_started = std::chrono::steady_clock::now();
-    retried_poll = (*binding)->poll_after_contention(TimePoint{2, ClockId{1U}});
+    retried_poll = (*binding)->poll_after_contention(TimePoint{2, ClockId{1U}}, nullptr);
     retry_elapsed = std::chrono::steady_clock::now() - retry_started;
     retried_poll_incomplete = (*binding)->last_poll_incomplete();
     retried_poll_lock_contended = (*binding)->last_poll_lock_contended();
     retried_poll_target_retained = (*binding)->poll_target().has_value();
-    blocked_drain = (*binding)->drain(events);
+    blocked_drain = (*binding)->drain(events, nullptr);
   }
   held.release.store(true, std::memory_order_release);
   lock_owner.join();
@@ -1963,10 +1965,10 @@ TEST(RuntimeChannelBinding, ContentionRetryExpiresOnHeldInputLockAndRetainsDirty
   EXPECT_EQ(*blocked_drain, 0U);
 
   // Key assertion: once the holder is gone, the next ordinary poll publishes the retained sample.
-  ASSERT_TRUE((*binding)->poll(TimePoint{3, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{3, ClockId{1U}}, nullptr));
   EXPECT_FALSE((*binding)->last_poll_incomplete());
   EXPECT_FALSE((*binding)->poll_target().has_value());
-  auto drained = (*binding)->drain(events);
+  auto drained = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 1U);
   EXPECT_EQ(events[0].port, PortId{2U});
@@ -1985,6 +1987,7 @@ TEST(RuntimeChannelBinding, ContentionRetryExpiresOnHeldInputLockAndRetainsDirty
 // expires the same way; a loop that acquires but spins on to its deadline fails the elapsed bound.
 // REQ: RUNTIME-025
 // REQ: RUNTIME-026
+// REQ: RUNTIME-105
 TEST(RuntimeChannelBinding, ContentionRetryAcquiresLockReleasedDuringItsBudgetAndPublishes) {
   SessionFixture fixture;
   auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
@@ -2040,11 +2043,11 @@ TEST(RuntimeChannelBinding, ContentionRetryAcquiresLockReleasedDuringItsBudgetAn
   bool retried_poll_target_retained = true;
   std::chrono::steady_clock::duration retry_elapsed = kWidenedRetryBudget;
   if (held.acquired.load(std::memory_order_acquire)) {
-    contended_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
+    contended_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
     contended_poll_incomplete = (*binding)->last_poll_incomplete();
     contended_poll_lock_contended = (*binding)->last_poll_lock_contended();
     const auto retry_started = std::chrono::steady_clock::now();
-    retried_poll = (*binding)->poll_after_contention(TimePoint{2, ClockId{1U}});
+    retried_poll = (*binding)->poll_after_contention(TimePoint{2, ClockId{1U}}, nullptr);
     retry_elapsed = std::chrono::steady_clock::now() - retry_started;
     retried_poll_incomplete = (*binding)->last_poll_incomplete();
     retried_poll_lock_contended = (*binding)->last_poll_lock_contended();
@@ -2072,7 +2075,7 @@ TEST(RuntimeChannelBinding, ContentionRetryAcquiresLockReleasedDuringItsBudgetAn
   EXPECT_FALSE(retried_poll_lock_contended);
   EXPECT_FALSE(retried_poll_target_retained);
   std::array<RuntimeEvent, 2U> events{};
-  auto drained = (*binding)->drain(events);
+  auto drained = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 1U);
   EXPECT_EQ(events[0].port, PortId{2U});
@@ -2167,14 +2170,14 @@ TEST(RuntimeChannelBinding, DropOldestReplacementCannotOvertakeOlderSavedArrival
     barrier.replacement_complete.store(true, std::memory_order_release);
   });
 
-  auto polled = (*binding)->poll(TimePoint{1, ClockId{1U}});
+  auto polled = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
   replacement.join();
   ASSERT_TRUE(polled) << runtime_error_message(polled.error());
   ASSERT_FALSE(barrier.observer_timed_out.load(std::memory_order_acquire));
   ASSERT_EQ(replacement_result.load(std::memory_order_acquire), ErrorCode::kSuccess);
 
   std::array<RuntimeEvent, 2U> events{};
-  auto drained = (*binding)->drain(events);
+  auto drained = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 2U);
   auto first = (*session)->temporal_sample(events[0].port, events[0].source_sequence);
@@ -2232,12 +2235,12 @@ TEST(RuntimeChannelBinding, ReadinessRingBackpressureRetainsOrderedCandidateSuff
   } while (std::chrono::steady_clock::now() < occupied_deadline);
   ASSERT_EQ(occupied->occupied_samples, 2U);
 
-  auto first_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
+  auto first_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
   ASSERT_TRUE(first_poll) << runtime_error_message(first_poll.error());
   EXPECT_FALSE((*binding)->last_poll_incomplete());
   EXPECT_FALSE((*binding)->poll_target().has_value());
   RuntimeEvent first_event;
-  auto first_count = (*binding)->drain(std::span<RuntimeEvent>{&first_event, 1U});
+  auto first_count = (*binding)->drain(std::span<RuntimeEvent>{&first_event, 1U}, nullptr);
   ASSERT_TRUE(first_count);
   ASSERT_EQ(*first_count, 1U);
   auto first = (*session)->temporal_sample(first_event.port, first_event.source_sequence);
@@ -2248,9 +2251,9 @@ TEST(RuntimeChannelBinding, ReadinessRingBackpressureRetainsOrderedCandidateSuff
   ASSERT_TRUE((*binding)->retire(first_event.source_sequence));
   EXPECT_TRUE((*binding)->poll_target().has_value());
 
-  ASSERT_TRUE((*binding)->poll(TimePoint{2, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{2, ClockId{1U}}, nullptr));
   RuntimeEvent second_event;
-  auto second_count = (*binding)->drain(std::span<RuntimeEvent>{&second_event, 1U});
+  auto second_count = (*binding)->drain(std::span<RuntimeEvent>{&second_event, 1U}, nullptr);
   ASSERT_TRUE(second_count);
   ASSERT_EQ(*second_count, 1U);
   auto second = (*session)->temporal_sample(second_event.port, second_event.source_sequence);
@@ -2291,17 +2294,17 @@ TEST(RuntimeChannelBinding, ReadinessSequenceExhaustionIsResourceExhaustedBefore
 
   constexpr std::uint64_t exhausted = std::numeric_limits<std::uint64_t>::max();
   ASSERT_TRUE(RuntimeChannelSessionTestAccess::set_readiness_sequence(**binding, exhausted));
-  auto exhausted_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
+  auto exhausted_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
   ASSERT_FALSE(exhausted_poll);
   EXPECT_EQ(exhausted_poll.error().code, ErrorCode::kResourceExhausted);
   RuntimeEvent event;
-  auto empty = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+  auto empty = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
   ASSERT_TRUE(empty);
   EXPECT_EQ(*empty, 0U);
 
   ASSERT_TRUE(RuntimeChannelSessionTestAccess::set_readiness_sequence(**binding, exhausted - 1U));
-  ASSERT_TRUE((*binding)->poll(TimePoint{2, ClockId{1U}}));
-  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+  ASSERT_TRUE((*binding)->poll(TimePoint{2, ClockId{1U}}, nullptr));
+  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
   ASSERT_TRUE(drained);
   ASSERT_EQ(*drained, 1U);
   EXPECT_EQ(event.source_sequence, exhausted);

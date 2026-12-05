@@ -30,6 +30,7 @@
 #include "config/io_internal.hpp"
 #include "core/canonical_text_encoding.hpp"
 #include "core/parameter_snapshot_archive_access.hpp"
+#include "params/float_conversion.hpp"
 
 namespace holoscan::params {
 namespace {
@@ -1253,6 +1254,21 @@ struct ScalarTypeIdentity {
   return ParamLogicalType::kObject;
 }
 
+[[nodiscard]] ParamFieldTypeShape canonical_scalar_shape(ParamLogicalType type,
+                                                         std::uint16_t width) noexcept {
+  ParamFieldTypeShape shape{};
+  shape.type = type;
+  shape.has_stable_shape = true;
+  shape.bit_width = type == ParamLogicalType::kDuration ? 0U : width;
+  if (type == ParamLogicalType::kDuration) {
+    shape.element_or_rep_type = ParamLogicalType::kSignedInteger;
+    shape.element_or_rep_bit_width = width;
+    shape.duration_period_numerator = 1;
+    shape.duration_period_denominator = 1'000'000'000;
+  }
+  return shape;
+}
+
 [[nodiscard]] ParamArchiveResult<ParamScalarValue> decode_bool_scalar(
     const config::ConfigView& value, const ScalarTypeIdentity& type) {
   if (value.kind() != config::ConfigValueKind::kBool) {
@@ -1327,13 +1343,13 @@ struct ScalarTypeIdentity {
   }
   const double normalized = *decoded == 0.0 ? 0.0 : *decoded;
   if (type.bit_width == 32U) {
-    const float narrowed = static_cast<float>(normalized);
-    if (!std::isfinite(narrowed)) {
+    const auto narrowed = ::holoscan::params::detail::narrow_f32(normalized);
+    if (!narrowed) {
       return make_unexpected(invalid_archive("PARAM_ARCHIVE_VALUE_RANGE"));
     }
     return ParamScalarValue{.kind = ParamScalarKind::kFloatingPoint,
                             .bit_width = 32U,
-                            .raw_bits = std::bit_cast<std::uint32_t>(narrowed)};
+                            .raw_bits = std::bit_cast<std::uint32_t>(*narrowed)};
   }
   return ParamScalarValue{.kind = ParamScalarKind::kFloatingPoint,
                           .bit_width = 64U,
@@ -1575,27 +1591,12 @@ struct ScalarTypeIdentity {
     }
     projected_value = holoscan::detail::ParamSnapshotArchiveAccess::value(*scalar);
     logical_type = logical_type_from_id(*type_id);
-    shape.type = logical_type;
-    shape.has_stable_shape = true;
-    shape.bit_width = scalar->bit_width;
-    if (logical_type == ParamLogicalType::kDuration) {
-      shape.element_or_rep_type = ParamLogicalType::kSignedInteger;
-      shape.element_or_rep_bit_width = scalar->bit_width;
-      shape.duration_period_numerator = 1;
-      shape.duration_period_denominator = 1'000'000'000;
-    }
+    shape = canonical_scalar_shape(logical_type, scalar->bit_width);
   } else {
     logical_type = logical_type_from_id(*type_id);
     shape.type = logical_type;
     if (const auto scalar_type = scalar_type_identity(*type_id)) {
-      shape.has_stable_shape = true;
-      shape.bit_width = scalar_type->bit_width;
-      if (logical_type == ParamLogicalType::kDuration) {
-        shape.element_or_rep_type = ParamLogicalType::kSignedInteger;
-        shape.element_or_rep_bit_width = scalar_type->bit_width;
-        shape.duration_period_numerator = 1;
-        shape.duration_period_denominator = 1'000'000'000;
-      }
+      shape = canonical_scalar_shape(logical_type, scalar_type->bit_width);
     }
     static constexpr std::array<std::string_view, 2> kPayloadKeys{"kind", "reason"};
     valid = require_exact_keys(*payload_view, kPayloadKeys, "PARAM_ARCHIVE_PAYLOAD_INVALID");

@@ -56,7 +56,8 @@ auto HostConstBufferImpl::import(const BufferHandle& handle, HostBackingSegmentC
   if (!handle) {
     return std::nullopt;
   }
-  switch (handle.memory_type()) {
+  const BufferMemoryType memory_type = handle.memory_type();
+  switch (memory_type) {
     case BufferMemoryType::HostPageable:
     case BufferMemoryType::HostPinned:
       break;
@@ -64,18 +65,30 @@ auto HostConstBufferImpl::import(const BufferHandle& handle, HostBackingSegmentC
       return std::nullopt;
   }
 
-  const auto& handle_data = detail::BufferHandleWireAccess::host_wire(handle);
+  // Snapshot the entire security-relevant wire record in one shot: `handle` is a reference
+  // parameter that may alias publisher-writable shared memory (the live iceoryx2 loan), so every
+  // field consulted below -- geometry, slot index, ready generation, ref-count identity -- must
+  // come from this snapshot. Reading any of them through `handle` a second time after validation
+  // (directly, or indirectly via a helper that takes `handle`) would reopen the TOCTOU window this
+  // snapshot exists to close: two reads of "the same" field can observe different bytes if the
+  // publisher mutates the loan in between.
+  const auto handle_data = detail::BufferHandleWireAccess::host_wire(handle);
+  const std::uint32_t slot_index = detail::BufferHandleWireAccess::slot_index(handle);
+  const std::uint64_t ready_generation = detail::BufferHandleWireAccess::ready_generation(handle);
+
   if (!is_adoptable_handle_data(handle_data)) {
     return std::nullopt;
   }
-
-  const std::uint32_t slot_index = detail::BufferHandleWireAccess::slot_index(handle);
   if (!detail::is_valid_host_buffer_slot_geometry(handle_data, slot_index)) {
     return std::nullopt;
   }
-  const std::uint64_t ready_generation = detail::BufferHandleWireAccess::ready_generation(handle);
 
-  auto ref_count_mapping_or = ref_count_cache.map(handle);
+  const auto ref_count_key_or =
+      ref_count_key_from_ids(handle_data.owner_pid, handle_data.shm_ref_count_id);
+  if (!ref_count_key_or.has_value()) {
+    return std::nullopt;
+  }
+  auto ref_count_mapping_or = ref_count_cache.map(ref_count_key_or.value(), slot_index);
   if (!ref_count_mapping_or.has_value()) {
     return std::nullopt;
   }
@@ -84,7 +97,7 @@ auto HostConstBufferImpl::import(const BufferHandle& handle, HostBackingSegmentC
   auto segment_or = backing_cache.attach(static_cast<std::uint64_t>(handle_data.owner_pid),
                                          handle_data.shm_pool_id,
                                          handle_data.pool_total_bytes,
-                                         handle.memory_type() == BufferMemoryType::HostPinned,
+                                         memory_type == BufferMemoryType::HostPinned,
                                          handle_data.host_register_flags);
   if (!segment_or.has_value()) {
     return std::nullopt;
@@ -123,7 +136,7 @@ auto HostConstBufferImpl::import(const BufferHandle& handle, HostBackingSegmentC
 
   auto impl = std::unique_ptr<HostConstBufferImpl>(
       new (std::nothrow) HostConstBufferImpl(std::move(ref_count_mapping),
-                                             handle.memory_type(),
+                                             memory_type,
                                              handle_data,
                                              slot_index,
                                              ready_generation,
@@ -186,8 +199,12 @@ bool HostConstBufferImpl::reacquire(const BufferHandle& handle,
   if (lease_active_ || !ref_count_mapping_ || !handle || handle.memory_type() != memory_type_) {
     return false;
   }
-  const auto& handle_data = detail::BufferHandleWireAccess::host_wire(handle);
+  // Snapshot once, same discipline as import(): `handle` may alias publisher-writable shared
+  // memory, so ready_generation must be captured alongside handle_data/slot_index here rather than
+  // re-read through `handle` after validation below.
+  const auto handle_data = detail::BufferHandleWireAccess::host_wire(handle);
   const std::uint32_t slot_index = detail::BufferHandleWireAccess::slot_index(handle);
+  const std::uint64_t ready_generation = detail::BufferHandleWireAccess::ready_generation(handle);
   if (!is_adoptable_handle_data(handle_data) ||
       !detail::is_valid_host_buffer_slot_geometry(handle_data, slot_index) ||
       (require_same_slot && slot_index != slot_index_) ||
@@ -199,7 +216,7 @@ bool HostConstBufferImpl::reacquire(const BufferHandle& handle,
   }
   index_ = slot_index;
   slot_index_ = slot_index;
-  ready_generation_ = detail::BufferHandleWireAccess::ready_generation(handle);
+  ready_generation_ = ready_generation;
   ref_count_mapping_->table().add_ref(slot_index_);
   lease_active_ = true;
   return true;

@@ -99,6 +99,14 @@ class TensorOp : public Operator<> {
   Output<Tensor> output;
 };
 
+// Tensor operator whose output states no facts, so a Graph override supplies all of them.
+class UnplacedTensorOp : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override { spec.output(output, "output"); }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Output<Tensor> output;
+};
+
 // Tensor pass-through operator with device-memory layout annotations on both ports.
 // Exercises layout normalization, per-edge conflict detection, and mutation rollback.
 // Representative test: TensorEdgeLayoutsRejectRepresentationConflictsAtomically.

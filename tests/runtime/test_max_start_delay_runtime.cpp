@@ -4,6 +4,9 @@
  */
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <holoscan/core/condition.hpp>
+#include <type_traits>
 
 #include <atomic>
 #include <condition_variable>
@@ -206,11 +209,20 @@ class MaxStartDelayAdvanceThenStatusOperator final : public Operator<> {
  public:
   explicit MaxStartDelayAdvanceThenStatusOperator(OnViolation action) : action_(action) {}
 
-  void setup(OperatorSpec& spec) override { spec.spin_source(source_, "activation").capacity(1U); }
+  void setup(OperatorSpec& spec) override {
+    source_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
+  }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = source_}).max_start_delay(5ns).on_violation(action_);
+    result
+        .trigger(
+            OnCondition{source_, holoscan::ConditionFiring::kRisingEdge, source_condition_clock_})
+        .max_start_delay(5ns)
+        .on_violation(action_);
     return result;
   }
 
@@ -230,7 +242,9 @@ class MaxStartDelayAdvanceThenStatusOperator final : public Operator<> {
   }
 
  private:
-  SpinSource source_;
+  holoscan::ConditionBinding source_;
+  holoscan::ClockKey source_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   OnViolation action_{OnViolation::kEmitWitness};
 };
 
@@ -240,11 +254,18 @@ class MaxStartDelayAdvanceThenStatusOperator final : public Operator<> {
 // clock movement proves callback duration cannot retroactively create a miss.
 class MaxStartDelaySelfBacklogOperator final : public Operator<> {
  public:
-  void setup(OperatorSpec& spec) override { spec.spin_source(source_, "activation").capacity(1U); }
+  void setup(OperatorSpec& spec) override {
+    source_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
+  }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = source_})
+    result
+        .trigger(
+            OnCondition{source_, holoscan::ConditionFiring::kRisingEdge, source_condition_clock_})
         .max_start_delay(5ns)
         .on_violation(OnViolation::kEmitWitness);
     return result;
@@ -265,7 +286,9 @@ class MaxStartDelaySelfBacklogOperator final : public Operator<> {
   }
 
  private:
-  SpinSource source_;
+  holoscan::ConditionBinding source_;
+  holoscan::ClockKey source_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 class MaxStartDelayFalsePredicateOperator final : public Operator<> {
@@ -420,6 +443,7 @@ void expect_max_start_delay_detail(const detail::RuntimeDiagnosticDetail& detail
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 TEST(MaxStartDelayRuntimeTest, LateSafeDefaultAndEmitWitnessInvokeExactlyOnceWithFrozenStatus) {
@@ -450,6 +474,7 @@ TEST(MaxStartDelayRuntimeTest, LateSafeDefaultAndEmitWitnessInvokeExactlyOnceWit
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 // REQ: RUNTIME-035
@@ -489,6 +514,7 @@ TEST(MaxStartDelayRuntimeTest, LateFailRunConsumesCandidateWithoutInvokingComput
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 TEST(MaxStartDelayRuntimeTest, ExactLatestStartBoundaryRemainsNominal) {
@@ -509,6 +535,7 @@ TEST(MaxStartDelayRuntimeTest, ExactLatestStartBoundaryRemainsNominal) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 TEST(MaxStartDelayRuntimeTest, SameOperatorBacklogUsesOriginalFrozenSourceDecision) {
@@ -531,6 +558,7 @@ TEST(MaxStartDelayRuntimeTest, SameOperatorBacklogUsesOriginalFrozenSourceDecisi
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 TEST(MaxStartDelayRuntimeTest, CallbackDurationDoesNotRetroactivelyCreateMaxStartDelayMiss) {
@@ -546,6 +574,7 @@ TEST(MaxStartDelayRuntimeTest, CallbackDurationDoesNotRetroactivelyCreateMaxStar
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 TEST(MaxStartDelayRuntimeTest, EvaluationOverflowAfterSelectionHasDistinctBoundedCause) {
@@ -581,6 +610,7 @@ TEST(MaxStartDelayRuntimeTest, EvaluationOverflowAfterSelectionHasDistinctBounde
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 TEST(MaxStartDelayRuntimeTest, FalsePredicateNoFireDoesNotCreateMaxStartDelayMiss) {

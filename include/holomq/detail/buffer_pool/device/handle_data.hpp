@@ -9,14 +9,14 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <sys/un.h>
+#include <holomq/detail/buffer_pool/socket_path_capacity.hpp>
 
 namespace holomq::detail::device {
 
 /// Serializable device-pool handle payload (fd_pass + VMM geometry + ref-count SHM identity).
 ///
-/// \c pool_cookie is an opaque per-pool id assigned at VMM pool creation (SplitMix64; see
-/// \c buffer_pool/splitmix64_id.hpp). It keys fd_pass import and the subscriber
+/// \c pool_cookie is an opaque per-pool id assigned at VMM pool creation (CSPRNG; see
+/// \c buffer_pool/csprng_id.hpp). It keys fd_pass import and the subscriber
 /// \ref VmmPoolImportCache.
 /// \c owner_pid and \c shm_ref_count_id identify the POSIX SHM ref-count segment (with \ref
 /// BufferHandle slot index for the slot lease).
@@ -34,7 +34,7 @@ namespace holomq::detail::device {
 ///
 struct BufferHandleData {
   /// \c sizeof(\c sockaddr_un::sun_path) for this compile target (typically 108 on Linux).
-  static constexpr std::size_t fd_pass_socket_path_max = sizeof(::sockaddr_un::sun_path);
+  static constexpr std::size_t fd_pass_socket_path_max = kFdPassSocketPathMax;
 
   std::uint64_t pool_cookie{};
   /// Creator process id; with \c shm_ref_count_id derives ref-count SHM name.

@@ -74,6 +74,7 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
     unset(_text_layer_option)
     unset(_text_layer_value)
     unset(_text_layer_test)
+    holoscan_require_example_contract_evidence()
 endif()
 
 install(TARGETS text_layer_example

@@ -65,7 +65,9 @@ enum class BufferHandleReceiveStage { kImport, kMaterialize, kRelease };
 }
 
 [[nodiscard]] holoscan::expected<holoscan::ChannelEndpointCatalog, holoscan::Error>
-make_catalog_tensor_benchmark(const std::string& endpoint_name, const std::uint32_t slot_capacity) {
+make_catalog_tensor_benchmark(
+    const std::string& endpoint_name, const std::uint32_t slot_capacity,
+    const holoscan::MemoryKind memory_kind = holoscan::MemoryKind::kHost) {
   holoscan::detail::ChannelEndpointRecord endpoint{
       .name = endpoint_name,
       .uri = "holomq://" + endpoint_name,
@@ -79,7 +81,7 @@ make_catalog_tensor_benchmark(const std::string& endpoint_name, const std::uint3
           },
       .tensor =
           holoscan::TensorBoundaryContractRecord{
-              .memory_kind = holoscan::MemoryKind::kHost,
+              .memory_kind = memory_kind,
               .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U},
               .max_rank = 1U,
               .max_byte_span = kTensorBytes,
@@ -1963,6 +1965,184 @@ void BM_CatalogTensorLoanAfterPublicationByCapacity(benchmark::State& state) {
   state.counters["tensor_bytes"] = static_cast<double>(kTensorBytes);
 }
 
+// Stage timed by BM_CatalogTensorDevicePublish. Every iteration runs the same cycle on a
+// caller-owned writer stream: loan or stage, publish, consumer synchronization, sample drop, and
+// slot retirement.
+enum class CatalogDevicePublishStage { kCommitEmit, kEmitCopy, kRoundTrip };
+
+template <CatalogDevicePublishStage Stage>
+void BM_CatalogTensorDevicePublish(benchmark::State& state) {
+  if (cuda_unavailable_for_holomq_pool(state)) {
+    return;
+  }
+  const std::string endpoint_name = make_unique_channel_name("catalog_tensor_device_publish");
+  auto catalog =
+      make_catalog_tensor_benchmark(endpoint_name, 2U, holoscan::MemoryKind::kCudaDevice);
+  if (!catalog.has_value()) {
+    const std::string message =
+        "failed to create catalog: " + holoscan::runtime_error_message(catalog.error());
+    state.SkipWithError(message.c_str());
+    return;
+  }
+  auto endpoint = catalog->endpoint(endpoint_name);
+  auto runtime = holoscan::ChannelRuntime::create();
+  if (!endpoint.has_value() || !runtime.has_value()) {
+    state.SkipWithError("failed to create catalog endpoint or ChannelRuntime");
+    return;
+  }
+  auto publisher = runtime->create_publisher<holoscan::Tensor>(*endpoint);
+  auto subscriber =
+      holoscan::channel_internal::TensorPublisherTestAccess::create_catalog_subscriber(*runtime,
+                                                                                       *endpoint);
+  if (!publisher.has_value() || !subscriber.has_value() ||
+      !wait_for_catalog_tensor_subscriber(*publisher, *subscriber)) {
+    state.SkipWithError("failed to connect catalog Tensor endpoints");
+    return;
+  }
+
+  const auto destroy_stream = [](cudaStream_t stream) {
+    if (stream != nullptr) {
+      static_cast<void>(cudaStreamDestroy(stream));
+    }
+  };
+  const auto create_stream = [&]() {
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+      stream = nullptr;
+    }
+    return std::unique_ptr<CUstream_st, decltype(destroy_stream)>{stream, destroy_stream};
+  };
+  const auto writer_stream = create_stream();
+  const auto consumer_stream = create_stream();
+  if (writer_stream == nullptr || consumer_stream == nullptr) {
+    state.SkipWithError("failed to create CUDA streams");
+    return;
+  }
+
+  const std::array<std::int64_t, 1U> shape{static_cast<std::int64_t>(kTensorBytes)};
+  const DLDataType dtype{.code = kDLUInt, .bits = 8U, .lanes = 1U};
+  const holoscan::TensorLoanRequest request{.shape = shape, .dtype = dtype};
+  auto source_pool = std::make_shared<holoscan::BlockMemoryPool>(
+      holoscan::MemoryStorageType::kDevice, kTensorBytes, 1U, 0);
+  if (!source_pool->initialize_pool()) {
+    state.SkipWithError("failed to create device source pool");
+    return;
+  }
+  auto source = holoscan::make_tensor(shape,
+                                      dtype,
+                                      std::nullopt,
+                                      holoscan::MemoryStorageType::kDevice,
+                                      source_pool,
+                                      ::cuda::stream_ref{writer_stream.get()});
+  if (!source.has_value() || cudaStreamSynchronize(writer_stream.get()) != cudaSuccess) {
+    state.SkipWithError("failed to allocate device source Tensor");
+    return;
+  }
+  auto source_data = source->mutable_data();
+  if (!source_data.has_value()) {
+    state.SkipWithError("failed to access device source Tensor");
+    return;
+  }
+
+  // Slot reuse can wait for the previous publication's stream-ordered release. Poll the
+  // publisher until a slot is free and count the extra polls.
+  std::uint64_t reuse_polls = 0U;
+  const auto wait_for_free_slot = [&]() -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto probe = publisher->loan_tensor(request);
+      if (probe.has_value()) {
+        return true;  // dropping the probe cancels it and returns the slot
+      }
+      if (probe.error().code != holoscan::ErrorCode::kResourceExhausted ||
+          !publisher->update_connections().has_value()) {
+        return false;
+      }
+      ++reuse_polls;
+    }
+    return false;
+  };
+
+  std::uint64_t checksum = 0U;
+  for (auto _ : state) {
+    const auto cycle_start = std::chrono::steady_clock::now();
+    if (!wait_for_free_slot()) {
+      state.SkipWithError("timed out waiting for a free device catalog slot");
+      return;
+    }
+    std::chrono::steady_clock::time_point stage_start{};
+    std::chrono::steady_clock::time_point stage_end{};
+    if constexpr (Stage == CatalogDevicePublishStage::kEmitCopy) {
+      if (cudaMemsetAsync(*source_data, 0x5A, kTensorBytes, writer_stream.get()) != cudaSuccess) {
+        state.SkipWithError("failed to write device source Tensor");
+        return;
+      }
+      stage_start = std::chrono::steady_clock::now();
+      auto emitted = publisher->emit_copy(*source, ::cuda::stream_ref{writer_stream.get()});
+      stage_end = std::chrono::steady_clock::now();
+      if (!emitted.has_value() || *emitted != 1U) {
+        state.SkipWithError("failed to publish device Tensor copy");
+        return;
+      }
+    } else {
+      auto loan = publisher->loan_tensor(request);
+      if (!loan.has_value()) {
+        state.SkipWithError("failed to acquire device catalog Tensor loan");
+        return;
+      }
+      auto writer = loan->write(::cuda::stream_ref{writer_stream.get()});
+      if (!writer.has_value() ||
+          cudaMemsetAsync(writer->data(), 0x5A, kTensorBytes, writer_stream.get()) != cudaSuccess) {
+        state.SkipWithError("failed to write device catalog Tensor loan");
+        return;
+      }
+      stage_start = std::chrono::steady_clock::now();
+      const bool committed = std::move(*writer).commit().has_value();
+      auto emitted = committed ? publisher->emit(std::move(*loan))
+                               : holoscan::expected<std::uint32_t, holoscan::Error>{0U};
+      stage_end = std::chrono::steady_clock::now();
+      if (!committed || !emitted.has_value() || *emitted != 1U) {
+        state.SkipWithError("failed to publish device catalog Tensor loan");
+        return;
+      }
+    }
+
+    std::optional<holoscan::Tensor> received;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (!received.has_value() && std::chrono::steady_clock::now() < deadline) {
+      auto next = subscriber->receive();
+      if (next.has_value()) {
+        received.emplace(std::move(*next));
+      } else if (next.error().code != holoscan::ErrorCode::kNotReady) {
+        break;
+      }
+    }
+    if (!received.has_value() ||
+        !received->synchronize_for_consumer_stream(consumer_stream.get()) ||
+        cudaStreamSynchronize(consumer_stream.get()) != cudaSuccess) {
+      state.SkipWithError("failed to receive device catalog Tensor");
+      return;
+    }
+    checksum += received->nbytes();
+    received.reset();
+    if (!publisher->update_connections().has_value()) {
+      state.SkipWithError("failed to reclaim device catalog Tensor publication");
+      return;
+    }
+    const auto cycle_end = std::chrono::steady_clock::now();
+    const auto elapsed = Stage == CatalogDevicePublishStage::kRoundTrip ? cycle_end - cycle_start
+                                                                        : stage_end - stage_start;
+    state.SetIterationTime(std::chrono::duration<double>(elapsed).count());
+  }
+
+  benchmark::DoNotOptimize(checksum);
+  state.SetItemsProcessed(state.iterations());
+  state.counters["reuse_polls_per_iteration"] =
+      static_cast<double>(reuse_polls) /
+      static_cast<double>(std::max<std::int64_t>(1, state.iterations()));
+  state.counters["tensor_bytes"] = static_cast<double>(kTensorBytes);
+}
+
 void BM_ChannelTensor_OneToOne_Blocking(benchmark::State& state) {
   run_channel_tensor_polling<1>(
       state, holoscan::ChannelQueuePolicy::kBlocking, "tensor_1to1_blocking");
@@ -2306,6 +2486,12 @@ BENCHMARK(BM_CatalogTensorLoanAfterPublicationByCapacity)
     ->Arg(64)
     ->Arg(1024)
     ->UseRealTime();
+BENCHMARK_TEMPLATE(BM_CatalogTensorDevicePublish, CatalogDevicePublishStage::kCommitEmit)
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(BM_CatalogTensorDevicePublish, CatalogDevicePublishStage::kEmitCopy)
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(BM_CatalogTensorDevicePublish, CatalogDevicePublishStage::kRoundTrip)
+    ->UseManualTime();
 BENCHMARK(BM_ChannelTensor_OneToOne_DeviceBlocking)->UseRealTime();
 BENCHMARK(BM_ChannelTensor_OneToOne_DeviceEmitBlocking)->UseManualTime();
 BENCHMARK(BM_ChannelTensor_OneToOne_DeviceReceiveBlocking)->UseManualTime();

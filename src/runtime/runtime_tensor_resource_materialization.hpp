@@ -33,11 +33,6 @@ using RuntimeTensorDeviceResource = const TensorDeviceResourcePlanRecord*;
 [[nodiscard]] Error tensor_resource_error(std::string_view context, std::string_view identity_kind,
                                           std::uint64_t identity) noexcept;
 
-/// Compare canonical process/device resource keys.
-[[nodiscard]] bool canonical_tensor_device_resource_order(
-    const TensorDeviceResourcePlanRecord& left,
-    const TensorDeviceResourcePlanRecord& right) noexcept;
-
 /// Validate and select the device resource records owned by this process group.
 [[nodiscard]] expected<void, Error> materialize_tensor_device_resources(
     const ExecutionPlanState& plan, ProcessGroupId process_group,

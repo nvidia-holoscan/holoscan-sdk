@@ -426,13 +426,12 @@ namespace detail {
 // Keep the UTF-8 decoder in one bounded pass so schema names cannot enter diagnostics with
 // overlong, surrogate, or out-of-range encodings.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-[[nodiscard]] constexpr bool valid_schema_utf8(std::string_view value,
-                                               bool reject_ascii_controls) noexcept {
+[[nodiscard]] constexpr bool valid_schema_utf8(std::string_view value) noexcept {
   std::size_t index = 0U;
   while (index < value.size()) {
     const auto first = static_cast<unsigned char>(value[index++]);
     if (first <= 0x7FU) {
-      if (reject_ascii_controls && (first < 0x20U || first == 0x7FU)) {
+      if (first < 0x20U || first == 0x7FU) {
         return false;
       }
       continue;
@@ -463,7 +462,8 @@ namespace detail {
     }
     if ((continuation_count == 2U && code_point < 0x800U) ||
         (continuation_count == 3U && code_point < 0x10000U) ||
-        (code_point >= 0xD800U && code_point <= 0xDFFFU) || code_point > 0x10FFFFU) {
+        (code_point >= 0xD800U && code_point <= 0xDFFFU) || code_point > 0x10FFFFU ||
+        (code_point >= 0x80U && code_point <= 0x9FU)) {
       return false;
     }
   }
@@ -473,10 +473,11 @@ namespace detail {
 }  // namespace detail
 
 /// @brief Return whether a canonical schema name is globally scoped valid UTF-8.
+/// @note Names exclude ASCII and C1 control characters so identity text cannot carry control codes.
 [[nodiscard]] constexpr bool valid_schema_name(std::string_view value) noexcept {
-  return !value.empty() && value.size() <= std::numeric_limits<std::uint32_t>::max() &&
+  return !value.empty() && value.size() <= (std::numeric_limits<std::uint32_t>::max)() &&
          value.front() != '.' && value.back() != '.' && value.find('.') != std::string_view::npos &&
-         detail::valid_schema_utf8(value, true);
+         detail::valid_schema_utf8(value);
 }
 
 /// @brief Validate one complete borrowed schema identity.

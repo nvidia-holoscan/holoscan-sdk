@@ -1,6 +1,6 @@
 Sometimes a parameter should change while the graph is running: nudging a gain,
 adjusting a threshold, retuning a filter interval — without stopping the
-session, recompiling, and starting over. Holoscan 5.0 supports this through
+session, recompiling, and starting over. Holoscan SDK supports this through
 **runtime parameter generations**: a running operator's typed parameters live
 in immutable, versioned snapshots, and an update publishes a *new* snapshot at
 a scheduler-safe boundary rather than mutating the current one in place.

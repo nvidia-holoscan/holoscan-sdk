@@ -194,7 +194,17 @@ A primary port name copied into the detail appears once when it matches the
 compiled name. If the two nonempty names differ, the output preserves the
 compiled `port_name` and the owned `captured_port_name`. Use the rendered text
 for people, not program decisions: branch, grep, and assert on the structured
-token and fields rather than parsing the rendered line.
+token and fields rather than parsing the rendered text.
+
+Narrative fields (`cause`, `caused_by`, `remedy`, and `do_not`, when present)
+start on their own lines. Values are indented and word-wrapped; separate advice
+items use bullets, with wrapped lines aligned under the item text. Unbroken
+tokens remain intact. Control characters in captured text are escaped before layout,
+so a callback message cannot introduce a new field or terminal escape sequence.
+`format_diagnostic()` and `format_diagnostics()` return plain text. The explicit
+logging helper highlights supported terminals; redirected output stays plain.
+`NO_COLOR` disables diagnostic highlights, while logger prefixes retain their
+own color policy.
 
 ### Original causes and operator locations
 
@@ -398,6 +408,34 @@ view, or setting an application flag is not proof that Runtime has retired the
 selection. Transport buffering may absorb this overlap in one configuration;
 do not depend on that extra staging or change partitions to conceal a missing
 flow-control guarantee.
+
+Compute-error diagnostics retain captured operator and port context. When a
+visible cause is `kBackpressured`, the `remedy` field is conditional: if the
+error came from output publication, call `inspect_resolved_defaults(plan)` and
+inspect the named or candidate output edge. Choose `queue_depth` against a
+proven burst/retention bound, reduce offered rate or increase consumer capacity,
+or explicitly select a drop-oldest policy when loss is intended. The `do_not`
+field warns against spinning inside `compute()` waiting for downstream progress
+or reusing a consumed output loan. Advice uses explicit bullets with aligned
+continuation lines. Runtime does not replay a callback that returns a failure. Runtime and readiness errors do not receive this publication advice;
+a custom compute error may describe capacity in another subsystem.
+
+The advice does not change publication admission. If a scalar callback error
+identifies only the operator, `candidate_output` lists up to three declared
+outputs to inspect, with `additional_outputs=true` when more exist. These are
+inspection candidates, not evidence identifying the failed port.
+
+Port-contract diagnostics carry a `remedy` too. A compile-time
+`PORT_CONTRACT_UNRESOLVED` names the declarations that would prove the
+connection: state the fact on the producer, preserve it through a forwarding
+output, bind it at Discover, or state it for a producer you do not own with
+`graph.configure()`. Its `do_not` field warns against relaxing a missing-evidence
+policy for a connection a declaration can prove. At a lifecycle barrier, the
+same token means the operator declared facts for that stage and did not bind
+them. `PORT_CONTRACT_RELAXED` and `PORT_CONTRACT_BINDING_MISMATCH` say what to
+declare or bind instead. `inspect_resolved_defaults(plan)` lists the contract
+status of each connection whose consumer states a Tensor or schema-field
+requirement.
 
 ### Size capacity and choose the pressure policy explicitly
 

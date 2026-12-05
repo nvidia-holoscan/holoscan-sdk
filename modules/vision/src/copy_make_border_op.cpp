@@ -21,14 +21,19 @@
 #include <holoscan/vision/copy_make_border_op.hpp>
 
 #include "detail/cvcuda_tensor.hpp"
+#include "detail/image_filter.hpp"
 #include "detail/image_payload.hpp"
 
 namespace holoscan::vision {
-namespace {
 
-constexpr TensorRepresentation kCudaTensorRepresentation{
-    .memory_kind = MemoryKind::kCudaDevice,
-};
+const void* CopyMakeBorderOp::graph_operator_type_token(
+    std::type_identity<CopyMakeBorderOp>) noexcept {
+  // Writable storage keeps distinct concrete identities separate under data folding.
+  static constinit std::byte token{};
+  return &token;
+}
+
+namespace {
 
 [[nodiscard]] expected<std::uint64_t, Error> border_output_byte_span(
     const CopyMakeBorderOpParams& params) noexcept {
@@ -109,23 +114,8 @@ void CopyMakeBorderOp::setup(OperatorSpec& spec) {
       param_ref<&CopyMakeBorderOpParams::max_height>(),
       param_ref<&CopyMakeBorderOpParams::max_batch_size>());
 
-  spec.input(input, "input")
-      .queue_depth(1U)
-      .tensor_field(schema::ImageTensorFields::data)
-      .expects_tensor(TensorInputSpec{
-          .representation = kCudaTensorRepresentation,
-          .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
-      });
-  spec.output(output, "output")
-      .tensor_field(schema::ImageTensorFields::data)
-      .produces_tensor(
-          TensorOutputSpec{
-              .representation = {.memory_kind = MemoryKind::kCudaDevice,
-                                 .strides = TensorStridePolicy::kContiguousOnly},
-              .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
-              .storage = TensorOutputStorage::kRuntimePool,
-          },
-          capacity);
+  detail::setup_image_filter(
+      spec, input, output, capacity, {.change = detail::ImageFieldChange::kResize});
 }
 
 Contract CopyMakeBorderOp::contract() const {

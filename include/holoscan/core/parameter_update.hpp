@@ -380,7 +380,7 @@ struct ParamUpdateResult {
 /// @brief Summarize one same-operator all-or-nothing patch batch.
 struct ParamBatchUpdateResult {
   /// Sentinel used when no individual patch index caused rejection.
-  static constexpr std::uint32_t kNoFailedPatch = std::numeric_limits<std::uint32_t>::max();
+  static constexpr std::uint32_t kNoFailedPatch = (std::numeric_limits<std::uint32_t>::max)();
 
   ParamUpdateStatus status{ParamUpdateStatus::kRejected};  ///< Aggregate admission outcome.
   bool committed{};  ///< Whether all fields entered one accepted candidate, not publication.

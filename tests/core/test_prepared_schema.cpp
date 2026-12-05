@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -17,11 +19,16 @@
 
 #include <gtest/gtest.h>
 
+#include <holoscan/core/compile.hpp>
+#include <holoscan/core/graph.hpp>
+#include <holoscan/core/run.hpp>
 #include <holoscan/schema/prepared_schema_storage.hpp>
 #include <holoscan/schema/sdk_schemas.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
+#include <holoscan/time/realtime_clock.hpp>
 
 #include "common/allocation_counter.hpp"
+#include "compiler/compile_internal.hpp"
 #include "prepared_descriptor_schema_traits.hpp"
 #include "prepared_keyword_descriptor_schema_traits.hpp"
 #include "prepared_keyword_scalar_schema_traits.hpp"
@@ -866,6 +873,86 @@ TEST(PreparedSchemaRuntime, EveryColdFailureCanRetryTheSameSlot) {
     ASSERT_FALSE(failed) << fail_at;
     EXPECT_EQ(failed.error().code, ErrorCode::kResourceExhausted);
     EXPECT_TRUE(slot.prepare());
+  }
+}
+
+// REQ: SCHEMA-021
+TEST(PreparedSchemaRuntime, OptionalEnumsRemainNativeValues) {
+  Packet value;
+  value.optional_mode = prepared_schema_test::OptionalMode_Active;
+  const Packet copied{value};
+  ASSERT_TRUE(copied.optional_mode.has_value());
+  EXPECT_EQ(*copied.optional_mode, prepared_schema_test::OptionalMode_Active);
+}
+
+class GeneratedEnumSource final : public Operator<> {
+ public:
+  explicit GeneratedEnumSource(bool accepted) {
+    value_.mode = accepted ? prepared_schema_test::Mode_Active : prepared_schema_test::Mode_None;
+  }
+  void setup(OperatorSpec& spec) override { spec.output(output, "output"); }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = std::chrono::microseconds{100}});
+    result.complete_after(ComputeCalls{1U});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return output.emit_ref(value_); }
+  Output<prepared_schema_test::ScalarsT> output;
+
+ private:
+  prepared_schema_test::ScalarsT value_;
+};
+
+class GeneratedEnumSink final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .expects_field(prepared_schema_test::ScalarsFields::mode,
+                       {prepared_schema_test::Mode_Active});
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    const auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(sample.error());
+    return {};
+  }
+  Input<prepared_schema_test::ScalarsT> input;
+};
+
+// REQ: SCHEMA-021
+TEST(PreparedSchemaRuntime, GeneratedEnumsEnforcePromisesAndDirectRecipientRequirements) {
+  for (const bool transport : {false, true}) {
+    for (const bool promise : {false, true}) {
+      for (const bool accepted : {false, true}) {
+        Graph graph{"generated-schema-enum-enforcement"};
+        graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+        const auto source = graph.op<GeneratedEnumSource>("source", accepted);
+        const auto sink = graph.op<GeneratedEnumSink>("sink");
+        if (promise) {
+          graph.configure(source->output)
+              .produces_field(prepared_schema_test::ScalarsFields::mode,
+                              {prepared_schema_test::Mode_Active});
+        }
+        graph.add_flow(source->output, sink->input);
+        const auto plan =
+            transport ? detail::compile_with_process_local_holomq(graph, {}) : compile(graph);
+        ASSERT_TRUE(plan.ok()) << plan.json();
+        auto session = run_async(plan);
+        session.wait();
+        EXPECT_EQ(session.termination(),
+                  accepted ? RunTermination::kCompleted : RunTermination::kFailed);
+        if (!accepted) {
+          const auto diagnostics = session.diagnostics();
+          EXPECT_FALSE(diagnostics.empty());
+          if (!transport || promise) {
+            EXPECT_NE(std::ranges::find(
+                          diagnostics, "RUNTIME_OPERATOR_CALLBACK_FAILED", &Diagnostic::token),
+                      diagnostics.end());
+          }
+        }
+      }
+    }
   }
 }
 

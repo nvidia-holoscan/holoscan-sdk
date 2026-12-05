@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include <holoscan/core/graph.hpp>
+#include <holoscan/core/lifecycle.hpp>
 #include <holoscan/core/payload_options.hpp>
 #include <holoscan/core/tensor_output_loan.hpp>
 #include <holoscan/logger/logger.hpp>
@@ -25,7 +27,15 @@
 
 #include <holoinfer/holoinfer_utils.hpp>
 
+#include "output_byte_span.hpp"
+
 namespace holoscan::ops {
+
+const void* InferenceOp::graph_operator_type_token(std::type_identity<InferenceOp>) noexcept {
+  // Writable storage keeps distinct concrete identities separate under data folding.
+  static constinit std::byte token{};
+  return &token;
+}
 
 namespace HoloInfer = holoscan::inference;
 
@@ -93,12 +103,12 @@ InferenceOp::InferenceOp(InferenceOpParams params) {
 namespace {
 
 // InferenceOp does not know per-tensor rank/dtype at setup() time (models are not loaded until
-// start()), so only the memory-kind fact is declared here. This is the minimum fact the
+// Discover), so only the memory-kind fact is declared here. This is the minimum fact the
 // compiler needs to provision a CUDA compute stream for a CUDA-device Tensor port (see
 // RUNTIME_PORT_BINDING_UNAVAILABLE in run_session.cpp::prepare_tensor_stream_access). Rank/dtype
 // are intentionally left unconstrained (std::nullopt); TensorRepresentation treats every absent
 // member as unconstrained.
-[[nodiscard]] TensorInputSpec memory_kind_input_spec(bool on_cuda) noexcept {
+[[nodiscard]] TensorInputSpec memory_kind_input_spec(bool on_cuda) {
   return TensorInputSpec{
       .representation =
           TensorRepresentation{
@@ -109,17 +119,17 @@ namespace {
 
 constexpr std::uint32_t kMaxOutputTensorRank = 8U;
 // TODO(follow-up MR): the 256 MiB cap is stamped on every output tensor uniformly, which
-// over-provisions small outputs (e.g. classifier logits) and silently rejects outputs larger
-// than 256 MiB (e.g. high-resolution segmentation masks). Replace with a configurable
-// per-model override in InferenceOpParams (default 256 MiB), and eventually derive from
-// model metadata once engine build can be reordered before compile.
+// over-provisions small outputs (e.g. classifier logits) and rejects outputs larger than
+// 256 MiB (e.g. high-resolution segmentation masks) when their model loads. Replace with a
+// configurable per-model override in InferenceOpParams (default 256 MiB), and eventually derive
+// from model metadata once engine build can be reordered before compile.
 constexpr std::size_t kMaxOutputTensorByteSpan = 256UL * 1024UL * 1024UL;
 
 // Runtime-pool output spec carrying only the known memory-kind fact plus the conservative-large
 // rank/byte-span bound above. Rank/dtype remain unconstrained in the representation for the same
 // reason as memory_kind_input_spec(); TensorOutputSpecBuilder derives the compiler's
 // TensorPoolBounds directly from this spec's bounds when storage is kRuntimePool.
-[[nodiscard]] TensorOutputSpec memory_kind_output_spec(bool on_cuda) noexcept {
+[[nodiscard]] TensorOutputSpec memory_kind_output_spec(bool on_cuda) {
   return TensorOutputSpec{
       .representation =
           TensorRepresentation{
@@ -148,9 +158,20 @@ void InferenceOp::setup(OperatorSpec& spec) {
   for (size_t i = 0; i < model_inputs_.size(); ++i) {
     spec.input(input_ports_.at(i), model_inputs_[i]).expects_tensor(input_spec);
   }
-  for (size_t i = 0; i < model_outputs_.size(); ++i) {
-    spec.output(output_ports_.at(i), model_outputs_[i]).produces_tensor(output_spec);
+  // Each loaded model fixes its outputs' element type and rank, and their size unless input
+  // dimensions are dynamic; Discover binds them within the envelope declared above.
+  TensorFact output_facts = TensorFact::kDtype | TensorFact::kRank;
+  if (!config.dynamic_input_dims) {
+    output_facts = output_facts | TensorFact::kBounds;
   }
+  for (size_t i = 0; i < model_outputs_.size(); ++i) {
+    spec.output(output_ports_.at(i), model_outputs_[i])
+        .produces_tensor(output_spec)
+        .lifecycle_tensor_facts(LifecycleStage::kDiscover, output_facts);
+  }
+  spec.lifecycle()
+      .stage(LifecycleStage::kDiscover, &InferenceOp::discover)
+      .stage(LifecycleStage::kRelease, &InferenceOp::release);
 }
 
 Contract InferenceOp::contract() const {
@@ -171,13 +192,109 @@ Contract InferenceOp::contract() const {
   return result;
 }
 
+void InferenceOp::start() {
+  // Re-arm the one-shot dimension-check latch so a stop()/start() cycle re-validates input
+  // dimensions on the first tick after restart (D2).
+  validate_tensor_dimensions_ = true;
+}
+
+LifecycleStatus InferenceOp::discover(LifecycleContext& context) noexcept {
+  const auto& config = context.params<InferenceOpParams>();
+  try {
+    release_models();
+    load_models(config);
+    models_created_in_transition_ = true;
+    auto bound = bind_output_facts(context, config);
+    if (!bound) {
+      context.report_error(bound.error());
+      release_models();
+      return LifecycleStatus::kFatalFailure;
+    }
+  } catch (const std::exception& e) {
+    context.report_error(ErrorCode::kFailure, e.what());
+    release_models();
+    return LifecycleStatus::kFatalFailure;
+  } catch (...) {
+    context.report_error(ErrorCode::kFailure, "InferenceOp: model loading failed");
+    release_models();
+    return LifecycleStatus::kFatalFailure;
+  }
+  return LifecycleStatus::kOk;
+}
+
+LifecycleStatus InferenceOp::release(LifecycleContext& context) noexcept {
+  const auto phase = context.transition_phase();
+  if (phase == LifecycleTransitionPhase::kPreRestartTeardown) {
+    // Discover owns the models. A retained Discover prefix belongs to the old epoch, not to
+    // the forward suffix whose Allocate checkpoint may later roll back.
+    models_created_in_transition_ = false;
+  } else if (phase != LifecycleTransitionPhase::kForwardRollback || models_created_in_transition_) {
+    release_models();
+  }
+  return LifecycleStatus::kOk;
+}
+
+void InferenceOp::release_models() noexcept {
+  models_created_in_transition_ = false;
+  inference_specs_.reset();
+  holoscan_infer_context_.reset();
+  stream_leases_.clear();
+}
+
+expected<void, Error> InferenceOp::bind_output_facts(LifecycleContext& context,
+                                                     const InferenceOpParams& config) {
+  const auto model_dims = holoscan_infer_context_->get_output_dimensions();
+  for (const auto& [model_name, tensor_names] : config.output_map) {
+    const auto dims = model_dims.find(model_name);
+    for (size_t index = 0; index < tensor_names.size(); ++index) {
+      const auto port = output_port_map_.find(tensor_names[index]);
+      if (port == output_port_map_.end()) {
+        continue;  // A chained tensor feeds another model and has no port.
+      }
+      const auto buffer = inference_specs_->output_per_model_.find(tensor_names[index]);
+      if (dims == model_dims.end() || index >= dims->second.size() ||
+          buffer == inference_specs_->output_per_model_.end()) {
+        return make_unexpected(Error{ErrorCode::kNotFound,
+                                     "InferenceOp: model '" + model_name + "' reports no output '" +
+                                         tensor_names[index] + "'"});
+      }
+      const DLDataType dtype = utils::holoinfer_dtype_to_dlpack(buffer->second->get_datatype());
+      if (dtype.bits == 0U) {
+        return make_unexpected(Error{
+            ErrorCode::kNotSupported,
+            "InferenceOp: output '" + tensor_names[index] + "' has an unsupported element type"});
+      }
+      const auto& shape = dims->second[index];
+      std::optional<TensorBounds> bounds;
+      if (!config.dynamic_input_dims) {
+        // A known span is bound as it is, so the barrier rejects one above the output's capacity
+        // and names both. An open extent leaves the setup envelope in place.
+        const auto span = detail::output_byte_span(dtype, shape);
+        if (span.overflows) {
+          return make_unexpected(Error{ErrorCode::kResourceExhausted,
+                                       "InferenceOp: output '" + tensor_names[index] +
+                                           "' spans more bytes than 64 bits count; the output "
+                                           "holds at most " +
+                                           std::to_string(kMaxOutputTensorByteSpan) + " bytes"});
+        }
+        bounds = TensorBounds{.max_byte_span = span.bytes.value_or(kMaxOutputTensorByteSpan)};
+      }
+      auto bound = context.bind_tensor_facts(
+          *port->second,
+          TensorRepresentation{.dtype = dtype, .rank = static_cast<std::uint32_t>(shape.size())},
+          bounds);
+      if (!bound) {
+        return make_unexpected(std::move(bound).error());
+      }
+    }
+  }
+  return {};
+}
+
 // Keep startup resources and fallback decisions in acquisition order so their dependencies,
 // retry state, and stream-lease lifetime remain visible together.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-void InferenceOp::start() {
-  const InferenceOpParams& config = params();
-  // Re-arm the one-shot dimension-check latch so a stop()/start() cycle re-validates input
-  // dimensions on the first tick after restart (D2).
+void InferenceOp::load_models(const InferenceOpParams& config) {
   validate_tensor_dimensions_ = true;
   try {
     std::vector<std::string> external_inputs;
@@ -232,6 +349,7 @@ void InferenceOp::start() {
     fallback_ctx.backend = config.backend;
     fallback_ctx.backend_map = config.backend_map;
     fallback_ctx.input_on_cuda = config.input_on_cuda;
+    fallback_ctx.output_on_cuda = config.output_on_cuda;
     fallback_ctx.dynamic_input_dims = config.dynamic_input_dims;
     fallback_ctx.parallel_inference = config.parallel_inference;
     fallback_ctx.enable_cuda_graphs = config.enable_cuda_graphs;
@@ -326,7 +444,7 @@ void InferenceOp::start() {
           if (slot >= n_streams_needed) {
             HOLOSCAN_LOG_WARN(
                 "InferenceOp: cuda_stream_pool allocation callback invoked more times ({}) than "
-                "the {} stream(s) reserved at start(); returning no stream for this call.",
+                "the {} stream(s) reserved at Discover; returning no stream for this call.",
                 slot + 1,
                 n_streams_needed);
             return nullptr;
@@ -466,21 +584,15 @@ void InferenceOp::start() {
     }
     HOLOSCAN_LOG_INFO("Inference Specifications created");
   } catch (const std::bad_alloc& e) {
-    HOLOSCAN_LOG_ERROR("{}: memory allocation failed during start(): {}", module_, e.what());
+    HOLOSCAN_LOG_ERROR("{}: memory allocation failed loading models: {}", module_, e.what());
     throw;
   } catch (const std::runtime_error& e) {
-    HOLOSCAN_LOG_ERROR("{}: runtime error during start(): {}", module_, e.what());
+    HOLOSCAN_LOG_ERROR("{}: runtime error loading models: {}", module_, e.what());
     throw;
   } catch (...) {
-    HOLOSCAN_LOG_ERROR("{}: unknown exception during start()", module_);
+    HOLOSCAN_LOG_ERROR("{}: unknown exception loading models", module_);
     throw;
   }
-}
-
-void InferenceOp::stop() {
-  inference_specs_.reset();
-  holoscan_infer_context_.reset();
-  stream_leases_.clear();
 }
 
 expected<void, Error> InferenceOp::compute(ExecutionContext& context) {
@@ -523,7 +635,7 @@ expected<void, Error> InferenceOp::compute(ExecutionContext& context) {
   HoloInfer::timer_init(s_time);
 #endif
 
-  // Dispatch to the streamlined entry point auto-selected in start().
+  // Dispatch to the streamlined entry point auto-selected in Discover.
   HoloInfer::InferStatus status;
   switch (dispatch_kind_) {
     case inference_eligibility::DispatchKind::kFast:

@@ -6,14 +6,17 @@
 #include "tensor.hpp"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/string_view.h>
 
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -26,6 +29,7 @@
 #include "enum_util.hpp"
 #include "imported_tensor.hpp"
 #include "module_name.hpp"
+#include "tensor_authoring.hpp"
 #include "tensor_pydoc.hpp"
 
 namespace holoscan {
@@ -86,6 +90,10 @@ void init_tensor(nb::module_& m) {
     return nb::cpp_function(
         [lifetime = std::move(lifetime)] { return static_cast<unsigned>(lifetime->state()); });
   });
+  m.def("_test_tensor_release_counts", [] {
+    const auto [normal, outcome] = python_tensor_release_counts();
+    return nb::make_tuple(normal, outcome);
+  });
   m.def("_test_drain_tensor_releases", &drain_python_tensor_releases, nb::arg("timeout") = -1.0);
   m.def("_test_shutdown_tensor_releases", &shutdown_python_tensor_releases);
   // is_arithmetic so the members convert to / compare with the underlying int (these are DLPack
@@ -95,6 +103,21 @@ void init_tensor(nb::module_& m) {
 
   auto dl_data_type_code = python::export_enum<DLDataTypeCode>(
       m, "holoscan.tensor", "DLDataTypeCode", nb::is_arithmetic(), doc::DLDataTypeCode::doc);
+  // Pythonic aliases are the same members as the DLPack spellings, as in enum.Enum aliases.
+  {
+    nb::dict members = nb::borrow<nb::dict>(dl_data_type_code.attr("_member_map_"));
+    for (const auto& [alias, canonical] : {std::pair{"INT", "DLINT"},
+                                           std::pair{"UINT", "DLUINT"},
+                                           std::pair{"FLOAT", "DLFLOAT"},
+                                           std::pair{"OPAQUE_HANDLE", "DLOPAQUEHANDLE"},
+                                           std::pair{"BFLOAT", "DLBFLOAT"},
+                                           std::pair{"COMPLEX", "DLCOMPLEX"},
+                                           std::pair{"BOOL", "DLBOOL"}}) {
+      nb::object member = dl_data_type_code.attr(canonical);
+      nb::setattr(dl_data_type_code, alias, member);
+      members[alias] = member;
+    }
+  }
 
   auto dl_device =
       python::bind_class_in_module<DLDevice>(m, "holoscan.tensor", "DLDevice", doc::DLDevice::doc);
@@ -123,15 +146,49 @@ void init_tensor(nb::module_& m) {
           },
           nb::arg("code"),
           nb::arg("bits"),
-          nb::arg("lanes"))
+          nb::arg("lanes") = 1)
+      .def_static(
+          "from_name",
+          [](std::string_view name) {
+            if (auto dtype = named_tensor_dtype(name)) {
+              return *dtype;
+            }
+            std::string known;
+            for (const auto& [candidate, unused] : named_tensor_dtypes()) {
+              known += known.empty() ? "" : ", ";
+              known += candidate;
+            }
+            throw nb::value_error(
+                ("unknown element type name '" + std::string(name) + "'; expected one of " + known)
+                    .c_str());
+          },
+          nb::arg("name"),
+          doc::DLDataType::from_name)
       .def_rw("code", &DLDataType::code, doc::DLDataType::code)
       .def_rw("bits", &DLDataType::bits, doc::DLDataType::bits)
       .def_rw("lanes", &DLDataType::lanes, doc::DLDataType::lanes)
+      .def_prop_ro(
+          "name",
+          [](const DLDataType& dtype) -> std::optional<std::string> {
+            if (auto name = tensor_dtype_name(dtype)) {
+              return std::string(*name);
+            }
+            return std::nullopt;
+          },
+          doc::DLDataType::name)
       .def("__repr__", [](const DLDataType& dtype) {
+        if (auto name = tensor_dtype_name(dtype)) {
+          return "DLDataType.from_name('" + std::string(*name) + "')";
+        }
         return std::string("DLDataType(code=") + dldatatypecode_name(dtype.code) +
                ", bits=" + std::to_string(dtype.bits) + ", lanes=" + std::to_string(dtype.lanes) +
                ")";
       });
+  // Module constants such as holoscan.tensor.uint8; the facade publishes them under their names.
+  for (const auto& [name, dtype] : named_tensor_dtypes()) {
+    const std::string constant = name == "bool" ? "bool_" : std::string(name);
+    m.attr(("_tensor_dtype_" + constant).c_str()) = dtype;
+  }
 
   auto tensor_class =
       python::bind_class_in_module<Tensor>(m, "holoscan", "Tensor", doc::Tensor::doc);

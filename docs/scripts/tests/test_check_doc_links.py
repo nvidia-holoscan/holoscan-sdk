@@ -27,6 +27,57 @@ from check_doc_links import (  # noqa: E402
 
 
 class CheckDocLinksTestCase(TestCase):
+    def test_places_cooperative_continuation_under_advanced(self) -> None:
+        fern_dir = SCRIPT_DIR.parent / "fern"
+        navigation = _load_nav(fern_dir / "index.yml")
+        advanced = next(node for node in navigation if node.get("slug") == "advanced")
+        building = next(node for node in navigation if node.get("slug") == "building-operators")
+        page = {
+            "page": "Cooperative Continuation",
+            "path": "../cooperative_continuation.mdx",
+            "slug": "cooperative-continuation",
+        }
+
+        assert advanced["section"] == "Advanced & Experimental"
+        assert advanced["contents"].count(page) == 1
+        assert page not in building["contents"]
+        pages: dict[Path, str] = {}
+        _walk_nav(navigation, "/holoscan/sdk-user-guide", fern_dir, pages, [])
+        assert pages[(SCRIPT_DIR.parent / "cooperative_continuation.mdx").resolve()] == (
+            "/holoscan/sdk-user-guide/advanced/cooperative-continuation"
+        )
+
+    def test_checks_links_through_configured_redirects(self) -> None:
+        source = "/holoscan/sdk-user-guide/previous-page"
+        destination = "/holoscan/sdk-user-guide/advanced/current-page"
+
+        with TemporaryDirectory() as temporary_directory:
+            docs_root = Path(temporary_directory)
+            fern_dir = docs_root / "fern"
+            fern_dir.mkdir()
+            config = "title: Example redirect\n"
+            docs_yml = fern_dir / "docs.yml"
+            docs_yml.write_text(
+                f"{config}redirects:\n  - source: {source}\n    destination: {destination}\n",
+                encoding="utf-8",
+            )
+            (fern_dir / "index.yml").write_text(
+                "navigation:\n"
+                "  - page: Example Page\n"
+                "    path: ../example.mdx\n"
+                "    slug: advanced/current-page\n",
+                encoding="utf-8",
+            )
+            (docs_root / "example.mdx").write_text(
+                f"[Prior route]({source})\n[Current route]({destination})\n", encoding="utf-8"
+            )
+            assert check(docs_root, fern_dir) == []
+
+            docs_yml.write_text(config, encoding="utf-8")
+            findings = check(docs_root, fern_dir)
+            assert len(findings) == 1
+            assert findings[0].message == f"no such page: {source}"
+
     def test_corrects_filename_derived_4x_redirect_sources(self) -> None:
         site = "/holoscan/sdk-user-guide"
         # Fern generated these 4.x routes from navigation titles and explicit
@@ -45,7 +96,7 @@ class CheckDocLinksTestCase(TestCase):
                 ("setup/additional-setup/enable-g-sync", "setup/additional-setup/gsync"),
                 (
                     "setup/additional-setup/enabling-gpu-direct-rdma",
-                    "setup/additional-setup/gpudirect-rdma",
+                    "setup/additional-setup",
                 ),
                 (
                     "setup/additional-setup/optimizing-jet-pack",
@@ -53,7 +104,7 @@ class CheckDocLinksTestCase(TestCase):
                 ),
                 (
                     "setup/additional-setup/use-i-gpu-with-d-gpu",
-                    "setup/additional-setup/igpu-dgpu",
+                    "setup/additional-setup",
                 ),
                 ("using-the-sdk/create-a-condition", "building-operators/temporal-contracts"),
                 (
@@ -361,6 +412,19 @@ class CheckDocLinksTestCase(TestCase):
             assert findings[0].path == Path("README.md")
             assert findings[0].line == 1
             assert findings[0].message == "missing local target: docs/faq.md"
+
+    def test_named_build_dependency_caches_do_not_hide_authored_link_errors(self) -> None:
+        with TemporaryDirectory() as temporary_directory:
+            public_root = Path(temporary_directory)
+            for name in (".cache", ".cache-independent-build"):
+                dependency = public_root / name / "dependency"
+                dependency.mkdir(parents=True)
+                (dependency / "README.md").write_text("[upstream](absent.md)\n")
+            (public_root / "README.md").write_text("[authored](absent.md)\n")
+            findings = check_local_file_links(public_root)
+            assert len(findings) == 1
+            assert findings[0].path == Path("README.md")
+            assert findings[0].message == "missing local target: absent.md"
 
     def test_accepts_local_external_and_site_targets(self) -> None:
         with TemporaryDirectory() as temporary_directory:

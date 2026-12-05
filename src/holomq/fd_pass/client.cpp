@@ -75,7 +75,32 @@ auto Client::send_request(const Request& req) const -> std::optional<holomq::Sco
   msg.msg_control = cmsg_buf.data();
   msg.msg_controllen = cmsg_buf.size();
 
-  const ssize_t nr = ::recvmsg(socket_.get(), &msg, MSG_WAITALL);
+  const ssize_t nr = ::recvmsg(socket_.get(), &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+
+  // recvmsg installs SCM_RIGHTS descriptors whatever the response contains, so claim every one of
+  // them into a guard before any check below can return. A rejected response then cannot leak.
+  holomq::ScopedFileDescriptor passed;
+  bool malformed = (msg.msg_flags & MSG_CTRUNC) != 0;
+  for (::cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+    if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+      continue;
+    }
+    // Pool fd pass: exactly one int per SCM_RIGHTS control message.
+    const std::size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+    if (data_len != sizeof(int)) {
+      malformed = true;
+    }
+    int* const fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
+    for (std::size_t i = 0; i < data_len / sizeof(int); ++i) {
+      holomq::ScopedFileDescriptor claimed(fds[i]);
+      if (data_len == sizeof(int) && !passed) {
+        passed = std::move(claimed);
+      } else {
+        malformed = true;  // claimed closes at end of scope; the caller receives none of them
+      }
+    }
+  }
+
   if (nr != static_cast<ssize_t>(sizeof(Response))) {
     HOLOMQ_LOG_ERROR("fd_pass client receive failed");
     return std::nullopt;
@@ -84,33 +109,15 @@ auto Client::send_request(const Request& req) const -> std::optional<holomq::Sco
     HOLOMQ_LOG_ERROR("fd_pass client received error response (status={})", resp.status);
     return std::nullopt;
   }
-
-  int out_fd = -1;
-  for (::cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-    if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-      // Pool fd pass: exactly one int per SCM_RIGHTS control message.
-      const std::size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
-      int* const fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
-      // recvmsg installs one fd per sizeof(int) slot in this SCM_RIGHTS payload. Wrong size means
-      // the protocol was violated: close every fd the kernel attached here so none leak; the
-      // caller does not receive any of them.
-      if (data_len != sizeof(int)) {
-        const int n = static_cast<int>(data_len / sizeof(int));
-        for (int i = 0; i < n; ++i) {
-          const holomq::ScopedFileDescriptor discard(fds[i]);
-        }
-        HOLOMQ_LOG_ERROR("fd_pass client received invalid SCM_RIGHTS payload");
-        return std::nullopt;
-      }
-      out_fd = fds[0];
-      break;
-    }
+  if (malformed) {
+    HOLOMQ_LOG_ERROR("fd_pass client received invalid SCM_RIGHTS payload");
+    return std::nullopt;
   }
-  if (out_fd < 0) {
+  if (!passed) {
     HOLOMQ_LOG_ERROR("fd_pass client received no file descriptor");
     return std::nullopt;
   }
-  return holomq::ScopedFileDescriptor(out_fd);
+  return passed;
 }
 
 }  // namespace holomq::fd_pass

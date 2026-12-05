@@ -96,7 +96,8 @@
  *
  * The format string follows the [fmtlib format string syntax](https://fmt.dev/latest/syntax.html).
  */
-#    define HOLOSCAN_LOG_ERROR(...) HOLOSCAN_LOG_CALL(::holoscan::LogLevel::ERROR, __VA_ARGS__)
+#    define HOLOSCAN_LOG_ERROR(...) \
+HOLOSCAN_LOG_CALL(static_cast<::holoscan::LogLevel>(HOLOSCAN_LOG_LEVEL_ERROR), __VA_ARGS__)
 #else
 #    define HOLOSCAN_LOG_ERROR(...) (void)0
 #endif
@@ -113,6 +114,10 @@ HOLOSCAN_LOG_CALL(::holoscan::LogLevel::CRITICAL, __VA_ARGS__)
 #    define HOLOSCAN_LOG_CRITICAL(...) (void)0
 #endif
 // clang-format on
+
+// Preserve the caller's Windows ERROR macro while parsing the enum and inline helpers.
+#pragma push_macro("ERROR")
+#undef ERROR
 
 namespace holoscan {
 
@@ -157,7 +162,7 @@ class HOLOSCAN_LOGGER_EXPORT Logger {
                 function_name,
                 level,
                 format,
-                fmt::make_format_args<fmt::buffer_context<fmt::char_t<FormatT> > >(args...));
+                fmt::make_format_args<fmt::buffer_context<fmt::char_t<FormatT>>>(args...));
 #endif
   }
   // NOLINTEND(cppcoreguidelines-missing-std-forward)
@@ -172,7 +177,7 @@ class HOLOSCAN_LOGGER_EXPORT Logger {
     log_message(level, format, fmt::make_format_args(args...));
 #else
     log_message(
-        level, format, fmt::make_format_args<fmt::buffer_context<fmt::char_t<FormatT> > >(args...));
+        level, format, fmt::make_format_args<fmt::buffer_context<fmt::char_t<FormatT>>>(args...));
 #endif
   }
   // NOLINTEND(cppcoreguidelines-missing-std-forward)
@@ -295,3 +300,5 @@ inline void log_message(const char* file, int line, const char* function_name, L
 }
 
 }  // namespace holoscan
+
+#pragma pop_macro("ERROR")

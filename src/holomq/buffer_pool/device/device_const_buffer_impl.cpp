@@ -77,20 +77,31 @@ auto DeviceConstBufferImpl::import(const BufferHandle& handle, VmmPoolImportCach
     return std::nullopt;
   }
 
-  const auto& handle_data = detail::BufferHandleWireAccess::device_wire(handle);
+  // Snapshot the entire security-relevant wire record in one shot: `handle` is a reference
+  // parameter that may alias publisher-writable shared memory (the live iceoryx2 loan), so every
+  // field consulted below -- geometry, slot index, ready generation, ref-count identity -- must
+  // come from this snapshot rather than be re-read through `handle` after validation (directly, or
+  // indirectly via a helper that takes `handle`), which would reopen the TOCTOU window this
+  // snapshot exists to close.
+  const auto handle_data = detail::BufferHandleWireAccess::device_wire(handle);
+  const std::uint32_t slot_index = detail::BufferHandleWireAccess::slot_index(handle);
+  const std::uint64_t ready_generation = detail::BufferHandleWireAccess::ready_generation(handle);
+
   if (!detail::is_valid_device_buffer_wire(handle_data)) {
     return std::nullopt;
   }
-
-  const std::uint32_t slot_index = detail::BufferHandleWireAccess::slot_index(handle);
   // Raw iceoryx2 BufferHandle bytes bypass make_device_buffer_handle; reject out-of-range or
   // wrapping slot geometry before mapping or forming device pointers.
   if (!detail::is_valid_device_buffer_slot_geometry(handle_data, slot_index)) {
     return std::nullopt;
   }
-  const std::uint64_t ready_generation = detail::BufferHandleWireAccess::ready_generation(handle);
 
-  auto ref_count_mapping_or = ref_count_cache.map(handle);
+  const auto ref_count_key_or =
+      ref_count_key_from_ids(handle_data.owner_pid, handle_data.shm_ref_count_id);
+  if (!ref_count_key_or.has_value()) {
+    return std::nullopt;
+  }
+  auto ref_count_mapping_or = ref_count_cache.map(ref_count_key_or.value(), slot_index);
   if (!ref_count_mapping_or.has_value()) {
     return std::nullopt;
   }
@@ -176,8 +187,12 @@ bool DeviceConstBufferImpl::reacquire(const BufferHandle& handle) noexcept {
       handle.memory_type() != BufferMemoryType::Device) {
     return false;
   }
-  const auto& handle_data = detail::BufferHandleWireAccess::device_wire(handle);
+  // Snapshot once, same discipline as import(): `handle` may alias publisher-writable shared
+  // memory, so ready_generation must be captured alongside handle_data/slot_index here rather than
+  // re-read through `handle` after validation below.
+  const auto handle_data = detail::BufferHandleWireAccess::device_wire(handle);
   const std::uint32_t slot_index = detail::BufferHandleWireAccess::slot_index(handle);
+  const std::uint64_t ready_generation = detail::BufferHandleWireAccess::ready_generation(handle);
   if (!detail::is_valid_device_buffer_wire(handle_data) ||
       !detail::is_valid_device_buffer_slot_geometry(handle_data, slot_index) ||
       !same_device_pool(handle_data_, handle_data) ||
@@ -188,7 +203,7 @@ bool DeviceConstBufferImpl::reacquire(const BufferHandle& handle) noexcept {
   }
   index_ = slot_index;
   slot_index_ = slot_index;
-  ready_generation_ = detail::BufferHandleWireAccess::ready_generation(handle);
+  ready_generation_ = ready_generation;
   ref_count_mapping_->table().add_ref(slot_index_);
   lease_active_ = true;
   return true;

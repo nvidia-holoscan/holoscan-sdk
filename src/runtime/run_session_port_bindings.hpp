@@ -13,6 +13,7 @@
 #include <holoscan/time/clock_registry.hpp>
 
 #include "../time/clock_registry_internal.hpp"
+#include "clock_tick_retention.hpp"
 #include "port_binding.hpp"
 #include "temporal_input_cache.hpp"
 
@@ -25,8 +26,9 @@ class ClockTriggerPortBinding final : public PortBinding {
       RuntimePortBindingRequest request, const ClockRef& clock, TimePoint phase,
       std::chrono::nanoseconds period, bool recapture_phase_on_restart);
 
-  [[nodiscard]] expected<std::size_t, Error> drain(
-      std::span<RuntimeEvent> destination) noexcept override;
+  [[nodiscard]] expected<std::size_t, Error> drain(std::span<RuntimeEvent> destination,
+                                                   detail::ReadinessErrorOrigin*) noexcept override;
+  [[nodiscard]] expected<void, Error> retire(std::uint64_t source_sequence) noexcept override;
   [[nodiscard]] std::size_t capacity() const noexcept override { return 1U; }
   void cancel() noexcept override { closed_ = true; }
   [[nodiscard]] bool closed() const noexcept override { return closed_; }
@@ -37,6 +39,8 @@ class ClockTriggerPortBinding final : public PortBinding {
   [[nodiscard]] ClockId clock_id() const noexcept { return clock_.id(); }
 
   [[nodiscard]] expected<std::optional<TimePoint>, Error> next_reference() const noexcept;
+
+  [[nodiscard]] expected<std::shared_ptr<ClockTickRetention>, Error> enable_tick_retention();
 
   [[nodiscard]] expected<TimePoint, Error> restart_phase() const noexcept;
   [[nodiscard]] std::uint64_t publish_restart(TimePoint phase) noexcept;
@@ -52,6 +56,7 @@ class ClockTriggerPortBinding final : public PortBinding {
   TimePoint explicit_phase_;
   std::chrono::nanoseconds period_{};
   CoalescingClockSchedule schedule_;
+  std::shared_ptr<ClockTickRetention> tick_retention_;
   std::optional<TimePoint> next_wake_;
   std::optional<Error> terminal_error_;
   std::uint64_t source_sequence_{};

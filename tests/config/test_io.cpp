@@ -12,9 +12,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -1760,6 +1762,69 @@ TEST(ConfigIo, GuardFileSymlinkReportsAtomicReplaceUnsupported) {
   EXPECT_EQ(saved.error().destination_state(), config::ConfigDestinationState::kUnchanged);
   EXPECT_FALSE(std::filesystem::exists(path));
   std::filesystem::remove_all(root);
+#endif
+}
+
+// REQ: CONFIG-014
+TEST(ConfigIo, TemporaryNameFailurePreservesDestinationAndAllowsGuardedRetry) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "POSIX sibling temporary-name boundary";
+#else
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("holoscan-config-name-limit-" +
+                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  struct DirectoryCleanup {
+    std::filesystem::path path;
+    ~DirectoryCleanup() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } cleanup{root};
+  ASSERT_TRUE(std::filesystem::create_directory(root));
+  const long name_limit = ::pathconf(root.c_str(), _PC_NAME_MAX);
+  ASSERT_GT(name_limit, 64);
+  // Key setup: Match the private guard suffix in config/io.cpp acquire_save_guard: the
+  // destination and guard fit, while the temporary suffix also includes PID and sequence.
+  constexpr std::string_view kGuardSuffix = ".holoscan-config.lock";
+  const std::string basename(static_cast<std::size_t>(name_limit) - 1U - kGuardSuffix.size(), 'c');
+  const auto path = root / basename;
+  constexpr std::string_view kOriginal = "{\"value\":1}";
+  std::ofstream{path, std::ios::binary} << kOriginal;
+  auto loaded = try_load(path, Format::kJson);
+  ASSERT_TRUE(loaded);
+  auto updated = loaded->try_replace("/value", std::int32_t{2});
+  ASSERT_TRUE(updated);
+  SaveOptions options;
+  options.expected_source_digest = loaded->digest().source;
+  options.guard_timeout = std::chrono::milliseconds{0};
+  auto rejected = try_save(*updated, path, Format::kJson, options);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code(), config::ConfigErrorCode::kIoError);
+  EXPECT_EQ(rejected.error().operation_stage(), config::ConfigOperationStage::kWriteTemporary);
+  EXPECT_EQ(rejected.error().destination_state(), config::ConfigDestinationState::kUnchanged);
+  EXPECT_NE(rejected.error().message().find(std::strerror(ENAMETOOLONG)), std::string::npos);
+  // Key assertion: A second attempt reacquires the guard and leaves the destination unchanged.
+  auto repeated = try_save(*updated, path, Format::kJson, options);
+  ASSERT_FALSE(repeated);
+  EXPECT_EQ(repeated.error().operation_stage(), config::ConfigOperationStage::kWriteTemporary);
+  EXPECT_EQ(repeated.error().destination_state(), config::ConfigDestinationState::kUnchanged);
+  std::ifstream input{path, std::ios::binary};
+  EXPECT_EQ((std::string{std::istreambuf_iterator<char>{input}, {}}), kOriginal);
+  auto unchanged = try_load(path, Format::kJson);
+  ASSERT_TRUE(unchanged);
+  EXPECT_EQ(unchanged->digest().source, loaded->digest().source);
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    EXPECT_EQ(entry.path().filename().string().find(".holoscan-config.tmp."), std::string::npos);
+  }
+
+  const auto retry_path = root / "config.json";
+  std::filesystem::rename(path, retry_path);
+  auto retried = try_save(*updated, retry_path, Format::kJson, options);
+  ASSERT_TRUE(retried) << retried.error().message();
+  auto restored = try_load(retry_path, Format::kJson);
+  ASSERT_TRUE(restored);
+  EXPECT_EQ(restored->at("/value").as_signed_integer(), 2);
+  EXPECT_EQ(restored->digest().source, retried->written_source_digest);
 #endif
 }
 

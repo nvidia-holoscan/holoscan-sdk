@@ -146,6 +146,10 @@ class Server::Impl {
   Event wakeup_event_;
   std::atomic<bool> stop_requested_{false};
   std::thread worker_;
+  /// UID the server is authorized to accept, captured once at construction (not re-read per
+  /// connection) so a later privilege transition (e.g. a setuid/setgid drop) on this process
+  /// cannot change the accepted peer identity.
+  ::uid_t authorized_uid_{::geteuid()};
 };
 
 Server::Impl::Impl(ScopedFileDescriptor listen_socket, Event wakeup_event)
@@ -269,6 +273,20 @@ bool Server::Impl::receive_request(const int client_connection, Request& request
 }
 
 void Server::Impl::handle_connection(const int client_connection) {
+  // Reject connections from a different UID. SO_PEERCRED works on both filesystem-path and
+  // abstract-namespace Unix sockets; it is the only access gate when the abstract namespace is
+  // used (filesystem permissions don't apply there). Compare against the effective UID captured
+  // at construction (authorized_uid_), not a fresh getuid()/geteuid() call: SO_PEERCRED reports
+  // the peer's *effective* UID, and re-reading this process's current real UID here would diverge
+  // from the identity this server was authorized under in a setuid/privilege-drop arrangement.
+  ::ucred peer{};
+  ::socklen_t peer_len = sizeof(peer);
+  if (::getsockopt(client_connection, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 ||
+      static_cast<::uid_t>(peer.uid) != authorized_uid_) {
+    HOLOMQ_LOG_ERROR("fd_pass server rejected connection: peer UID check failed");
+    return;
+  }
+
   // One accept handles a single request/response on client_connection; the accepted fd is owned and
   // closed in worker_loop.
   Request req{};

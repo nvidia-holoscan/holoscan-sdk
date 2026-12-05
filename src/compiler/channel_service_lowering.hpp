@@ -20,7 +20,9 @@ namespace holoscan::detail {
     PlanGenerationId plan_generation,
     std::span<const VertexProcessPlacementPlanRecord> process_placements,
     PhysicalTopologyFacts& topology, bool force_holomq_process_local_inline,
-    std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations);
+    std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations,
+    MissingEvidencePolicy missing_tensor_evidence = MissingEvidencePolicy::kWarn,
+    MissingEvidencePolicy missing_field_evidence = MissingEvidencePolicy::kWarn);
 
 /// @brief Lower raw Tensor services after direct and interface pools are frozen.
 /// @return Sources rejected because their pass-through CUDA placement is unresolved.
@@ -31,19 +33,19 @@ namespace holoscan::detail {
     PhysicalTopologyFacts& topology,
     const std::unordered_set<std::uint64_t>& rejected_tensor_fanout_sources,
     const std::unordered_set<std::uint64_t>& rejected_direct_tensor_sources,
-    bool force_holomq_process_local_inline,
-    std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations);
+    std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations,
+    MissingEvidencePolicy missing_tensor_evidence);
 
 /// @brief Canonicalize channel records and freeze process-local event-wake policy.
 ///
-/// Each HoloMQ service that `emit_admission` covers and ProcessLocalEmitAdmissionFacts admits is
-/// delivered inside the producer's emit() and needs no event wake.
+/// Each HoloMQ service that the delivery controls' emit-admission scope covers and
+/// ProcessLocalEmitAdmissionFacts admits is delivered inside the producer's emit() and needs no
+/// event wake.
 void finalize_channel_services(
     PhysicalPlanLoweringResult& result, const GraphSnapshotData& snapshot,
     std::span<const ExecutionPartitionRecord> execution_partitions,
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets,
     std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures,
-    bool force_holomq_process_local_event_wake, bool experimental_split_cut = false,
-    ProcessLocalEmitAdmissionScope emit_admission = ProcessLocalEmitAdmissionScope::kNone);
+    const ProcessLocalDeliveryControls& delivery);
 
 }  // namespace holoscan::detail

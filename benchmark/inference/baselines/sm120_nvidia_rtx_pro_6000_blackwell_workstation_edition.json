@@ -1,0 +1,17 @@
+{
+  "cuda_runtime_version": 13000,
+  "driver_version": 13000,
+  "gpu_key": "sm120_nvidia_rtx_pro_6000_blackwell_workstation_edition",
+  "measurements": {
+    "TRT_IdentityFp32_Batch1_DispatchOverhead": {
+      "p50_ns": 2688.0,
+      "p50_stdev_ns": 659.7,
+      "repetitions": 5,
+      "samples_per_rep": 10000
+    }
+  },
+  "sm_clock_khz": 2617000,
+  "trt_version": "10.16.1.11",
+  "updated_at": "2026-11-17",
+  "updated_by_commit": "80b18b34171da167254aac9b33bb906650126f50"
+}

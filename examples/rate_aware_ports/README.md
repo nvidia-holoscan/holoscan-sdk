@@ -66,6 +66,11 @@ Run the executable without arguments to execute every row, or select one row wit
 | `late-binding` | Separate 100 Hz selections at `kWarmUp` and `kArm` publish over finite-maximum Tensor backing admitted before those stages. A 144 Hz Arm selection is rejected against the 120 Hz maximum. | WarmUp and Arm change only the active logical limit; they cannot allocate or grow backing. The rejection deliberately emits an SDK error log while the example verifies the typed diagnostic. |
 | `restart` | A Discover-bound direct-host Tensor source restarts from 60 to 30 Hz. Active pool entries change from 14 to 10 inside the admitted ceiling of 22; the allocation generation is retained and a fresh storage-binding generation is published. | `RunGenerationId` and physical allocation stay stable; `RateGenerationId` and binding identity change. Larger backing does not enlarge the new active queue limit. |
 
+In `discover`, the source stays active until the observer checks the compute-time rate query,
+requests stop, and verifies `kStopped`. A finite `complete_after()` count could complete the run
+before that stop request. For declarative finite-count completion, see the Python variant of
+[Running and Stopping](../running_and_stopping/README.md).
+
 The fusion arithmetic is exact:
 
 ```text

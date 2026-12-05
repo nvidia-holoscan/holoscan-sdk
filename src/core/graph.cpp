@@ -603,11 +603,8 @@ namespace {
 
 [[nodiscard]] expected<void, Error> validate_name(std::string_view name, std::string_view token,
                                                   bool allow_empty) {
-  if ((!allow_empty && name.empty()) || name.size() > 255U || !valid_utf8(name) ||
-      edge_whitespace(name) || std::any_of(name.begin(), name.end(), [](char value) {
-        const auto byte = static_cast<unsigned char>(value);
-        return byte == 0U || byte < 0x20U || byte == 0x7FU;
-      })) {
+  if ((!allow_empty && name.empty()) || name.size() > 255U || !valid_schema_utf8(name) ||
+      edge_whitespace(name)) {
     return make_unexpected(graph_error(ErrorCode::kInvalidArgument, token));
   }
   return {};

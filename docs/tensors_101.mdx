@@ -26,6 +26,51 @@ lifetime contract, foreign DLPack tensors, fanout — waits in
   - How to copy `Tensor` handles cheaply and access data from the host explicitly
 </Note>
 
+## Bounded-shape owned output
+
+For a contiguous output whose maximum shape is known, declare that shape once.
+The factory owns the shape and selects runtime-pool storage. Memory kind remains
+explicit; device placement uses the graph/partition configuration. The C++ Tensor
+example uses this declaration with its existing shape-only loans and fused writes:
+
+<Tabs>
+  <Tab title="C++">
+    ```cpp
+    // In the producer's setup(): frame is an Output<Tensor>.
+    spec.output(frame).produces_tensor(holoscan::TensorOutputSpec::bounded_shape(
+        {16}, holoscan::dtype::kFloat32, holoscan::MemoryKind::kHost));
+    ```
+  </Tab>
+  <Tab title="Python">
+    ```python
+    # A class-attribute declaration on a source Operator.
+    frame = hs.Output(
+        hs.payload.Tensor,
+        tensor_spec=hs.tensor.OutputSpec.bounded_shape(
+            (16,), dtype="float32", memory_kind=hs.tensor.MemoryKind.HOST
+        ),
+    )
+    ```
+  </Tab>
+</Tabs>
+
+Compilation derives exact rank, contiguous strides, a 64-byte slot bound here,
+and bounded pool entries. The
+[resolved-defaults report](/holoscan/sdk-user-guide/advanced/plan-tooling#resolved-defaults-before-execution)
+explains that bound and its contributors before execution. Logical capacity is
+separate from allocator reservations. Empty shapes represent scalars; nonpositive
+extents and checked-arithmetic overflow fail registration. The maximum shape is
+an upper bound, not a separate exact-dimension runtime predicate. Smaller shapes
+within the same rank and bound remain subject to the existing Tensor contract.
+Consumers are checked against the shape.
+A bounded shape cannot also declare `bounds`, alternatives, direct rank/dtype sets, or a derived byte span,
+memory kind, or element type.
+
+For dynamic, padded, or strided layouts, use the explicit declarations below or
+supported parameter/input-derived bounds. The default storage intent is
+pass-through. This shorthand adds no implicit copy, runtime growth, or
+synchronization.
+
 ## Declaring tensor ports
 
 Tensor ports follow the same three-declaration model as every operator: structure
@@ -61,9 +106,14 @@ spec.input(camera, "camera")
     .expects_tensor(holoscan::TensorInputSpec{.representation = kHostByteFrame});
 ```
 
-When both endpoints of an edge explicitly constrain the same layout field with
-incompatible values, `compile()` rejects the plan — one more check that runs
-[before anything executes](/holoscan/sdk-user-guide/getting-started/compile-and-check).
+`compile()` checks every consumer requirement against the producer's declared
+facts. Known conflicts reject the plan. Missing evidence is admitted with a
+`PORT_CONTRACT_RELAXED` advisory under the default Warn policy through SDK 5.2;
+select `MissingEvidencePolicy::kReject` to require proof now. Reject becomes the
+default in SDK 5.3. These checks run
+[before anything executes](/holoscan/sdk-user-guide/getting-started/compile-and-check);
+[Tensors in depth](/holoscan/sdk-user-guide/data-and-payloads/tensors-in-depth#compile-proves-every-tensor-requirement)
+lists the outcomes and their diagnostics.
 
 <Warning>
   A runtime-pool contract needs finite metadata and byte capacities. Exact rank
@@ -73,9 +123,13 @@ incompatible values, `compile()` rejects the plan — one more check that runs
 ## Storage intent and the shortest allocation form
 
 An output defaults to pass-through storage. Calling `allocate_tensor()` without
-an admitted runtime pool returns `kNotReady`; allocating producers explicitly
-select `TensorOutputStorage::kRuntimePool` and finite bounds. The compiler derives
+an admitted runtime pool returns `kNotReady`; allocating producers select
+`TensorOutputStorage::kRuntimePool` and finite bounds explicitly, or use
+`TensorOutputSpec::bounded_shape()` to express that owned-output intent. The compiler derives
 the number of pool entries, so you do not construct a pool or count slots.
+`bounded_shape` promises exact rank and maximum extents; smaller tensors of that
+rank are accepted. `memory_kind` is required because storage class is an explicit
+choice, separate from graph device placement.
 
 When the output declares an exact dtype, use `frame.allocate_tensor(shape)`
 instead of repeating it in `TensorLoanRequest`. For a single host fill,

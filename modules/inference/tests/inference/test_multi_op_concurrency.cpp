@@ -19,8 +19,9 @@
 //   2b. ManagerInfer::capture_serialization_mutex_ + setup-time prewarm make
 //       concurrent kParFast dispatch safe across repeated iterations.
 //   2c. supplying a CudaGreenContextPool remains safe under the same concurrent load.
-//   2d/2e. the pure decide_capture_protection() decision used by InferenceOp::start() refuses
-//       kDynParFast + CUDA graphs without a green context, and accepts it with one.
+//   2d/2e. the pure decide_capture_protection() decision used by InferenceOp's Discover
+//       callback refuses kDynParFast + CUDA graphs without a green context, and accepts it with
+//       one.
 
 #include "test_core.hpp"
 
@@ -321,8 +322,8 @@ TEST_F(HoloInferTests, MultiOp_Concurrent_ParFast_WithGreenContext_Succeeds) {
   std::vector<ParFastOp> ops(kNumOps);
   for (int i = 0; i < kNumOps; ++i) {
     // Thread the pool's per-op partition through for BOTH TRT engine build constraint (mirrors
-    // InferenceOp::start()'s wiring of build_cuda_context_/build_sm_count_) AND runtime
-    // dispatch isolation (green_context_partition_contexts_ — mirrors InferenceOp::start()'s
+    // InferenceOp's Discover-time wiring of build_cuda_context_/build_sm_count_) AND runtime
+    // dispatch isolation (green_context_partition_contexts_ — mirrors InferenceOp's Discover-time
     // wiring in inference.cpp, consumed by ManagerInfer::set_inference_params() in
     // infer_manager_setup.cpp). Both model_1 and model_2 of op i are bound to partition i
     // (a single-element vector so index m % 1 == 0 for both models).
@@ -361,7 +362,7 @@ TEST_F(HoloInferTests, MultiOp_Concurrent_ParFast_WithGreenContext_Succeeds) {
 }
 
 // =============================================================================
-// 2d / 2e — decide_capture_protection(): pure decision used by InferenceOp::start().
+// 2d / 2e — decide_capture_protection(): pure decision used by InferenceOp's Discover callback.
 // =============================================================================
 
 TEST(CaptureProtectionDecision, DynParFast_Graphs_NoGreenContext_Refuses) {
@@ -421,8 +422,8 @@ TEST(CaptureProtectionDecision, NonParallelKinds_NotApplicable) {
 
 // Real HoloInfer::InferContext::start()-equivalent smoke test for 2e: with a real
 // CudaGreenContextPool supplied, a kDynParFast-shaped concurrent setup (2 ops, dynamic dims,
-// graphs enabled) must NOT be required to refuse — i.e. the pure decision that
-// InferenceOp::start() consults returns a non-kRefuse outcome for this exact configuration.
+// graphs enabled) must NOT be required to refuse — i.e. the pure decision that InferenceOp's
+// Discover callback consults returns a non-kRefuse outcome for this exact configuration.
 TEST_F(HoloInferTests, DynParFast_WithGraphs_WithGreenContext_DecisionIsSafe) {
   auto partition_sms = resolve_green_context_partition_sm_count();
   if (!partition_sms) {

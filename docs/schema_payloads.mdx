@@ -46,7 +46,7 @@ value type — plain fields you read and write, no builder objects on the pipeli
 |---|---|---|
 | `holoscan::schema::TimeT` | A timestamp pair | `time_ns`, `acqtime_ns` (both `int64_t`) |
 | `holoscan::schema::StringT` | A variable-length string | `data` (`std::string`) |
-| `holoscan::schema::ImageT` | One image frame and its pixels | `header`, `height`, `width`, `encoding`, `data` (a Core `Tensor`), `color_space`, `significant_bits`, `roi_offset_x`, `roi_offset_y`, `plane_layouts`, `exposure_time_ns`, `gain` |
+| `holoscan::schema::ImageT` | One image frame and its pixels | `header`, `height`, `width`, `encoding`, `data` (a Core `Tensor`), `color_space`, `significant_bits`, `roi_offset_x`, `roi_offset_y`, `plane_layouts`, `exposure_time_ns`, `gain`, `color_range`, `chroma_location` |
 | `holoscan::schema::ImuT` | One IMU sample | `header`, `orientation` (quaternion), `angular_velocity`, `linear_acceleration` (3-vectors), `flags`, `orientation_covariance`, `angular_velocity_covariance`, `linear_acceleration_covariance` (row-major 3x3 matrices) |
 
 `ImageT` and `ImuT` are the two sensor payloads, and the two that share a `header`. What

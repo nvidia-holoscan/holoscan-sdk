@@ -5,6 +5,9 @@
 
 #include "runtime_cuda_graph_region_resources.hpp"
 
+#include "runtime_cuda_graph_cleanup.hpp"
+#include "runtime_cuda_stream_fence.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <memory>
@@ -16,16 +19,22 @@
 #include <vector>
 
 #include <holoscan/core/execution_context.hpp>
+#include <holoscan/logger/logger.hpp>
 
+#include "../compiler/cuda_graph_execution_lowering.hpp"
 #include "../compiler/execution_plan_lookup.hpp"
 #include "../compiler/execution_plan_state.hpp"
+#include "../core/condition_internal.hpp"
 #include "../cuda_execution/cuda_green_context_driver.hpp"
 #include "graph_exec.hpp"
 #include "port_binding.hpp"
 #include "runtime_cuda_execution_diagnostic.hpp"
 #include "runtime_cuda_execution_resources.hpp"
 #include "runtime_cuda_graph_tensor_resources.hpp"
+#include "runtime_gpu_resident_graph.hpp"
+#include "runtime_gpu_resident_notification.hpp"
 #include "scoped_cuda_device.hpp"
+#include "scoped_cuda_stream_context.hpp"
 
 namespace holoscan::detail {
 namespace {
@@ -151,18 +160,36 @@ class CUDAGraphOutputReadinessBinding final : public PortBinding {
                                   std::size_t region_index) noexcept
       : binding_(std::move(binding)), tensors_(&tensors), region_index_(region_index) {}
 
-  [[nodiscard]] expected<void, Error> poll(TimePoint observed_at) noexcept override {
-    return binding_->poll(observed_at);
+  [[nodiscard]] expected<void, Error> poll(
+      TimePoint observed_at, detail::ReadinessErrorOrigin* error_origin) noexcept override {
+    return binding_->poll(observed_at, error_origin);
   }
-  [[nodiscard]] expected<void, Error> poll_blocking(TimePoint observed_at) noexcept override {
-    return binding_->poll_blocking(observed_at);
+  [[nodiscard]] expected<void, Error> poll_blocking(
+      TimePoint observed_at, detail::ReadinessErrorOrigin* error_origin) noexcept override {
+    return binding_->poll_blocking(observed_at, error_origin);
   }
   [[nodiscard]] expected<void, Error> poll_after_contention(
-      TimePoint observed_at) noexcept override {
-    return binding_->poll_after_contention(observed_at);
+      TimePoint observed_at, detail::ReadinessErrorOrigin* error_origin) noexcept override {
+    return binding_->poll_after_contention(observed_at, error_origin);
   }
+  [[nodiscard]] expected<void, Error> poll_health(
+      detail::ReadinessErrorOrigin* error_origin) noexcept override {
+    return binding_->poll_health(error_origin);
+  }
+  void probe_stalled_progress() noexcept override { binding_->probe_stalled_progress(); }
+
   [[nodiscard]] std::optional<PortBindingPollTarget> poll_target() const noexcept override {
     return binding_->poll_target();
+  }
+  [[nodiscard]] bool uses_native_descriptor_wait() const noexcept override {
+    return binding_->uses_native_descriptor_wait();
+  }
+  [[nodiscard]] int wait_descriptor() const noexcept override {
+    return output_blocked_ || retained_sequence_ ? -1 : binding_->wait_descriptor();
+  }
+  [[nodiscard]] NativeReadinessWaitIdentity native_wait_identity() const noexcept override {
+    return output_blocked_ || retained_sequence_ ? NativeReadinessWaitIdentity{}
+                                                 : binding_->native_wait_identity();
   }
   [[nodiscard]] SourceId source() const noexcept override { return binding_->source(); }
   [[nodiscard]] bool last_poll_incomplete() const noexcept override {
@@ -200,7 +227,8 @@ class CUDAGraphOutputReadinessBinding final : public PortBinding {
   }
 
   [[nodiscard]] expected<std::size_t, Error> drain(
-      std::span<RuntimeEvent> destination) noexcept override {
+      std::span<RuntimeEvent> destination,
+      detail::ReadinessErrorOrigin* error_origin) noexcept override {
     if (destination.empty()) {
       return 0U;
     }
@@ -212,6 +240,8 @@ class CUDAGraphOutputReadinessBinding final : public PortBinding {
     }
     auto available = tensors_->output_available(region_index_);
     if (!available) {
+      if (error_origin != nullptr)
+        *error_origin = ReadinessErrorOrigin::kOperation;
       return make_unexpected(std::move(available.error()));
     }
     if (!*available) {
@@ -221,7 +251,7 @@ class CUDAGraphOutputReadinessBinding final : public PortBinding {
       return 0U;
     }
     output_blocked_ = false;
-    auto drained = binding_->drain(destination.first(1U));
+    auto drained = binding_->drain(destination.first(1U), error_origin);
     if (drained && *drained == 1U) {
       retained_sequence_ = destination.front().source_sequence;
     }
@@ -241,6 +271,10 @@ class CUDAGraphOutputReadinessBinding final : public PortBinding {
     // measurements show a material latency impact.
     return output_blocked_ || retained_sequence_ ? std::nullopt : binding_->next_wake();
   }
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> next_monotonic_wake()
+      const noexcept override {
+    return output_blocked_ || retained_sequence_ ? std::nullopt : binding_->next_monotonic_wake();
+  }
 
  private:
   std::unique_ptr<PortBinding> binding_;
@@ -258,6 +292,7 @@ class RuntimeCUDAGraphRegionResources::Impl final {
   struct Region final {
     GraphId graph{};
     RegionId region{};
+    ExecutionPartitionId partition{};
     VertexId fused_operator{};
     DeviceId device{};
     std::string stream_id;
@@ -277,6 +312,10 @@ class RuntimeCUDAGraphRegionResources::Impl final {
     std::unique_ptr<CUDAGraphRegionOperator> fused;
     bool captured{};
     bool submitted_work{};
+    bool gpu_resident_candidate{};
+    std::string gpu_resident_fallback;
+    std::optional<std::uint64_t> completion_limit;
+    std::unique_ptr<RuntimeGPUResidentGraph> gpu_resident;
 
     Region() = default;
     Region(const Region&) = delete;
@@ -284,6 +323,7 @@ class RuntimeCUDAGraphRegionResources::Impl final {
     Region(Region&& other) noexcept
         : graph(std::exchange(other.graph, {})),
           region(std::exchange(other.region, {})),
+          partition(std::exchange(other.partition, {})),
           fused_operator(std::exchange(other.fused_operator, {})),
           device(std::exchange(other.device, {})),
           stream_id(std::move(other.stream_id)),
@@ -302,7 +342,11 @@ class RuntimeCUDAGraphRegionResources::Impl final {
           output_readiness_bound(std::exchange(other.output_readiness_bound, false)),
           fused(std::move(other.fused)),
           captured(std::exchange(other.captured, false)),
-          submitted_work(std::exchange(other.submitted_work, false)) {
+          submitted_work(std::exchange(other.submitted_work, false)),
+          gpu_resident_candidate(other.gpu_resident_candidate),
+          gpu_resident_fallback(std::move(other.gpu_resident_fallback)),
+          completion_limit(other.completion_limit),
+          gpu_resident(std::move(other.gpu_resident)) {
     }
     Region& operator=(Region&&) = delete;
 
@@ -352,11 +396,18 @@ class RuntimeCUDAGraphRegionResources::Impl final {
     ~Region() {
       if (source_instance != nullptr && source_instance->fused_cuda_graph_operator == fused.get()) {
         source_instance->fused_cuda_graph_operator = nullptr;
+        source_instance->gpu_resident_graph = nullptr;
       }
       const ScopedCudaDevice selected{device};
       if (selected.active() && submitted_work && launch_stream != nullptr) {
+        if (gpu_resident) {
+          static_cast<void>(gpu_resident->quiesce());
+        }
         static_cast<void>(cudaStreamSynchronize(launch_stream));
       }
+      // Release the wrapper's device allocations with the region device selected. Green Context
+      // allocations share its primary context's address space.
+      gpu_resident.reset();
       // Destruction can still succeed in the handle's current context when selecting the planned
       // device failed. Attempt every release instead of abandoning native handles unconditionally.
       if (executable != nullptr) {
@@ -396,7 +447,42 @@ RuntimeCUDAGraphRegionResources::RuntimeCUDAGraphRegionResources(
     std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
-RuntimeCUDAGraphRegionResources::~RuntimeCUDAGraphRegionResources() = default;
+expected<std::unique_ptr<RuntimeCUDAGraphRegionResources>, Error>
+RuntimeCUDAGraphRegionResourcesTestAccess::adopt_controller(
+    std::unique_ptr<RuntimeGPUResidentGraph> controller, cudaStream_t stream, DeviceId device,
+    std::shared_ptr<RuntimeCudaExecutionTestControl> control) {
+  auto created =
+      RuntimeCUDAGraphRegionResources::create(ExecutionPlanState{}, {}, ProcessGroupId{});
+  if (!created) {
+    return created;
+  }
+  auto& impl = *(*created)->impl_;
+  impl.test_control = std::move(control);
+  impl.regions.emplace_back();
+  auto& region = impl.regions.back();
+  region.device = device;
+  region.launch_stream = stream;
+  region.submitted_work = controller->started();
+  region.gpu_resident = std::move(controller);
+  return created;
+}
+
+bool RuntimeCUDAGraphRegionResourcesTestAccess::owns_captured_handles(
+    const RuntimeCUDAGraphRegionResources& resources, VertexId owner) noexcept {
+  return resources.impl_ && std::ranges::any_of(resources.impl_->regions, [&](const auto& region) {
+           return region.fused_operator == owner && region.executable && region.graph_handle &&
+                  region.capture_stream;
+         });
+}
+
+RuntimeCUDAGraphRegionResources::~RuntimeCUDAGraphRegionResources() {
+  // The session normally proves completion or retains the complete run closure. Defensive
+  // standalone cleanup must not enter Region's blocking sync after a failed persistent proof.
+  if (impl_ && gpu_resident_work_submitted()) {
+    retain_unproven_cuda_graph_owner(
+        impl_, [this] { return quiesce(); }, [this] { detach_session_state(); });
+  }
+}
 
 CUDAGraphRegionOperator::CUDAGraphRegionOperator(RuntimeCUDAGraphRegionResources* resources,
                                                  std::size_t region_index) noexcept
@@ -472,6 +558,11 @@ RuntimeCUDAGraphRegionResources::create_impl(
         capture->members.front().vertex != execution.fused_operator) {
       return make_unexpected(Error{ErrorCode::kIncompatible, "CUDA_GRAPH_RUNTIME_PLAN_INVALID"});
     }
+    if (execution.gpu_resident) {
+      if (const auto violation = gpu_resident_policy_violation(plan, *capture)) {
+        return make_unexpected(cuda_graph_named_error(ErrorCode::kIncompatible, violation->reason));
+      }
+    }
 
     // Resolve the fused source instance and retain its compiler-selected stream for graph replay.
     RuntimeOperatorInstance* const source =
@@ -487,11 +578,31 @@ RuntimeCUDAGraphRegionResources::create_impl(
     Impl::Region runtime_region;
     runtime_region.graph = execution.graph;
     runtime_region.region = execution.region;
+    runtime_region.partition = execution.partition;
     runtime_region.fused_operator = execution.fused_operator;
     runtime_region.device = execution.device;
     runtime_region.stream_id = execution.stream_id;
     runtime_region.launch_stream = source_stream;
     runtime_region.has_egress = execution.egress.has_value();
+    runtime_region.gpu_resident_candidate = execution.gpu_resident;
+    if (execution.gpu_resident_selection_reason == "poll_period_requires_host") {
+      // Surface compile-time host selection in the session diagnostics for this run.
+      // This does not change CPU polling policy or make a legal host condition an error.
+      const auto partition = std::ranges::find(
+          plan.execution_partitions, execution.partition, &ExecutionPartitionRecord::id);
+      runtime_region.gpu_resident_fallback =
+          "GPU-resident conversion unavailable: partition=" +
+          (partition == plan.execution_partitions.end()
+               ? std::to_string(execution.partition.value)
+               : partition->authored_name.value_or(std::to_string(execution.partition.value))) +
+          ",condition=" + std::string(source->condition_binding.name()) +
+          ",option=poll_period,backend=cpu_driven_cuda_graph";
+    }
+    for (const auto& rule : plan.operator_completion_rules) {
+      if (rule.owner.id == source->operator_id) {
+        runtime_region.completion_limit = rule.limit;
+      }
+    }
     if (runtime_region.has_egress &&
         (source->temporal_trigger == nullptr || !source->temporal_trigger->readiness_source)) {
       return make_unexpected(Error{ErrorCode::kIncompatible, "CUDA_GRAPH_RUNTIME_PLAN_INVALID"});
@@ -586,10 +697,18 @@ expected<void, Error> RuntimeCUDAGraphRegionResources::capture_all(
       return make_unexpected(
           Error{ErrorCode::kInvalidArgument, "CUDA_GRAPH_CAPTURE_STATE_INVALID"});
     }
-    const ScopedCudaDevice selected{region.device};
+    const bool fail_selection =
+        impl_->test_control && impl_->test_control->should_fail(
+                                   RuntimeCudaExecutionFailurePoint::kCUDAGraphCaptureDeviceSelect);
+    const ScopedCudaDevice selected{fail_selection ? DeviceId{0x7fffffff} : region.device};
     if (!selected.active()) {
-      return make_unexpected(
-          Error{ErrorCode::kNotSupported, "RUNTIME_COMPUTE_CUDA_DEVICE_UNAVAILABLE"});
+      auto failure = selected.error();
+      try {
+        failure.message.insert(0, "RUNTIME_COMPUTE_CUDA_DEVICE_UNAVAILABLE: ");
+      } catch (...) {
+        failure.message.clear();
+      }
+      return make_unexpected(std::move(failure));
     }
 
     // Create a private nonblocking capture stream in the source stream's CUDA context. The
@@ -666,7 +785,48 @@ expected<void, Error> RuntimeCUDAGraphRegionResources::capture_all(
     if (captured_node_count == 0U) {
       return make_unexpected(Error{ErrorCode::kFailure, "CUDA_GRAPH_CAPTURE_EMPTY"});
     }
-    status = cudaGraphInstantiate(&region.executable, region.graph_handle, 0U);
+    if (region.gpu_resident_candidate) {
+      const auto& binding =
+          ConditionBindingAccess::state(region.source_instance->condition_binding);
+      auto resident = [&]() -> expected<std::unique_ptr<RuntimeGPUResidentGraph>, Error> {
+        ScopedCUDAStreamContext context;
+        if (auto selected_context =
+                context.select(region.launch_stream, region.launch_uses_green_context);
+            !selected_context) {
+          return make_unexpected(std::move(selected_context.error()));
+        }
+        if (impl_->test_control) {
+          impl_->test_control->expected_gpu_context.store(context.selected_context());
+        }
+        return RuntimeGPUResidentGraph::create(
+            region.graph_handle,
+            binding->cuda_kernel,
+            std::string{region.source_instance->condition_binding.name()},
+            region.completion_limit,
+            impl_->test_control);
+      }();
+      if (resident) {
+        if (const auto copies = (*resident)->replaced_device_copies(); copies != 0U) {
+          HOLOSCAN_LOG_DEBUG(
+              "CUDA Graph region {} uses copy-kernel rewrite policy: "
+              "{} memcpy nodes replaced",
+              region.region.value,
+              copies);
+        }
+        region.gpu_resident = std::move(*resident);
+        region.source_instance->gpu_resident_graph = region.gpu_resident.get();
+      } else if (resident.error().code == ErrorCode::kNotSupported) {
+        region.gpu_resident_fallback = resident.error().message;
+        HOLOSCAN_LOG_INFO("CUDA Graph region {} selects host replay: {}",
+                          region.region.value,
+                          resident.error().message);
+      } else {
+        return make_unexpected(std::move(resident.error()));
+      }
+    }
+    status = region.gpu_resident
+                 ? cudaSuccess
+                 : cudaGraphInstantiate(&region.executable, region.graph_handle, 0U);
     if (status != cudaSuccess) {
       return make_unexpected(cuda_graph_error("instantiation", status));
     }
@@ -733,6 +893,90 @@ expected<void, Error> RuntimeCUDAGraphRegionResources::validate_output_readiness
   return {};
 }
 
+std::unique_ptr<RuntimeGPUResidentWakeRegistration>
+RuntimeCUDAGraphRegionResources::bind_gpu_resident_terminal_wake(ExecutionPartitionId partition,
+                                                                 RuntimeWakeState& wake) {
+  for (auto& region : impl_->regions) {
+    if (region.partition == partition && region.gpu_resident) {
+      return region.gpu_resident->bind_terminal_wake(wake);
+    }
+  }
+  return {};
+}
+expected<void, Error> RuntimeCUDAGraphRegionResources::start_gpu_resident() noexcept {
+  for (auto& region : impl_->regions) {
+    if (!region.gpu_resident) {
+      continue;
+    }
+    const ScopedCudaDevice selected{region.device};
+    const bool injected = impl_->test_control &&
+                          impl_->test_control->should_fail(
+                              RuntimeCudaExecutionFailurePoint::kGPUResidentLaunchDeviceSelect);
+    if (!selected.active() || injected) {
+      return make_unexpected(
+          cuda_graph_error(injected ? "cudaSetDevice" : selected.api(),
+                           injected ? cudaErrorInvalidDevice : selected.status()));
+    }
+    auto started = region.gpu_resident->start(region.launch_stream);
+    region.submitted_work = region.gpu_resident->started();
+    if (!started) {
+      return started;
+    }
+  }
+  return {};
+}
+
+bool RuntimeCUDAGraphRegionResources::gpu_resident_lazy_module_loading(
+    ExecutionPartitionId partition) const noexcept {
+  return std::ranges::any_of(impl_->regions, [&](const auto& region) {
+    return region.partition == partition && region.gpu_resident &&
+           region.gpu_resident->lazy_module_loading();
+  });
+}
+bool RuntimeCUDAGraphRegionResources::gpu_resident_started(
+    ExecutionPartitionId partition) const noexcept {
+  return std::ranges::any_of(impl_->regions, [&](const auto& region) {
+    return region.partition == partition && region.gpu_resident && region.gpu_resident->started();
+  });
+}
+
+std::string_view RuntimeCUDAGraphRegionResources::gpu_resident_fallback_reason(
+    ExecutionPartitionId partition) const noexcept {
+  for (const auto& region : impl_->regions) {
+    if (region.partition == partition && !region.gpu_resident_fallback.empty()) {
+      return region.gpu_resident_fallback;
+    }
+  }
+  return {};
+}
+
+void RuntimeCUDAGraphRegionResources::request_gpu_resident_stop() noexcept {
+  for (auto& region : impl_->regions) {
+    if (region.gpu_resident) {
+      region.gpu_resident->request_stop();
+    }
+  }
+}
+
+expected<void, Error> RuntimeCUDAGraphRegionResources::gpu_resident_terminal_status()
+    const noexcept {
+  for (const auto& region : impl_->regions) {
+    if (!region.gpu_resident || !region.gpu_resident->started() ||
+        region.gpu_resident->error_observed()) {
+      continue;
+    }
+    const ScopedCudaDevice selected{region.device};
+    if (!selected.active()) {
+      return make_unexpected(selected.error());
+    }
+    auto terminal = region.gpu_resident->observe();
+    if (!terminal) {
+      return make_unexpected(std::move(terminal.error()));
+    }
+  }
+  return {};
+}
+
 expected<void, Error> RuntimeCUDAGraphRegionResources::launch(VertexId fused_operator) noexcept {
   const auto found =
       std::ranges::find(impl_->regions, fused_operator, &Impl::Region::fused_operator);
@@ -744,8 +988,7 @@ expected<void, Error> RuntimeCUDAGraphRegionResources::launch(VertexId fused_ope
   // Production compute enters launch(region_index) with the device and index already selected.
   const ScopedCudaDevice selected{found->device};
   if (!selected.active()) {
-    return make_unexpected(cuda_graph_named_error(ErrorCode::kNotSupported,
-                                                  "RUNTIME_COMPUTE_CUDA_DEVICE_UNAVAILABLE"));
+    return make_unexpected(selected.error());
   }
   const std::size_t region_index =
       static_cast<std::size_t>(std::distance(impl_->regions.begin(), found));
@@ -759,6 +1002,10 @@ expected<void, Error> RuntimeCUDAGraphRegionResources::launch(std::size_t region
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   Impl::Region& region = impl_->regions[region_index];
+  // A terminal-only host activation settles finite completion accounting, never launches work.
+  if (region.gpu_resident) {
+    return {};
+  }
   if (!region.captured || region.executable == nullptr) {
     return make_unexpected(
         cuda_graph_named_error(ErrorCode::kNotReady, "CUDA_GRAPH_LAUNCH_STATE_INVALID"));
@@ -790,46 +1037,119 @@ expected<void, Error> RuntimeCUDAGraphRegionResources::launch(std::size_t region
 
 expected<void, Error> RuntimeCUDAGraphRegionResources::quiesce(
     RuntimeCudaExecutionDiagnostic* diagnostic) noexcept {
+  request_gpu_resident_stop();
+  return quiesce_impl(diagnostic, std::nullopt);
+}
+
+expected<void, Error> RuntimeCUDAGraphRegionResources::quiesce_for_cleanup(
+    VertexId owner) noexcept {
+  return quiesce_impl(nullptr, owner);
+}
+
+std::vector<cudaStream_t> RuntimeCUDAGraphRegionResources::active_gpu_resident_streams() const {
+  // Once a graph has been fenced, later lifecycle CUDA submissions on its stream need ordinary
+  // synchronization again. Return callback-local storage for independent cleanup callers.
+  std::vector<cudaStream_t> streams;
+  streams.reserve(impl_->regions.size());
+  for (const auto& region : impl_->regions) {
+    if (region.gpu_resident && region.submitted_work) {
+      streams.push_back(region.launch_stream);
+    }
+  }
+  return streams;
+}
+
+bool RuntimeCUDAGraphRegionResources::gpu_resident_work_submitted() const noexcept {
+  return std::ranges::any_of(impl_->regions, [](const auto& region) {
+    return region.gpu_resident && region.submitted_work;
+  });
+}
+
+expected<void, Error> RuntimeCUDAGraphRegionResources::quiesce_impl(
+    RuntimeCudaExecutionDiagnostic* diagnostic, std::optional<VertexId> cleanup_owner) noexcept {
   if (diagnostic != nullptr) {
     *diagnostic = {};
   }
-  for (Impl::Region& region : impl_->regions) {
-    if (!region.submitted_work) {
-      continue;
-    }
-    const ScopedCudaDevice selected{region.device};
-    if (!selected.active()) {
-      assign_cuda_graph_diagnostic(diagnostic,
-                                   LifecycleStage::kArm,
-                                   "cuda_graph_device_selection",
-                                   region.device,
-                                   region.stream_id,
-                                   region.graph,
-                                   region.region,
-                                   region.fused_operator);
-      return make_unexpected(cuda_graph_named_error(ErrorCode::kNotSupported,
-                                                    "RUNTIME_COMPUTE_CUDA_DEVICE_UNAVAILABLE"));
-    }
-    cudaError_t status = cudaStreamSynchronize(region.launch_stream);
-    if (impl_->test_control != nullptr &&
-        impl_->test_control->should_fail(RuntimeCudaExecutionFailurePoint::kCUDAGraphQuiesce)) {
-      status = cudaErrorUnknown;
-    }
-    if (status != cudaSuccess) {
-      assign_cuda_graph_diagnostic(diagnostic,
-                                   LifecycleStage::kArm,
-                                   "cuda_graph_stream_quiesce",
-                                   region.device,
-                                   region.stream_id,
-                                   region.graph,
-                                   region.region,
-                                   region.fused_operator,
-                                   static_cast<std::int32_t>(status));
-      return make_unexpected(cuda_graph_error("stream quiesce", status));
-    }
-    region.submitted_work = false;
-  }
-  return {};
+  // While persistent work exists, each terminal region proof (including host replay) gets
+  // its own five-second window. Failure retains the full run closure and device claim.
+  const bool bounded = !cleanup_owner && gpu_resident_work_submitted();
+  return quiesce_cuda_graph_regions(
+      impl_->regions, cleanup_owner, [&](Impl::Region& region) -> expected<void, Error> {
+        auto* region_diagnostic =
+            diagnostic != nullptr && diagnostic->fused_operator ? nullptr : diagnostic;
+        const bool fail_selection =
+            impl_->test_control &&
+            impl_->test_control->should_fail(
+                RuntimeCudaExecutionFailurePoint::kCUDAGraphQuiesceDeviceSelect);
+        const ScopedCudaDevice selected{fail_selection ? DeviceId{0x7fffffff} : region.device};
+        if (!selected.active()) {
+          assign_cuda_graph_diagnostic(region_diagnostic,
+                                       LifecycleStage::kArm,
+                                       "cuda_graph_device_selection",
+                                       region.device,
+                                       region.stream_id,
+                                       region.graph,
+                                       region.region,
+                                       region.fused_operator,
+                                       static_cast<std::int32_t>(selected.status()));
+          return make_unexpected(selected.error());
+        }
+        if (region.gpu_resident) {
+          auto stopped = region.gpu_resident->quiesce();
+          if (!stopped) {
+            assign_cuda_graph_diagnostic(region_diagnostic,
+                                         LifecycleStage::kStop,
+                                         "gpu_resident_graph_quiesce",
+                                         region.device,
+                                         region.stream_id,
+                                         region.graph,
+                                         region.region,
+                                         region.fused_operator);
+            return stopped;
+          }
+        }
+        cudaError_t status = cudaSuccess;
+        if (bounded) {
+          auto fenced =
+              poll_cuda_completion([&] { return cudaStreamQuery(region.launch_stream); },
+                                   std::chrono::steady_clock::now() + std::chrono::seconds{5},
+                                   &status);
+          if (!fenced) {
+            assign_cuda_graph_diagnostic(region_diagnostic,
+                                         LifecycleStage::kStop,
+                                         "cuda_graph_stream_quiesce",
+                                         region.device,
+                                         region.stream_id,
+                                         region.graph,
+                                         region.region,
+                                         region.fused_operator,
+                                         static_cast<std::int32_t>(status));
+            return fenced.error().code == ErrorCode::kTimeout
+                       ? std::move(fenced)
+                       : make_unexpected(cuda_graph_error("stream quiesce", status));
+          }
+        }
+        if (!bounded) {
+          status = cudaStreamSynchronize(region.launch_stream);
+        }
+        if (impl_->test_control != nullptr &&
+            impl_->test_control->should_fail(RuntimeCudaExecutionFailurePoint::kCUDAGraphQuiesce)) {
+          status = cudaErrorUnknown;
+        }
+        if (status != cudaSuccess) {
+          assign_cuda_graph_diagnostic(region_diagnostic,
+                                       LifecycleStage::kArm,
+                                       "cuda_graph_stream_quiesce",
+                                       region.device,
+                                       region.stream_id,
+                                       region.graph,
+                                       region.region,
+                                       region.fused_operator,
+                                       static_cast<std::int32_t>(status));
+          return make_unexpected(cuda_graph_error("stream quiesce", status));
+        }
+        return {};
+      });
 }
 
 // Keep executable, graph, and capture-stream destruction in ownership order; failed native
@@ -849,33 +1169,56 @@ expected<void, Error> RuntimeCUDAGraphRegionResources::shutdown(
 
   std::optional<Error> first_failure;
   std::optional<RuntimeCudaExecutionDiagnostic> first_diagnostic;
-  const auto record_failure =
-      [&](const Impl::Region& region, std::string_view operation, std::int32_t status) {
-        if (first_failure) {
-          return;
-        }
-        first_failure = cuda_graph_shutdown_error(operation, status);
-        first_diagnostic.emplace();
-        assign_cuda_graph_diagnostic(&*first_diagnostic,
-                                     LifecycleStage::kRelease,
-                                     operation,
-                                     region.device,
-                                     region.stream_id,
-                                     region.graph,
-                                     region.region,
-                                     region.fused_operator,
-                                     status);
-      };
+  const auto record_failure = [&](const Impl::Region& region,
+                                  std::string_view operation,
+                                  std::int32_t status,
+                                  const Error* native_error = nullptr) {
+    if (first_failure) {
+      return;
+    }
+    first_failure = cuda_graph_shutdown_error(operation, status);
+    if (native_error) {
+      try {
+        first_failure->message.append(": ").append(native_error->message);
+      } catch (...) {
+        // The stable shutdown token and structural identity still describe the failure.
+      }
+    }
+    first_diagnostic.emplace();
+    assign_cuda_graph_diagnostic(&*first_diagnostic,
+                                 LifecycleStage::kRelease,
+                                 operation,
+                                 region.device,
+                                 region.stream_id,
+                                 region.graph,
+                                 region.region,
+                                 region.fused_operator,
+                                 status);
+  };
   const auto injects = [&](RuntimeCudaExecutionFailurePoint point) {
     return impl_->test_control != nullptr && impl_->test_control->should_fail(point);
   };
 
   for (Impl::Region& region : impl_->regions) {
-    const ScopedCudaDevice selected{region.device};
+    const ScopedCudaDevice selected{
+        injects(RuntimeCudaExecutionFailurePoint::kCUDAGraphShutdownDeviceSelect)
+            ? DeviceId{0x7fffffff}
+            : region.device};
     if (!selected.active()) {
-      record_failure(region, "cuda_graph_device_selection", -1);
+      const auto native_error = selected.error();
+      record_failure(region,
+                     "cuda_graph_device_selection",
+                     static_cast<std::int32_t>(selected.status()),
+                     &native_error);
+      continue;  // Keep native handles for a retry with the correct CUDA context.
     }
 
+    if (region.gpu_resident) {
+      if (auto released = region.gpu_resident->shutdown(); !released) {
+        record_failure(region, "gpu_resident_controller_shutdown", -1, &released.error());
+        continue;
+      }
+    }
     if (region.executable != nullptr) {
       const cudaError_t status = injects(RuntimeCudaExecutionFailurePoint::kCUDAGraphExecDestroy)
                                      ? cudaErrorUnknown
@@ -948,6 +1291,7 @@ void RuntimeCUDAGraphRegionResources::detach_session_state() noexcept {
     if (region.source_instance != nullptr &&
         region.source_instance->fused_cuda_graph_operator == region.fused.get()) {
       region.source_instance->fused_cuda_graph_operator = nullptr;
+      region.source_instance->gpu_resident_graph = nullptr;
     }
     region.source_instance = nullptr;
   }

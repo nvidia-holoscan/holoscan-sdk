@@ -114,7 +114,7 @@ expected<void> VulkanCommandList::begin_render(detail::RenderPassImpl& pass, Rec
           Error{.code = ErrorCode::kInvalidArgument,
                 .message = "[holoviz] Content-preserving render passes (LoadOp::kLoad, "
                            "preserve, shared_present) are only supported for presentable "
-                           "swapchain targets in 5.0; offscreen render targets cannot "
+                           "swapchain targets; offscreen render targets cannot "
                            "preserve contents across passes yet."});
     }
     // A swapchain image lives in exactly one presentation layout (PRESENT_SRC_KHR, or

@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../core/canonical_text_encoding.hpp"
@@ -43,6 +44,17 @@ template <typename Record, typename Id>
 [[nodiscard]] inline const PortRecord* find_port(const GraphSnapshotData& snapshot,
                                                  GraphPortId id) noexcept {
   return snapshot_lookup_detail::find_dense_record(snapshot.ports, id);
+}
+
+/// Find one owner-local declaration without treating interface aliases as new ports.
+[[nodiscard]] inline const PortRecord* find_owned_port(const GraphSnapshotData& snapshot,
+                                                       VertexId owner, PortDirection direction,
+                                                       std::string_view name) noexcept {
+  const auto found =
+      std::find_if(snapshot.ports.begin(), snapshot.ports.end(), [&](const auto& port) {
+        return port.owner == owner && port.direction == direction && port.name == name;
+      });
+  return found == snapshot.ports.end() ? nullptr : &*found;
 }
 
 [[nodiscard]] inline const EdgeRecord* find_edge(const GraphSnapshotData& snapshot,

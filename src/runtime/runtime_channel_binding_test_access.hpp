@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -13,6 +15,7 @@
 #include <vector>
 
 #include <holoscan/channel/endpoint_interfaces.hpp>
+#include <holoscan/channel/tensor_endpoints.hpp>
 
 #include "runtime_channel_binding.hpp"
 
@@ -25,6 +28,30 @@ namespace holoscan::detail {
 /// is disarmed.
 class RuntimeChannelSessionTestAccess {
  public:
+  /// Configure the finite direct attempt path before activating a source-tree test output.
+  [[nodiscard]] static expected<void, Error> prepare_direct_attempt(
+      RuntimeChannelSession& session, PortId output, void* state,
+      void (*poison)(void*, ErrorCode) noexcept) noexcept;
+  /// Publish one scalar through the production cooperative attempt backend; false means blocked.
+  [[nodiscard]] static expected<bool, Error> try_emit_scalar(RuntimeChannelSession& session,
+                                                             PortId output,
+                                                             std::int32_t value) noexcept;
+  /// Publish an owning Tensor without moving the caller's sample.
+  [[nodiscard]] static expected<bool, Error> try_emit_tensor(RuntimeChannelSession& session,
+                                                             PortId output,
+                                                             const Sample<Tensor>& sample) noexcept;
+  /// Count live reservations without requiring the producer's callback to retire first.
+  [[nodiscard]] static expected<std::size_t, Error> direct_reserved_slots(
+      const RuntimeChannelSession& session, PortId input) noexcept;
+  /// Observe publication accounting while an unarmed test activation remains live.
+  [[nodiscard]] static expected<std::uint64_t, Error> direct_attempt_sequence(
+      const RuntimeChannelSession& session, PortId output) noexcept;
+  /// Inject a store failure after the exact accepted prefix, before the next recipient.
+  [[nodiscard]] static expected<void, Error> fail_direct_attempt_after_commits(
+      RuntimeChannelSession& session, PortId output, std::size_t committed) noexcept;
+  /// Replace a reserved generation, then prove stale commit and cleanup preserve its successor.
+  [[nodiscard]] static expected<bool, Error> stale_direct_attempt_preserves_new_claim(
+      RuntimeChannelSession& session, PortId output) noexcept;
   /// Describe allocated input resources independently of live payload occupancy.
   struct InputResourceState {
     std::size_t subscriber_count{};
@@ -71,8 +98,12 @@ class RuntimeChannelSessionTestAccess {
   [[nodiscard]] static expected<void, Error> fail_next_activation_retirement(
       RuntimeChannelSession& session) noexcept;
 
+  /// Drop one cold-configured catalog announcement to exercise the owner's recovery probe.
+  [[nodiscard]] static expected<void, Error> suppress_next_catalog_announcement(
+      RuntimeChannelSession& session, PortId input) noexcept;
+
   /// Fail the session as a pump or receive failure would.
-  static void fail(RuntimeChannelSession& session, ErrorCode code) noexcept;
+  static void fail(RuntimeChannelSession& session, const Error& error) noexcept;
 
   /// Fail one fixed-Tensor shape allocation after the requested number of successful copies.
   [[nodiscard]] static expected<void, Error> fail_fixed_tensor_shape_allocation_after_successes(
@@ -96,10 +127,31 @@ class RuntimeChannelSessionTestAccess {
   [[nodiscard]] static expected<std::size_t, Error> resolved_output_terminal_arms(
       const RuntimeChannelSession& session, PortId output) noexcept;
 
+  /// Count bound native maintenance capabilities without starting or polling a worker.
+  [[nodiscard]] static expected<std::size_t, Error> publisher_maintenance_endpoint_count(
+      const RuntimeChannelSession& session) noexcept;
+
+  /// Bind a borrowed wait/stop ordering barrier before the maintenance worker is armed.
+  [[nodiscard]] static expected<void, Error> bind_publisher_maintenance_wait_control(
+      RuntimeChannelSession& session, RuntimePublisherMaintenanceWaitTestControl& control) noexcept;
+
+  /// Acquire an existing native publisher gate for a caller-owned test callback. The callback
+  /// is not retained; its thread must finish before endpoint/session teardown.
+  [[nodiscard]] static expected<void, Error> with_output_publisher_gate(
+      RuntimeChannelSession& session, PortId output, std::size_t endpoint_index, void* state,
+      void (*callback)(void*) noexcept) noexcept;
+
   /// Replace one descriptor-schema output with a scripted non-local publisher while disarmed.
+  /// @p peer_required selects the endpoint's peer requirement.
   [[nodiscard]] static expected<void, Error> replace_output_with_nonlocal_tensor_schema_publisher(
       RuntimeChannelSession& session, PortId output,
-      std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher> publisher) noexcept;
+      std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher> publisher,
+      bool peer_required = true) noexcept;
+
+  /// Inject a stricter native publisher into the second leg of a cold two-leg catalog fanout.
+  /// This models private-state prevalidation, not a topology admitted by Graph validation.
+  [[nodiscard]] static expected<void, Error> replace_later_catalog_tensor_publisher(
+      RuntimeChannelSession& session, PortId output, ChannelPublisher<Tensor> publisher) noexcept;
 
   /// Throw once before submission or after the requested number of Tensor fanout accepts.
   [[nodiscard]] static expected<void, Error> throw_tensor_fanout_after_accepts(
@@ -154,9 +206,28 @@ class RuntimeChannelSessionTestAccess {
   [[nodiscard]] static expected<bool, Error> blocked_head_masked(
       const RuntimeChannelSession& session, PortId input) noexcept;
 
+  /// Retain a cold session's actual mask for acquire observation after the pump starts.
+  /// An empty pointer means that this input has no blocked-head readiness mask.
+  /// The caller serializes lookup with session setup and teardown. The retained flag outlives
+  /// the session if needed; observing it does not retain the session or subscriber.
+  [[nodiscard]] static expected<std::shared_ptr<const std::atomic<bool>>, Error>
+  blocked_head_readiness_mask(const RuntimeChannelSession& session, PortId input) noexcept;
+
   /// Run one pump wait, as the pump does, on a session without a running pump.
   [[nodiscard]] static expected<RuntimeChannelPumpWaitObservation, Error> wait_as_pump(
       RuntimeChannelSession& session, PortId input, std::chrono::nanoseconds timeout) noexcept;
+
+  /// Decorate a cold session's real wait set without changing subscriber or wake attachments.
+  /// Validate the preallocated wrapper's blocked-head capability before transferring ownership.
+  /// The nonthrowing callback must move the delegate into the wrapper; both cached wait-set views
+  /// then refer to that wrapper. Replaying masks may fail, but leaves coherent teardown ownership.
+  /// The caller serializes this operation with setup and must not arm after a replay error.
+  [[nodiscard]] static expected<void, Error> decorate_wait_set(
+      RuntimeChannelSession& session,
+      std::unique_ptr<channel_internal::InlinePayloadWaitSet> wrapper,
+      void (*take_delegate)(
+          channel_internal::InlinePayloadWaitSet&,
+          std::unique_ptr<channel_internal::InlinePayloadWaitSet>) noexcept) noexcept;
 
   /// Execute and classify one real disarmed transport receive for an authenticated observation.
   ///
@@ -370,6 +441,17 @@ class RuntimeChannelSessionTestAccess {
       RuntimeChannelSession& session, PortId input, SampleMetadata metadata,
       std::optional<StructuralDiagnosticId>* terminal_diagnostic = nullptr) noexcept;
 
+  /// Set the last producer sequences an input accepted into typed slots and into staging.
+  ///
+  /// @param session The unarmed Runtime Channel session to modify.
+  /// @param input The input port whose sequence trackers are set.
+  /// @param last_producer_sequence The last sequence accepted into a typed slot.
+  /// @param last_direct_ingress_sequence The last sequence accepted into staging.
+  /// @return Success, or kInvalidArgument for an armed session and kNotFound for an unknown input.
+  [[nodiscard]] static expected<void, Error> set_ingress_sequence_trackers(
+      RuntimeChannelSession& session, PortId input, std::uint64_t last_producer_sequence,
+      std::uint64_t last_direct_ingress_sequence) noexcept;
+
   /// @brief Inject one Tensor sample at the typed-retention boundary.
   ///
   /// The session must be cold and disarmed, and \p input must identify a Tensor subscriber. The
@@ -385,6 +467,37 @@ class RuntimeChannelSessionTestAccess {
   [[nodiscard]] static expected<void, Error> inject_received_tensor(RuntimeChannelSession& session,
                                                                     PortId input,
                                                                     Sample<Tensor> sample) noexcept;
+
+  /// @brief Apply the catalog capture-clock projection rule every output path shares.
+  ///
+  /// @param plan_capture_clock The leg's plan capture clock, or invalid when uncaptured.
+  /// @param catalog_capture_clock The leg's catalog capture clock, or invalid when uncaptured.
+  /// @param metadata The caller's sample metadata.
+  /// @return Success, kProtocolError for an inconsistent frozen pair, or kInvalidArgument when the
+  ///         metadata's capture coordinate does not match the plan clock.
+  [[nodiscard]] static expected<void, Error> validate_catalog_capture_projection(
+      ClockId plan_capture_clock, ClockId catalog_capture_clock,
+      const SampleMetadata& metadata) noexcept;
+
+  /// @brief Return the error every output path reports for an exact recipient-count mismatch.
+  [[nodiscard]] static Error publication_recipient_count_error(std::uint32_t delivered,
+                                                               std::uint32_t expected) noexcept;
+
+  /// @brief Inject one descriptor-schema sample's Tensors at the typed-retention boundary.
+  ///
+  /// The session must be cold and disarmed, and \p input must identify a descriptor-schema
+  /// subscriber. The sample passes through the production field-count, metadata, clock, ordering
+  /// and Tensor-field validation before retention, with no encoded schema root, so only a
+  /// rejected sample is meaningful here.
+  ///
+  /// @param session Runtime Channel session whose private subscriber is exercised.
+  /// @param input Exact nonzero input \ref PortId.
+  /// @param tensors The sample's Tensor fields.
+  /// @param metadata The transport metadata record to validate.
+  /// @return The production validation error, or a checked session or identity error.
+  [[nodiscard]] static expected<void, Error> inject_received_tensor_schema(
+      RuntimeChannelSession& session, PortId input, std::span<Tensor> tensors,
+      SampleMetadata metadata) noexcept;
 
   /// @brief Configure a frozen host-Tensor import contract for a conformance test.
   ///
@@ -421,6 +534,20 @@ class RuntimeChannelSessionTestAccess {
 
   [[nodiscard]] static expected<RuntimeChannelPumpIndexState, Error> pump_index_state(
       const RuntimeChannelSession& session) noexcept;
+
+  using PumpIndexReader = std::function<RuntimeChannelPumpIndexState()>;
+
+  /// Capture a non-owning reader of the implementation's pump inventory while it is alive.
+  ///
+  /// The reader may run at kPumpJoined, before teardown destroys the handle maps, even if the
+  /// session's unique_ptr has already been cleared. It must not run after that checkpoint or
+  /// concurrently with inventory mutation, and does not retain either object.
+  [[nodiscard]] static expected<PumpIndexReader, Error> pump_index_reader(
+      const RuntimeChannelSession& session);
+
+  /// Model a deleter that clears the session's owning pointer before destroying its implementation.
+  /// Call only on a disarmed, unshared test session.
+  static void reset_session_with_cleared_owner(RuntimeChannelSession& session) noexcept;
 
   /// Initialize one cold raw-Tensor subscriber's controller import device.
   ///
@@ -474,6 +601,10 @@ class RuntimeChannelSessionTestAccess {
 
   [[nodiscard]] static expected<void, Error> fail_next_restart_after_transport_discard(
       RuntimeChannelSession& session, ErrorCode code) noexcept;
+
+ private:
+  [[nodiscard]] static RuntimeChannelPumpIndexState pump_index_state(
+      const RuntimeChannelSession::Impl& impl) noexcept;
 };
 
 }  // namespace holoscan::detail

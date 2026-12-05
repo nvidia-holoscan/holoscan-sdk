@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <functional>
+#include <cstdint>
+#include <limits>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,13 +15,37 @@
 namespace holoscan {
 namespace inference {
 
-/*
- * @brief Get the element size
- *
- * @param element_type Input data type. Float32 is the only supported element type.
- *
- * @return Bytes used in storing element type
- */
+bool checked_element_count(std::span<const int64_t> dims, uint32_t element_bytes,
+                           std::size_t& count) noexcept {
+  constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+  // Validate every extent first, so a zero extent cannot hide a later invalid one.
+  bool has_zero_extent = false;
+  for (const int64_t dim : dims) {
+    if (dim < 0 || static_cast<std::uint64_t>(dim) > kMax) {
+      return false;
+    }
+    has_zero_extent = has_zero_extent || dim == 0;
+  }
+  // A zero extent means the tensor needs no storage.
+  if (has_zero_extent) {
+    count = 0U;
+    return true;
+  }
+  std::size_t elements = 1U;
+  for (const int64_t dim : dims) {
+    const auto extent = static_cast<std::size_t>(dim);
+    if (elements > kMax / extent) {
+      return false;
+    }
+    elements *= extent;
+  }
+  if (element_bytes != 0U && elements > kMax / element_bytes) {
+    return false;
+  }
+  count = elements;
+  return true;
+}
+
 uint32_t get_element_size(holoinfer_datatype element_type) noexcept {
   switch (element_type) {
     case holoinfer_datatype::h_Float32:
@@ -45,7 +69,12 @@ uint32_t get_element_size(holoinfer_datatype element_type) noexcept {
 InferStatus allocate_buffers(DataMap& buffers, std::vector<int64_t>& dims,
                              holoinfer_datatype datatype, const std::string& keyname,
                              bool allocate_cuda, int device_id) {
-  const size_t buffer_size = accumulate(dims.begin(), dims.end(), 1, std::multiplies<size_t>());
+  size_t buffer_size = 0U;
+  if (!checked_element_count(dims, get_element_size(datatype), buffer_size)) {
+    InferStatus status = InferStatus(holoinfer_code::H_ERROR);
+    status.set_message(fmt::format("Buffer size for {} is negative or overflows size_t", keyname));
+    return status;
+  }
 
   std::shared_ptr<DataBuffer> data_buffer;
   try {

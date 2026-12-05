@@ -19,6 +19,10 @@
 #include "compiler/detail/checked_arithmetic.hpp"
 #include "compiler/physical_plan_lowering.hpp"
 #include "compiler/snapshot_lookup.hpp"
+#include "compiler/tensor_fact_preservation.hpp"
+#include "core/schema_field_comparison.hpp"
+#include "core/tensor_contract_comparison.hpp"
+#include "core/tensor_contract_origins.hpp"
 #include "core/tensor_contract_resolution_internal.hpp"
 
 namespace holoscan::detail {
@@ -43,6 +47,14 @@ inline constexpr std::string_view kTensorMemoryKindUnresolved{
 inline constexpr std::string_view kTensorProcessGroupUnresolved{
     "PHYSICAL_TENSOR_PROCESS_GROUP_UNRESOLVED"};
 inline constexpr std::string_view kResourceCoverInvalid{"PARTITION_RESOURCE_REALIZATION_FAILED"};
+inline constexpr std::string_view kPortContractUnresolved{"PORT_CONTRACT_UNRESOLVED"};
+inline constexpr std::string_view kPortContractCheckerLimit{"PORT_CONTRACT_CHECKER_LIMIT"};
+inline constexpr std::string_view kPortContractRelaxed{"PORT_CONTRACT_RELAXED"};
+inline constexpr std::string_view kPortContractFieldMismatch{"PORT_CONTRACT_FIELD_MISMATCH"};
+inline constexpr std::string_view kPortContractLifecycleCrossProcessUnsupported{
+    "PORT_CONTRACT_LIFECYCLE_CROSS_PROCESS_UNSUPPORTED"};
+inline constexpr std::string_view kPortContractPreservationConflict{
+    "PORT_CONTRACT_PRESERVATION_CONFLICT"};
 
 inline void reject_physical_plan(PhysicalPlanLoweringResult& output, std::string_view token,
                                  DiagnosticSource source = {}, std::string json_pointer = {},
@@ -98,6 +110,185 @@ inline DiagnosticDetail physical_edge_detail(const GraphSnapshotData& snapshot,
   }
   detail.mismatches = std::move(mismatches);
   return detail;
+}
+
+/// Record a connection whose proof waits for facts bound during a lifecycle stage, when that is
+/// what its coverage shows, and return whether it did.
+///
+/// The producer's envelope may leave unresolved only facts it binds; the consumer's binding only
+/// narrows what is already satisfied. Anything else is decided now.
+[[nodiscard]] inline bool admit_lifecycle_obligation(PhysicalPlanLoweringResult& output,
+                                                     const TensorCoverage& coverage,
+                                                     const PortRecord* source,
+                                                     const PortRecord* target) {
+  const std::uint32_t producer_binds =
+      source != nullptr ? source->setup.lifecycle_tensor_facts : 0U;
+  const std::uint32_t producer_settles = tensor_facts_settled_by_binding(producer_binds);
+  const std::uint32_t consumer_binds =
+      target != nullptr ? target->setup.lifecycle_tensor_facts : 0U;
+  if ((producer_binds | consumer_binds) == 0U) {
+    return false;
+  }
+  bool producer_pending = false;
+  if (coverage.outcome == TensorCoverageOutcome::kUnresolved) {
+    producer_pending = coverage.settled_by(producer_settles);
+    if (!producer_pending) {
+      return false;
+    }
+  } else if (coverage.outcome != TensorCoverageOutcome::kSatisfied || consumer_binds == 0U) {
+    return false;
+  }
+  const bool consumer_pending = consumer_binds != 0U;
+  output.port_contract_obligations.push_back(PortContractObligationPlanRecord{
+      .source = PortId{source->id.value},
+      .target = PortId{target->id.value},
+      .stage = (producer_pending ? source : target)
+                   ->setup.lifecycle_tensor_stage.value_or(LifecycleStage::kDiscover),
+      .direction = producer_pending && consumer_pending ? PortContractObligationDirection::kBoth
+                   : producer_pending                   ? PortContractObligationDirection::kProducer
+                                      : PortContractObligationDirection::kConsumer,
+      .facts = (producer_pending ? producer_binds : 0U) | consumer_binds,
+  });
+  return true;
+}
+
+/// Report one connected Tensor coverage result and return whether the connection stays admitted.
+///
+/// A known conflict, or contracts too large to compare, rejects the connection. A requirement
+/// without producer evidence also rejects it unless \p policy admits it with an advisory, leaving
+/// only per-sample enforcement.
+[[nodiscard]] inline bool admit_tensor_coverage(
+    PhysicalPlanLoweringResult& output, const TensorCoverage& coverage,
+    MissingEvidencePolicy policy, const GraphSnapshotData& snapshot, const PortRecord* source,
+    const PortRecord* target, DiagnosticSource diagnostic_source, std::string json_pointer,
+    std::string required, std::string provided, bool allow_lifecycle_obligation = true) {
+  if ((allow_lifecycle_obligation &&
+       admit_lifecycle_obligation(output, coverage, source, target)) ||
+      coverage.outcome == TensorCoverageOutcome::kSatisfied) {
+    return true;
+  }
+  const bool unresolved = coverage.outcome == TensorCoverageOutcome::kUnresolved;
+  const bool limited = coverage.outcome == TensorCoverageOutcome::kCheckerLimit;
+  const bool relaxed = unresolved && policy == MissingEvidencePolicy::kWarn;
+  auto detail = physical_edge_detail(snapshot, source, target, coverage.mismatches());
+  detail.setup_evidence_only = !allow_lifecycle_obligation;
+  if (unresolved) {
+    detail.error.message =
+        relaxed ? "unproved Tensor contract admitted with a warning and checked on delivery; "
+                  "Holoscan SDK 5.3 rejects it by default. Declare Tensor facts with "
+                  "produces_tensor() or preserves(), or state them with an "
+                  "output override"
+                : "unproved connection contract; the producer states no "
+                  "evidence for a required Tensor fact";
+  } else if (limited) {
+    detail.error.message =
+        "connection contract too large to compare; declare fewer alternatives, "
+        "dtypes, or ranks on either port";
+  }
+  // The layout summaries omit strides and bounds, so name the facts that decided the outcome.
+  const auto& deciding = coverage.outcome == TensorCoverageOutcome::kIncompatible
+                             ? coverage.incompatible
+                             : coverage.unresolved;
+  if (!deciding.empty() && !limited) {
+    provided += unresolved ? " (unstated: " : " (conflicting: ";
+    for (std::size_t index = 0U; index < deciding.size(); ++index) {
+      provided += index == 0U ? "" : ", ";
+      provided += deciding[index].field;
+    }
+    provided += ')';
+  }
+  // A preserving producer passes its own input's evidence along; point at that input so the
+  // root cause, which fails on the incoming connection too, is easy to find.
+  if (const auto* preserved =
+          source != nullptr ? preserved_tensor_input(snapshot, *source) : nullptr;
+      preserved != nullptr && !limited) {
+    provided += " (preserved from " + diagnostic_port_label(snapshot, preserved->id) + ")";
+    if (unresolved && source->setup.preserve_unstated_tensor_facts &&
+        !contains_tensor_facts(static_cast<TensorFact>(source->setup.preserved_tensor_facts),
+                               TensorFact::kBounds) &&
+        std::ranges::any_of(deciding, [](const auto& mismatch) {
+          return mismatch.field == "max_byte_span" || mismatch.field.starts_with("axes[");
+        })) {
+      provided +=
+          " (this output's setup or lifecycle declaration excludes default Bounds "
+          "preservation; select TensorFact::kBounds explicitly if unchanged, or declare "
+          "the output's byte-span bound)";
+    }
+  }
+  // Facts an application override supplied are trusted, not proved; say so.
+  if (source != nullptr && !limited) {
+    const auto& asserted = source->graph_override.tensor_contract;
+    const auto& origins = asserted ? asserted->origins : TensorContractOrigins{};
+    constexpr auto kAsserted = TensorContractValueOrigin::kApplicationAssertion;
+    if (any_origin_is(origins, kAsserted)) {
+      provided += " (application-declared on " + diagnostic_port_label(snapshot, source->id) + ")";
+    }
+  }
+  auto& diagnostics = relaxed ? output.advisories : output.errors;
+  diagnostics.push_back(PhysicalPlanDiagnostic{
+      .token = std::string(limited       ? kPortContractCheckerLimit
+                           : !unresolved ? kTensorLayoutMismatch
+                           : relaxed     ? kPortContractRelaxed
+                                         : kPortContractUnresolved),
+      .source = diagnostic_source,
+      .json_pointer = std::move(json_pointer),
+      .required = std::move(required),
+      .provided = std::move(provided),
+      .detail = std::move(detail),
+  });
+  return relaxed;
+}
+
+/// Report one connected schema enum field coverage result and return whether the connection stays
+/// admitted.
+///
+/// A promised value outside the requirement rejects the connection. A required field the
+/// producer promises nothing for rejects it unless \p policy admits it with an advisory; the
+/// 5.1 default does, and says the connection fails from 5.3.
+[[nodiscard]] inline bool admit_field_coverage(
+    PhysicalPlanLoweringResult& output, const TensorCoverage& coverage,
+    MissingEvidencePolicy policy, const GraphSnapshotData& snapshot, const PortRecord* source,
+    const PortRecord* target, DiagnosticSource diagnostic_source, std::string json_pointer) {
+  if (coverage.outcome == TensorCoverageOutcome::kSatisfied) {
+    return true;
+  }
+  const bool unresolved = coverage.outcome == TensorCoverageOutcome::kUnresolved;
+  const bool relaxed = unresolved && policy == MissingEvidencePolicy::kWarn;
+  const auto& deciding = unresolved ? coverage.unresolved : coverage.incompatible;
+  std::string required;
+  std::string provided;
+  for (const auto& mismatch : deciding) {
+    required +=
+        fmt::format("{}{} {}", required.empty() ? "" : ", ", mismatch.field, mismatch.required);
+    provided +=
+        fmt::format("{}{} {}", provided.empty() ? "" : ", ", mismatch.field, mismatch.provided);
+  }
+  auto detail = physical_edge_detail(snapshot, source, target, coverage.mismatches());
+  detail.error.message =
+      !unresolved ? "the producer may emit a schema field value the consumer does not accept"
+      : relaxed   ? "unproved schema field admitted with a warning and checked on delivery; "
+                    "Holoscan SDK 5.3 rejects it by default. "
+                    "Declare the field on the producer with produces_field() or "
+                    "preserves_field(), or state it for the producer with an output override"
+                  : "unproved connection contract; the producer promises no value for a "
+                    "required schema field";
+  if (!unresolved && source != nullptr && target != nullptr) {
+    const auto effective = effective_field_constraints(source->setup, source->graph_override);
+    detail.error.message += schema_field_narrowing_remedy(
+        effective, target->setup.field_constraints, diagnostic_port_label(snapshot, source->id));
+  }
+  auto& diagnostics = relaxed ? output.advisories : output.errors;
+  diagnostics.push_back(PhysicalPlanDiagnostic{
+      .token = std::string(!unresolved ? kPortContractFieldMismatch
+                           : relaxed   ? kPortContractRelaxed
+                                       : kPortContractUnresolved),
+      .source = diagnostic_source,
+      .json_pointer = std::move(json_pointer),
+      .required = std::move(required),
+      .provided = std::move(provided),
+      .detail = std::move(detail),
+  });
+  return relaxed;
 }
 
 template <typename Enum>

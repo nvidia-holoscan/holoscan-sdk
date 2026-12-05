@@ -22,7 +22,11 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -33,12 +37,21 @@ struct WaitTriggerTestPayload {
 std::atomic<std::uint64_t> g_topic_counter{0};
 
 [[nodiscard]] std::string make_unique_topic() {
-  return "holomq_wait_trigger_test_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+#ifdef _WIN32
+  const auto process_id = ::_getpid();
+#else
+  const auto process_id = ::getpid();
+#endif
+  return "holomq_wait_trigger_test_" + std::to_string(static_cast<long>(process_id)) + "_" +
          std::to_string(g_topic_counter.fetch_add(1U));
 }
 
 [[nodiscard]] auto make_context() {
+#ifdef _WIN32
+  return holomq::ContextBuilder().with_vmm_fd_export(false).create();
+#else
   return holomq::ContextBuilder().create();
+#endif
 }
 
 [[nodiscard]] auto make_publisher(holomq::Context& context, const std::string& topic,

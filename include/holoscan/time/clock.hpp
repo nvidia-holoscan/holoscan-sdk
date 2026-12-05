@@ -26,11 +26,11 @@ namespace holoscan {
   }
   const double ns = time_s * 1.0e9;
   // Converting an out-of-range double to int64_t is undefined behavior, so clamp first.
-  if (ns >= static_cast<double>(std::numeric_limits<int64_t>::max())) {
-    return std::numeric_limits<int64_t>::max();
+  if (ns >= static_cast<double>((std::numeric_limits<int64_t>::max)())) {
+    return (std::numeric_limits<int64_t>::max)();
   }
-  if (ns <= static_cast<double>(std::numeric_limits<int64_t>::min())) {
-    return std::numeric_limits<int64_t>::min();
+  if (ns <= static_cast<double>((std::numeric_limits<int64_t>::min)())) {
+    return (std::numeric_limits<int64_t>::min)();
   }
   return static_cast<int64_t>(ns);
 }

@@ -2,7 +2,7 @@
 
 > **User guide:** [Temporal Contracts](https://docs.nvidia.com/holoscan/sdk-user-guide/building-operators/temporal-contracts) —
 > this example is the
-> cited program for the `OnAnyInput{}` default trigger and per-activation port
+> cited program for the `OnAnyInput{}` multi-input default trigger and per-activation port
 > attribution.
 
 Two clock-driven sources with different periods feed one consumer that
@@ -23,7 +23,7 @@ once per accepted sample on either port.
 ## What you will learn
 
 - What the omitted-`contract()` default means: an empty `Contract` requests
-  the synthesized `OnAnyInput{}` trigger for any operator with connected
+  the synthesized `OnAnyInput{}` trigger for an operator with multiple connected
   inputs, so each accepted sample on any port activates `compute()` once.
 - How to attribute an activation to a port with the frozen introspection
   accessors `Input<T>::selection()` (returns `InputSelection{state, reason}`)
@@ -32,10 +32,9 @@ once per accepted sample on either port.
   `InputState::kNotSelected` / `SelectionReason::kNotSelectedForActivation`,
   and why calling `receive()` on it returns `ErrorCode::kInputNotSelected`
   instead of blocking or fabricating data.
-- Why a **zero-input** operator cannot rely on the default: graph compilation
-  rejects an empty contract on a source with a `TEMPORAL_CONTRACT_INVALID`
-  diagnostic (`NO_TRIGGER: a zero-input or partially authored contract needs
-  one trigger`), which is why `PeriodicSource` authors `OnClock{.period}`.
+- Why a **zero-input** operator cannot rely on the default: an empty contract
+  compiles successfully but leaves the source inert. `PeriodicSource` authors
+  `OnClock{.period}` to give it the explicit trigger it needs to run.
 - The cooperative stop idiom: `run_async` → observation object →
   `request_stop()` → `wait()` → `termination() == RunTermination::kStopped`.
 
@@ -107,18 +106,14 @@ useful behavior: react to whatever arrives, whenever it arrives. `AnyInputProbe`
 therefore contains only `setup()` and `compute()` — the absence of the third
 declaration is the lesson.
 
-### Why the empty default is rejected on a zero-input operator
+### Why a zero-input operator needs an explicit trigger to run
 
 `OnAnyInput` means "trigger when any connected input accepts a sample", so on
 an operator with zero inputs there is nothing that could ever trigger it.
-Rather than compile a graph that silently never runs, `holoscan::compile()`
-fails the plan: `plan.ok()` is `false` and `plan.json()` carries a
-`TEMPORAL_CONTRACT_INVALID` diagnostic with the message `NO_TRIGGER: a
-zero-input or partially authored contract needs one trigger`. That is why
-every source in this family — here `PeriodicSource` — must author an explicit
-trigger such as `OnClock{.period = 15ms}`. The rejection happens at graph
-compile time (the `plan.ok()` gate in `main()`), before any thread starts, so
-the mistake can never reach a running system.
+An empty contract on a zero-input source compiles successfully, but no
+activation trigger is synthesized, so the source remains inert. To run,
+the source must author an explicit trigger. Here, `PeriodicSource` authors
+`OnClock{.period = 15ms}` to activate periodically.
 
 ### Why port attribution uses selection state, not "which queue has data"
 
@@ -145,18 +140,17 @@ is not.
 
 ## HSDK 4.x comparison
 
-| Concern | HSDK 4.x | HSDK 5.0 |
+| Concern | HSDK 4.x | HSDK 5.x |
 |---|---|---|
 | Default readiness of a multi-input operator | One `MessageAvailableCondition` per input port, AND-combined: `compute()` waits until **all** input ports hold a message | Synthesized `OnAnyInput{}`: `compute()` runs once per accepted sample on **any** port |
 | Which port fired? | Not surfaced; `receive()` each port and inspect what came back | Frozen `selection()` / `is_missing()` state per port, plus typed `kInputNotSelected` on the port that did not fire |
-| Zero-input operator with no scheduling terms | Runs freely (scheduler polls it) | Rejected at graph compile: `NO_TRIGGER` / `TEMPORAL_CONTRACT_INVALID` |
+| Zero-input operator with no scheduling terms | Runs freely (scheduler polls it) | An empty contract compiles but remains inert until an explicit trigger is authored |
 
 Rationale: 4.x's implicit AND default silently stalled pipelines whose inputs
-arrived at different rates — the fast stream waited on the slow one. 5.0
+arrived at different rates — the fast stream waited on the slow one. 5.x
 inverts the default to the weakest useful trigger (any arrival), makes the
-firing cause explicit per-port evidence, and refuses to compile an operator
-that could never fire, so rate mismatches become a visible design decision
-(`OnEach`, `OnAligned`, …) instead of a silent stall.
+firing cause explicit per-port evidence, so rate mismatches become a visible
+design decision (`OnEach`, `OnAligned`, …) instead of a silent stall.
 
 ## What's next
 
@@ -191,13 +185,13 @@ The moment one port must *drive* and others must be *sampled*, move to
 
 | API | Role in this example |
 |---|---|
-| *(omitted)* `contract()` override | Requests the synthesized `OnAnyInput{}` default on an inputful operator |
+| *(omitted)* `contract()` override | Requests the synthesized `OnAnyInput{}` default on an operator with multiple connected inputs |
 | `holoscan::OnAnyInput{}` | Trigger: activate once per accepted sample on any connected input |
 | `Input<T>::selection()` | Frozen `InputSelection{state, reason}` for this activation |
 | `Input<T>::is_missing()` | `true` when selection produced no usable value (`kAbsent` / `kSafeDefault` / `kNotSelected`) |
 | `InputState::kSelected` / `kNotSelected` | The causing port vs. a live port excluded from this activation |
 | `SelectionReason::kNotSelectedForActivation` | Exact reason paired with `kNotSelected` |
 | `Input<T>::receive()` | Copy the selected `Sample<T>`; typed `kInputNotSelected` error on the other port |
-| `OnClock{.period}` | Explicit trigger every zero-input source must author |
-| `compile()` / `plan.ok()` / `plan.json()` | Graph-compile gate that rejects the empty contract on a zero-input operator |
+| `OnClock{.period}` | Explicit periodic trigger authored by `PeriodicSource` so it can run |
+| `compile()` / `plan.ok()` / `plan.json()` | Graph validation and diagnostics; an empty zero-input contract compiles but remains inert |
 | `run_async` / `request_stop` / `wait` / `termination()` | Bounded cooperative run and clean-stop check |

@@ -34,6 +34,9 @@ class ContextImpl;
 
 /// Owns a shared transport session (\ref ContextImpl). Buffer pools hold \c
 /// std::shared_ptr<ContextImpl> so session state outlives this shell when pools remain.
+/// @note Windows currently supports contexts with VMM export disabled for inline typed payloads.
+/// Pool creation and buffer import/rebind operations that require VMM handle exchange return
+/// \c ErrorCode::kNotSupported. Pinned DEVICEMAP pools use a separate CUDA-dependent path.
 class Context {
   friend class ContextBuilder;
 
@@ -51,8 +54,9 @@ class Context {
   /// require publisher FD-pass.
   [[nodiscard]] HOLOMQ_EXPORT bool vmm_fd_export_enabled() const noexcept;
 
-  /// Resolved FD-pass listen path (non-empty; embedded in buffer descriptors). A server listens on
-  /// this path only when \ref vmm_fd_export_enabled is \c true.
+  /// Return the resolved FD-pass listen path, embedded in buffer descriptors. A server listens on
+  /// this path only when \ref vmm_fd_export_enabled is \c true. Windows VMM-disabled contexts
+  /// return an empty path.
   [[nodiscard]] HOLOMQ_EXPORT const std::string& fd_pass_socket_path() const noexcept;
 
   /// @brief Return setup-time typed pub/sub capabilities for this context's compiled backend.

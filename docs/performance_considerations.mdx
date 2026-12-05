@@ -16,8 +16,9 @@ A small `compute()` can cost less than its dispatch and data movement. Compare
 one combined operator with reusable operators placed in a suitable partition;
 measure both under the same workload. The compiler can optimize eligible linear
 chains, but eligibility depends on the contracts, payloads, and placement.
-Contract omission is supported; synthesized `OnAnyInput` has different
-fast-path and rate-sizing eligibility from explicit `OnEach`.
+For an empty contract with one connected input, the synthesized `OnEach` has
+the same fast-path and rate-sizing eligibility as explicit `OnEach`. This is an
+eligibility statement; measure performance with the same work and resources.
 
 Use [Graph composition](/holoscan/sdk-user-guide/composing-applications/graph-composition)
 for automatic partitioning, explicit partitions, and deployment thread placement.
@@ -64,7 +65,7 @@ jitter; reserve housekeeping CPUs for the OS and unpinned helpers.
 
 <Note>
 
-For an end-to-end worked example of CPU core isolation on a real platform, see the Holohub high-performance networking tutorial, section 3.5 ["Isolate CPU Cores"](https://nvidia-holoscan.github.io/holohub/tutorials/high_performance_networking/#35-isolate-cpu-cores).
+For an end-to-end worked example of CPU core isolation on a real platform, see the Holoscan high-performance networking tutorial, section 3.5 ["Isolate CPU Cores"](https://nvidia-holoscan.github.io/tutorials/legacy/high-performance-networking/#35-isolate-cpu-cores).
 
 </Note>
 

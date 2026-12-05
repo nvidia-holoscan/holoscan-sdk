@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self
 
-from holoscan import ConnectionOptions, QueuePolicy
+from holoscan import CompileOptions, ConnectionOptions, MissingEvidencePolicy, QueuePolicy
 from holoscan.errors import HoloscanError
 
 from ._testing import (
@@ -30,7 +30,7 @@ from ._testing import (
 if TYPE_CHECKING:
     from types import TracebackType
 
-    from holoscan import CompileOptions, Operator, RunTermination
+    from holoscan import Operator, RunTermination
     from holoscan.execution import DeviceId
     from holoscan.lifecycle import (
         LifecycleAccessPolicy,
@@ -39,6 +39,19 @@ if TYPE_CHECKING:
     )
     from holoscan.registry import OperatorType
     from holoscan.tensor import InputSpec, MemoryConversionPolicy, OutputSpec
+
+
+def strict_compile_options() -> CompileOptions:
+    """Require proof of Tensor and schema-field evidence in graph tests.
+
+    Requires the optional Python testing component, including holoscan.testing._testing.
+    Other options keep their defaults. SDK defaults warn through SDK 5.2;
+    both missing-evidence policies reject by default from SDK 5.3.
+    """
+    return CompileOptions(
+        missing_tensor_evidence=MissingEvidencePolicy.REJECT,
+        missing_field_evidence=MissingEvidencePolicy.REJECT,
+    )
 
 
 def _timestamp(value: int | None) -> int | None:
@@ -123,7 +136,7 @@ class OperatorTestHarness:
 
     def __init__(
         self,
-        operator: type[Operator] | OperatorType | str,
+        operator: type[Operator] | OperatorType[object] | str,
         *,
         params: Mapping[str, object] | None = None,
         outputs: str | Sequence[str] | None = None,
@@ -520,5 +533,6 @@ __all__ = [
     "TestRunOptions",
     "TestSample",
     "sample_at",
+    "strict_compile_options",
     "result_of",
 ]

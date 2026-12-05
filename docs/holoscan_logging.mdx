@@ -1,4 +1,4 @@
-Holoscan SDK 5.0 ships a standalone, GXF-independent logger. It keeps the
+Holoscan SDK ships a standalone, GXF-independent logger. It keeps the
 familiar `HOLOSCAN_LOG_*` macro surface, formats messages with the
 [fmt library](https://fmt.dev/latest/syntax.html), and is backed by spdlog
 (`holoscan::logger::SpdlogLogger`) — an implementation detail that may be
@@ -156,8 +156,7 @@ keep automatic reporting or disable it and explicitly report the retained
 session after `wait()`. Some lower-level logs have no corresponding retained
 record: the helper prints the records supplied to it, not a replay of all logs.
 
-These helpers and controls are C++ APIs in SDK 5.0. Python bindings are not
-provided by this change. See
+These helpers and controls are C++ APIs. Python bindings are not provided. See
 [Understanding failures](/holoscan/sdk-user-guide/debugging-and-testing/understanding-failures)
 and [Running and stopping](/holoscan/sdk-user-guide/getting-started/running-and-stopping).
 

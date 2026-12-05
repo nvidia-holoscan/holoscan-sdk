@@ -13,27 +13,9 @@ import threading
 import holoscan_test_support  # noqa: F401
 import pytest
 import stereo_payload
-from channel_test_utils import unique_channel
+from channel_test_utils import tensor_u8_boundary, unique_channel
 
 import holoscan as hs
-
-
-def host_u8_boundary(*, shape=(2, 4), copy_if_needed=True):
-    """Build the bounded host Tensor contract used by Channel client tests."""
-    arguments = dict(
-        representation=hs.tensor.TensorRepresentation(
-            memory_kind=hs.tensor.MemoryKind.HOST,
-            dtype=hs.tensor.DLDataType(hs.tensor.DLDataTypeCode.DLUINT, 8, 1),
-            rank=len(shape),
-            strides=hs.tensor.TensorStridePolicy.CONTIGUOUS_ONLY,
-        ),
-        bounds=hs.tensor.TensorBounds(max_shape=shape),
-    )
-    if copy_if_needed:
-        arguments["transfer"] = hs.tensor.TensorTransferPolicy(
-            foreign_emit_policy=hs.tensor.InterfaceTensorEmitPolicy.COPY_IF_NEEDED
-        )
-    return hs.tensor.TensorBoundaryContract(**arguments)
 
 
 class TensorRelay(hs.Operator):
@@ -70,7 +52,7 @@ class TensorRelay(hs.Operator):
 
 def stereo_tensor_fields():
     """Build the two generated descriptor-field contracts used by client tests."""
-    contract = host_u8_boundary(shape=(2, 2))
+    contract = tensor_u8_boundary(shape=(2, 2))
     return {"left": contract, "right": contract}
 
 
@@ -122,7 +104,7 @@ def test_catalog_tensor_loan_copy_receive_and_contract_view():
         bounds=hs.topics.EndpointBounds(
             publisher=hs.topics.PublisherEndpointBounds(max_loaned_samples=1)
         ),
-        tensor=host_u8_boundary(),
+        tensor=tensor_u8_boundary(),
     )
     exported = graph.export_topic(
         f"holomq://{output_service}",
@@ -131,7 +113,7 @@ def test_catalog_tensor_loan_copy_receive_and_contract_view():
         bounds=hs.topics.EndpointBounds(
             subscriber=hs.topics.SubscriberEndpointBounds(queue_depth=2, max_borrowed_samples=1)
         ),
-        tensor=host_u8_boundary(),
+        tensor=tensor_u8_boundary(),
     )
     relay = graph.op(TensorRelay, "relay")
     graph.add_flow(imported.output, relay["in"], queue_depth=2)
@@ -216,6 +198,249 @@ def test_catalog_tensor_loan_copy_receive_and_contract_view():
             pass
         assert hs.channel.TensorLoan.__name__ == "TensorLoan"
         session.request_stop()
+
+
+# REQ: PY-CHANNEL-007
+# REQ: TENSOR-PY-018
+@pytest.mark.parametrize(
+    ("protocol", "arguments", "error", "message"),
+    [
+        ("__array__", {"dtype": "uint16"}, TypeError, "cannot change dtype"),
+        ("__array__", {"copy": True}, BufferError, "cannot be copied"),
+        ("__dlpack__", {"copy": True}, BufferError, "copy=True is not supported"),
+        ("__dlpack__", {"dl_device": (1,)}, BufferError, "must be a .* pair"),
+        ("__dlpack__", {"dl_device": (2, 0)}, BufferError, "cannot be copied to another"),
+    ],
+    ids=["array-dtype", "array-copy", "dlpack-copy", "dlpack-device-pair", "dlpack-device-copy"],
+)
+def test_rejected_loan_export_preserves_write_publication_and_slot_reuse(
+    protocol, arguments, error, message
+):
+    """Reject unsupported loan exports without consuming write or publication authority."""
+    # Key setup: Try invalid dtype, copy, and device requests against one real bounded write
+    # loan.
+    np = pytest.importorskip("numpy")
+    endpoint_name = unique_channel("python-channel-export-recovery")
+    publisher_json, subscriber_json = holoscan_test_support._tensor_client_catalogs(
+        endpoint_name, "host"
+    )
+    publisher_catalog = hs.topics.EndpointCatalog.parse(publisher_json)
+    subscriber_catalog = hs.topics.EndpointCatalog.parse(subscriber_json)
+    expected = np.arange(8, dtype=np.uint8).reshape(2, 4)
+
+    with hs.channel.Runtime() as runtime:
+        publisher = runtime.publisher(publisher_catalog, endpoint_name)
+        subscriber = runtime.subscriber(subscriber_catalog, endpoint_name)
+        publisher.wait_for_subscribers(2.0)
+        subscriber.refresh_connections()
+        loan = publisher.loan((2, 4), "uint8")
+        with loan.write() as writable:
+            with pytest.raises(error, match=message):
+                getattr(writable, protocol)(**arguments)
+
+            # Key assertion: Rejection creates no escaped export lease and leaves the original
+            # writer usable through both protocols, including an explicit same-device request.
+            capsule = writable.__dlpack__(
+                max_version=(1, 0), dl_device=writable.__dlpack_device__(), copy=False
+            )
+            capsule_is_valid = ctypes.pythonapi.PyCapsule_IsValid
+            capsule_is_valid.argtypes = [ctypes.py_object, ctypes.c_char_p]
+            capsule_is_valid.restype = ctypes.c_int
+            assert capsule_is_valid(capsule, b"dltensor_versioned") == 1
+            del capsule
+            array_view = np.asarray(writable)
+            array_view[...] = expected
+            dlpack_view = np.from_dlpack(writable)
+            assert np.shares_memory(array_view, dlpack_view)
+            np.testing.assert_array_equal(dlpack_view, expected)
+            del array_view, dlpack_view
+
+        assert publisher.emit(loan) == 1
+        sample = subscriber.receive(2.0)
+        np.testing.assert_array_equal(np.asarray(sample.data), expected)
+        del sample
+        gc.collect()
+        replacement = publisher.loan((2, 4), "uint8")
+        replacement.cancel()
+
+
+# REQ: PY-CHANNEL-007
+# REQ: TENSOR-PY-018
+def test_padded_u16_loan_preserves_strides_through_exports_and_publication():
+    """Preserve padded uint16 layout and values through exports and catalog publication."""
+    # Key setup: Write a padded loan and retain independently expected values and byte strides.
+    np = pytest.importorskip("numpy")
+    shape = (2, 3)
+    byte_strides = (10, 2)
+    endpoint_name = unique_channel("python-channel-padded-loan")
+    publisher_json, subscriber_json = holoscan_test_support._tensor_client_catalogs(
+        endpoint_name, "host", padded_u16=True
+    )
+    publisher_catalog = hs.topics.EndpointCatalog.parse(publisher_json)
+    subscriber_catalog = hs.topics.EndpointCatalog.parse(subscriber_json)
+    expected = np.array([[1, 256, 65535], [513, 1024, 4097]], dtype=np.uint16)
+
+    with hs.channel.Runtime() as runtime:
+        publisher = runtime.publisher(publisher_catalog, endpoint_name)
+        subscriber = runtime.subscriber(subscriber_catalog, endpoint_name)
+        publisher.wait_for_subscribers(2.0)
+        subscriber.refresh_connections()
+        requested_strides = list(byte_strides)
+        loan = publisher.loan(shape, "uint16", strides=requested_strides)
+        requested_strides[:] = [2, 2]
+        assert loan.shape == shape
+        assert loan.strides == byte_strides
+        with loan.write() as writable:
+            array_view = np.asarray(writable)
+            assert array_view.dtype == np.dtype("uint16")
+            assert array_view.strides == byte_strides
+            assert not array_view.flags.c_contiguous
+            array_view[...] = expected
+            dlpack_view = np.from_dlpack(writable)
+            # Key assertion: DLPack converts byte strides to element strides without packing
+            # away row padding or copying the endpoint-owned backing.
+            assert dlpack_view.strides == byte_strides
+            assert np.shares_memory(array_view, dlpack_view)
+            np.testing.assert_array_equal(dlpack_view, expected)
+            del array_view, dlpack_view
+
+        assert publisher.emit(loan) == 1
+        sample = subscriber.receive(2.0)
+        assert sample.data.is_read_only
+        assert sample.data.strides == byte_strides
+        received = np.from_dlpack(sample.data)
+        assert received.dtype == np.dtype("uint16")
+        assert received.strides == byte_strides
+        np.testing.assert_array_equal(received, expected)
+        del received, sample
+        gc.collect()
+        replacement = publisher.loan(shape, "uint16", strides=byte_strides)
+        replacement.cancel()
+
+
+# REQ: PY-CHANNEL-007
+# REQ: COMPILE-111
+@pytest.mark.parametrize("copy_if_needed", [False, True], ids=["exportable", "copy-rejected"])
+def test_graph_padded_tensor_round_trip_requires_exportable_backing(copy_if_needed):
+    """Relay padded exportable backing through Graph endpoints while rejecting strided staging."""
+    # Key setup: Use one finite padded loan through import, pass-through relay, and export.
+    #
+    #   import[bounded strides] --> relay[Python] --> export[bounded strides]
+    np = pytest.importorskip("numpy")
+    observed = []
+    shape = (2, 3)
+    byte_strides = (10, 2)
+    bounds = hs.tensor.TensorBounds(
+        max_shape=shape, max_byte_span=16, max_abs_byte_strides=byte_strides
+    )
+    representation = dict(
+        memory_kind=hs.tensor.MemoryKind.HOST,
+        dtype="uint16",
+        rank=2,
+        strides=hs.tensor.TensorStridePolicy.BOUNDED_STRIDED,
+        bounds=bounds,
+    )
+
+    class PaddedRelay(hs.Operator):
+        inp = hs.Input("in", hs.payload.Tensor)
+        out = hs.Output("out", hs.payload.Tensor)
+
+        def setup(self, spec):
+            spec.input(self.inp).expects_tensor(hs.tensor.InputSpec(**representation))
+            spec.output(self.out).produces_tensor(
+                hs.tensor.OutputSpec(storage="pass_through", **representation)
+            )
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnEach(self.inp))
+
+        def compute(self, context):
+            sample = self.inp.receive()
+            observed.append((sample.metadata.byte_size, sample.data.is_read_only))
+            self.out.forward(sample)
+
+    policy = (
+        hs.tensor.InterfaceTensorEmitPolicy.COPY_IF_NEEDED
+        if copy_if_needed
+        else hs.tensor.InterfaceTensorEmitPolicy.REQUIRE_EXPORTABLE
+    )
+    boundary = hs.tensor.TensorBoundaryContract(
+        representation=hs.tensor.TensorRepresentation(
+            memory_kind=hs.tensor.MemoryKind.HOST,
+            dtype=hs.tensor.DLDataType(hs.tensor.DLDataTypeCode.DLUINT, 16, 1),
+            rank=2,
+            strides=hs.tensor.TensorStridePolicy.BOUNDED_STRIDED,
+        ),
+        bounds=bounds,
+        transfer=hs.tensor.TensorTransferPolicy(foreign_emit_policy=policy),
+    )
+    graph = hs.Graph("channel-padded-tensor", default_clock=hs.RealtimeClock)
+    input_endpoint = unique_channel("python-channel-padded-in")
+    output_endpoint = unique_channel("python-channel-padded-out")
+    imported = graph.import_topic(
+        f"holomq://{input_endpoint}",
+        hs.payload.TensorType,
+        endpoint_name=input_endpoint,
+        bounds=hs.topics.EndpointBounds(
+            publisher=hs.topics.PublisherEndpointBounds(max_loaned_samples=1)
+        ),
+        tensor=boundary,
+    )
+    exported = graph.export_topic(
+        f"holomq://{output_endpoint}",
+        hs.payload.TensorType,
+        endpoint_name=output_endpoint,
+        bounds=hs.topics.EndpointBounds(
+            subscriber=hs.topics.SubscriberEndpointBounds(queue_depth=1, max_borrowed_samples=1)
+        ),
+        tensor=boundary,
+    )
+    relay = graph.op(PaddedRelay, "relay")
+    graph.add_flow(imported.output, relay["in"], queue_depth=1)
+    graph.add_flow(relay.out, exported.input, queue_depth=1)
+    plan = hs.compile(graph)
+    if copy_if_needed:
+        assert not plan.ok, plan.json()
+        rejected = [
+            diagnostic
+            for diagnostic in plan.diagnostics
+            if diagnostic.token == "PHYSICAL_TENSOR_LOGICAL_REQUIREMENTS_INVALID"
+            and diagnostic.provided == "bounded_strided_copy_unsupported"
+        ]
+        assert len(rejected) == 2, plan.json()
+        assert all(diagnostic.json_pointer.endswith("/tensor/strides") for diagnostic in rejected)
+        return
+
+    plan.require_no_errors()
+    with hs.run_async(plan) as session, hs.channel.Runtime() as runtime:
+        publisher = runtime.publisher(plan.endpoint_catalog, input_endpoint)
+        subscriber = runtime.subscriber(plan.endpoint_catalog, output_endpoint)
+        publisher.wait_for_subscribers(2.0)
+        subscriber.refresh_connections()
+        for sequence in range(1, 4):
+            expected = np.arange(6, dtype=np.uint16).reshape(shape) + sequence * 100
+            loan = publisher.loan(shape, "uint16", strides=byte_strides)
+            with loan.write() as writable:
+                view = np.asarray(writable)
+                assert view.strides == byte_strides
+                view[...] = expected
+                del view
+            assert publisher.emit(loan, frame_id=sequence) == 1
+            sample = subscriber.receive(2.0)
+            view = np.asarray(sample.data)
+            # Key assertion: Graph forwarding keeps the padded layout and values; catalog bytes
+            # include padding while the Graph's internal sample counts logical bytes.
+            assert sample.metadata.byte_size == 16
+            assert sample.metadata.frame_id == sequence
+            assert sample.metadata.sequence == sequence
+            assert sample.data.is_read_only
+            assert view.strides == byte_strides
+            np.testing.assert_array_equal(view, expected)
+            del view, sample, loan
+            gc.collect()
+        assert observed == [(12, True)] * 3
+        session.request_stop()
+    assert session.diagnostics == []
 
 
 # REQ: PY-CHANNEL-007
@@ -560,13 +785,13 @@ def test_catalog_tensor_and_descriptor_schema_cross_process(tmp_path):
         bounds=hs.topics.EndpointBounds(
             publisher=hs.topics.PublisherEndpointBounds(max_loaned_samples=1)
         ),
-        tensor=host_u8_boundary(),
+        tensor=tensor_u8_boundary(),
     )
     tensor_exported = graph.export_topic(
         f"holomq://{tensor_output_service}",
         hs.payload.TensorType,
         endpoint_name=tensor_output_endpoint,
-        tensor=host_u8_boundary(),
+        tensor=tensor_u8_boundary(),
     )
     tensor_relay = graph.op(TensorRelay, "tensor-relay")
     graph.add_flow(tensor_imported.output, tensor_relay["in"], queue_depth=2)

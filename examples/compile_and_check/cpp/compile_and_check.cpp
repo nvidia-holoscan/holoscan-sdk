@@ -248,7 +248,6 @@ int main(int argc, char** argv) {
   const holoscan::ExecutionPlan plan = holoscan::compile(graph);
   holoscan::log_diagnostics(plan);
   if (!plan.ok()) {
-    std::cerr << plan.json() << '\n';
     return 1;
   }
   // Allow cross-process byte comparisons without leaving an artifact in a shared directory.
@@ -332,7 +331,6 @@ int main(int argc, char** argv) {
   const holoscan::ExecutionPlan second_plan = holoscan::compile(second);
   holoscan::log_diagnostics(second_plan);
   if (!second_plan.ok()) {
-    std::cerr << second_plan.json() << '\n';
     return 6;
   }
   std::cout << "[digest] first  compile: " << digest_prefix(plan.digest()) << '\n';
@@ -352,7 +350,6 @@ int main(int argc, char** argv) {
   const holoscan::ExecutionPlan edited_plan = holoscan::compile(edited);
   holoscan::log_diagnostics(edited_plan);
   if (!edited_plan.ok()) {
-    std::cerr << edited_plan.json() << '\n';
     return 7;
   }
   std::cout << "[digest] edited compile: " << digest_prefix(edited_plan.digest()) << '\n';

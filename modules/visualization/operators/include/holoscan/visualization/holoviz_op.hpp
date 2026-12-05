@@ -5,12 +5,14 @@
 
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -84,6 +86,12 @@ struct ViewTransform {
 /// | kR16Unorm            | uint16 `{H, W}` or `{H, W, 1}`, or packed uint8 `{H, W, 2}` |
 /// | kR16G16B16A16Unorm   | uint16 `{H, W, 4}`, or packed uint8 `{H, W, 8}`         |
 ///
+/// The element type and rank in this table are the port's requirement, so `compile()` rejects a
+/// producer that emits another element type or rank. The 5.1/5.2 default Warn policy admits
+/// missing element type or rank with PORT_CONTRACT_RELAXED and checks each delivery. Explicit
+/// MissingEvidencePolicy::kReject rejects missing evidence; Reject becomes the default in 5.3.
+/// Extents, channel counts, and strides are still checked per frame.
+///
 /// Row pitch is taken from `strides()[0]` (bytes) and may exceed the packed row size.
 /// Pixels and channels within each row must be contiguous. NV12 is multi-planar: its geometry
 /// comes from `ImageT::width`/`height` and each plane's offset and row stride from
@@ -112,6 +120,10 @@ struct ImageLayerDesc {
   std::optional<YUVModelConversion> yuv_model;
   std::optional<YUVRange> yuv_range;
   std::optional<ViewTransform> view;
+  /// Layer opacity in [0, 1], multiplied into the layer's straight (non-premultiplied) output
+  /// alpha before it composites over the layers below. 0 hides the layer; its input port is still
+  /// consumed.
+  float opacity = 1.0f;
 };
 
 /// Geometry overlay layer. \p max_primitives is a hard per-frame budget; a frame exceeding it is
@@ -120,6 +132,11 @@ struct GeometryLayerDesc {
   std::vector<GeometryTopology> topologies;
   uint32_t max_primitives = 0;
   float default_line_width = 1.0f;
+  /// Color of every primitive in the layer: straight (non-premultiplied) RGBA, each component in
+  /// [0, 1]. The drawn alpha is `color[3] * opacity`.
+  std::array<float, 4> color = {1.0f, 1.0f, 1.0f, 1.0f};
+  /// Layer opacity; see \ref ImageLayerDesc::opacity.
+  float opacity = 1.0f;
 };
 
 /// Fixed 16-byte header that starts every row of a text layer's input tensor (see
@@ -178,13 +195,63 @@ struct TextLayerDesc {
   /// the framebuffer in [0,1], so the layout scales with the framebuffer. The record bytes are
   /// identical in both modes; the flag only selects how the operator interprets them on the CPU.
   bool normalized_coordinates = false;
+  /// Layer opacity; see \ref ImageLayerDesc::opacity. It multiplies each run's
+  /// \ref TextRunHeader::color alpha.
+  float opacity = 1.0f;
 };
 
-/// Color-lookup-table layer (e.g. segmentation mask colorization).
+/// Maximum number of entries in the lookup table of a \ref LUTLayerDesc.
+inline constexpr uint32_t kMaxLUTSize = 65536U;
+
+/// Color-lookup-table layer, for example to colorize a segmentation mask. Each texel of the
+/// input is an index into the layer's color table, and the layer draws the color at that index.
+///
+/// The bound input port receives a \c holoscan::Tensor in CUDA device or managed memory, shape
+/// `{H, W}` or `{H, W, 1}`, with \p H and \p W at most \p max_height and \p max_width. The
+/// element type is one of \c uint8, \c uint16, \c uint32, \c int8, \c int16, \c int32, or
+/// \c float32. An integer value is the index. A \c float32 value is rounded down to an index. An
+/// index below 0 selects entry 0, and an index past the end of the current table selects its last
+/// entry. A sample with another element type, shape, or residency, or larger than the declared
+/// maximum, is logged and dropped for that activation only.
+///
+/// The color table comes from the declaration, from the graph, or from both:
+/// - \p color_lut declares a table that is known when the operator is constructed.
+/// - \p color_lut_input binds a second input port, named `<port_name>_color_lut`
+///   (\ref HolovizOp::color_lut_input). Each sample on it replaces the table. The sample is a
+///   contiguous host \c float32 Tensor of shape `{K, 4}` with `1 <= K <= capacity`: one straight
+///   RGBA color per row, each component in [0, 1]. The port never triggers a frame. Each mask is
+///   drawn with the newest table whose capture time is not later than the mask's, so a producer
+///   that emits a table and a mask with one capture time colors that mask with that table,
+///   whichever arrives first. A table captured after the current mask waits for its own mask. A
+///   table or mask without a capture time, or with a different clock, cannot be ordered, so such a
+///   table applies to the next mask in arrival order. A table captured before the one in use is
+///   ignored. At most four tables wait per layer; when a fifth arrives, the oldest arrival is
+///   dropped and a warning is logged. The port's contract fixes host memory, \c float32
+///   elements, and rank 2: a producer whose declared contract disagrees fails graph compilation,
+///   and a sample that violates it fails the session with \c kProtocolError before compute().
+///   Within that contract, a sample with a shape other than `{K, 4}`, a strided or padded layout,
+///   more rows than the capacity, or a component outside [0, 1] is logged and ignored, and the
+///   previous table stays in use.
+///
+/// The capacity of the table is \p lut_size, or the size of \p color_lut when \p lut_size is 0.
+/// The layer draws nothing until it has a table, so a layer that declares only \p lut_size and
+/// no \p color_lut_input consumes its samples and stays invisible.
 struct LUTLayerDesc {
+  /// Capacity of the color table in entries, 1 to \ref kMaxLUTSize; 0 uses the size of
+  /// \p color_lut. Set it to the largest table a \p color_lut_input sample will carry.
   uint32_t lut_size = 0;
   uint32_t max_width = 0;
   uint32_t max_height = 0;
+  /// The initial color table: one straight (not premultiplied) RGBA color per index, each
+  /// component in [0, 1]. At most the capacity; may be empty when \p lut_size is set.
+  std::vector<std::array<float, 4>> color_lut;
+  /// Bind the `<port_name>_color_lut` input port, which replaces the color table from the graph.
+  /// No layer may use that name.
+  bool color_lut_input = false;
+  /// Placement of the layer in the framebuffer; the full framebuffer when unset.
+  std::optional<ViewTransform> view;
+  /// Layer opacity; see \ref ImageLayerDesc::opacity.
+  float opacity = 1.0f;
 };
 
 /// Exactly one layer kind. Closed set: adding an alternative is an API/ABI break.
@@ -196,28 +263,128 @@ struct LayerDecl {
   LayerDesc desc;
 };
 
+class HolovizOp;
+
+/// Opaque, copyable reference to one layer declared on a \ref LayerStack.
+///
+/// \p PayloadT is the payload type of the input port the layer binds to (\c schema::ImageT for
+/// image layers, \c Tensor for geometry/text/LUT layers), so the handle
+/// overloads of \ref HolovizOp::image_layer_input and \ref HolovizOp::tensor_layer_input are fully
+/// typed for graph wiring. A handle is two integers: the process-unique identity of the layer
+/// declaration and its declared index. It stays valid after the stack is moved or copied into a
+/// HolovizOp, because copies keep the identity of each declaration. A handle does not resolve on a
+/// stack that holds a different declaration at that index, for example a copy that diverged before
+/// the layer was declared. A default-constructed handle names no layer and is rejected by every
+/// HolovizOp accessor.
+template <typename PayloadT>
+class LayerHandle {
+ public:
+  LayerHandle() = default;
+
+  /// Return the declared (composite) index of the layer in its \ref LayerStack.
+  [[nodiscard]] std::size_t index() const noexcept { return index_; }
+
+  friend bool operator==(const LayerHandle&, const LayerHandle&) = default;
+
+ private:
+  friend class LayerStack;
+  friend class HolovizOp;
+  friend struct LayerTrigger;
+
+  /// Return the process-unique identity of the layer declaration (0 for a default handle).
+  [[nodiscard]] std::uint64_t declaration_id() const noexcept { return declaration_id_; }
+
+  LayerHandle(std::uint64_t declaration_id, std::size_t index) noexcept
+      : declaration_id_(declaration_id), index_(index) {}
+
+  std::uint64_t declaration_id_{0};
+  std::size_t index_{0};
+};
+
+/// Handle to an image layer; wires to an \c Input<schema::ImageT> port.
+using ImageLayerHandle = LayerHandle<holoscan::schema::ImageT>;
+
+/// Handle to a geometry/text/LUT layer; wires to an \c Input<Tensor> port.
+using TensorLayerHandle = LayerHandle<holoscan::Tensor>;
+
 /// The fixed, ordered set of layers one operator renders. Index 0 is the backmost layer; each
 /// higher index composites over the ones below.
+///
+/// Each \c add_*_layer call returns a typed \ref LayerHandle that \ref HolovizOp::image_layer_input
+/// or \ref HolovizOp::tensor_layer_input accepts; the handle may be ignored when index- or
+/// name-based wiring is preferred. Every declaration carries a process-unique identity that copies
+/// of the stack keep, so handles taken from an application's stack still resolve on the copy a
+/// \c Graph::op call captures. Layer names must be non-empty and unique within a stack;
+/// \ref HolovizOp enforces this at construction.
 class LayerStack {
  public:
-  void add_image_layer(std::string port_name, ImageLayerDesc desc) {
-    layers_.push_back(LayerDecl{std::move(port_name), std::move(desc)});
+  /// Declare an image layer bound to input port \p port_name and return its handle.
+  ImageLayerHandle add_image_layer(std::string port_name, ImageLayerDesc desc) {
+    return push<holoscan::schema::ImageT>(std::move(port_name), std::move(desc));
   }
-  void add_geometry_layer(std::string port_name, GeometryLayerDesc desc) {
-    layers_.push_back(LayerDecl{std::move(port_name), std::move(desc)});
+  /// Declare a geometry layer bound to input port \p port_name and return its handle.
+  TensorLayerHandle add_geometry_layer(std::string port_name, GeometryLayerDesc desc) {
+    return push<holoscan::Tensor>(std::move(port_name), std::move(desc));
   }
-  void add_text_layer(std::string port_name, TextLayerDesc desc) {
-    layers_.push_back(LayerDecl{std::move(port_name), std::move(desc)});
+  /// Declare a text layer bound to input port \p port_name and return its handle.
+  TensorLayerHandle add_text_layer(std::string port_name, TextLayerDesc desc) {
+    return push<holoscan::Tensor>(std::move(port_name), std::move(desc));
   }
-  void add_lut_layer(std::string port_name, LUTLayerDesc desc) {
-    layers_.push_back(LayerDecl{std::move(port_name), std::move(desc)});
+  /// Declare a color-lookup-table layer bound to input port \p port_name and return its handle.
+  TensorLayerHandle add_lut_layer(std::string port_name, LUTLayerDesc desc) {
+    return push<holoscan::Tensor>(std::move(port_name), std::move(desc));
   }
-
   /// Declared layers in declaration (= composite) order.
   [[nodiscard]] const std::vector<LayerDecl>& layers() const { return layers_; }
 
+  /// Return the handle of the first image layer named \p port_name, or \c nullopt when no such
+  /// layer has that name. Never terminates; use it to probe before \ref
+  /// HolovizOp::image_layer_input.
+  [[nodiscard]] std::optional<ImageLayerHandle> find_image_layer(
+      std::string_view port_name) const noexcept {
+    return find<holoscan::schema::ImageT>(port_name, true);
+  }
+
+  /// Return the handle of the first geometry/text/LUT layer named \p port_name, or \c nullopt
+  /// when no such layer has that name. Never terminates; use it to probe before \ref
+  /// HolovizOp::tensor_layer_input.
+  [[nodiscard]] std::optional<TensorLayerHandle> find_tensor_layer(
+      std::string_view port_name) const noexcept {
+    return find<holoscan::Tensor>(port_name, false);
+  }
+
  private:
+  friend class HolovizOp;
+
+  /// Return a new process-unique declaration identity; never 0. Defined in the operator library
+  /// so that every caller shares one counter, even across shared libraries built with hidden
+  /// visibility.
+  HOLOSCAN_OPERATOR_HOLOVIZ_EXPORT static std::uint64_t next_declaration_id() noexcept;
+
+  template <typename PayloadT>
+  LayerHandle<PayloadT> push(std::string port_name, LayerDesc desc) {
+    const std::uint64_t declaration_id = next_declaration_id();
+    layers_.push_back(LayerDecl{std::move(port_name), std::move(desc)});
+    declaration_ids_.push_back(declaration_id);
+    return LayerHandle<PayloadT>{declaration_id, layers_.size() - 1};
+  }
+
+  template <typename PayloadT>
+  std::optional<LayerHandle<PayloadT>> find(std::string_view port_name,
+                                            bool image_kind) const noexcept {
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+      if (layers_[i].port_name == port_name &&
+          std::holds_alternative<ImageLayerDesc>(layers_[i].desc) == image_kind) {
+        return LayerHandle<PayloadT>{declaration_ids_[i], i};
+      }
+    }
+    return std::nullopt;
+  }
+
   std::vector<LayerDecl> layers_;
+  /// Process-unique identity of each declaration, parallel to \c layers_. Copies of the stack
+  /// keep it, so a \ref LayerHandle resolves on every copy that still holds the declaration.
+  std::vector<std::uint64_t> declaration_ids_;
 };
 
 // ---- Operator ----------------------------------------------------------------
@@ -235,13 +402,43 @@ inline constexpr std::size_t kMaxImageLayerPorts = kMaxLayerPorts;
 /// \ref kMaxImageLayerPorts.
 inline constexpr std::size_t kMaxTensorLayerPorts = kMaxLayerPorts;
 
-/// Render one frame per sample admitted on layer \p layer.
+/// Render one frame per sample admitted on one layer, named by index, by name, or by handle.
 ///
 /// Lowers to an \c OnEach trigger on that layer's input port, so a frame is presented as soon as
 /// the driving sample is admitted rather than on the next clock tick. The other layers composite
 /// their freshest sample within the operator's \c max_input_age.
+///
+/// `LayerTrigger{}` names layer 0, `LayerTrigger{1}` the layer at declared index 1,
+/// `LayerTrigger{"video"}` the layer whose input port is "video", and `LayerTrigger{video}` the
+/// layer of the \ref LayerHandle `video`. A handle is checked against the declaration identity of
+/// the operator's stack, as the port accessors check it, so a handle from another stack is
+/// rejected instead of selecting whatever layer has the same index. \ref HolovizOp resolves the
+/// layer at construction and reports only the resolved index in \ref layer.
 struct LayerTrigger {
-  std::size_t layer{0};  ///< Index into LayerStack::layers(); must name a declared layer.
+  /// Name layer 0.
+  LayerTrigger() = default;
+  /// Name the layer at declared \p index.
+  explicit LayerTrigger(std::size_t index) noexcept : layer(index) {}
+  /// Name the layer whose input port is \p layer_name. Layer names are non-empty, so an empty
+  /// \p layer_name matches no layer and \ref HolovizOp rejects it.
+  explicit LayerTrigger(std::string layer_name) noexcept
+      : layer_name_(std::move(layer_name)), by_name_(true) {}
+  /// Name the layer \p handle refers to.
+  template <typename PayloadT>
+  explicit LayerTrigger(LayerHandle<PayloadT> handle) noexcept
+      : layer(handle.index()), declaration_id_(handle.declaration_id()), by_handle_(true) {}
+
+  /// Declared index of the driving layer. Set by the index constructor; \ref HolovizOp::trigger()
+  /// reports the resolved index here, whichever way the layer was named.
+  std::size_t layer{0};
+
+ private:
+  friend class HolovizOp;
+
+  std::string layer_name_;           ///< input port name given to the name constructor
+  std::uint64_t declaration_id_{0};  ///< identity of the naming handle; 0 for a default handle
+  bool by_name_{false};              ///< named by input port name
+  bool by_handle_{false};            ///< named by a LayerHandle
 };
 
 /// Schedule a render candidate at a fixed period, subject to input admission.
@@ -263,6 +460,21 @@ struct ClockTrigger {
 
 /// What starts one render activation. Closed set: adding an alternative is an API/ABI break.
 using FrameTrigger = std::variant<LayerTrigger, ClockTrigger>;
+
+/// Optional settings of a \ref HolovizOp. Every field has a default, so name only the ones to
+/// change: `HolovizOpOptions{.trigger = ClockTrigger{}}`.
+struct HolovizOpOptions {
+  /// \ref LayerTrigger (default: layer 0) renders one frame per arriving sample on that layer;
+  /// \ref ClockTrigger schedules a render candidate at a fixed period. A LayerTrigger must name
+  /// a declared layer by index, name, or handle; an empty stack requires a ClockTrigger.
+  FrameTrigger trigger = LayerTrigger{};
+  /// Freshness window for every non-trigger layer, and the bound on how long a layer keeps
+  /// drawing its last sample when no new one arrives. Must be positive. Widen it for producers
+  /// slower than the trigger rate, or their layer is missing on most activations. Under a
+  /// ClockTrigger it also bounds how long a lone image layer keeps the operator computing (and
+  /// polling window events) after its producer stops.
+  std::chrono::nanoseconds max_input_age = std::chrono::milliseconds{100};
+};
 
 /// Renders a \ref LayerStack into a \ref SinkDesc.
 ///
@@ -299,33 +511,85 @@ using FrameTrigger = std::variant<LayerTrigger, ClockTrigger>;
 ///
 /// ```cpp
 /// LayerStack stack;
-/// stack.add_image_layer("video", ImageLayerDesc{...});      // layer 0: drives rendering
+/// ImageLayerHandle video =
+///     stack.add_image_layer("video", ImageLayerDesc{...});      // layer 0: drives rendering
 /// stack.add_geometry_layer("overlay", GeometryLayerDesc{...});  // layer 1: freshest within 100 ms
 /// auto op = graph.op<HolovizOp>("holoviz", std::move(stack), WindowSinkDesc{.title = "Demo"});
 /// const holoscan::ConnectionOptions mailbox{.queue_policy = holoscan::QueuePolicy::kDropOldest,
 ///                                           .queue_depth = 1U};
 /// // camera->frame is an Output<schema::ImageT>; detector->boxes is an Output<Tensor>.
-/// graph.add_flow(camera->frame, op->image_layer_input(0), mailbox);    // trigger edge
-/// graph.add_flow(detector->boxes, op->tensor_layer_input(1), mailbox);  // side edge
+/// graph.add_flow(camera->frame, op->image_layer_input(video), mailbox);         // by handle
+/// graph.add_flow(detector->boxes, op->tensor_layer_input("overlay"), mailbox);  // by name
+/// // Alternative to the preceding connection:
+/// // graph.add_flow(detector->boxes, op->tensor_layer_input(1), mailbox);       // by index
 /// ```
+///
+/// Layer ports are reachable three ways: by the typed \ref LayerHandle an \c add_*_layer call
+/// returns (`image_layer_input(video)`), by layer name (`image_layer_input("video")`,
+/// `tensor_layer_input("overlay")`), or by declared index. Every accessor
+/// returns a reference for \c Graph::add_flow and terminates with a logged diagnostic on an
+/// unknown name, a handle from another stack, an out-of-range index, or a kind mismatch; use
+/// \ref LayerStack::find_image_layer / \ref LayerStack::find_tensor_layer to probe first.
+/// Layer names must be non-empty and unique; the constructor rejects a stack that violates
+/// this.
 ///
 /// Backend errors are translated into the Holoscan Core error domain at the lifecycle boundary.
 class HOLOSCAN_OPERATOR_HOLOVIZ_EXPORT HolovizOp : public holoscan::Operator<> {
  public:
+  /// @brief Return this exported concrete type's cold process-local Graph identity.
+  /// @return Provider-owned identity shared by authoring clients and lifecycle bindings.
+  [[nodiscard]] static const void* graph_operator_type_token(
+      std::type_identity<HolovizOp>) noexcept;
+
+  /// Construct the operator from its declarations.
+  ///
+  /// @param layer_stack Layers to render; at most \ref kMaxLayerPorts.
+  /// @param sink        Where frames go.
+  /// @param options     Trigger and input freshness window; see \ref HolovizOpOptions.
+  /// @throws holoscan::RuntimeError With \c ErrorCode::kInvalidArgument when a declaration is
+  ///         invalid: a layer field out of range, an empty or duplicate layer name, a layer name
+  ///         that collides with a fixed port name, more than \ref kMaxLayerPorts layers, a
+  ///         trigger that names no declared layer, or a non-positive period or \c max_input_age.
+  ///         The message names the layer and field.
+  explicit HolovizOp(LayerStack layer_stack, SinkDesc sink, HolovizOpOptions options = {});
+
+  /// Construct the operator with the HSDK 5.0 argument list.
+  ///
+  /// @deprecated This constructor will be removed in a future release. Pass
+  /// `HolovizOpOptions{.trigger = ..., .max_input_age = ...}` instead. A call compiles with a
+  /// deprecation warning, which fails a build that treats warnings as errors, and each process
+  /// that uses this constructor logs one warning. It builds the same operator as the
+  /// \ref HolovizOpOptions constructor and throws the same errors.
+  ///
   /// @param layer_stack   Layers to render; at most \ref kMaxLayerPorts.
   /// @param sink          Where frames go.
-  /// @param trigger       \ref LayerTrigger (default: layer 0) renders one frame per arriving
-  ///                      sample on that layer; \ref ClockTrigger schedules a render candidate
-  ///                      at a fixed period. A LayerTrigger must name a declared layer; an empty
-  ///                      stack requires a ClockTrigger.
-  /// @param max_input_age Freshness window for every non-trigger layer, and the bound on how long
-  ///                      an image layer holds its last frame (default 100 ms). Must be positive.
-  ///                      Widen it for producers slower than the trigger rate, or their layer is
-  ///                      missing on most activations. Under a ClockTrigger it also bounds how
-  ///                      long a lone image layer keeps the operator computing (and polling
-  ///                      window events) after its producer stops.
-  explicit HolovizOp(LayerStack layer_stack, SinkDesc sink, FrameTrigger trigger = LayerTrigger{},
-                     std::chrono::nanoseconds max_input_age = std::chrono::milliseconds{100});
+  /// @param trigger       A \ref LayerTrigger, a \ref ClockTrigger, or a \ref FrameTrigger.
+  /// @param max_input_age See \ref HolovizOpOptions::max_input_age.
+  // A template, so that a braced third argument (`{}`) selects the HolovizOpOptions constructor.
+  template <std::convertible_to<FrameTrigger> Trigger>
+  [[deprecated("Pass HolovizOpOptions{.trigger = ..., .max_input_age = ...} instead.")]]
+  HolovizOp(LayerStack layer_stack, SinkDesc sink, Trigger&& trigger,
+            std::chrono::nanoseconds max_input_age = std::chrono::milliseconds{100})
+      : HolovizOp(LegacyArguments{}, std::move(layer_stack), std::move(sink),
+                  FrameTrigger{std::forward<Trigger>(trigger)}, max_input_age) {}
+
+  /// Construct the operator with the HSDK 5.0 argument list and a braced trigger.
+  ///
+  /// @deprecated This constructor will be removed in a future release. It keeps 5.0 calls such
+  /// as `HolovizOp{stack, sink, {}, 50ms}` compiling: the template above cannot take a braced
+  /// trigger. It has no default \p max_input_age, so a call with three or fewer arguments never
+  /// selects it, and a braced third argument then selects the \ref HolovizOpOptions constructor.
+  /// It warns the same way and throws the same errors as the template above.
+  ///
+  /// @param layer_stack   Layers to render; at most \ref kMaxLayerPorts.
+  /// @param sink          Where frames go.
+  /// @param trigger       The trigger; `{}` is `LayerTrigger{0}`, as in HSDK 5.0.
+  /// @param max_input_age See \ref HolovizOpOptions::max_input_age.
+  [[deprecated("Pass HolovizOpOptions{.trigger = ..., .max_input_age = ...} instead.")]]
+  HolovizOp(LayerStack layer_stack, SinkDesc sink, FrameTrigger trigger,
+            std::chrono::nanoseconds max_input_age)
+      : HolovizOp(LegacyArguments{}, std::move(layer_stack), std::move(sink), std::move(trigger),
+                  max_input_age) {}
 
   HolovizOp(const HolovizOp&) = delete;
   HolovizOp& operator=(const HolovizOp&) = delete;
@@ -355,30 +619,94 @@ class HOLOSCAN_OPERATOR_HOLOVIZ_EXPORT HolovizOp : public holoscan::Operator<> {
   /// @brief Return the effective immutable input-freshness window.
   [[nodiscard]] std::chrono::nanoseconds max_input_age() const noexcept { return max_input_age_; }
 
-  /// Return the trigger this operator was constructed with.
+  /// Return the trigger this operator was constructed with. A \ref LayerTrigger reports the
+  /// resolved index of the driving layer in \ref LayerTrigger::layer.
   [[nodiscard]] const FrameTrigger& trigger() const noexcept { return trigger_; }
+
+  /// Return the declared index of the layer that drives rendering, or \c nullopt under a
+  /// \ref ClockTrigger.
+  [[nodiscard]] std::optional<std::size_t> trigger_layer() const noexcept { return trigger_layer_; }
+
+  /// Input port for the image layer \p handle refers to, for graph wiring, e.g.
+  /// `graph.add_flow(camera->frame, viz->image_layer_input(video))`. Terminates with a logged
+  /// diagnostic if the handle is default-constructed, belongs to a different \ref LayerStack, or
+  /// does not name a declared image-kind layer.
+  [[nodiscard]] const holoscan::Input<holoscan::schema::ImageT>& image_layer_input(
+      ImageLayerHandle handle) const noexcept;
+  [[nodiscard]] holoscan::Input<holoscan::schema::ImageT>& image_layer_input(
+      ImageLayerHandle handle) noexcept;
+
+  /// Input port for the geometry/text/LUT layer \p handle refers to, for graph wiring.
+  /// Terminates with a logged diagnostic if the handle is default-constructed, belongs to a
+  /// different \ref LayerStack, or does not name a declared tensor-kind layer.
+  [[nodiscard]] const holoscan::Input<holoscan::Tensor>& tensor_layer_input(
+      TensorLayerHandle handle) const noexcept;
+  [[nodiscard]] holoscan::Input<holoscan::Tensor>& tensor_layer_input(
+      TensorLayerHandle handle) noexcept;
 
   /// Input port for the declared image-kind layer at \p index (an index into \ref LayerStack
   /// declaration order, the same index the app passed to `add_image_layer()` -- not a physical
   /// pool slot). For graph wiring, e.g. `graph.add_flow(producer, viz->image_layer_input(0))`.
-  /// Terminates if \p index is out of range or the layer at that index is not image-kind.
+  /// Terminates with a logged diagnostic if \p index is out of range or the layer at that index
+  /// is not image-kind.
   [[nodiscard]] const holoscan::Input<holoscan::schema::ImageT>& image_layer_input(
       std::size_t index) const noexcept;
   [[nodiscard]] holoscan::Input<holoscan::schema::ImageT>& image_layer_input(
       std::size_t index) noexcept;
 
+  /// Input port for the image-kind layer named \p port_name. For graph wiring, e.g.
+  /// `graph.add_flow(producer, viz->image_layer_input("video"))`. Terminates with a logged
+  /// diagnostic listing the declared layers if no image-kind layer has that name.
+  [[nodiscard]] const holoscan::Input<holoscan::schema::ImageT>& image_layer_input(
+      std::string_view port_name) const noexcept;
+  [[nodiscard]] holoscan::Input<holoscan::schema::ImageT>& image_layer_input(
+      std::string_view port_name) noexcept;
+
   /// Input port for the declared geometry/text/LUT layer at \p index (an index into \ref
-  /// LayerStack declaration order -- not a physical pool slot). For graph wiring. Terminates if
-  /// \p index is out of range or the layer at that index is image-kind.
+  /// LayerStack declaration order -- not a physical pool slot). For graph wiring. Terminates
+  /// with a logged diagnostic if \p index is out of range or the layer at that index is
+  /// image-kind.
   [[nodiscard]] const holoscan::Input<holoscan::Tensor>& tensor_layer_input(
       std::size_t index) const noexcept;
   [[nodiscard]] holoscan::Input<holoscan::Tensor>& tensor_layer_input(std::size_t index) noexcept;
 
+  /// Input port for the geometry/text/LUT layer named \p port_name. For graph wiring, e.g.
+  /// `graph.add_flow(detector->boxes, viz->tensor_layer_input("overlay"))`. Terminates with a
+  /// logged diagnostic listing the declared layers if no tensor-kind layer has that name.
+  [[nodiscard]] const holoscan::Input<holoscan::Tensor>& tensor_layer_input(
+      std::string_view port_name) const noexcept;
+  [[nodiscard]] holoscan::Input<holoscan::Tensor>& tensor_layer_input(
+      std::string_view port_name) noexcept;
+
+  /// Color table input port of the LUT layer \p handle refers to, bound only when the layer sets
+  /// \ref LUTLayerDesc::color_lut_input. Port name: `<port_name>_color_lut`. For graph wiring,
+  /// e.g. `graph.add_flow(segmenter->colors, viz->color_lut_input(mask))`. Terminates with a
+  /// logged diagnostic if the handle does not name a LUT layer of this operator that binds the
+  /// port.
+  [[nodiscard]] const holoscan::Input<holoscan::Tensor>& color_lut_input(
+      TensorLayerHandle handle) const noexcept;
+  [[nodiscard]] holoscan::Input<holoscan::Tensor>& color_lut_input(
+      TensorLayerHandle handle) noexcept;
+
+  /// Color table input port of the LUT layer at declared \p index; see the handle overload.
+  [[nodiscard]] const holoscan::Input<holoscan::Tensor>& color_lut_input(
+      std::size_t index) const noexcept;
+  [[nodiscard]] holoscan::Input<holoscan::Tensor>& color_lut_input(std::size_t index) noexcept;
+
+  /// Color table input port of the LUT layer named \p port_name (the layer's name, not the
+  /// name of the color table port); see the handle overload.
+  [[nodiscard]] const holoscan::Input<holoscan::Tensor>& color_lut_input(
+      std::string_view port_name) const noexcept;
+  [[nodiscard]] holoscan::Input<holoscan::Tensor>& color_lut_input(
+      std::string_view port_name) noexcept;
+
   void setup(holoscan::OperatorSpec& spec) override;
   /// Return the temporal contract: \c OnEach on the trigger layer's port (LayerTrigger) or
   /// \c OnClock at the period (ClockTrigger). Every other layer is selected with
-  /// LatestWithin{max_input_age}; image layers hold their last sample for the same bound
-  /// (ReuseLast) and other kinds are skipped (SafeDefault). The OnEach driver carries no selector.
+  /// LatestWithin{max_input_age}. Image layers hold their last sample for the same bound
+  /// (ReuseLast). Other kinds use SafeDefault, and the operator itself redraws a copy of their
+  /// last sample within the same bound, so a stopped producer drops only its own layer and a
+  /// finite producer still reaches end-of-stream. The OnEach driver carries no selector.
   [[nodiscard]] holoscan::Contract contract() const override;
   void start() override;
   [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
@@ -391,9 +719,33 @@ class HOLOSCAN_OPERATOR_HOLOVIZ_EXPORT HolovizOp : public holoscan::Operator<> {
  private:
   friend struct Impl;
 
+  /// Selects the constructor behind the deprecated HSDK 5.0 argument list.
+  struct LegacyArguments {};
+  HolovizOp(LegacyArguments tag, LayerStack layer_stack, SinkDesc sink, FrameTrigger trigger,
+            std::chrono::nanoseconds max_input_age);
+
+  /// Return the color table port of the LUT layer at validated \p index, or log and terminate.
+  [[nodiscard]] const holoscan::Input<holoscan::Tensor>& color_lut_port(
+      std::size_t index) const noexcept;
+
+  /// Which port pool a layer lookup must land in.
+  enum class LayerKind : std::uint8_t { kImage, kTensor };
+
+  /// Validate a declared index against \p kind and return it, or log and terminate.
+  [[nodiscard]] std::size_t resolve_layer(std::size_t index, LayerKind kind) const noexcept;
+  /// Validate a handle's declaration identity and index against \p kind, or log and terminate.
+  [[nodiscard]] std::size_t resolve_layer(std::uint64_t declaration_id, std::size_t index,
+                                          LayerKind kind) const noexcept;
+  /// Resolve \p port_name to a declared index of \p kind, or log and terminate.
+  [[nodiscard]] std::size_t resolve_layer(std::string_view port_name,
+                                          LayerKind kind) const noexcept;
+  /// Log \p reason together with the declared-layer table, then terminate.
+  [[noreturn]] void fail_layer_lookup(std::string_view reason) const noexcept;
+
   LayerStack layer_stack_;
   SinkDesc sink_;
   FrameTrigger trigger_;
+  std::optional<std::size_t> trigger_layer_;  ///< resolved from trigger_ at construction
   std::chrono::nanoseconds max_input_age_;
   std::unique_ptr<Impl> impl_;  ///< renderer state, alive between start() and stop()
 

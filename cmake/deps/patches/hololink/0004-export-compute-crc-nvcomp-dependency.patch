@@ -1,0 +1,71 @@
+From c430a0ad1dd58ce20633f9312c16e42ed50b4de4 Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Fri, 13 Nov 2026 10:44:14 -0800
+Subject: [PATCH] fix(cmake): export the nvcomp dependency of compute_crc
+
+compute_crc.hpp includes Holoscan, CUDA, and nvCOMP headers, but the
+installed compute_crc target links those libraries privately and its
+headers are not installed. Link them publicly, install the compute_crc
+headers, and find nvcomp from HololinkConfig.cmake when the operators are
+built.
+
+Assisted-by: Devin AI
+Upstream-Status: Pending [accepted for the next Holoscan Sensor Bridge release]
+
+diff --git a/cmake/HololinkConfig.cmake.in b/cmake/HololinkConfig.cmake.in
+index 3ff4cb69..ae5b6de1 100644
+--- a/cmake/HololinkConfig.cmake.in
++++ b/cmake/HololinkConfig.cmake.in
+@@ -10,6 +10,9 @@ find_dependency(CUDAToolkit)
+ # Native-only builds export no Holoscan-dependent targets.
+ if(NOT @HOLOLINK_BUILD_ONLY_NATIVE@)
+   find_dependency(holoscan 5.0 COMPONENTS core visualization)
++  if(@HOLOLINK_BUILD_OPERATORS@)
++    find_dependency(nvcomp)
++  endif()
+ endif()
+ # The Holoscan SDK provides fmt; native-only builds use the system fmt.
+ if(NOT TARGET fmt::fmt-header-only)
+diff --git a/src/hololink/operators/compute_crc/CMakeLists.txt b/src/hololink/operators/compute_crc/CMakeLists.txt
+index c46827fb..c55089ed 100644
+--- a/src/hololink/operators/compute_crc/CMakeLists.txt
++++ b/src/hololink/operators/compute_crc/CMakeLists.txt
+@@ -31,10 +31,9 @@ add_dependencies(compute_crc capture_metadata_schema_generated)
+ target_include_directories(compute_crc
+   PUBLIC
+     $<BUILD_INTERFACE:${CAPTURE_METADATA_SCHEMA_GENERATED_DIR}>
+-    ${nvcomp_INCLUDE_DIR}
+   INTERFACE
+     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../..>
+-    $<INSTALL_INTERFACE:src>
++    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+   )
+ 
+ target_link_libraries(compute_crc
+@@ -52,11 +51,13 @@ target_link_libraries(compute_crc
+     # alone does not carry sensor_io's own usage requirements to an installed consumer; link it
+     # explicitly, same reasoning as holoscan::schema above.
+     holoscan::sensor_io
+-  PRIVATE
++    # compute_crc.hpp includes holoscan/core, cuda.h, cuda_runtime_api.h and nvcomp/crc32.h.
+     holoscan::core
+-    holoscan::schema
+-    hololink::core
++    CUDA::cuda_driver
++    CUDA::cudart
+     nvcomp::nvcomp
++  PRIVATE
++    hololink::core
+     nvcomp::nvcomp_cpu
+   )
+ 
+@@ -65,3 +66,9 @@ install(TARGETS compute_crc
+         EXPORT HololinkTargets
+         DESTINATION ${CMAKE_INSTALL_LIBDIR}
+         COMPONENT hololink-operators)
++
++install(FILES
++          ${CMAKE_CURRENT_SOURCE_DIR}/compute_crc.hpp
++          ${CMAKE_CURRENT_SOURCE_DIR}/crc_channel.hpp
++        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/hololink/operators/compute_crc
++        COMPONENT hololink-operators)

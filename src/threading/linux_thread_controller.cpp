@@ -442,11 +442,16 @@ expected<void, Error> LinuxThreadController::restore(const LinuxThreadSnapshot& 
       attribute.sched_runtime = snapshot.deadline->runtime_ns;
       attribute.sched_deadline = snapshot.deadline->deadline_ns;
       attribute.sched_period = snapshot.deadline->period_ns;
+      // Deadline admission checks the current mask against the scheduling domain. Restore the
+      // captured mask before requesting the policy when a caller has temporarily narrowed it.
+      auto affinity_result = apply_affinity(snapshot.affinity);
+      if (!affinity_result) {
+        return forward_error(affinity_result);
+      }
       if (syscall(SYS_sched_setattr, 0, &attribute, 0) != 0) {
         return unexpected_errno(errno, "sched_setattr");
       }
-      auto affinity_result = apply_affinity(snapshot.affinity);
-      return affinity_result ? expected<void, Error>{} : forward_error(affinity_result);
+      return {};
     }
   }
 

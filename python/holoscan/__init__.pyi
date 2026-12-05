@@ -15,15 +15,23 @@ from holoscan.execution import CudaExecutionCompileOptions as _execution_CudaExe
 from holoscan.execution import DeploymentBinding as _execution_DeploymentBinding
 from holoscan.execution import ExecutionPartitions as _execution_ExecutionPartitions
 from holoscan.execution import PartitionHandle as _execution_PartitionHandle
+from holoscan.execution import OperatorCompletionProgressRecord as _execution_OperatorCompletionProgressRecord
+from holoscan.execution import ResolvedDefaultsReport as _execution_ResolvedDefaultsReport
 from holoscan.execution import Profile as _execution_Profile
 from holoscan.execution import RateRatio as _execution_RateRatio
 from holoscan.execution import RegionHandle as _execution_RegionHandle
 from holoscan.execution import SerializationDomainSplitPolicy as _execution_SerializationDomainSplitPolicy
 from holoscan.execution import TensorByteSpanDerivation as _execution_TensorByteSpanDerivation
+from holoscan.execution import TensorDtypeDerivation as _execution_TensorDtypeDerivation
 from holoscan.execution import TensorMemoryKindDerivation as _execution_TensorMemoryKindDerivation
 from holoscan.lifecycle import GraphLifecycleBuilder as _lifecycle_GraphLifecycleBuilder
 from holoscan.lifecycle import LifecycleAccessPolicy as _lifecycle_LifecycleAccessPolicy
 from holoscan.lifecycle import LifecycleControlHandle as _lifecycle_LifecycleControlHandle
+from holoscan.lifecycle import LifecycleOperatorRef as _lifecycle_LifecycleOperatorRef
+from holoscan.lifecycle import LifecycleRestartAdmissionOptions as _lifecycle_LifecycleRestartAdmissionOptions
+from holoscan.lifecycle import LifecycleRestartAdmissionView as _lifecycle_LifecycleRestartAdmissionView
+from holoscan.lifecycle import LifecycleRestartReceipt as _lifecycle_LifecycleRestartReceipt
+from holoscan.lifecycle import LifecycleStage as _lifecycle_LifecycleStage
 from holoscan.lifecycle import LifecycleTransactionOptions as _lifecycle_LifecycleTransactionOptions
 from holoscan.lifecycle import OperatorLifecycleBuilder as _lifecycle_OperatorLifecycleBuilder
 from holoscan.operators import OperatorHandle as _operators_OperatorHandle
@@ -35,6 +43,8 @@ from holoscan.registry import GraphType as _registry_GraphType
 from holoscan.registry import OperatorType as _registry_OperatorType
 from holoscan.tensor import DLDataType as _tensor_DLDataType
 from holoscan.tensor import DLDevice as _tensor_DLDevice
+from holoscan.tensor import TensorFact as _tensor_TensorFact
+from holoscan.tensor import TensorAxisLayout as _tensor_TensorAxisLayout
 from holoscan.tensor import MemoryConversionPolicy as _tensor_MemoryConversionPolicy
 from holoscan.tensor import MemoryKindExpression as _tensor_MemoryKindExpression
 from holoscan.tensor import ByteSpanExpression as _tensor_ByteSpanExpression
@@ -58,9 +68,11 @@ from holoscan.topics import TopicOptions as _topics_TopicOptions
 
 import enum
 import types
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import timedelta
-from typing import Any, Self, overload
+from typing import Any, ClassVar, Generic, Self, TypeVar, overload
+
+_ResourceT = TypeVar("_ResourceT")
 
 from . import clocks as clocks
 from . import channel as channel
@@ -73,6 +85,8 @@ from . import lifecycle as lifecycle
 from . import operators as operators
 from . import params as params
 from . import payload as payload
+from . import rdma_readiness as rdma_readiness
+from . import readiness as readiness
 from . import registry as registry
 from . import schema as schema
 from . import sensor_io as sensor_io
@@ -146,6 +160,18 @@ class OperatorPort:
 
     def emit(self, data: object, *, options: EmitOptions | None = None) -> None: ...
 
+    def try_emit(self, data: object, *, options: EmitOptions | None = None) -> EmitAttempt:
+        """Attempt a scalar, Python object, or owning Tensor publication during cooperative work.
+
+        On blocked, retain data, register wait_token with the live context, and return.
+        The value remains usable; another publication or work action cannot bypass the wait.
+        POD/generated-schema try_emit is C++-only in this version. Python raises
+        PYTHON_TRY_EMIT_PAYLOAD_UNSUPPORTED; ordinary emit/receive on those ports remains supported.
+        CUDA/CUDA-managed Tensors need an existing readiness contract. Missing readiness rejects
+        before reservation; this method never mutates shared readiness or converts a loan/DLPack
+        object implicitly. Owning Tensor publication supports qualified fanout-one direct routes.
+        """
+
     @overload
     def forward(self, sample: Sample[object], *, options: EmitOptions | None = None) -> None:
         """
@@ -187,7 +213,7 @@ class OperatorPort:
         fields.
         """
 
-    def expects_tensor(self, spec: _tensor_InputSpec) -> OperatorPort: ...
+    def expects_tensor(self, spec: _tensor_InputSpec, *, field: str | None = None) -> OperatorPort: ...
 
     def accepts_projected_tensor(self) -> OperatorPort: ...
 
@@ -195,20 +221,49 @@ class OperatorPort:
 
     def nominal_rate(self, numerator_hz: int, denominator_hz: int = 1) -> OperatorPort: ...
 
+    def lifecycle_tensor_facts(self, stage: _lifecycle_LifecycleStage, facts: _tensor_TensorFact) -> OperatorPort:
+        """
+        Declare that this Tensor output binds `facts` from its operator's `stage` callback with LifecycleContext.bind_tensor_facts(). The output's setup contract is the envelope the binding refines.
+        """
+
+    def lifecycle_tensor_requirement(self, stage: _lifecycle_LifecycleStage, facts: _tensor_TensorFact) -> OperatorPort:
+        """
+        Declare that this Tensor input binds the requirement `facts` from its operator's `stage` callback with LifecycleContext.bind_tensor_requirement().
+        """
+
     @overload
     def follows(self, input: OperatorPort, *, numerator: int = 1, denominator: int = 1) -> OperatorPort: ...
 
     @overload
     def follows(self, input: OperatorPort, ratio: _execution_RateRatio) -> OperatorPort: ...
 
+    def preserves(self, input: OperatorPort, facts: _tensor_TensorFact | None = None, *, axis_layouts: Mapping[_tensor_TensorAxisLayout, _tensor_TensorAxisLayout] | None = None) -> OperatorPort: ...
+
+    def expects_field(self, field: str, values: int | Iterable[int]) -> OperatorPort: ...
+
+    def produces_field(self, field: str, values: int | Iterable[int] | ParameterField) -> OperatorPort: ...
+
+    def preserves_fields(self, input: OperatorPort) -> OperatorPort: ...
+
+    def preserves_field(self, input: OperatorPort, field: str, mappings: Mapping[int, int | Iterable[int]] | None = None) -> OperatorPort: ...
+
     def produces_tensor(self, spec: _tensor_OutputSpec, byte_span: _tensor_ByteSpanExpression | None = None, *, memory_kind: _tensor_MemoryKindExpression | None = None, field: str | None = None) -> OperatorPort: ...
 
 class OperatorSpec:
     """Cold-path port declaration builder passed to ``Operator.setup``."""
 
+    def resource(self, slot: ResourceSlot[_ResourceT], *, supply: BindingSupply = BindingSupply.EXTERNAL_REQUIRED, factory: ResourceFactory | None = None) -> None: ...
+    def resource_source(self, slot: ResourceSlot[_ResourceT], source: ReadableSource) -> None: ...
+
     def input(self, port: OperatorPort, *, queue_depth: int | None = None, optional: bool = False) -> OperatorPort: ...
 
     def output(self, port: OperatorPort, *, max_emits_per_compute: int | None = None) -> OperatorPort: ...
+
+    def readable_source(self, source: ReadableSource, *, capacity: int = 1, clock: _clocks_ClockKey | None = None) -> None: ...
+
+    def notification_source(self, source: NotificationSource, *, capacity: int, clock: _clocks_ClockKey | None = None, sender_reference_capacity: int = 1) -> None: ...
+
+    def doorbell_source(self, source: DoorbellSource, *, capacity: int, clock: _clocks_ClockKey | None = None) -> None: ...
 
     def lifecycle(self) -> _lifecycle_OperatorLifecycleBuilder: ...
 
@@ -221,6 +276,33 @@ class ExecutionContext:
     def stream(self) -> object: ...
 
     def clock(self) -> _clocks_ClockRef: ...
+
+    def tag(self) -> Tag: ...
+
+    def activation_reason(self) -> WorkActivationReason: ...
+
+    def origin_tag(self) -> Tag: ...
+
+    def request_continuation(self) -> None: ...
+
+    def request_continuation_when_writable(self, token: CapacityWaitToken) -> None: ...
+
+    def request_source_end_of_stream(self) -> None: ...
+
+    def complete_work_item(self) -> None: ...
+
+    @overload
+    def request_restart_with_admission(self, options: _lifecycle_LifecycleRestartAdmissionOptions) -> _lifecycle_LifecycleRestartReceipt:
+        """Request restart of this operator from its live compute callback."""
+
+    @overload
+    def request_restart_with_admission(self, target: _lifecycle_LifecycleOperatorRef, options: _lifecycle_LifecycleRestartAdmissionOptions) -> _lifecycle_LifecycleRestartReceipt:
+        """Request restart of an authorized target from this live compute callback."""
+
+    def inspect_restart(self, receipt: _lifecycle_LifecycleRestartReceipt) -> _lifecycle_LifecycleRestartAdmissionView: ...
+
+    def withdraw_restart(self, receipt: _lifecycle_LifecycleRestartReceipt) -> None:
+        """Withdraw this operator epoch's contribution from its live compute callback."""
 
     @property
     def tag_time(self) -> _time_TagTime: ...
@@ -239,6 +321,31 @@ class ExecutionContext:
 
     def request_completion(self) -> None: ...
     def request_stop(self) -> None: ...
+
+class Tag:
+    """Immutable activation identity scoped to its RunSession and Operator, not a timestamp."""
+
+    @property
+    def sequence(self) -> int: ...
+
+    @property
+    def generation(self) -> int: ...
+
+    @property
+    def reserved(self) -> int: ...
+
+    @property
+    def valid(self) -> bool: ...
+
+    def __eq__(self, arg0: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __repr__(self) -> str: ...
+
+class WorkActivationReason(enum.Enum):
+    INPUT = 0
+    NOTIFICATION = 1
+    RUN_START_SEED = 2
+    CONTINUATION = 3
 
 class ActivationReason(enum.Enum):
     NOMINAL = 0
@@ -272,6 +379,32 @@ class SampleFlags(enum.IntFlag):
 
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
+
+class CapacityWaitToken:
+    """Unhashable opaque identity; only the creating live work turn may register it."""
+
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool: ...
+
+    def __copy__(self) -> CapacityWaitToken: ...
+
+    def __deepcopy__(self, memo: dict[object, object]) -> CapacityWaitToken: ...
+
+class EmitAttempt:
+    """Accepted publication or blocked capacity; inspect the explicit properties."""
+
+    @property
+    def accepted(self) -> bool: ...
+
+    @property
+    def blocked(self) -> bool: ...
+
+    @property
+    def wait_token(self) -> CapacityWaitToken | None: ...
+
+    def __bool__(self) -> bool:
+        """Raise TypeError; inspect accepted or blocked explicitly."""
 
 class EmitOptions:
     """
@@ -524,6 +657,18 @@ class Contract:
     def __init__(self) -> None: ...
 
     @overload
+    def trigger(self, trigger: OnCondition) -> Self: ...
+
+    @overload
+    def trigger(self, trigger: OnReadable) -> Self: ...
+
+    @overload
+    def trigger(self, trigger: OnNotified) -> Self: ...
+
+    @overload
+    def trigger(self, trigger: OnDoorbell) -> Self: ...
+
+    @overload
     def trigger(self, trigger: OnAnyInput) -> Self: ...
 
     @overload
@@ -562,6 +707,10 @@ class Contract:
     def max_start_delay(self, budget: timedelta | _time_Duration) -> Self: ...
 
     def complete_after(self, limit: int) -> Self: ...
+
+    def allow_continuation(self) -> Self: ...
+
+    def seed_on_run_start(self) -> Self: ...
 
     def on_violation(self, policy: OnViolation) -> Self: ...
 
@@ -694,9 +843,25 @@ class GraphHandle:
     def __repr__(self) -> str: ...
 
 class Input:
-    """Declare a typed input on a reusable Graph subclass."""
+    """
+    Declare a typed input on an Operator or reusable Graph subclass.
 
-    def __init__(self, name: str, payload_type: _payload_PayloadType | type[object], *, as_: object | None = None) -> None: ...
+    Omit the name to infer it from the class attribute. Operator declarations may
+    carry tensor_spec=holoscan.tensor.InputSpec(...) for a Tensor or a schema with one Tensor field,
+    discover_facts= (Tensor facts
+    this input's requirement binds at Discover), and field_values= (a mapping of schema
+    field names to accepted values). They are applied after setup() returns, as if
+    setup() had called expects_tensor(), lifecycle_tensor_requirement() and
+    expects_field().
+    """
+
+    @overload
+    def __init__(self, name: str, payload_type: _payload_PayloadType | type[object], *, as_: object | None = None, tensor_spec: _tensor_InputSpec | None = None, discover_facts: _tensor_TensorFact | None = None, field_values: Mapping[str, int | Iterable[int]] | None = None) -> None: ...
+
+    @overload
+    def __init__(self, payload_type: _payload_PayloadType | type[object], *, as_: object | None = None, tensor_spec: _tensor_InputSpec | None = None, discover_facts: _tensor_TensorFact | None = None, field_values: Mapping[str, int | Iterable[int]] | None = None) -> None: ...
+
+    def __set_name__(self, arg0: object, arg1: str, /) -> None: ...
 
     @property
     def name(self) -> str: ...
@@ -705,7 +870,18 @@ class Input:
     def payload_type(self) -> _payload_PayloadType: ...
 
     @property
-    def as_(self) -> object | None: ...
+    def as_(self) -> object | None:
+        """Return the receive conversion selected by this descriptor, if any."""
+
+    @property
+    def tensor_spec(self) -> _tensor_InputSpec | None:
+        """Return an independent snapshot; nested edits do not change this declaration."""
+
+    @property
+    def discover_facts(self) -> _tensor_TensorFact | None: ...
+
+    @property
+    def field_values(self) -> Mapping[str, object] | None: ...
 
     @overload
     def __get__(self, instance: None, owner: type[object], /) -> Self: ...
@@ -719,15 +895,45 @@ class Input:
     def __set__(self, arg0: object, arg1: object, /) -> None: ...
 
 class Output:
-    """Declare a typed output on a reusable Graph subclass."""
+    """
+    Declare a typed output on an Operator or reusable Graph subclass.
 
-    def __init__(self, name: str, payload_type: _payload_PayloadType | type[object]) -> None: ...
+    Omit the name to infer it from the class attribute. Operator declarations may
+    carry tensor_spec=holoscan.tensor.OutputSpec(...), preserves= (a holoscan.Preserve
+    or an iterable of them), discover_facts= (Tensor facts bound at Discover), and field_values=
+    (a mapping of schema field names to promised values or ParameterField selections). They are applied after
+    setup() returns, as if setup() had called produces_tensor(), preserves(),
+    preserves_field(), preserves_fields(), lifecycle_tensor_facts() and produces_field(). A port with
+    discover_facts and no Discover stage registered in setup() uses the class's
+    discover() method.
+    """
+
+    @overload
+    def __init__(self, name: str, payload_type: _payload_PayloadType | type[object], *, tensor_spec: _tensor_OutputSpec | None = None, preserves: Preserve | Iterable[Preserve] | None = None, discover_facts: _tensor_TensorFact | None = None, field_values: Mapping[str, int | Iterable[int] | ParameterField] | None = None) -> None: ...
+
+    @overload
+    def __init__(self, payload_type: _payload_PayloadType | type[object], *, tensor_spec: _tensor_OutputSpec | None = None, preserves: Preserve | Iterable[Preserve] | None = None, discover_facts: _tensor_TensorFact | None = None, field_values: Mapping[str, int | Iterable[int] | ParameterField] | None = None) -> None: ...
+
+    def __set_name__(self, arg0: object, arg1: str, /) -> None: ...
 
     @property
     def name(self) -> str: ...
 
     @property
     def payload_type(self) -> _payload_PayloadType: ...
+
+    @property
+    def tensor_spec(self) -> _tensor_OutputSpec | None:
+        """Return an independent snapshot; nested edits do not change this declaration."""
+
+    @property
+    def preserves(self) -> tuple[Preserve, ...] | None: ...
+
+    @property
+    def discover_facts(self) -> _tensor_TensorFact | None: ...
+
+    @property
+    def field_values(self) -> Mapping[str, object] | None: ...
 
     @overload
     def __get__(self, instance: None, owner: type[object], /) -> Self: ...
@@ -739,6 +945,56 @@ class Output:
     def __get__(self, instance: Operator, owner: type[Operator], /) -> OperatorPort: ...
 
     def __set__(self, arg0: object, arg1: object, /) -> None: ...
+
+class ParameterField:
+    """Derive one output enum-field promise from a Boolean or finite allowed-value Parameter.
+
+    The mapping and each destination value set are copied. Compilation resolves the selecting
+    Parameter before proof; changing a recompile-required Parameter requires a new plan.
+    """
+    def __init__(self, parameter: str, mapping: Mapping[bool | int, int | Iterable[int]]) -> None: ...
+    @property
+    def parameter(self) -> str: ...
+    @property
+    def mapping(self) -> Mapping[bool | int, int | tuple[int, ...]]: ...
+
+class FieldSelection(enum.Enum):
+    """Whole-schema enum-field preservation selection."""
+    ALL_FIELDS = 0
+
+ALL_FIELDS: FieldSelection
+
+class Preserve:
+    """
+    Declare that an output passes Tensor facts or schema fields of one input through.
+
+    ``input`` is the input's class attribute (the ``holoscan.Input`` descriptor) or its
+    attribute name. ``facts`` combines ``holoscan.tensor.TensorFact`` flags;
+    ``axis_layouts`` maps an input axis layout to the output's; ``fields`` names
+    preserved schema fields. Use holoscan.ALL_FIELDS for the whole-schema default,
+    an iterable for individual names, or a mapping from a field name to an
+    ``{input value: output values}`` mapping. With no facts or fields, the Tensor
+    facts the output leaves unstated are preserved. A fields-only entry preserves
+    only those fields. ALL_FIELDS preserves every enum field left unstated by an
+    output promise or explicit field map, independently of declaration order.
+    Explicit facts and fields preserve both selections. A layout map without
+    facts uses the Tensor default. Explicitly empty fields or axis_layouts raise ValueError;
+    omit the keyword to request its default. Getters return tuples or read-only mapping snapshots.
+    """
+
+    def __init__(self, input: Input | str, facts: _tensor_TensorFact | None = None, *, axis_layouts: Mapping[_tensor_TensorAxisLayout, _tensor_TensorAxisLayout] | None = None, fields: Iterable[str] | Mapping[str, Mapping[int, int | Iterable[int]] | None] | FieldSelection | None = None) -> None: ...
+
+    @property
+    def input(self) -> Input | str: ...
+
+    @property
+    def facts(self) -> _tensor_TensorFact | None: ...
+
+    @property
+    def axis_layouts(self) -> Mapping[_tensor_TensorAxisLayout, _tensor_TensorAxisLayout] | None: ...
+
+    @property
+    def fields(self) -> Mapping[str, object] | FieldSelection: ...
 
 class Port:
     """
@@ -805,6 +1061,50 @@ class PortConfigurator:
     def late_joiner_history_depth(self, depth: int) -> PortConfigurator: ...
 
     def diagnostic_alias(self, alias: str) -> PortConfigurator: ...
+
+    def expects_tensor(self, spec: _tensor_InputSpec) -> PortConfigurator:
+        """
+        Override this input's Tensor requirements.
+
+        Args:
+            spec: Requirements that replace the Operator's own for this input.
+
+        Returns:
+            This configurator.
+        """
+
+    def produces_tensor(self, spec: _tensor_OutputSpec) -> PortConfigurator:
+        """
+        State Tensor facts for this output as a trusted application declaration.
+
+        The facts may fill in what the Operator leaves unstated or narrow what it states, but never
+        contradict or widen it; a conflict raises ``GRAPH_TENSOR_OVERRIDE_CONFLICT``. Supplied facts count
+        toward compile-time proof, are checked on every emit, and are reported as application-declared.
+        A later call replaces an earlier one; each refines the Operator's own declaration.
+
+        Args:
+            spec: Facts for every Tensor this output emits.
+
+        Returns:
+            This configurator.
+        """
+
+    def produces_field(self, field: str, values: int | Iterable[int]) -> PortConfigurator:
+        """
+        State the values an enum field of this schema output takes, as a trusted application declaration.
+
+        The values may state a field the Operator leaves unstated or narrow the values it promises, but
+        never add a value; a conflict raises ``GRAPH_FIELD_OVERRIDE_CONFLICT``. The values count toward
+        compile-time proof, are checked on every emit, and are reported as application-declared.
+
+        Args:
+            field: Schema field name, such as ``"encoding"`` for an Image.
+            values: One value or several, as ints or members of the field's enum, such as
+                ``holoscan.schema.image.ImageEncoding.RGB8``.
+
+        Returns:
+            This configurator.
+        """
 
 class FlowConfigurator:
     """Configure one live Graph flow through the Core authoring API."""
@@ -1110,6 +1410,11 @@ class OpaqueObjectPayloadPolicy(enum.Enum):
 
     REJECT = 2
 
+class MissingEvidencePolicy(enum.Enum):
+    REJECT = 0
+
+    WARN = 1
+
 RealtimeClock: _clocks_ClockType = ...
 
 ManualClock: _clocks_ClockType = ...
@@ -1137,7 +1442,7 @@ class ConnectionOptions:
 class CompileOptions:
     """Caller-owned inputs that control one Graph compilation."""
 
-    def __init__(self, *, deployment: _execution_DeploymentBinding = _execution_DeploymentBinding(), profile: _execution_Profile = _execution_Profile.STANDARD, auto_insert_converters: bool = True, parameters: _params_ParameterCompileOptions = _params_ParameterCompileOptions(), lifecycle_transactions: _lifecycle_LifecycleTransactionOptions | None = None, automatic_queue_sizing: _execution_AutomaticQueueSizingOptions = _execution_AutomaticQueueSizingOptions(), cuda_execution: _execution_CudaExecutionCompileOptions = _execution_CudaExecutionCompileOptions(), opaque_object_payloads: OpaqueObjectPayloadPolicy = OpaqueObjectPayloadPolicy.ALLOW, serialization_domain_splits: _execution_SerializationDomainSplitPolicy = _execution_SerializationDomainSplitPolicy.WARN) -> None: ...  # noqa: B008 - default constructed by the native binding
+    def __init__(self, *, deployment: _execution_DeploymentBinding = _execution_DeploymentBinding(), profile: _execution_Profile = _execution_Profile.STANDARD, auto_insert_converters: bool = True, parameters: _params_ParameterCompileOptions = _params_ParameterCompileOptions(), lifecycle_transactions: _lifecycle_LifecycleTransactionOptions | None = None, automatic_queue_sizing: _execution_AutomaticQueueSizingOptions = _execution_AutomaticQueueSizingOptions(), cuda_execution: _execution_CudaExecutionCompileOptions = _execution_CudaExecutionCompileOptions(), opaque_object_payloads: OpaqueObjectPayloadPolicy = OpaqueObjectPayloadPolicy.ALLOW, serialization_domain_splits: _execution_SerializationDomainSplitPolicy = _execution_SerializationDomainSplitPolicy.WARN, missing_tensor_evidence: MissingEvidencePolicy = MissingEvidencePolicy.WARN, missing_field_evidence: MissingEvidencePolicy = MissingEvidencePolicy.WARN, require_explicit_clock: bool = False) -> None: ...  # noqa: B008 - default constructed by the native binding
 
     @property
     def deployment(self) -> _execution_DeploymentBinding: ...
@@ -1193,6 +1498,25 @@ class CompileOptions:
     @serialization_domain_splits.setter
     def serialization_domain_splits(self, arg: _execution_SerializationDomainSplitPolicy, /) -> None: ...
 
+    @property
+    def missing_tensor_evidence(self) -> MissingEvidencePolicy: ...
+
+    @missing_tensor_evidence.setter
+    def missing_tensor_evidence(self, arg: MissingEvidencePolicy, /) -> None: ...
+
+    @property
+    def missing_field_evidence(self) -> MissingEvidencePolicy: ...
+
+    @missing_field_evidence.setter
+    def missing_field_evidence(self, arg: MissingEvidencePolicy, /) -> None: ...
+
+    @property
+    def require_explicit_clock(self) -> bool:
+        """Disable automatic Standard-root clocks for explicit-clock validation."""
+
+    @require_explicit_clock.setter
+    def require_explicit_clock(self, arg: bool, /) -> None: ...
+
 class Plan:
     """An immutable, inspectable result of compiling one Graph generation."""
 
@@ -1226,6 +1550,12 @@ class Plan:
     def find_tensor_memory_kind_derivation(self, operator_path: str, output_name: str, *, field_id: int | None = None, tensor_index: int | None = None) -> _execution_TensorMemoryKindDerivation | None:
         """Find derived Tensor memory-kind evidence by authored operator and output names."""
 
+    @property
+    def tensor_dtype_derivations(self) -> list[_execution_TensorDtypeDerivation]: ...
+
+    def find_tensor_dtype_derivation(self, operator_path: str, output_name: str, *, field_id: int | None = None, tensor_index: int | None = None) -> _execution_TensorDtypeDerivation | None:
+        """Find derived Tensor element-type evidence by authored operator and output names."""
+
     def json(self) -> str: ...
 
     def summary(self) -> str: ...
@@ -1241,22 +1571,48 @@ def compile(graph: object, options: object | None = None) -> Plan:
     Compile a Graph into a Plan. Admission failures are retained as diagnostics.
     """
 
+class GPUResidentStatus:
+    """Retained GPU-resident status for one partition in one run attempt."""
+
+    @property
+    def is_running(self) -> bool:
+        """Return whether startup succeeded and the GPU-resident launch was submitted."""
+
+    def wait_until_running(self) -> None:
+        """Wait for launch; raise HoloscanError on CPU fallback, failure, or closure."""
+
+class RunPartition:
+    """Retain one partition's run-specific execution status."""
+
+    @property
+    def id(self) -> int: ...
+
+    def gpu_resident(self) -> GPUResidentStatus: ...
+
 class RunSession:
     """
     The sole owner of one asynchronous run attempt.
 
-    Use this object as a context manager. Exiting requests cooperative stop and waits for cleanup. Python
-    runs leave process signals entirely caller-managed and never install an SDK signal handler.
+    Synchronous and asynchronous context exit request stop and complete cleanup and joining.
+    Async exit yields its event loop even during cancellation. Failed runs remain inspectable.
+    Ordinary cleanup preserves Plan reuse; interpreter shutdown permanently closes run admission.
     """
 
     @property
     def is_running(self) -> bool: ...
 
     @property
+    def is_joined(self) -> bool:
+        """Observe full native join without waiting, reclaiming roots, or retrieving an error."""
+
+    @property
     def termination(self) -> RunTermination: ...
 
     @property
     def diagnostics(self) -> list[_diagnostics_Diagnostic]: ...
+
+    @property
+    def operator_completion_progress(self) -> list[_execution_OperatorCompletionProgressRecord]: ...
 
     def summary(self) -> str:
         """
@@ -1267,6 +1623,14 @@ class RunSession:
         """
 
     def request_stop(self) -> None: ...
+
+    @overload
+    def partition(self, name: str) -> RunPartition:
+        """Look up a run-bound partition by its exact authored name."""
+
+    @overload
+    def partition(self, id: int) -> RunPartition:
+        """Look up a run-bound partition by its accepted numeric ID."""
 
     def parameter_control(self, policy: _params_ParamAccessPolicy) -> _params_ParamControlHandle: ...
 
@@ -1281,6 +1645,19 @@ class RunSession:
         the session retains strict ownership until a later unbounded wait or cleanup. This operation does
         not request stop.
         """
+
+    async def wait_async(self, timeout: float | None = None) -> bool:
+        """
+        Wait for full native join; timeout and cancellation remain passive.
+
+        Zero-timeout waits attach completion observation before returning False. Stored completion
+        errors propagate even after joining. Another event loop may take over after the old loop
+        closes; an open but stopped loop still owns the asynchronous state.
+        """
+
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: types.TracebackType | None) -> bool: ...
 
     def __enter__(self) -> Self: ...
 
@@ -1299,7 +1676,7 @@ class RunTermination(enum.Enum):
 
     FAILED = 4
 
-def run(plan: Plan) -> RunSession:
+def run(plan: Plan, *, bindings: RunBindings | None = None) -> RunSession:
     """
     Run a Plan to terminal completion and return its inspectable RunSession.
 
@@ -1307,7 +1684,7 @@ def run(plan: Plan) -> RunSession:
     is installed.
     """
 
-def run_async(plan: Plan) -> RunSession:
+def run_async(plan: Plan, *, bindings: RunBindings | None = None) -> RunSession:
     """
     Start a Plan and return its RunSession without waiting.
 
@@ -1319,10 +1696,142 @@ __version__: str
 
 # ``compile`` remains directly available as ``holoscan.compile`` but is omitted here because the
 # runtime wildcard export list intentionally excludes names that collide with Python builtins.
-__all__: list[str] = ['__version__', 'Graph', 'GraphHandle', 'Operator', 'OperatorSpec', 'OperatorPort', 'ExecutionContext', 'ActivationReason', 'ActivationStatus', 'Param', 'Input', 'Output', 'Port', 'Flow', 'Sample', 'SelectedSample', 'SelectedBatch', 'InputSelection', 'InputState', 'SelectionReason', 'SampleMetadata', 'SampleMetadataVersion', 'SampleFlags', 'EmitOptions', 'PayloadKind', 'Contract', 'OnAnyInput', 'OnEach', 'OnClock', 'OnAligned', 'OnWindow', 'Exact', 'LatestWithin', 'DrainAll', 'BracketedWindow', 'Skip', 'SafeDefault', 'ReuseLast', 'OnViolation', 'PortConfigurator', 'FlowConfigurator', 'Tensor', 'PortDirection', 'QueuePolicy', 'OpaqueObjectPayloadPolicy', 'RealtimeClock', 'ManualClock', 'SyntheticClock', 'HoloscanError', 'ConnectionOptions', 'CompileOptions', 'Plan', 'RunSession', 'RunTermination', 'run', 'run_async', 'pyobject']
+def inspect_resolved_defaults(plan: Plan) -> _execution_ResolvedDefaultsReport:
+    """Explain owned compile-time defaults without starting a run."""
+
+__all__: list[str] = ['inspect_resolved_defaults', '__version__', 'Graph', 'GraphHandle', 'Operator', 'OperatorSpec', 'OperatorPort', 'ExecutionContext', 'Tag', 'WorkActivationReason', 'ActivationReason', 'ActivationStatus', 'Param', 'Input', 'Output', 'Preserve', 'ParameterField', 'FieldSelection', 'ALL_FIELDS', 'Port', 'Flow', 'Sample', 'SelectedSample', 'SelectedBatch', 'InputSelection', 'InputState', 'SelectionReason', 'SampleMetadata', 'SampleMetadataVersion', 'SampleFlags', 'EmitOptions', 'EmitAttempt', 'CapacityWaitToken', 'PayloadKind', 'Contract', 'OnAnyInput', 'OnEach', 'OnClock', 'OnAligned', 'OnWindow', 'Exact', 'LatestWithin', 'DrainAll', 'BracketedWindow', 'Skip', 'SafeDefault', 'ReuseLast', 'OnViolation', 'PortConfigurator', 'FlowConfigurator', 'Tensor', 'PortDirection', 'QueuePolicy', 'OpaqueObjectPayloadPolicy', 'RealtimeClock', 'ManualClock', 'SyntheticClock', 'HoloscanError', 'ConnectionOptions', 'CompileOptions', 'Plan', 'RunSession', 'RunPartition', 'GPUResidentStatus', 'RunTermination', 'run', 'run_async', 'pyobject', 'ConditionFlag', 'ConditionFiring', 'ConditionOptions', 'ConditionBinding', 'ConditionSelector', 'OnCondition', 'condition_flag', 'select_condition', 'bind_condition_flag', 'RunBindings', 'ResourceSlot', 'ResourceFactory', 'ResourceSelector', 'select_resource', 'bind_resource', 'BindingSupply', 'BindingOrigin', 'ReadableSource', 'NotificationSource', 'NotificationSender', 'DoorbellSource', 'SourceSelector', 'select_source', 'OnReadable', 'OnNotified', 'OnDoorbell', 'MissingEvidencePolicy']
 
 def __getattr__(name: str) -> object:
-    """Load an independently packaged Holoscan module on first access."""
+    """Load an available bundled adapter or independent provider on first access."""
 
 def __dir__() -> list[str]:
     """Include discoverable providers without importing their packages."""
+
+class ConditionFlag:
+    """Shared native Boolean status; updates are sampled, not counted."""
+
+    def __init__(self, initial: bool) -> None: ...
+    def get(self) -> bool: ...
+    def set(self, value: bool) -> None: ...
+
+class ReadableSource:
+    """Per-instance native source declaration descriptor."""
+
+    def __init__(self, name: str) -> None: ...
+    @property
+    def name(self) -> str: ...
+    def __get__(self, instance: Operator | None, owner: type[object]) -> Self: ...
+
+class NotificationSource:
+    """Per-instance native source declaration descriptor."""
+
+    def __init__(self, name: str) -> None: ...
+    @property
+    def name(self) -> str: ...
+    def __get__(self, instance: Operator | None, owner: type[object]) -> Self: ...
+
+class NotificationSender:
+    """
+    Native generation-bound notification authority acquired in an Arm callback.
+    """
+
+    def post(self) -> None:
+        """
+        Accept one counted notification or raise a typed error without accepting it. Returns None on success; credit remains occupied through activation retirement.
+        """
+
+class DoorbellSource:
+    """Per-instance native source declaration descriptor."""
+
+    def __init__(self, name: str) -> None: ...
+    @property
+    def name(self) -> str: ...
+    def __get__(self, instance: Operator | None, owner: type[object]) -> Self: ...
+
+class OnReadable:
+    def __init__(self, event: ReadableSource) -> None: ...
+
+class OnNotified:
+    def __init__(self, event: NotificationSource) -> None: ...
+
+class OnDoorbell:
+    def __init__(self, event: DoorbellSource) -> None: ...
+
+class SourceSelector:
+    """Typed cold source identity retained independently of its authoring prototype."""
+
+    def __bool__(self) -> bool: ...
+
+def select_source(op: Operator, name: str, *, source_type: type[ReadableSource | NotificationSource | DoorbellSource]) -> SourceSelector: ...
+
+class RunBindings:
+    def __init__(self) -> None:
+        """Create one native, single-run attachment set."""
+
+    def close(self) -> None:
+        """Release unconsumed attachments. Transferred run state is unaffected."""
+
+    def __enter__(self) -> Self: ...
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None: ...
+
+class BindingSupply(enum.Enum):
+    EXTERNAL_REQUIRED = 0
+    OPERATOR = 1
+    EXTERNAL_OR_OPERATOR_DEFAULT = 2
+
+class BindingOrigin(enum.Enum):
+    EXTERNAL = 0
+    OPERATOR = 1
+
+class ResourceFactory:
+    """Select the registered native create/release/stage recipe for an exact resource type.
+
+    Pass this descriptor explicitly to OperatorSpec.resource. Registration alone does not
+    choose a default, and Python callbacks are not accepted as factories.
+    """
+
+    def __init__(self, *, resource_type: type[object]) -> None: ...
+
+class ResourceSlot(Generic[_ResourceT]):  # noqa: UP046 - native owner identity is invariant
+    """Typed declaration; subscription does not replace native descriptor validation."""
+
+    def __init__(self, name: str, *, resource_type: type[_ResourceT]) -> None: ...
+    @property
+    def name(self) -> str: ...
+    def __get__(self, instance: Operator | None, owner: type[object]) -> Self: ...
+
+class ResourceSelector(Generic[_ResourceT]):  # noqa: UP046 - native owner identity is invariant
+    """Cold typed identity returned by select_resource; not directly constructible."""
+
+    def __bool__(self) -> bool: ...
+
+def select_resource[T](op: Operator, name: str, *, resource_type: type[T]) -> ResourceSelector[T]: ...
+def bind_resource(bindings: RunBindings, resource: ResourceSelector[_ResourceT], owner: _ResourceT) -> None: ...
+
+class ConditionFiring(enum.Enum):
+    RISING_EDGE = 0
+    LEVEL_TRIGGERED = 1
+
+class ConditionOptions:
+    def __init__(self, *, invocation_budget: timedelta | _time_Duration, poll_period: timedelta | _time_Duration | None = None, max_consecutive_overruns: int = 3) -> None: ...
+    @property
+    def invocation_budget(self) -> _time_Duration: ...
+    @property
+    def poll_period(self) -> _time_Duration | None: ...
+    @property
+    def max_consecutive_overruns(self) -> int: ...
+
+class ConditionBinding:
+    @property
+    def name(self) -> str: ...
+
+class ConditionSelector:
+    def __bool__(self) -> bool: ...
+
+class OnCondition:
+    def __init__(self, condition: ConditionBinding, *, firing: ConditionFiring, clock: _clocks_ClockKey | None = None) -> None: ...
+
+def condition_flag(name: str, options: ConditionOptions) -> ConditionBinding: ...
+def select_condition(op: Operator, name: str) -> ConditionSelector: ...
+def bind_condition_flag(bindings: RunBindings, condition: ConditionSelector, flag: ConditionFlag) -> None: ...

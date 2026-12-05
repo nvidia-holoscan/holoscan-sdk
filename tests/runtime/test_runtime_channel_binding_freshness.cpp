@@ -24,6 +24,7 @@
 #include "compiler/execution_plan_state.hpp"
 #include "core/operator_test_binding.hpp"
 #include "core/source_id_internal.hpp"
+#include "runtime/clock_tick_retention.hpp"
 #include "runtime/dispatcher.hpp"
 #include "runtime/runtime_channel_binding.hpp"
 #include "runtime/runtime_phase_counters.hpp"
@@ -39,12 +40,47 @@ using namespace std::chrono_literals;
 
 using namespace runtime_channel_binding_test;
 
+// A ManualClock held before the phase models the fixed-fence controls through the same
+// retention authority as production. No per-dispatch atomic fence publication is involved.
+[[nodiscard]] expected<std::shared_ptr<ClockTickRetention>, Error> bind_fixed_tick_retention(
+    RuntimeChannelSession& session, TimePoint phase) {
+  ClockRegistryBuilder clocks;
+  const auto key = ClockKey::named("holoscan.test.fixed-clock-retention");
+  auto added = clocks.add_clock(
+      key, std::make_shared<ManualClock>(0), ClockCapabilityOptions{.can_read_now = true});
+  if (!added) {
+    return make_unexpected(std::move(added).error());
+  }
+  auto selected = clocks.set_default(key);
+  if (!selected) {
+    return make_unexpected(std::move(selected).error());
+  }
+  auto registry = clocks.build();
+  if (!registry) {
+    return make_unexpected(std::move(registry).error());
+  }
+  auto clock = registry->resolve(key);
+  if (!clock) {
+    return make_unexpected(std::move(clock).error());
+  }
+  auto retained = ClockRegistry::retain(*clock);
+  if (!retained) {
+    return make_unexpected(std::move(retained).error());
+  }
+  auto retention = std::make_shared<ClockTickRetention>(*retained, phase, 1s);
+  auto bound = session.bind_clock_tick_retention(PortId{2U}, retention);
+  if (!bound) {
+    return make_unexpected(std::move(bound).error());
+  }
+  return retention;
+}
+
 [[nodiscard]] expected<FrozenRuntimeCandidate, Error> wait_for_frozen_channel_candidate(
     RuntimeChannelSession& session, PortBinding& binding, RuntimeCandidateCoordinator& coordinator,
     std::int64_t& observed_ns, const ClockId clock = ClockId{1U}) {
   const auto deadline = std::chrono::steady_clock::now() + 2s;
   while (std::chrono::steady_clock::now() < deadline) {
-    auto polled = binding.poll(TimePoint{observed_ns++, clock});
+    auto polled = binding.poll(TimePoint{observed_ns++, clock}, nullptr);
     if (!polled) {
       return make_unexpected(std::move(polled).error());
     }
@@ -299,12 +335,12 @@ TEST(RuntimeChannelBindingTemporal, CaptureAbsentDrainCutMemberKeepsItsOwnReadin
   const auto poll_event = [&]() -> expected<RuntimeEvent, Error> {
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (std::chrono::steady_clock::now() < deadline) {
-      auto polled = (*binding)->poll(TimePoint{kReadingNs + 60, ClockId{1U}});
+      auto polled = (*binding)->poll(TimePoint{kReadingNs + 60, ClockId{1U}}, nullptr);
       if (!polled) {
         return make_unexpected(std::move(polled).error());
       }
       RuntimeEvent event;
-      auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+      auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
       if (!drained) {
         return make_unexpected(std::move(drained).error());
       }
@@ -2248,7 +2284,7 @@ TEST(RuntimeChannelBindingTemporal, PollBlockingCompletesAPassAContendedPollAban
   // The contended pass reports success and does nothing, which is the outcome that cannot be told
   // from "nothing was ready" without asking.
   const TimePoint observed{kRefillCaptureNs + 1, ClockId{1U}};
-  ASSERT_TRUE(arrangement.binding->poll(observed));
+  ASSERT_TRUE(arrangement.binding->poll(observed, nullptr));
   EXPECT_TRUE(arrangement.binding->last_poll_incomplete());
 
   // The blocking pass waits out the holder and completes. It is issued from another thread because
@@ -2256,7 +2292,7 @@ TEST(RuntimeChannelBindingTemporal, PollBlockingCompletesAPassAContendedPollAban
   std::atomic<bool> blocking_poll_succeeded{false};
   std::thread waiter{[&] {
     script.waiter_started.release();
-    blocking_poll_succeeded.store(arrangement.binding->poll_blocking(observed).has_value(),
+    blocking_poll_succeeded.store(arrangement.binding->poll_blocking(observed, nullptr).has_value(),
                                   std::memory_order_relaxed);
   }};
   script.waiter_started.acquire();
@@ -2426,7 +2462,7 @@ TEST(RuntimeChannelBindingTemporal, TickReconciledDrainCutAdmitsTheNewestSurvivo
   for (const bool extra_survivor : {false, true}) {
     SCOPED_TRACE(extra_survivor ? "extra staging survivor" : "authored depth");
     SessionFixture fixture;
-    fixture.enable_drain_all(1U);
+    fixture.enable_clock_drain_all(1U);
     fixture.use_one_slot_drop_oldest_queue();
     fixture.use_direct_retained_delivery();
     const auto counters = std::make_shared<RuntimePhaseCounters>();
@@ -2523,7 +2559,7 @@ TEST(RuntimeChannelBindingTemporal, TickReconciledStagingKeepsTheNewestSurvivorA
   for (const bool fenced : {false, true}) {
     SCOPED_TRACE(fenced ? "fenced" : "unfenced");
     SessionFixture fixture;
-    fixture.enable_drain_all(1U);
+    fixture.enable_clock_drain_all(1U);
     fixture.use_one_slot_drop_oldest_queue();
     fixture.use_direct_retained_delivery();
     const auto counters = std::make_shared<RuntimePhaseCounters>();
@@ -2561,7 +2597,8 @@ TEST(RuntimeChannelBindingTemporal, TickReconciledStagingKeepsTheNewestSurvivorA
     ASSERT_TRUE(retained) << runtime_error_message(retained.error());
     ASSERT_TRUE((*binding)->retire(retained_event->source_sequence));
     if (fenced) {
-      (*session)->set_tick_fence(PortId{2U}, TimePoint{kTickNs, ClockId{1U}});
+      auto tick_retention = bind_fixed_tick_retention(**session, TimePoint{kTickNs, ClockId{1U}});
+      ASSERT_TRUE(tick_retention);
     }
 
     // Key setup: the sole typed slot holds the retained sample, so later samples stage. One is
@@ -2622,7 +2659,7 @@ TEST(RuntimeChannelBindingTemporal, TickFencedPromotionKeepsTheNewestRecordAtOrB
     const ClockId bound = publish_clock->id();
 
     SessionFixture fixture;
-    fixture.enable_drain_all(1U);
+    fixture.enable_clock_drain_all(1U);
     fixture.use_one_slot_drop_oldest_queue();
     fixture.use_direct_retained_delivery();
     fixture.plan.input_selections.front().reference_clock = bound;
@@ -2638,7 +2675,8 @@ TEST(RuntimeChannelBindingTemporal, TickFencedPromotionKeepsTheNewestRecordAtOrB
     ASSERT_TRUE(enabled) << runtime_error_message(enabled.error());
     ASSERT_TRUE(*enabled);
     if (fenced) {
-      (*session)->set_tick_fence(PortId{2U}, TimePoint{kTickNs, bound});
+      auto tick_retention = bind_fixed_tick_retention(**session, TimePoint{kTickNs, bound});
+      ASSERT_TRUE(tick_retention);
     }
     auto binding =
         (*session)->create_readiness_binding(VertexId{2U},
@@ -2663,9 +2701,9 @@ TEST(RuntimeChannelBindingTemporal, TickFencedPromotionKeepsTheNewestRecordAtOrB
     ASSERT_TRUE(fixture.source.output.emit(std::int32_t{22}));
     ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
 
-    ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = 260, .clock_id = bound}));
+    ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = 260, .clock_id = bound}, nullptr));
     RuntimeEvent event;
-    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
     ASSERT_TRUE(drained) << runtime_error_message(drained.error());
     ASSERT_EQ(*drained, 1U);
 

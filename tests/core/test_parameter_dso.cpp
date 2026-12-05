@@ -16,6 +16,7 @@
 #include <ranges>
 #include <utility>
 
+#include <holoscan/authoring/register_operator.hpp>
 #include <holoscan/core/compile.hpp>
 #include <holoscan/params/config.hpp>
 
@@ -27,6 +28,64 @@
 
 namespace holoscan::test {
 namespace {
+
+// Image producer whose host-side encoding promise an application assertion may narrow.
+class SchemaFieldSource final : public Operator<> {
+ public:
+  Output<schema::ImageT> output{"output"};
+  void setup(OperatorSpec& spec) override {
+    spec.output(output).produces_field(schema::ImageFields::encoding,
+                                       {schema::ImageEncoding_RGBA8, schema::ImageEncoding_RGBA16});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+// Image consumer that reads only RGBA16, so the broad source promise does not cover it.
+class SchemaFieldSink final : public Operator<> {
+ public:
+  Input<schema::ImageT> input{"input"};
+  void setup(OperatorSpec& spec) override {
+    spec.input(input).expects_field(schema::ImageFields::encoding, {schema::ImageEncoding_RGBA16});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+// REQ: COMPILE-119
+// An application assertion authored in a hidden-visibility DSO narrows an encoding promised by a
+// host-defined operator, even though the DSO holds a distinct local token for schema::ImageT.
+TEST(SchemaFieldDSO, NarrowsEncodingAcrossDistinctTypeTokens) {
+  // Key setup: The plugin narrows the host operator's output with its own ImageT token.
+  //
+  //   source(Image, RGBA8|RGBA16) -> sink(Image, RGBA16)
+  ASSERT_NE(dso_image_type_token(), &detail::kOperatorSpecLocalTypeToken<schema::ImageT>);
+  Graph graph{"schema-field-dso"};
+  auto source = graph.op<SchemaFieldSource>("source");
+  auto sink = graph.op<SchemaFieldSink>("sink");
+  EXPECT_ANY_THROW(graph.add_flow(source->output, sink->input));
+
+  // Key assertion: The cross-DSO assertion narrows the promise to RGBA16 and the edge connects.
+  EXPECT_NO_THROW(dso_assert_image_encoding(graph, source->output, schema::ImageEncoding_RGBA16));
+  EXPECT_NO_THROW(graph.add_flow(source->output, sink->input));
+}
+
+// REQ: COMPILE-119
+// Accepting a distinct DSO token does not relax schema identity, value naming, or narrowing.
+TEST(SchemaFieldDSO, RejectsWrongSchemaInvalidValuesAndWidening) {
+  // Key setup: The plugin asserts encodings on an unconnected host operator output.
+  //
+  //   source(Image, RGBA8|RGBA16)
+  Graph graph{"schema-field-dso-negative"};
+  auto source = graph.op<SchemaFieldSource>("source");
+
+  // Key assertion: A wrong-schema selector, an unnamed value, and a widening value are rejected,
+  // while a valid narrowing still succeeds afterward.
+  EXPECT_ANY_THROW(
+      dso_assert_image_encoding(graph, source->output, schema::ImageEncoding_RGBA16, true));
+  EXPECT_ANY_THROW(
+      dso_assert_image_encoding(graph, source->output, static_cast<schema::ImageEncoding>(255)));
+  EXPECT_ANY_THROW(dso_assert_image_encoding(graph, source->output, schema::ImageEncoding_RGB8));
+  EXPECT_NO_THROW(dso_assert_image_encoding(graph, source->output, schema::ImageEncoding_RGBA16));
+}
 
 // Custom deleter so the DSO-allocated operator is freed via its own module's destructor,
 // not the host module's delete — critical for correct cross-DSO memory ownership.
@@ -42,6 +101,16 @@ struct DSOGraphDeleter {
 class WrongDSOParameterOperator final : public Operator<DSOParams> {
  public:
   [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+// The inherited accessor takes type_identity<DSOLifecycleBase>, not this concrete type.
+class InheritedDSOLifecycleOperator final : public DSOLifecycleBase {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.lifecycle().stage(LifecycleStage::kConfigure,
+                           &InheritedDSOLifecycleOperator::exact_callback);
+  }
+  LifecycleStatus exact_callback(LifecycleContext&) noexcept { return LifecycleStatus::kOk; }
 };
 
 // Authors the same exported projector from the host module.
@@ -69,6 +138,11 @@ class HostProjectedOperator final : public Operator<DSOProjectorParams> {
   return static_cast<std::uint64_t>(params.bytes) + 1U;
 }
 
+[[nodiscard]] expected<std::uint64_t, Error> other_type_byte_span_projector(
+    const DSOOpaqueParams& params) noexcept {
+  return static_cast<std::uint64_t>(params.threshold);
+}
+
 // Deliberately reuses the DSO projector's semantic ID with a different function.
 // ProjectorIdentityRejectsDifferentFunctionsAcrossModules verifies collision rejection.
 class AlternateHostProjectedOperator final : public Operator<DSOProjectorParams> {
@@ -88,6 +162,17 @@ class AlternateHostProjectedOperator final : public Operator<DSOProjectorParams>
 
   Output<Tensor> output;
 };
+
+template <typename Function>
+void expect_dso_authoring_error(Function&& function, ErrorCode code, std::string_view token) {
+  try {
+    std::forward<Function>(function)();
+    FAIL() << "expected " << token;
+  } catch (const RuntimeError& error) {
+    EXPECT_EQ(error.code(), code);
+    EXPECT_EQ(make_error(error).message, token);
+  }
+}
 
 [[nodiscard]] config::Document config_document(std::uint32_t value) {
   auto configured = config::ConfigValue::try_unsigned_integer(value);
@@ -160,6 +245,113 @@ TEST(ParameterDSO, BindingUsesOperatorDefiningModuleIdentity) {
 }
 
 #if defined(HOLOSCAN_PARAMETER_DSO_PARAMS_TESTS)
+// REQ: GRAPH-035
+// REQ: PARAM-013
+TEST(ParameterDSO, ExportedOperatorLookupAndErasureUseProviderIdentityAfterReconstruction) {
+  std::unique_ptr<DSOParameterGraph, DSOGraphDeleter> graph{create_dso_parameter_graph()};
+  const auto creation = dso_parameter_operator_handle(graph.get());
+  auto recovered = graph->handle<DSOParameterOperator>("op");
+  EXPECT_TRUE(creation.graph_valid());
+  EXPECT_TRUE(recovered.graph_valid());
+  EXPECT_EQ(creation.name(), recovered.name());
+  EXPECT_EQ(recovered->params().value, DSOFieldValue::kDefault);
+
+  // Provider erasure must pass the consumer's exact-type thunk, and vice versa.
+  auto provider_erased = dso_parameter_operator_erased(graph.get());
+  EXPECT_TRUE(provider_erased.graph_valid());
+  EXPECT_TRUE(
+      authoring::ManualOperatorRegistrationThunks<DSOParameterOperator>::ports(provider_erased)
+          .empty());
+  auto caller_erased = authoring::OpaqueOperatorRef::from_handle(recovered);
+  EXPECT_TRUE(caller_erased.graph_valid());
+  EXPECT_TRUE(dso_parameter_erased_has_no_ports(caller_erased));
+  EXPECT_TRUE(
+      authoring::ManualOperatorRegistrationThunks<DSOParameterOperator>::ports(caller_erased)
+          .empty());
+  EXPECT_THROW((void)authoring::ManualOperatorRegistrationThunks<WrongDSOParameterOperator>::ports(
+                   provider_erased),
+               RuntimeError);
+
+  auto prepared = params::try_decode<DSOParams>(config_document(81U), "/managed", DSOParams{});
+  ASSERT_TRUE(prepared.has_value());
+  recovered.set_params(std::move(*prepared));
+  EXPECT_EQ(creation->params().value, DSOFieldValue::kPrepared);
+  EXPECT_EQ(recovered->params().value, DSOFieldValue::kPrepared);
+  EXPECT_TRUE(provider_erased.graph_valid());
+  EXPECT_NE(param_type_descriptor<DSOParams>().local_type_token, dso_aggregate_type_token());
+  EXPECT_NE(
+      param_schema_descriptor<DSOParams>()->fields.front().local_operations.local_field_type_token,
+      dso_field_type_token());
+  try {
+    (void)graph->handle<WrongDSOParameterOperator>("op");
+    FAIL() << "a different concrete operator with the same Params was accepted";
+  } catch (const RuntimeError& error) {
+    EXPECT_EQ(make_error(error).message, "GRAPH_OPERATOR_TYPE_MISMATCH");
+  }
+
+  Graph foreign{"foreign"};
+  (void)foreign.op<WrongDSOParameterOperator>("op");
+  expect_dso_authoring_error([&] { (void)foreign.handle<DSOParameterOperator>("op"); },
+                             ErrorCode::kIncompatible,
+                             "GRAPH_OPERATOR_TYPE_MISMATCH");
+  graph.reset();
+  EXPECT_FALSE(creation.graph_valid());
+  EXPECT_FALSE(recovered.graph_valid());
+  EXPECT_FALSE(provider_erased.graph_valid());
+  EXPECT_FALSE(caller_erased.graph_valid());
+  EXPECT_THROW((void)recovered->params(), RuntimeError);
+}
+
+// REQ: GRAPH-035
+// REQ: LIFECYCLE-002
+TEST(ParameterDSO, ExportedLifecycleIdentityRejectsBaseForeignAndInheritedAccessors) {
+  // Host Graph registration and provider setup must agree on the concrete callback owner.
+  Graph graph{"exported-lifecycle"};
+  auto host_created = graph.op<DSOLifecycleOperator>("host");
+  auto provider_created = dso_add_lifecycle_operator(graph, "provider");
+  auto recovered = graph.handle<DSOLifecycleOperator>("provider");
+  EXPECT_TRUE(host_created.graph_valid());
+  EXPECT_TRUE(provider_created.graph_valid());
+  EXPECT_TRUE(recovered.graph_valid());
+  EXPECT_EQ(recovered->params().value, DSOFieldValue::kDefault);
+  expect_dso_authoring_error([&] { (void)graph.handle<DSOLifecycleBase>("provider"); },
+                             ErrorCode::kIncompatible,
+                             "GRAPH_OPERATOR_TYPE_MISMATCH");
+
+  auto inherited = graph.op<InheritedDSOLifecycleOperator>("inherited");
+  EXPECT_TRUE(inherited.graph_valid());
+  expect_dso_authoring_error([&] { (void)graph.handle<DSOLifecycleBase>("inherited"); },
+                             ErrorCode::kIncompatible,
+                             "GRAPH_OPERATOR_TYPE_MISMATCH");
+  for (const auto invalid : {DSOFieldValue::kConfigured, DSOFieldValue::kPrepared}) {
+    const auto before_initial = graph.view().generation();
+    try {
+      (void)graph.op<DSOLifecycleOperator>("invalid", invalid);
+      FAIL() << "base or foreign callback was accepted at initial registration";
+    } catch (const RuntimeError& error) {
+      EXPECT_EQ(make_error(error).message, "GRAPH_LIFECYCLE_CALLBACK_OWNER_MISMATCH");
+    }
+    EXPECT_EQ(graph.view().generation(), before_initial);
+    const auto before = graph.view().generation();
+    auto decoded = params::try_decode<DSOParams>(
+        config_document(static_cast<std::uint32_t>(invalid)), "/managed", DSOParams{});
+    ASSERT_TRUE(decoded.has_value());
+    try {
+      recovered.set_params(std::move(*decoded));
+      FAIL() << "base or foreign callback was accepted at parameter replay";
+    } catch (const RuntimeError& error) {
+      EXPECT_EQ(make_error(error).message, "GRAPH_LIFECYCLE_CALLBACK_OWNER_MISMATCH");
+    }
+    EXPECT_EQ(graph.view().generation(), before);
+    EXPECT_EQ(recovered->params().value, DSOFieldValue::kDefault);
+  }
+  auto decoded = params::try_decode<DSOParams>(config_document(42U), "/managed", DSOParams{});
+  ASSERT_TRUE(decoded.has_value());
+  recovered.set_params(std::move(*decoded));
+  EXPECT_TRUE(provider_created.graph_valid());
+  EXPECT_EQ(provider_created->params().value, DSOFieldValue::kDefault);
+}
+
 // REQ: PARAM-013
 // REQ: PARAM-048
 // REQ: COMPILE-073
@@ -308,6 +500,15 @@ TEST(ParameterDSO, PreparedParamsAssignmentRejectsMismatchedEvidence) {
 
 // REQ: COMPILE-077
 TEST(ParameterDSO, ProjectorIdentityAcceptsOneExportedFunctionAcrossModules) {
+  const auto plugin_identity = dso_shared_byte_span_projector_identity();
+  const auto host_identity =
+      detail::TensorByteSpanProjectorModel<&dso_shared_byte_span_projector,
+                                           DSOProjectorParams>::implementation_identity();
+  EXPECT_TRUE(detail::same_tensor_byte_span_projector(plugin_identity, plugin_identity));
+  EXPECT_TRUE(detail::same_tensor_byte_span_projector(host_identity, host_identity));
+  EXPECT_TRUE(detail::same_tensor_byte_span_projector(plugin_identity, host_identity));
+  EXPECT_TRUE(detail::same_tensor_byte_span_projector(host_identity, plugin_identity));
+
   // Key setup: setup executes once through each module, while both declarations name the same
   // exported function and exact Params type.
   //
@@ -324,6 +525,18 @@ TEST(ParameterDSO, ProjectorIdentityAcceptsOneExportedFunctionAcrossModules) {
 
 // REQ: COMPILE-077
 TEST(ParameterDSO, ProjectorIdentityRejectsDifferentFunctionsAcrossModules) {
+  const auto plugin_identity = dso_shared_byte_span_projector_identity();
+  const auto alternate_identity =
+      detail::TensorByteSpanProjectorModel<&alternate_dso_byte_span_projector,
+                                           DSOProjectorParams>::implementation_identity();
+  const auto other_type_identity =
+      detail::TensorByteSpanProjectorModel<&other_type_byte_span_projector,
+                                           DSOOpaqueParams>::implementation_identity();
+  EXPECT_FALSE(detail::same_tensor_byte_span_projector(plugin_identity, alternate_identity));
+  EXPECT_FALSE(detail::same_tensor_byte_span_projector(alternate_identity, plugin_identity));
+  EXPECT_FALSE(detail::same_tensor_byte_span_projector(plugin_identity, other_type_identity));
+  EXPECT_FALSE(detail::same_tensor_byte_span_projector(other_type_identity, plugin_identity));
+
   // Key setup: one plugin function and one genuinely different host function reuse one stable ID.
   //
   // plugin_source    alternate_source

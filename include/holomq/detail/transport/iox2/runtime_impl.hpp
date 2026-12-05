@@ -6,8 +6,10 @@
 #pragma once
 
 #include <holomq/detail/transport/iox2/config.hpp>
+#include <holomq/detail/transport/iox2/event_service_setup.hpp>
 #include <holomq/detail/transport/iox2/id_conversion.hpp>
 #include <holomq/detail/transport/iox2/iox_payload.hpp>
+#include <holomq/detail/transport/iox2/pubsub_service_setup.hpp>
 #include <holomq/detail/transport/iox2/setup_error.hpp>
 #include <holomq/detail/transport/iox2/unable_to_deliver_evidence.hpp>
 
@@ -184,7 +186,7 @@ template <typename Payload>
     const std::uint64_t subscribers =
         options.max_subscribers == 0U ? holomq::k_default_max_subscribers : options.max_subscribers;
     if (!holomq::detail::is_valid_byte_slice_pool_geometry(
-            options, loans, std::max(subscribers, expected_subscribers))) {
+            options, loans, (std::max)(subscribers, expected_subscribers))) {
       return holomq::make_unexpected(
           holomq::Error{holomq::ErrorCode::kInvalidArgument,
                         std::string(endpoint_role) + " service '" + service_name +
@@ -194,24 +196,71 @@ template <typename Payload>
   return {};
 }
 
-constexpr std::uint32_t kEventServiceSetupAttemptLimit = 5U;
-constexpr std::chrono::milliseconds kEventServiceSetupRetryDelay{1};
-
 [[nodiscard]] inline auto open_or_create_event_service(iox2::Node<iox2::ServiceType::Ipc>& node,
                                                        const iox2::ServiceName& name,
-                                                       const std::uint32_t max_listeners) {
-  for (std::uint32_t attempt = 1U;; ++attempt) {
-    auto event_builder = node.service_builder(name).event();
-    if (max_listeners != 0U) {
-      event_builder = std::move(event_builder).max_listeners(max_listeners);
-    }
-    auto event_factory_or = std::move(event_builder).open_or_create();
-    if (event_factory_or.has_value() || attempt == kEventServiceSetupAttemptLimit ||
-        !is_retryable_event_open_or_create_error(event_factory_or.error())) {
-      return event_factory_or;
-    }
-    std::this_thread::sleep_for(kEventServiceSetupRetryDelay);
+                                                       const std::uint32_t max_listeners)
+    -> holomq::expected<iox2::PortFactoryEvent<iox2::ServiceType::Ipc>, holomq::Error> {
+#if HOLOMQ_LOG_ACTIVE_LEVEL <= HOLOMQ_LOG_LEVEL_WARN
+  const auto setup_started = std::chrono::steady_clock::now();
+#endif
+  std::uint32_t attempts = 0U;
+  auto result = open_event_service_with_retry(
+      [&](const std::uint32_t attempt) {
+        attempts = attempt;
+        auto event_builder = node.service_builder(name).event();
+        if (max_listeners != 0U) {
+          event_builder = std::move(event_builder).max_listeners(max_listeners);
+        }
+#if HOLOMQ_LOG_ACTIVE_LEVEL <= HOLOMQ_LOG_LEVEL_WARN
+        const auto attempt_started = std::chrono::steady_clock::now();
+#endif
+        auto event_factory_or = std::move(event_builder).open_or_create();
+#if HOLOMQ_LOG_ACTIVE_LEVEL <= HOLOMQ_LOG_LEVEL_WARN
+        if (!event_factory_or.has_value()) {
+          const auto node_id = node.id();
+          const auto error = event_factory_or.error();
+          const auto error_value = static_cast<unsigned>(error);
+          const auto name_text = name.to_string();
+          const auto now = std::chrono::steady_clock::now();
+          const auto attempt_us =
+              std::chrono::duration_cast<std::chrono::microseconds>(now - attempt_started).count();
+          const auto elapsed_us =
+              std::chrono::duration_cast<std::chrono::microseconds>(now - setup_started).count();
+          constexpr char kFormat[] =
+              "event setup: service='{}' node={:x}:{:x} backend_error={} attempt={}/{} "
+              "attempt_us={} elapsed_us={}";
+          if (error == iox2::EventOpenOrCreateError::OpenHangsInCreation ||
+              attempt == kEventServiceSetupAttemptLimit ||
+              !is_retryable_event_open_or_create_error(error)) {
+            HOLOMQ_LOG_WARN(kFormat,
+                            name_text.unchecked_access().c_str(),
+                            node_id.value_high(),
+                            node_id.value_low(),
+                            error_value,
+                            attempt,
+                            kEventServiceSetupAttemptLimit,
+                            attempt_us,
+                            elapsed_us);
+          } else {
+            HOLOMQ_LOG_DEBUG(kFormat,
+                             name_text.unchecked_access().c_str(),
+                             node_id.value_high(),
+                             node_id.value_low(),
+                             error_value,
+                             attempt,
+                             kEventServiceSetupAttemptLimit,
+                             attempt_us,
+                             elapsed_us);
+          }
+        }
+#endif
+        return event_factory_or;
+      },
+      [] { std::this_thread::sleep_for(kEventServiceSetupRetryDelay); });
+  if (!result.has_value()) {
+    return holomq::make_unexpected(map_event_service_setup_error(result.error(), attempts));
   }
+  return std::move(result).value();
 }
 
 [[nodiscard]] inline holomq::Error service_contract_mismatch(const std::string& service_name,
@@ -289,7 +338,16 @@ template <typename Payload>
   }
   auto attributes = std::move(attributes_or).value();
 
-  auto open_or = publish_subscribe_builder<Payload>(node, name).open_with_attributes(attributes);
+  // A service whose last owner is still removing it, for example a publisher being reclaimed in
+  // the background, reports a removal transition until removal completes. A fresh open then finds
+  // no service and creates it below.
+  std::uint32_t attempts = 0U;
+  auto open_or = setup_pub_sub_service_with_retry(
+      [&](const std::uint32_t attempt) {
+        attempts = attempt;
+        return publish_subscribe_builder<Payload>(node, name).open_with_attributes(attributes);
+      },
+      [] { std::this_thread::sleep_for(kPubSubServiceSetupRetryDelay); });
   if (open_or.has_value()) {
     auto port_factory = std::move(open_or).value();
     auto compatible_or = verify_pub_sub_service_contract<Payload>(
@@ -301,26 +359,32 @@ template <typename Payload>
   }
   if (!is_missing_publish_subscribe_service(open_or.error())) {
     return holomq::make_unexpected(
-        prepend_error_context(map_publish_subscribe_open_error(open_or.error()),
+        prepend_error_context(map_publish_subscribe_setup_error(open_or.error(), attempts),
                               std::string(endpoint_role) + " service '" + service_name + "'"));
   }
 
-  auto pub_sub_builder =
-      publish_subscribe_builder<Payload>(node, name)
-          .history_size(static_cast<std::uint64_t>(options.publisher_history_depth))
-          .subscriber_max_buffer_size(
-              static_cast<std::uint64_t>(options.effective_max_subscriber_queue_depth()))
-          .subscriber_max_borrowed_samples(
-              static_cast<std::uint64_t>(options.effective_max_subscriber_borrowed_samples()))
-          .enable_safe_overflow(options.uses_safe_overflow());
-  if (options.max_subscribers != 0U) {
-    pub_sub_builder = std::move(pub_sub_builder).max_subscribers(options.max_subscribers);
-  }
-
-  auto port_factory_or = std::move(pub_sub_builder).open_or_create_with_attributes(attributes);
+  // A service can also start retiring after the open above found it missing. Rebuild all
+  // configuration on each attempt so this path recovers without weakening the contract check.
+  auto port_factory_or = setup_pub_sub_service_with_retry(
+      [&](const std::uint32_t attempt) {
+        attempts = attempt;
+        auto pub_sub_builder =
+            publish_subscribe_builder<Payload>(node, name)
+                .history_size(static_cast<std::uint64_t>(options.publisher_history_depth))
+                .subscriber_max_buffer_size(
+                    static_cast<std::uint64_t>(options.effective_max_subscriber_queue_depth()))
+                .subscriber_max_borrowed_samples(
+                    static_cast<std::uint64_t>(options.effective_max_subscriber_borrowed_samples()))
+                .enable_safe_overflow(options.uses_safe_overflow());
+        if (options.max_subscribers != 0U) {
+          pub_sub_builder = std::move(pub_sub_builder).max_subscribers(options.max_subscribers);
+        }
+        return std::move(pub_sub_builder).open_or_create_with_attributes(attributes);
+      },
+      [] { std::this_thread::sleep_for(kPubSubServiceSetupRetryDelay); });
   if (!port_factory_or.has_value()) {
     return holomq::make_unexpected(
-        prepend_error_context(map_publish_subscribe_open_or_create_error(port_factory_or.error()),
+        prepend_error_context(map_publish_subscribe_setup_error(port_factory_or.error(), attempts),
                               std::string(endpoint_role) + " service '" + service_name + "'"));
   }
   auto port_factory = std::move(port_factory_or).value();
@@ -490,9 +554,8 @@ auto Runtime::create_publisher(
     auto event_factory_or =
         open_or_create_event_service(node_, name, service_options.max_subscribers);
     if (!event_factory_or.has_value()) {
-      return holomq::make_unexpected(
-          prepend_error_context(map_event_open_or_create_error(event_factory_or.error()),
-                                "publisher wake service '" + service_name + "'"));
+      return holomq::make_unexpected(prepend_error_context(
+          std::move(event_factory_or).error(), "publisher wake service '" + service_name + "'"));
     }
     auto notifier_or = std::move(event_factory_or).value().notifier_builder().create();
     if (!notifier_or.has_value()) {
@@ -559,24 +622,15 @@ auto Runtime::create_subscriber(const std::string& service_name,
                               "': byte-slice sample pool geometry exceeds its limit"});
       }
     }
-    auto sub_builder = port_factory.subscriber_builder();
-    auto iox_subscriber_or = std::move(sub_builder)
-                                 .buffer_size(static_cast<std::uint64_t>(effective_queue_depth))
-                                 .create();
-    if (!iox_subscriber_or.has_value()) {
-      return holomq::make_unexpected(
-          prepend_error_context(map_subscriber_create_error(iox_subscriber_or.error()),
-                                "subscriber service '" + service_name + "'"));
-    }
-
+    // Hold the wake service before publishing the data subscriber. A peer may send and close
+    // immediately after discovering the data port; its notifier must not be the last wake owner.
     std::optional<iox2::Listener<iox2::ServiceType::Ipc>> wake_listener;
     if (service_options.enable_event_wake) {
       auto event_factory_or =
           open_or_create_event_service(node_, name, service_options.max_subscribers);
       if (!event_factory_or.has_value()) {
-        return holomq::make_unexpected(
-            prepend_error_context(map_event_open_or_create_error(event_factory_or.error()),
-                                  "subscriber wake service '" + service_name + "'"));
+        return holomq::make_unexpected(prepend_error_context(
+            std::move(event_factory_or).error(), "subscriber wake service '" + service_name + "'"));
       }
       auto listener_or = std::move(event_factory_or).value().listener_builder().create();
       if (!listener_or.has_value()) {
@@ -585,6 +639,16 @@ auto Runtime::create_subscriber(const std::string& service_name,
                                   "subscriber wake service '" + service_name + "'"));
       }
       wake_listener.emplace(std::move(listener_or).value());
+    }
+
+    auto sub_builder = port_factory.subscriber_builder();
+    auto iox_subscriber_or = std::move(sub_builder)
+                                 .buffer_size(static_cast<std::uint64_t>(effective_queue_depth))
+                                 .create();
+    if (!iox_subscriber_or.has_value()) {
+      return holomq::make_unexpected(
+          prepend_error_context(map_subscriber_create_error(iox_subscriber_or.error()),
+                                "subscriber service '" + service_name + "'"));
     }
 
     return SubscriberPort<Payload>(

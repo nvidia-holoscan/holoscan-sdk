@@ -41,9 +41,9 @@ headers look the way they do:
   before the first frame.
 - `RenderBackend` splits into `allocate()` (all GPU allocation) → `build()` (all
   pipeline compilation) → per-frame record/submit that does neither.
-- Beneath that, HoloViz is built for the same shape: `DevicePolicy::kSealed`,
-  usage-flag-free buffers, deduplicated sampler values, and `kReusable` command lists
-  that are recorded once and replayed.
+- Beneath that, HoloViz is built for the same shape: `DevicePolicy::kSealed`
+  (declared; requesting it currently fails), usage-flag-free buffers, deduplicated
+  sampler values, and `kReusable` command lists that are recorded once and replayed.
 
 The trade is deliberate: a scene that cannot be restructured at runtime, in exchange
 for a frame path with no allocation, no pipeline creation, and no host

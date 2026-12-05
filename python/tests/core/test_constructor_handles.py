@@ -110,6 +110,55 @@ def test_native_owners_outlive_python_wrappers_graph_and_last_plan():
     assert provider.live_sensors() == sensors
 
 
+# REQ: PY-API-024
+@pytest.mark.parametrize(
+    "release_order",
+    [
+        ("graph1", "capsule0", "plan1", "graph0", "capsule1", "plan0"),
+        ("plan0", "graph1", "capsule1", "plan1", "graph0", "capsule0"),
+        ("capsule0", "plan1", "graph1", "plan0", "capsule1", "graph0"),
+    ],
+)
+def test_independent_capsules_share_one_native_owner_across_plans(release_order):
+    # Key setup: receiver --> sink; two graphs and plans share independently exported capsules.
+    gc.collect()
+    baseline = provider.live_channels()
+    channel = provider.TestChannel(29)
+    wrapper = weakref.ref(channel)
+    owners = {
+        "capsule0": channel.__holoscan_constructor_handle__("holoscan.test.py.TestChannel"),
+        "capsule1": channel.__holoscan_constructor_handle__("holoscan.test.py.TestChannel"),
+    }
+    assert owners["capsule0"] is not owners["capsule1"]
+
+    def make_plan(capsule, name):
+        """Retain the graph and compiled plan as independent owners of the exported channel."""
+        exporter = SimpleNamespace(__holoscan_constructor_handle__=lambda _type_name: capsule)
+        graph = hs.Graph(name)
+        receiver = HandleReceiver(graph, "receiver", data_channel=exporter)
+        plan = _compile(graph, receiver)
+        assert plan.ok
+        return graph, plan
+
+    owners["graph0"], owners["plan0"] = make_plan(owners["capsule0"], "independent-handle-first")
+    owners["graph1"], owners["plan1"] = make_plan(owners["capsule1"], "independent-handle-second")
+    graphs = {name: weakref.ref(owners[name]) for name in ("graph0", "graph1")}
+    del channel
+    gc.collect()
+    assert wrapper() is None
+    assert provider.live_channels() == baseline + 1
+
+    # Key assertion: Each owner kind alone preserves the channel until its final release.
+    expected_counts = (1, 1, 1, 1, 1, 0)
+    for name, expected_count in zip(release_order, expected_counts, strict=True):
+        del owners[name]
+        gc.collect()
+        if name in graphs:
+            assert graphs[name]() is None
+        assert provider.live_channels() == baseline + expected_count
+    assert all(graph() is None for graph in graphs.values())
+
+
 class _NoProtocol:
     pass
 

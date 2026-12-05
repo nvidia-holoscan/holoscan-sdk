@@ -34,7 +34,9 @@ add_library(channel_process_test_support STATIC
     channel_test_support.cpp
 )
 holoscan_configure_channel_test_clang_tidy(channel_process_test_support)
-target_link_libraries(channel_process_test_support PRIVATE holoscan::core)
+target_link_libraries(channel_process_test_support
+    PRIVATE holoscan::core
+    PUBLIC holoscan_subprocess_test_support)
 
 add_library(channel_holomq_test_support STATIC
     channel_holomq_test_support.cpp
@@ -42,6 +44,7 @@ add_library(channel_holomq_test_support STATIC
 holoscan_configure_channel_test_clang_tidy(channel_holomq_test_support)
 target_link_libraries(channel_holomq_test_support
     PRIVATE
+        holoscan_subprocess_test_support
         GTest::gtest
         holoscan::core
         holomq::holomq
@@ -155,6 +158,9 @@ target_link_libraries(channel_test
         holomq::holomq
         GTest::gtest_main
 )
+if(WIN32)
+    target_link_libraries(channel_test PRIVATE channel_holomq_test_support)
+endif()
 add_dependencies(channel_test
     holoscan_flatbuffer_schemas_generated
 )
@@ -212,9 +218,17 @@ holoscan_add_flatbuffer_schema(
     TRAITS_HEADER custom_control_schema_traits.hpp
     MAX_SERIALIZED_SIZE 512
 )
+holoscan_add_flatbuffer_schema(
+    TARGET channel_tensor_triplet_generated
+    SCHEMA tensor_triplet.fbs
+    OUTPUT_DIR "${HOLOSCAN_CHANNEL_TEST_SCHEMA_GENERATED_DIR}"
+    TRAITS_HEADER tensor_triplet_schema_traits.hpp
+    MAX_SERIALIZED_SIZE 512
+)
 add_dependencies(channel_schema_test
     holoscan_flatbuffer_schemas_generated
     channel_test_flatbuffer_schemas_generated
+    channel_tensor_triplet_generated
 )
 
 add_executable(channel_schema_interprocess_child

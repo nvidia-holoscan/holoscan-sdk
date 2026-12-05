@@ -4089,13 +4089,26 @@ class TestResultValidation:
         with pytest.raises(RuntimeError, match="callback-thread"):
             runner.validate_callback_thread_evidence(evidence, counts, args)
 
-    def test_runtime_thread_usage_requires_exact_role_population_and_aggregate(self) -> None:
+    @pytest.mark.parametrize(
+        ("scenario", "transported", "maintenance"),
+        [
+            ("pod", False, 0),
+            ("pod", True, 0),
+            ("tensor", False, 0),
+            ("tensor", True, 0),
+            ("multi_tensor_staging", True, 0),
+        ],
+    )
+    def test_runtime_thread_usage_requires_exact_role_population_and_aggregate(
+        self, scenario: str, transported: bool, maintenance: int
+    ) -> None:
         supported = sys.platform.startswith("linux")
         expected_samples = {
             "controller": 1,
             "execution_lanes": 0,
             "channel_pump": 0,
             "notification_driver": 1,
+            "publisher_maintenance": maintenance,
         }
         roles = [
             {
@@ -4134,8 +4147,20 @@ class TestResultValidation:
             runtime_phase_counters=True,
             operator_lanes="shared",
             workload="notification_latency",
+            scenario=scenario,
+            force_holomq_process_local_inline=transported,
         )
         runner.validate_runtime_thread_usage(evidence, args)
+
+        roles[-1]["samples"] = (1 - maintenance) if supported else 1
+        with pytest.raises(RuntimeError, match="population"):
+            runner.validate_runtime_thread_usage(evidence, args)
+        roles[-1]["samples"] = maintenance if supported else 0
+        saved_role = roles[-1]["role"]
+        roles[-1]["role"] = "controller"
+        with pytest.raises(RuntimeError, match="thread-role"):
+            runner.validate_runtime_thread_usage(evidence, args)
+        roles[-1]["role"] = saved_role
 
         evidence["aggregate"]["user_cpu_ns"] += 1
         with pytest.raises(RuntimeError, match="aggregate"):
@@ -5008,8 +5033,8 @@ class TestFanoutExperimentControls:
 
 
 class TestPrivateFanoutControls:
-    @pytest.mark.parametrize("mode", ["cut", "emit"])
-    def test_experiment_has_explicit_identity_and_no_pump(self, mode):
+    def test_experiment_has_explicit_identity_and_no_pump(self):
+        mode = "emit"
         args = make_args(fanout=2, operator_lanes="per_sink", experimental_fanout=mode)
         runner.validate_args(args)
         assert runner.uses_holomq(args)
@@ -5020,6 +5045,10 @@ class TestPrivateFanoutControls:
         assert runner.benchmark_name("pod", "latency", fanout=2, experimental_fanout=mode).endswith(
             "_experimental_" + mode
         )
+
+    def test_retired_cut_experiment_is_rejected(self):
+        with pytest.raises(SystemExit):
+            runner.parse_args(["/tmp/benchmark", "--experimental-fanout", "cut"])
 
     def test_experiment_admits_raw_tensor_per_sink_fanout(self):
         args = make_args(
@@ -5052,7 +5081,7 @@ class TestPrivateFanoutControls:
         ],
     )
     def test_experiment_rejects_unsupported_controls(self, changes):
-        args = make_args(fanout=2, operator_lanes="per_sink", experimental_fanout="cut")
+        args = make_args(fanout=2, operator_lanes="per_sink", experimental_fanout="emit")
         for name, value in changes.items():
             setattr(args, name, value)
         with pytest.raises(ValueError, match="private fanout controls"):

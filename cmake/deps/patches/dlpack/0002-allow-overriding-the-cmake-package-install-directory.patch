@@ -1,0 +1,30 @@
+From 5b96fb774d9fa19dc9ce8ace97982d86fec8f990 Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Tue, 17 Nov 2026 16:10:00 +0000
+Subject: [PATCH] build: allow overriding the CMake package install directory
+
+Holoscan installs DLPack as a private dependency and places its package config
+beside the Holoscan package config. The config destination is always
+<libdir>/cmake/dlpack, so it cannot be moved independently of CMAKE_INSTALL_LIBDIR.
+
+Add the DLPACK_INSTALL_CMAKEDIR cache variable. Its default keeps the existing
+<libdir>/cmake/dlpack destination.
+
+Upstream-Status: Pending [upstream submission not yet prepared]
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 367b8a6b..0939de8a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -80,7 +80,9 @@ endif()
+ # * CMAKE_INSTALL_INCLUDEDIR
+ include(GNUInstallDirs)
+ 
+-set(config_install_dir "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}")
++set(DLPACK_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}" CACHE STRING
++    "Install directory for the DLPack CMake package files")
++set(config_install_dir "${DLPACK_INSTALL_CMAKEDIR}")
+ set(generated_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+ set(version_config "${generated_dir}/${PROJECT_NAME}ConfigVersion.cmake")
+ set(project_config "${generated_dir}/${PROJECT_NAME}Config.cmake")

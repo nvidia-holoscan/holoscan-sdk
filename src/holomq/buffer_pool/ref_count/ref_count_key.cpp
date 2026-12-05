@@ -7,17 +7,13 @@
 
 namespace holomq {
 
-namespace {
-
-[[nodiscard]] std::optional<RefCountKey> ref_count_key_from_ids(
-    const std::uint32_t owner_pid, const std::uint32_t shm_ref_count_id) noexcept {
+std::optional<RefCountKey> ref_count_key_from_ids(const std::uint32_t owner_pid,
+                                                  const std::uint32_t shm_ref_count_id) noexcept {
   if (owner_pid == 0U || shm_ref_count_id == 0U) {
     return std::nullopt;
   }
   return RefCountKey{static_cast<std::uint64_t>(owner_pid), shm_ref_count_id};
 }
-
-}  // namespace
 
 std::optional<RefCountKey> ref_count_key(const BufferHandle& handle) noexcept {
   if (!handle) {

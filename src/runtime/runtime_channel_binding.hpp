@@ -24,10 +24,12 @@
 #include <holoscan/core/expected.hpp>
 #include <holoscan/core/port.hpp>
 #include <holoscan/core/rate_generation.hpp>
+#include <holoscan/threading/thread_placement.hpp>
 #include <holoscan/time/clock_registry.hpp>
 
 #include "../core/diagnostic_registry.hpp"
 #include "port_binding.hpp"
+#include "runtime_tensor_fact_state.hpp"
 #include "temporal_input_cache.hpp"
 
 namespace holoscan::channel_internal {
@@ -36,14 +38,26 @@ enum class CatalogSchemaFrameCorruption : std::uint8_t;
 
 namespace holoscan::detail {
 
+class ClockTickRetention;
+
 struct ExecutionPlanState;
+struct DiagnosticCapture;
 class EndpointClockHealthRuntimeCoordinator;
 class RuntimeChannelSession;
 class RuntimeChannelSessionTestAccess;
+struct ExecutionWorkBinding;
 class RuntimeFixtureObservation;
 class RuntimeCudaExecutionResources;
 class RuntimeRateState;
 struct RuntimeSupportThreadPlacementFailure;
+
+/// Borrowed source-tree barrier for one maintenance predicate and the joining stop transition.
+/// Callbacks are absent in production; the borrowed control/state must outlive the session.
+struct RuntimePublisherMaintenanceWaitTestControl {
+  void* state{};
+  void (*predicate)(void*, bool) noexcept {};
+  void (*joining_stop)(void*, bool) noexcept {};
+};
 
 using RuntimeRateSnapshotCapture =
     expected<RateGenerationSnapshot, Error> (*)(const RuntimeRateState&) noexcept;
@@ -457,7 +471,8 @@ class RuntimeChannelSession {
   /// @brief Materialize bounded canonical-scalar and private constructed-loan bindings.
   ///
   /// @param plan Accepted immutable plan state. It must outlive the returned session because the
-  ///        session borrows cold support-thread placement records through join.
+  ///        session borrows cold support-thread placement records through join and resolves
+  ///        rejected-publication diagnostic identities from the same immutable metadata.
   /// @param replay_ports Cold replay declarations for ports materialized in this process.
   /// @param process_group Process group selected for this Runtime worker, or invalid for the
   ///        complete local plan.
@@ -465,12 +480,15 @@ class RuntimeChannelSession {
   ///        typed input readiness. Its state must remain valid through \ref join.
   /// @param run_generation Stable run identity that owns this session. Source-tree tests that do
   ///        not join session state to generation evidence may omit it.
+  /// @param unbound_maintenance_affinity Saved pre-controller CPU mask for a maintenance worker
+  ///        without an explicit ChannelPump binding. Ingress placement remains unchanged.
   /// @return The fully reconstructed Channel session, or a typed reconstruction error.
   [[nodiscard]] static expected<std::unique_ptr<RuntimeChannelSession>, Error> create(
       const ExecutionPlanState& plan, std::span<const RuntimeChannelPortReplayRecord> replay_ports,
       ProcessGroupId process_group = {}, RuntimeChannelReadinessWake readiness_wake = {},
       const RuntimeCudaExecutionResources* cuda_resources = nullptr,
-      RuntimeChannelSizingOverride sizing_override = {}, RunGenerationId run_generation = {});
+      RuntimeChannelSizingOverride sizing_override = {}, RunGenerationId run_generation = {},
+      std::optional<CPUAffinity> unbound_maintenance_affinity = std::nullopt);
 
   /// Return whether reconstruction materialized any Channel activation state for an Operator.
   ///
@@ -541,10 +559,17 @@ class RuntimeChannelSession {
   /// Publish every prepared active depth after the complete restart/start transaction succeeds.
   [[nodiscard]] expected<void, Error> commit_rate_candidate_active_depths() noexcept;
 
+  /// Check each Tensor against the contracts bound during a lifecycle stage, before arming.
+  ///
+  /// An output checks every emitted Tensor against its bound contract, and an input every received
+  /// Tensor it already checked against its declared requirement.
+  [[nodiscard]] expected<void, Error> bind_lifecycle_tensor_contracts(
+      std::span<const RuntimeBoundTensorContract> contracts) noexcept;
+
   /// Discard prepared active depths without changing the published queue behavior.
   void discard_rate_candidate_active_depths() noexcept;
 
-  /// S2: whether `error`, returned by a callback of `owner` in activation `generation`, is the
+  /// Whether `error`, returned by a callback of `owner` in activation `generation`, is the
   /// unchanged publication-pressure error of a publication from that activation whose wait for a
   /// full recipient the accepted stop cancelled. Another publication's failure and a new or
   /// changed error are not.
@@ -603,11 +628,15 @@ class RuntimeChannelSession {
   [[nodiscard]] bool validate_direct_continuation_receipt(
       const RuntimeChannelDirectContinuationReceipt& receipt) const noexcept;
 
-  /// Request bounded pump cancellation. This function does not join the pump.
+  /// Request transport support cancellation without waiting for a publisher gate or joining.
   void cancel() noexcept;
 
-  /// Join the pump and return its first terminal transport error, when any.
+  /// Join transport support threads and return the first terminal transport error, when any.
   [[nodiscard]] expected<void, Error> join() noexcept;
+
+  /// Stop asynchronous publisher maintenance while preserving every endpoint and backing owner.
+  /// Used before session-borrowed state is invalidated, including CUDA failure quarantine.
+  void quiesce_publisher_maintenance() noexcept;
 
   /// Return the typed selector record paired with one drained readiness witness.
   [[nodiscard]] expected<TemporalSampleRecord, Error> temporal_sample(
@@ -623,6 +652,17 @@ class RuntimeChannelSession {
   [[nodiscard]] expected<void, Error> prepare_activation(
       VertexId owner, std::uint64_t generation,
       std::span<const RuntimeChannelActivationSelection> selections) noexcept;
+
+  /// Bind persistent opted-in work authority only for the current owner activation.
+  [[nodiscard]] expected<void, Error> bind_continuation_work(VertexId owner,
+                                                             ExecutionWorkBinding* work) noexcept;
+
+  /// Clear borrowed work hooks after the callback and all callback-owned publication is quiescent.
+  void clear_continuation_work(VertexId owner) noexcept;
+
+  /// Recheck every supported direct recipient without reserving or waiting for capacity.
+  [[nodiscard]] expected<bool, Error> cooperative_output_writable(
+      PortId output, bool* publication_stopped = nullptr) const noexcept;
 
   /// @brief Enforce Tensor read authority and stream ordering for one prepared activation.
   ///
@@ -783,17 +823,16 @@ class RuntimeChannelSession {
   ///
   /// A clock-triggered owner whose side input is reconciled only at its tick scan needs the newest
   /// survivor at or before the tick to outlive one publication that races the scan. Every
-  /// subscriber must be direct-retained and drop-oldest, with the staging slot materialization
-  /// provisioned for it.
+  /// subscriber must be direct-retained or a local Tensor transport, and drop-oldest, with the
+  /// staging slot materialization provisioned for it. Transport receives into staging before
+  /// fence-aware promotion; a sample already discarded by the transport cannot be recovered.
   /// Idempotent; each subscriber's capacity changes under its cache mutex.
   /// @return Whether every subscriber now stages one extra survivor.
   [[nodiscard]] expected<bool, Error> enable_tick_reconciled_staging(PortId port) noexcept;
 
-  /// Publish the owner's next tick for a tick-reconciled input.
-  ///
-  /// Until the tick, promotion keeps an unwitnessed typed record published at or before it rather
-  /// than replacing it with one published after it. A coordinate in another clock clears the fence.
-  void set_tick_fence(PortId port, TimePoint next_tick) noexcept;
+  /// Bind the owner's coalescing schedule after provisioning its tick survivor.
+  [[nodiscard]] expected<void, Error> bind_clock_tick_retention(
+      PortId port, std::shared_ptr<ClockTickRetention> retention) noexcept;
 
   /// Recover an abandoned reservation before this input's next reconcile decision.
   ///
@@ -845,6 +884,13 @@ class RuntimeChannelSession {
       std::span<const VertexId> restarted_owners,
       std::span<const VertexId> affected_receivers) const noexcept;
 
+  /// Observe the finite direct-retained affected boundary after admission is cut.
+  /// The caller excludes new upstream jobs and waits for all admitted callbacks to retire.
+  [[nodiscard]] expected<void, Error> validate_restart_prefix(
+      std::span<const VertexId> affected_receivers) const noexcept;
+  [[nodiscard]] expected<bool, Error> restart_prefix_drained(
+      std::span<const VertexId> affected_receivers) const noexcept;
+
   /// Return whether one receiver has a terminal external import awaiting lifecycle replacement.
   ///
   /// The query becomes false after the plan-admitted generation budget is exhausted. RunSession
@@ -884,6 +930,11 @@ class RuntimeChannelSession {
 
   /// Return the first pump or binding failure without mutating session state.
   [[nodiscard]] expected<void, Error> status() const noexcept;
+
+  /// Borrow the immutable bounded cause of the first terminal failure, or null before failure.
+  /// The capture is published with the terminal code and remains valid until session destruction.
+  /// Failed sessions cannot reset or rearm; status and readiness polls remain code-only.
+  [[nodiscard]] const DiagnosticCapture* terminal_failure_capture() const noexcept;
 
   /// @brief Return the registered structural identity of the first terminal Channel failure.
   ///

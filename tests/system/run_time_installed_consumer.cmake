@@ -118,16 +118,30 @@ file(REMOVE_RECURSE "${consumer_build_dir}")
 file(MAKE_DIRECTORY "${consumer_build_dir}")
 holoscan_exclude_consumer_coverage("${HOLOSCAN_BUILD_DIR}" "${consumer_build_dir}")
 
+set(holoscan_consumer_configure_args "")
+if(DEFINED HOLOSCAN_CONSUMER_CONFIGURE_FILE AND NOT HOLOSCAN_CONSUMER_CONFIGURE_FILE STREQUAL "")
+    include("${HOLOSCAN_CONSUMER_CONFIGURE_FILE}")
+endif()
+
 set(configure_command
     "${CMAKE_COMMAND}"
     -S "${HOLOSCAN_CONSUMER_SOURCE_DIR}"
     -B "${consumer_build_dir}"
     -G "${HOLOSCAN_GENERATOR}"
+)
+foreach(argument IN LISTS holoscan_consumer_configure_args)
+    string(REPLACE ";" "\\;" argument "${argument}")
+    list(APPEND configure_command "${argument}")
+endforeach()
+list(APPEND configure_command
     "-DHOLOSCAN_TEST_INSTALL_PREFIX:PATH=${install_prefix}"
     "-DCMAKE_PREFIX_PATH:PATH=${install_prefix}"
     "-Dholoscan_DIR:PATH=${install_prefix}/lib/cmake/holoscan"
     "-DCMAKE_CXX_COMPILER:FILEPATH=${HOLOSCAN_CXX_COMPILER}"
 )
+if(DEFINED HOLOSCAN_CONSUMER_INITIAL_CACHE AND NOT HOLOSCAN_CONSUMER_INITIAL_CACHE STREQUAL "")
+    list(APPEND configure_command -C "${HOLOSCAN_CONSUMER_INITIAL_CACHE}")
+endif()
 if(DEFINED HOLOSCAN_COMPILER_LAUNCHER_CACHE AND NOT HOLOSCAN_COMPILER_LAUNCHER_CACHE STREQUAL "")
     list(APPEND configure_command -C "${HOLOSCAN_COMPILER_LAUNCHER_CACHE}")
 endif()

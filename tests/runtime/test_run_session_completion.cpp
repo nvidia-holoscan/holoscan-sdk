@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <holoscan/core/condition.hpp>
 #include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/managed_shutdown_signals.hpp>
 #include <holoscan/time/synthetic_clock.hpp>
@@ -41,6 +42,7 @@
 #include "runtime/runtime_worker.hpp"
 #include "runtime/source_wait.hpp"
 #include "runtime_channel_binding_test_support.hpp"
+#include "runtime_restart_rollback_probe.hpp"
 #include "runtime_test_graph.hpp"
 #include "support/direct_port_binding.hpp"
 
@@ -123,13 +125,17 @@ class RuntimeCompletionFenceSource final : public Operator<> {
       : with_deadline_(with_deadline) {}
 
   void setup(OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.output(output, "output").max_emits_per_compute(1U);
   }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_});
+    result.trigger(
+        OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     if (with_deadline_) {
       result.max_start_delay(1h).on_violation(OnViolation::kEmitWitness);
     }
@@ -146,7 +152,9 @@ class RuntimeCompletionFenceSource final : public Operator<> {
   Output<RuntimeCompletionFencePayload> output;
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   bool with_deadline_{};
 };
 
@@ -696,6 +704,7 @@ TEST(RunSessionTest, FreshRunSessionStartsComputeCallProgressAtZero) {
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
 // REQ: RUNTIME-050
+// REQ: CONTRACT-034
 TEST(RunSessionTest, CompletionRuleReplayRejectsMissingOrChangedRecordBeforeCompute) {
   const ExecutionPlan baseline = test::make_runtime_compute_call_channel_plan(2U);
   ASSERT_TRUE(baseline.ok()) << baseline.json();
@@ -795,12 +804,9 @@ TEST(RunSessionTest, AcceptedRestartPreservesThreeHundredComputeCallsAcrossTwoGe
       test::RuntimeComputeCallAction::kRestartAfterComputeCalls,
       kSuccessfulComputeCallsBeforeRestart,
       true,
-      false,
-      detail::ProcessLocalFanoutExperiment::kDisabled,
+      {},
       false,
       QueuePolicy::kBlocking,
-      false,
-      false,
       static_cast<std::uint32_t>(kLimit));
   ASSERT_TRUE(baseline.ok()) << baseline.json();
   const auto diagnostic_sink = std::make_shared<RecordingDiagnosticSink>();
@@ -858,15 +864,70 @@ TEST(RunSessionTest, AcceptedRestartPreservesThreeHundredComputeCallsAcrossTwoGe
 TEST(RunSessionTest, RolledBackRestartPreservesLogicalOperatorComputeCallProgress) {
   constexpr std::uint64_t kLimit = 2U;
   test::RuntimeComputeCallChannelProbeState::reset();
+  test::RuntimeRestartRollbackProbeState::reset();
   const ExecutionPlan baseline = test::make_runtime_compute_call_channel_plan(
       kLimit, test::RuntimeComputeCallAction::kRestartRollbackAfterFirst);
   ASSERT_TRUE(baseline.ok()) << baseline.json();
+  const auto accepted = detail::ExecutionPlanAccess::retain(baseline);
+  ASSERT_NE(accepted, nullptr);
+  ASSERT_EQ(accepted->process_local_channel_services.size(), 1U);
+  ASSERT_EQ(accepted->process_local_channel_services.front().delivery_kind,
+            detail::ProcessLocalChannelDeliveryKind::kHoloMQ);
+  ASSERT_TRUE(accepted->process_local_channel_services.front().event_wake);
+  ASSERT_EQ(accepted->process_local_channel_services.front().event_wake_reason,
+            detail::ProcessLocalHoloMQEventWakeReason::kSplitExecutionPartition);
+  ASSERT_FALSE(accepted->process_local_channel_services.front().emit_admitted);
+  ASSERT_EQ(accepted->process_local_channel_services.front().max_subscribers, 2U);
+  const auto operators = baseline.operator_parameters();
+  const auto is_first = [](const auto& row) { return row.operator_path == "first"; };
+  ASSERT_EQ(std::ranges::count_if(operators, is_first), 1);
+  const auto first = std::ranges::find_if(operators, is_first);
+  ASSERT_NE(first, operators.end());
+  ASSERT_NE(first->owner.id, 0U);
+  const auto control = std::make_shared<detail::RuntimePreDispatchTestControl>(first->owner.id);
+  // Keep the shared control unchanged until session destruction has joined every worker.
+  struct ResetAfterJoin {
+    ~ResetAfterJoin() {
+      test::RuntimeRestartRollbackProbeState::rollback_pre_dispatch_control.reset();
+    }
+  };
+  const ResetAfterJoin reset_after_join;
+  test::RuntimeRestartRollbackProbeState::rollback_pre_dispatch_control = control;
+  RecordProperty("rollback_probe_route", "holomq-split-two-sink");
+  RecordProperty("rollback_probe_owner", first->operator_path);
   const auto diagnostic_sink = std::make_shared<RecordingDiagnosticSink>();
-  const ExecutionPlan plan =
+  const ExecutionPlan recorded =
       detail::RuntimeTestPlanAccess::with_diagnostic_sink(baseline, diagnostic_sink);
+  const ExecutionPlan plan =
+      detail::RuntimeTestPlanAccess::enable_pre_dispatch_interleaving(recorded, control);
+  ASSERT_TRUE(plan.ok()) << plan.json();
 
   RunSession session = run_async(plan);
+  // Declared after the session so assertion/exception unwind releases before its join.
+  struct ReleaseBeforeJoin {
+    const std::shared_ptr<detail::RuntimePreDispatchTestControl>& control;
+    RunSession& session;
+    ~ReleaseBeforeJoin() {
+      control->release();
+      session.request_stop();
+    }
+  };
+  const ReleaseBeforeJoin release_before_join{control, session};
+  const bool completed_within_bound = session.wait_for(10s);
+  if (!completed_within_bound) {
+    control->release();
+    session.request_stop();
+  }
   session.wait();
+  ASSERT_TRUE(completed_within_bound) << "rollback probe exceeded its 10 s completion bound";
+  EXPECT_TRUE(test::RuntimeRestartRollbackProbeState::rollback_pause_observed.load(
+      std::memory_order_acquire));
+  EXPECT_EQ(test::RuntimeRestartRollbackProbeState::rollback_first_sink_count_at_pause.load(
+                std::memory_order_acquire),
+            0U);
+  EXPECT_EQ(
+      test::RuntimeComputeCallChannelProbeState::restart_error.load(std::memory_order_relaxed),
+      ErrorCode::kSuccess);
 
   EXPECT_EQ(session.termination(), RunTermination::kCompleted);
   ASSERT_EQ(session.diagnostics().size(), 1U);
@@ -889,6 +950,127 @@ TEST(RunSessionTest, RolledBackRestartPreservesLogicalOperatorComputeCallProgres
             kLimit);
   EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(std::memory_order_acquire),
             2U * kLimit);
+  for (std::size_t owner = 0U; owner < 2U; ++owner) {
+    SCOPED_TRACE(owner == 0U ? "first sink" : "second sink");
+    EXPECT_EQ(test::RuntimeRestartRollbackProbeState::sink_counts_by_owner[owner], 2U);
+    EXPECT_EQ(test::RuntimeRestartRollbackProbeState::sink_values_by_owner[owner],
+              (std::array<std::uint32_t, 2U>{77U, 78U}));
+  }
+  const auto lifecycle_receipts = diagnostic_sink->snapshot_lifecycle_receipts();
+  ASSERT_EQ(lifecycle_receipts.size(), 1U);
+  ASSERT_EQ(lifecycle_receipts.front().size(), 1U);
+  const auto& receipt = lifecycle_receipts.front().front();
+  EXPECT_EQ(receipt.state, LifecycleTransactionState::kRolledBack);
+  EXPECT_EQ(receipt.recovery, detail::RuntimeLifecycleRecoveryDisposition::kRestoredOldEpoch);
+  EXPECT_EQ(receipt.previous_epoch, 1U);
+  EXPECT_EQ(receipt.candidate_epoch, 2U);
+  EXPECT_EQ(receipt.effective_epoch, 1U);
+  expect_terminal_compute_call_progress(session, plan, kLimit, kLimit, true);
+}
+
+// REQ: RUNTIME-024
+// REQ: RUNTIME-077
+TEST(RunSessionTest, RolledBackRestartPreservesFrozenFanoutValues) {
+  constexpr std::uint64_t kLimit = 2U;
+  test::RuntimeComputeCallChannelProbeState::reset();
+  test::RuntimeRestartRollbackProbeState::reset();
+  const ExecutionPlan baseline = test::make_runtime_compute_call_channel_plan(
+      kLimit, test::RuntimeComputeCallAction::kRestartRollbackAfterFirst);
+  ASSERT_TRUE(baseline.ok()) << baseline.json();
+  const auto accepted = detail::ExecutionPlanAccess::retain(baseline);
+  ASSERT_NE(accepted, nullptr);
+  ASSERT_EQ(accepted->process_local_channel_services.size(), 1U);
+  ASSERT_EQ(accepted->process_local_channel_services.front().delivery_kind,
+            detail::ProcessLocalChannelDeliveryKind::kHoloMQ);
+  ASSERT_TRUE(accepted->process_local_channel_services.front().event_wake);
+  ASSERT_EQ(accepted->process_local_channel_services.front().event_wake_reason,
+            detail::ProcessLocalHoloMQEventWakeReason::kSplitExecutionPartition);
+  ASSERT_FALSE(accepted->process_local_channel_services.front().emit_admitted);
+  ASSERT_EQ(accepted->process_local_channel_services.front().max_subscribers, 2U);
+  const auto operators = baseline.operator_parameters();
+  const auto is_first = [](const auto& row) { return row.operator_path == "first"; };
+  ASSERT_EQ(std::ranges::count_if(operators, is_first), 1);
+  const auto first = std::ranges::find_if(operators, is_first);
+  ASSERT_NE(first, operators.end());
+  ASSERT_NE(first->owner.id, 0U);
+  const auto control = std::make_shared<detail::RuntimePreDispatchTestControl>(first->owner.id);
+  // Keep the shared control unchanged until session destruction has joined every worker.
+  struct ResetAfterJoin {
+    ~ResetAfterJoin() {
+      test::RuntimeRestartRollbackProbeState::rollback_pre_dispatch_control.reset();
+    }
+  };
+  const ResetAfterJoin reset_after_join;
+  // Key setup: the source waits for this sink to freeze on 77 and for the other sink
+  // to consume 77, then accepts restart before releasing the paused owner.
+  test::RuntimeRestartRollbackProbeState::rollback_pre_dispatch_control = control;
+  RecordProperty("rollback_probe_route", "holomq-split-two-sink");
+  RecordProperty("rollback_probe_owner", first->operator_path);
+  const auto diagnostic_sink = std::make_shared<RecordingDiagnosticSink>();
+  const ExecutionPlan recorded =
+      detail::RuntimeTestPlanAccess::with_diagnostic_sink(baseline, diagnostic_sink);
+  const ExecutionPlan plan =
+      detail::RuntimeTestPlanAccess::enable_pre_dispatch_interleaving(recorded, control);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  RunSession session = run_async(plan);
+  // Declared after the session so assertion/exception unwind releases before its join.
+  struct ReleaseBeforeJoin {
+    const std::shared_ptr<detail::RuntimePreDispatchTestControl>& control;
+    RunSession& session;
+    ~ReleaseBeforeJoin() {
+      control->release();
+      session.request_stop();
+    }
+  };
+  const ReleaseBeforeJoin release_before_join{control, session};
+  const bool completed_within_bound = session.wait_for(10s);
+  if (!completed_within_bound) {
+    control->release();
+    session.request_stop();
+  }
+  session.wait();
+  ASSERT_TRUE(completed_within_bound) << "rollback probe exceeded its 10 s completion bound";
+  EXPECT_TRUE(test::RuntimeRestartRollbackProbeState::second_sink_observed_before_restart.load(
+      std::memory_order_acquire));
+  EXPECT_TRUE(test::RuntimeRestartRollbackProbeState::rollback_pause_observed.load(
+      std::memory_order_acquire));
+  EXPECT_EQ(test::RuntimeRestartRollbackProbeState::rollback_first_sink_count_at_pause.load(
+                std::memory_order_acquire),
+            0U);
+  EXPECT_EQ(
+      test::RuntimeComputeCallChannelProbeState::restart_error.load(std::memory_order_relaxed),
+      ErrorCode::kSuccess);
+
+  EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+  ASSERT_EQ(session.diagnostics().size(), 1U);
+  EXPECT_EQ(session.diagnostics().front().severity, DiagnosticSeverity::kWarning);
+  const auto& failure_detail = session.diagnostics().front().detail;
+  if (!failure_detail.has_value()) {
+    FAIL() << "Expected diagnostic detail";
+  }
+  EXPECT_EQ(failure_detail->stage, LifecycleStage::kStart);
+  EXPECT_NE(failure_detail->transaction_id, 0U);
+  EXPECT_TRUE(
+      test::RuntimeComputeCallChannelProbeState::restart_accepted.load(std::memory_order_acquire));
+  EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::restart_forward_start_count.load(
+                std::memory_order_acquire),
+            1U);
+  EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::restore_old_start_count.load(
+                std::memory_order_acquire),
+            1U);
+  EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::source_count.load(std::memory_order_acquire),
+            kLimit);
+  EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(std::memory_order_acquire),
+            2U * kLimit);
+  // Key assertion: each owner receives 77 then 78 exactly once after rollback; an
+  // aggregate count alone cannot identify which owner lost the selected sample.
+  for (std::size_t owner = 0U; owner < 2U; ++owner) {
+    SCOPED_TRACE(owner == 0U ? "first sink" : "second sink");
+    EXPECT_EQ(test::RuntimeRestartRollbackProbeState::sink_counts_by_owner[owner], 2U);
+    EXPECT_EQ(test::RuntimeRestartRollbackProbeState::sink_values_by_owner[owner],
+              (std::array<std::uint32_t, 2U>{77U, 78U}));
+  }
   const auto lifecycle_receipts = diagnostic_sink->snapshot_lifecycle_receipts();
   ASSERT_EQ(lifecycle_receipts.size(), 1U);
   ASSERT_EQ(lifecycle_receipts.front().size(), 1U);
@@ -1044,16 +1226,12 @@ TEST(RunSessionTest, ThrowingTerminalCloseFailsTheRunSessionAfterCompletionProgr
   test::RuntimeComputeCallChannelProbeState::reset();
   // The scripted publishers below cannot prove the recipients that delivery inside emit() needs,
   // so the pump delivers.
-  const ExecutionPlan baseline =
-      test::make_runtime_compute_call_channel_plan(1U,
-                                                   test::RuntimeComputeCallAction::kNone,
-                                                   1U,
-                                                   true,
-                                                   false,
-                                                   detail::ProcessLocalFanoutExperiment::kDisabled,
-                                                   false,
-                                                   QueuePolicy::kBlocking,
-                                                   true);
+  const ExecutionPlan baseline = test::make_runtime_compute_call_channel_plan(
+      1U,
+      test::RuntimeComputeCallAction::kNone,
+      1U,
+      true,
+      detail::ProcessLocalDeliveryControls::pump_delivery());
   ASSERT_TRUE(baseline.ok()) << baseline.json();
   const auto accepted = detail::ExecutionPlanAccess::retain(baseline);
   ASSERT_TRUE(accepted);

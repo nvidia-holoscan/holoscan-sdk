@@ -22,6 +22,7 @@ enum class RuntimeCallbackContext : std::uint8_t {
   kCompute = 1,
   kLifecycle = 2,
   kDispatcher = 3,
+  kTransportMaintenance = 4,
 };
 
 /// @brief Retain stable bounded identity for one currently executing Runtime callback.

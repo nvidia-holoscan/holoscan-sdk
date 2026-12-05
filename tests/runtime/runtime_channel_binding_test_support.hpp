@@ -200,6 +200,7 @@ struct SessionFixture {
   void enable_scalar(InputSelectorKind selector, TemporalRecordMissingKind missing);
   void enable_latest_within();
   void enable_drain_all(std::uint32_t max_selected_samples);
+  void enable_clock_drain_all(std::uint32_t max_selected_samples);
   void enable_bracketed_window(std::uint32_t max_selected_samples);
 };
 

@@ -298,6 +298,50 @@ TEST(FallbackLadder, Fallback_I_HostInputs_LogsStandard) {
 }
 
 // =============================================================================
+// L — host model outputs with more than one model.
+// =============================================================================
+
+// REQ: INFERENCE-002
+TEST(FallbackLadder, Fallback_L_MultiModelHostOutputs_LogsStandard) {
+  auto ctx = two_model_context();
+  ctx.output_on_cuda = false;
+
+  const auto decision = eligibility::resolve_dispatch_with_fallback(ctx);
+  EXPECT_EQ(decision.primary_choice, DispatchKind::kParFast);
+  EXPECT_EQ(decision.final_choice, DispatchKind::kStandard);
+
+  const auto* step = find_step(decision, FallbackReason::kHostOutputs);
+  ASSERT_NE(step, nullptr);
+  EXPECT_EQ(step->from, DispatchKind::kParFast);
+  EXPECT_EQ(step->to, DispatchKind::kStandard);
+  EXPECT_EQ(step->severity, FallbackSeverity::kInfo);
+  EXPECT_NE(step->reason_detail.find("host model outputs require kStandard staging"),
+            std::string::npos);
+  EXPECT_NE(step->fix.find("set output_on_cuda=true"), std::string::npos);
+  // The parallel summary names this rung as its cause.
+  const auto* summary = find_step(decision, FallbackReason::kParallelRequestedSerialSelected);
+  ASSERT_NE(summary, nullptr);
+  EXPECT_NE(summary->reason_detail.find("L_HOST_OUTPUTS"), std::string::npos);
+
+  const auto log = emit_and_capture(decision);
+  EXPECT_TRUE(logged(log, FallbackReason::kHostOutputs)) << log;
+  EXPECT_NE(log.find("using:     kStandard"), std::string::npos) << log;
+}
+
+// REQ: INFERENCE-002
+TEST(FallbackLadder, Fallback_L_SingleModelHostOutputs_KeepsKFast) {
+  auto ctx = two_model_context();
+  ctx.model_path_map.erase("model_2");
+  ctx.input_map.erase("model_2");
+  ctx.output_map.erase("model_2");
+  ctx.output_on_cuda = false;
+
+  const auto decision = eligibility::resolve_dispatch_with_fallback(ctx);
+  EXPECT_EQ(decision.final_choice, DispatchKind::kFast);
+  EXPECT_FALSE(decision.has(FallbackReason::kHostOutputs));
+}
+
+// =============================================================================
 // J — non-TRT backend.
 // =============================================================================
 

@@ -548,7 +548,7 @@ TEST(CompilePartitionInstances, ArtifactAuthorityRejectsForgedOrOmittedInstanceP
   const auto plan = compile(graph);
   ASSERT_TRUE(plan.ok()) << plan.json();
   EXPECT_NE(plan.json().find("\"graph_members\":["), std::string::npos);
-  EXPECT_NE(plan.json().find("holoscan.execution_plan.private.v9"), std::string::npos);
+  EXPECT_NE(plan.json().find("holoscan.execution_plan.private.v14"), std::string::npos);
   const auto baseline = detail::ExecutionPlanAccess::retain(plan);
   ASSERT_TRUE(detail::valid_accepted_partition_authority(*baseline));
   for (const int corruption : {0, 1, 2, 3, 4, 5}) {

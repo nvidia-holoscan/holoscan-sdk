@@ -34,6 +34,7 @@
 #include <holoscan/logger/logger.hpp>
 
 #include "core/canonical_text_encoding.hpp"
+#include "params/float_conversion.hpp"
 #include "runtime/runtime_callback_context.hpp"
 #include "web_tuner_socket.hpp"
 
@@ -280,6 +281,30 @@ template <typename Value>
 
 [[nodiscard]] std::string scalar_json(ParamValue value, std::string_view kind) {
   return "{\"kind\":\"" + std::string(kind) + "\",\"value\":\"" + scalar_text(value) + "\"}";
+}
+
+// Edit terminalization is platform-neutral and runs on every target, while the HTTP adapter below
+// is Linux-only. Keep these two helpers above that guard so both the adapter and the shared
+// terminalization path can reach them.
+
+[[nodiscard]] std::optional<ParamReadResult> effective_terminal(
+    const ParamControlHandle& control, const detail::WebTunerEditRecord& edit,
+    ParamUpdateState terminal_state) {
+  if ((terminal_state != ParamUpdateState::kPublished &&
+       terminal_state != ParamUpdateState::kObserved &&
+       terminal_state != ParamUpdateState::kAcceptedNoChange)) {
+    return std::nullopt;
+  }
+  auto published = control.read(edit.address, ParamReadView::kPublished);
+  if (!published || published->value != edit.desired_value) {
+    return std::nullopt;
+  }
+  return *published;
+}
+
+[[nodiscard]] bool terminal_state(ParamUpdateState state) noexcept {
+  return state != ParamUpdateState::kSubmitted && state != ParamUpdateState::kAccepted &&
+         state != ParamUpdateState::kQuiescing && state != ParamUpdateState::kRestarting;
 }
 
 #if defined(__linux__)
@@ -889,13 +914,13 @@ enum class RequestSizeStatus : std::uint8_t { kIncomplete, kComplete, kMalformed
 }
 
 [[nodiscard]] bool constant_time_equal(std::string_view lhs, std::string_view rhs) noexcept {
-  if (lhs.size() != rhs.size()) {
-    return false;
-  }
+  // Scan every expected byte, even for a wrong-length candidate. Candidate length is public.
   volatile std::uint8_t difference{};
-  for (std::size_t index = 0; index < lhs.size(); ++index) {
-    const auto byte_difference = static_cast<std::uint8_t>(static_cast<unsigned char>(lhs[index]) ^
-                                                           static_cast<unsigned char>(rhs[index]));
+  difference = static_cast<std::uint8_t>(lhs.size() != rhs.size() ? 1U : 0U);
+  for (std::size_t index = 0; index < rhs.size(); ++index) {
+    const unsigned int lhs_byte = index < lhs.size() ? static_cast<unsigned char>(lhs[index]) : 0U;
+    const auto byte_difference =
+        static_cast<std::uint8_t>(lhs_byte ^ static_cast<unsigned char>(rhs[index]));
     difference = static_cast<std::uint8_t>(difference | byte_difference);
   }
   return difference == 0U;
@@ -906,7 +931,7 @@ enum class RequestSizeStatus : std::uint8_t { kIncomplete, kComplete, kMalformed
   if (!cookie) {
     return false;
   }
-  const std::string expected = state.cookie_name + "=" + state.cookie_secret;
+  const std::string cookie_prefix = state.cookie_name + '=';
   std::size_t begin = 0U;
   while (begin <= cookie->size()) {
     const std::size_t end = cookie->find(';', begin);
@@ -917,7 +942,8 @@ enum class RequestSizeStatus : std::uint8_t { kIncomplete, kComplete, kMalformed
     while (!item.empty() && item.back() == ' ') {
       item.remove_suffix(1U);
     }
-    if (constant_time_equal(item, expected)) {
+    if (item.starts_with(cookie_prefix) &&
+        constant_time_equal(item.substr(cookie_prefix.size()), state.cookie_secret)) {
       return true;
     }
     if (end == std::string_view::npos) {
@@ -1050,9 +1076,8 @@ template <typename Integer>
   if (!narrow) {
     return ParamValue::from(value);
   }
-  const float narrowed = static_cast<float>(value);
-  return std::isfinite(narrowed) ? std::optional<ParamValue>{ParamValue::from(narrowed)}
-                                 : std::nullopt;
+  const auto narrowed = ::holoscan::params::detail::narrow_f32(value);
+  return narrowed ? std::optional<ParamValue>{ParamValue::from(*narrowed)} : std::nullopt;
 }
 
 [[nodiscard]] std::optional<ParamValue> parse_tuner_value(std::string_view kind,
@@ -1214,26 +1239,6 @@ template <typename Integer>
   }
   result.push_back('}');
   return result;
-}
-
-[[nodiscard]] std::optional<ParamReadResult> effective_terminal(
-    const ParamControlHandle& control, const detail::WebTunerEditRecord& edit,
-    ParamUpdateState terminal_state) {
-  if ((terminal_state != ParamUpdateState::kPublished &&
-       terminal_state != ParamUpdateState::kObserved &&
-       terminal_state != ParamUpdateState::kAcceptedNoChange)) {
-    return std::nullopt;
-  }
-  auto published = control.read(edit.address, ParamReadView::kPublished);
-  if (!published || published->value != edit.desired_value) {
-    return std::nullopt;
-  }
-  return *published;
-}
-
-[[nodiscard]] bool terminal_state(ParamUpdateState state) noexcept {
-  return state != ParamUpdateState::kSubmitted && state != ParamUpdateState::kAccepted &&
-         state != ParamUpdateState::kQuiescing && state != ParamUpdateState::kRestarting;
 }
 
 [[nodiscard]] std::optional<std::uint64_t> reserve_request_ordinal(

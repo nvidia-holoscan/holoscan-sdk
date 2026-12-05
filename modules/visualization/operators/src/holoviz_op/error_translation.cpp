@@ -160,6 +160,65 @@ holoscan::expected<void, holoscan::Error> destroy_cuda_stream(CUcontext context,
   return {};
 }
 
+namespace {
+
+/// Run \p call with \p context current, restoring the caller's context afterwards. The call's
+/// failure takes precedence over a failed pop.
+template <typename Call>
+holoscan::expected<void, holoscan::Error> with_cuda_context(CUcontext context, const char* what,
+                                                            Call&& call) {
+  if (context == nullptr) {
+    return holoscan::make_unexpected(
+        holoscan::Error{holoscan::ErrorCode::kInvalidArgument, "CUDA context is null"});
+  }
+  CUcontext current = nullptr;
+  if (const CUresult result = cuCtxGetCurrent(&current); result != CUDA_SUCCESS) {
+    return holoscan::make_unexpected(translate_cuda_error(result, "cuCtxGetCurrent"));
+  }
+  const bool push_context = current != context;
+  if (push_context) {
+    if (const CUresult result = cuCtxPushCurrent(context); result != CUDA_SUCCESS) {
+      return holoscan::make_unexpected(translate_cuda_error(result, "cuCtxPushCurrent"));
+    }
+  }
+  const CUresult call_result = call();
+  CUresult pop_result = CUDA_SUCCESS;
+  if (push_context) {
+    CUcontext popped = nullptr;
+    pop_result = cuCtxPopCurrent(&popped);
+  }
+  if (call_result != CUDA_SUCCESS) {
+    return holoscan::make_unexpected(translate_cuda_error(call_result, what));
+  }
+  if (pop_result != CUDA_SUCCESS) {
+    return holoscan::make_unexpected(translate_cuda_error(pop_result, "cuCtxPopCurrent"));
+  }
+  return {};
+}
+
+}  // namespace
+
+holoscan::expected<CUevent, holoscan::Error> create_cuda_event(CUcontext context) {
+  CUevent event = nullptr;
+  auto created = with_cuda_context(
+      context, "cuEventCreate", [&] { return cuEventCreate(&event, CU_EVENT_DISABLE_TIMING); });
+  if (!created) {
+    // A non-null event means creation succeeded but restoring the caller's context failed.
+    if (event != nullptr) {
+      (void)cuEventDestroy(event);
+    }
+    return holoscan::make_unexpected(created.error());
+  }
+  return event;
+}
+
+holoscan::expected<void, holoscan::Error> destroy_cuda_event(CUcontext context, CUevent event) {
+  if (event == nullptr) {
+    return {};
+  }
+  return with_cuda_context(context, "cuEventDestroy", [&] { return cuEventDestroy(event); });
+}
+
 [[noreturn]] void throw_holoviz_error(const holoviz::Error& e, const char* what) {
   HOLOSCAN_LOG_ERROR(
       "{} failed (HoloViz {}): {}", what, holoviz_error_code_name(e.code), e.message);

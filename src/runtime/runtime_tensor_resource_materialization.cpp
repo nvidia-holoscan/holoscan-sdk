@@ -15,10 +15,10 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "../compiler/cuda_execution_plan_validation.hpp"
 #include "../compiler/detail/checked_arithmetic.hpp"
 #include "../compiler/execution_plan_contracts.hpp"
 #include "../compiler/execution_plan_lookup.hpp"
@@ -80,12 +80,6 @@ Error tensor_resource_error(std::string_view context, std::string_view identity_
 namespace {
 
 using DeviceResource = RuntimeTensorDeviceResource;
-
-[[nodiscard]] bool canonical_resource_order(const TensorDeviceResourcePlanRecord& left,
-                                            const TensorDeviceResourcePlanRecord& right) noexcept {
-  return std::tie(left.process_group.value, left.device.value) <
-         std::tie(right.process_group.value, right.device.value);
-}
 
 struct ResourceTotals {
   std::uint32_t pools{};
@@ -171,7 +165,8 @@ struct ResourceTotals {
       resource.process_group && resource.device.valid() && !resource.allocator_root_id.empty() &&
       resource.materialize_before == LifecycleStage::kArm &&
       !resource.gpu_resident_backend_selected && resource.fallback_rejected &&
-      (index == 0U || canonical_resource_order(plan.tensor_device_resources[index - 1U], resource));
+      (index == 0U ||
+       canonical_tensor_device_resource_order(plan.tensor_device_resources[index - 1U], resource));
   if (!common) {
     return false;
   }
@@ -440,11 +435,6 @@ template <typename PoolRecord, typename LoanCapacity>
 }
 
 }  // namespace
-
-bool canonical_tensor_device_resource_order(const TensorDeviceResourcePlanRecord& left,
-                                            const TensorDeviceResourcePlanRecord& right) noexcept {
-  return canonical_resource_order(left, right);
-}
 
 expected<void, Error> materialize_tensor_device_resources(
     const ExecutionPlanState& plan, ProcessGroupId process_group,

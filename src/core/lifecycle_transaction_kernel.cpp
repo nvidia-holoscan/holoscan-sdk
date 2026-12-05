@@ -6,6 +6,7 @@
 #include "core/lifecycle_transaction_kernel.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace holoscan::detail {
 namespace {
@@ -18,11 +19,14 @@ namespace {
     case LifecycleTransactionState::kCanceled:
     case LifecycleTransactionState::kRolledBack:
     case LifecycleTransactionState::kFailedStopped:
+    case LifecycleTransactionState::kWithdrawn:
+    case LifecycleTransactionState::kDrainExpired:
       return true;
     case LifecycleTransactionState::kRejected:
     case LifecycleTransactionState::kQueued:
     case LifecycleTransactionState::kQuiescing:
     case LifecycleTransactionState::kRestarting:
+    case LifecycleTransactionState::kWaitingForDrain:
       return false;
   }
   return false;
@@ -149,7 +153,8 @@ LifecycleTransactionKernel::find_coalescing_transaction(
     LifecycleTransactionCompatibilityKey compatibility) noexcept {
   TransactionSlot* selected = nullptr;
   for (auto& transaction : transactions_) {
-    if (!transaction.occupied || transaction.state != LifecycleTransactionState::kQueued ||
+    if (!transaction.occupied || transaction.admission != AdmissionMode::kOrdinary ||
+        transaction.state != LifecycleTransactionState::kQueued ||
         transaction.compatibility != compatibility) {
       continue;
     }
@@ -200,7 +205,8 @@ bool LifecycleTransactionKernel::is_head_transaction(
     LifecycleTransactionId transaction) const noexcept {
   LifecycleTransactionId head = 0U;
   for (const auto& candidate : transactions_) {
-    if (candidate.occupied && (head == 0U || candidate.id < head)) {
+    if (candidate.occupied && candidate.admission != AdmissionMode::kDeferred &&
+        (head == 0U || candidate.id < head)) {
       head = candidate.id;
     }
   }
@@ -210,8 +216,12 @@ bool LifecycleTransactionKernel::is_head_transaction(
 void LifecycleTransactionKernel::terminalize_receipt(ReceiptRecord& receipt,
                                                      LifecycleTransactionState state,
                                                      LifecycleTransactionId related) noexcept {
-  if (!is_terminal(receipt.view.state) && pending_requests_ != 0U) {
-    --pending_requests_;
+  if (!is_terminal(receipt.view.state)) {
+    if (receipt.view.state == LifecycleTransactionState::kWaitingForDrain) {
+      --deferred_requests_;
+    } else if (pending_requests_ != 0U) {
+      --pending_requests_;
+    }
   }
   receipt.view.state = state;
   receipt.view.related_transaction_id = related;
@@ -220,7 +230,8 @@ void LifecycleTransactionKernel::terminalize_receipt(ReceiptRecord& receipt,
 void LifecycleTransactionKernel::set_transaction_receipts_state(
     LifecycleTransactionId transaction, LifecycleTransactionState state) noexcept {
   for (auto& receipt : receipts_) {
-    if (receipt.view.transaction_id != transaction || is_terminal(receipt.view.state)) {
+    if (!receipt.exposed || receipt.view.transaction_id != transaction ||
+        is_terminal(receipt.view.state)) {
       continue;
     }
     if (is_terminal(state)) {
@@ -247,17 +258,20 @@ void LifecycleTransactionKernel::release_transaction(TransactionSlot& transactio
     if (fence == nullptr) {
       continue;
     }
-    if (retain_failed_fence) {
-      fence->failed_stopped = true;
-    }
-    if (fence->holders != 0U) {
+    if (transaction.admission == AdmissionMode::kDeferred) {
+      --fence->reserved_holders;
+    } else {
+      if (retain_failed_fence) {
+        fence->failed_stopped = true;
+      }
       --fence->holders;
     }
   }
   fences_.erase(std::remove_if(fences_.begin(),
                                fences_.end(),
                                [](const FenceRecord& fence) {
-                                 return fence.holders == 0U && !fence.failed_stopped;
+                                 return fence.holders == 0U && fence.reserved_holders == 0U &&
+                                        !fence.failed_stopped;
                                }),
                 fences_.end());
 
@@ -268,13 +282,17 @@ void LifecycleTransactionKernel::release_transaction(TransactionSlot& transactio
   transaction.candidates.clear();
   transaction.gates.clear();
   transaction.occupied = false;
+  transaction.exposed = false;
   transaction.id = 0U;
   transaction.state = LifecycleTransactionState::kRejected;
   transaction.fence_id = 0U;
   transaction.has_explicit_intent = false;
-  if (pending_transactions_ != 0U) {
+  if (transaction.admission == AdmissionMode::kDeferred) {
+    --deferred_transactions_;
+  } else {
     --pending_transactions_;
   }
+  transaction.admission = AdmissionMode::kOrdinary;
 }
 
 // Admission is a single bounded transaction: identity reservation, coalescing, closure union, and
@@ -301,6 +319,16 @@ LifecycleTransactionKernel::submit(  // NOLINT(readability-function-cognitive-co
     return make_unexpected(error(LifecycleTransactionKernelErrorCode::kIdentityExhausted));
   }
 
+  for (const auto& existing : transactions_) {
+    if (existing.occupied && existing.admission != AdmissionMode::kOrdinary &&
+        std::any_of(
+            request.closure.begin(), request.closure.end(), [&existing](OperatorInstanceId owner) {
+              return std::binary_search(existing.members.begin(), existing.members.end(), owner);
+            })) {
+      return make_unexpected(error(LifecycleTransactionKernelErrorCode::kSuccessorUnavailable));
+    }
+  }
+
   TransactionSlot* transaction = find_coalescing_transaction(request.compatibility);
   CandidateRecord* queued_candidate = nullptr;
   if (transaction != nullptr && is_parameter_origin(request.origin)) {
@@ -324,7 +352,7 @@ LifecycleTransactionKernel::submit(  // NOLINT(readability-function-cognitive-co
     if (pending_transactions_ != 0U && pending_transactions_ >= 2U) {
       return make_unexpected(error(LifecycleTransactionKernelErrorCode::kSuccessorUnavailable));
     }
-    if (pending_transactions_ == capacity_.max_pending_transactions) {
+    if (pending_transactions_ + deferred_transactions_ == capacity_.max_pending_transactions) {
       return make_unexpected(error(LifecycleTransactionKernelErrorCode::kCapacityExceeded,
                                    LifecycleTransactionCapacityKind::kPendingTransactions));
     }
@@ -377,7 +405,7 @@ LifecycleTransactionKernel::submit(  // NOLINT(readability-function-cognitive-co
     return {};
   };
 
-  if (auto checked = capacity_failure(pending_requests_,
+  if (auto checked = capacity_failure(pending_requests_ + deferred_requests_,
                                       pending_request_delta,
                                       capacity_.max_pending_requests,
                                       LifecycleTransactionCapacityKind::kPendingRequests);
@@ -487,6 +515,8 @@ LifecycleTransactionKernel::submit(  // NOLINT(readability-function-cognitive-co
 
   if (create_transaction) {
     transaction->occupied = true;
+    transaction->exposed = true;
+    transaction->admission = AdmissionMode::kOrdinary;
     transaction->id = next_transaction_id_++;
     transaction->state = LifecycleTransactionState::kQueued;
     transaction->fence_id = next_fence_id_++;
@@ -552,6 +582,366 @@ LifecycleTransactionKernel::submit(  // NOLINT(readability-function-cognitive-co
   }
 
   return receipt;
+}
+
+const LifecycleTransactionKernel::ReceiptRecord* LifecycleTransactionKernel::find_reservation(
+    LifecycleDeferredReservation reservation) const noexcept {
+  const ReceiptRecord* const record = find_receipt(reservation.receipt.receipt_id);
+  if (record == nullptr || record->exposed || !record->deferred ||
+      record->view.receipt.acceptance_sequence != reservation.receipt.acceptance_sequence ||
+      record->view.receipt.target != reservation.receipt.target ||
+      record->view.receipt.requested_stage != reservation.receipt.requested_stage ||
+      record->view.transaction_id != reservation.transaction_id ||
+      record->view.fence_id != reservation.fence_id) {
+    return nullptr;
+  }
+  return record;
+}
+
+expected<void, LifecycleTransactionKernelError>
+LifecycleTransactionKernel::check_deferred_conflicts(
+    const LifecycleTransactionRequest& request, LifecycleTransactionId exact_join,
+    const TransactionSlot* transaction) const noexcept {
+  if (exact_join != 0U) {
+    if (transaction == nullptr || !transaction->exposed ||
+        transaction->admission != AdmissionMode::kDeferred ||
+        transaction->compatibility != request.compatibility ||
+        transaction->deferred_target != request.target ||
+        transaction->deferred_requested_stage != request.requested_stage ||
+        transaction->effective_stage != request.effective_stage ||
+        !std::equal(transaction->members.begin(),
+                    transaction->members.end(),
+                    request.closure.begin(),
+                    request.closure.end()) ||
+        !std::any_of(receipts_.begin(), receipts_.end(), [exact_join](const auto& record) {
+          return record.exposed && record.view.transaction_id == exact_join &&
+                 record.view.state == LifecycleTransactionState::kWaitingForDrain;
+        })) {
+      return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+    }
+  }
+  for (const auto& existing : transactions_) {
+    if (existing.occupied && existing.id != exact_join &&
+        std::any_of(
+            request.closure.begin(), request.closure.end(), [&existing](OperatorInstanceId owner) {
+              return std::binary_search(existing.members.begin(), existing.members.end(), owner);
+            })) {
+      return make_unexpected(error(LifecycleTransactionKernelErrorCode::kSuccessorUnavailable));
+    }
+  }
+
+  return {};
+}
+
+void LifecycleTransactionKernel::reserve_deferred_fences(
+    std::span<const OperatorInstanceId> closure) noexcept {
+  for (const OperatorInstanceId owner : closure) {
+    if (FenceRecord* const fence = find_fence(owner); fence != nullptr) {
+      ++fence->reserved_holders;
+    } else {
+      fences_.push_back(
+          {.owner = owner, .holders = 0U, .reserved_holders = 1U, .failed_stopped = false});
+    }
+  }
+}
+
+expected<LifecycleDeferredReservation, LifecycleTransactionKernelError>
+LifecycleTransactionKernel::reserve_deferred(const LifecycleTransactionRequest& request,
+                                             LifecycleTransactionId exact_join) noexcept {
+  if (!ingress_open_) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kIngressClosed));
+  }
+  if (!is_lifecycle_forward_stage(request.requested_stage) ||
+      !is_lifecycle_forward_stage(request.effective_stage)) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidRestartStage));
+  }
+  if (!request_valid(request) || is_parameter_origin(request.origin)) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidRequest));
+  }
+  if (target_state_rejected(request.target_state)) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kTargetStateRejected));
+  }
+  if (next_receipt_id_ == 0U || next_acceptance_sequence_ == 0U ||
+      (exact_join == 0U && (next_transaction_id_ == 0U || next_fence_id_ == 0U))) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kIdentityExhausted));
+  }
+
+  TransactionSlot* transaction = exact_join == 0U ? nullptr : find_transaction(exact_join);
+  const auto conflicts = check_deferred_conflicts(request, exact_join, transaction);
+  if (!conflicts) {
+    return make_unexpected(conflicts.error());
+  }
+
+  const bool create_transaction = exact_join == 0U;
+  const std::size_t membership_delta = create_transaction ? request.closure.size() : 0U;
+  const std::size_t fence_delta =
+      create_transaction
+          ? static_cast<std::size_t>(std::count_if(
+                request.closure.begin(),
+                request.closure.end(),
+                [this](OperatorInstanceId owner) { return find_fence(owner) == nullptr; }))
+          : 0U;
+  struct ReservationCheck {
+    std::size_t used;
+    std::size_t delta;
+    std::size_t limit;
+    LifecycleTransactionCapacityKind kind;
+  };
+  const std::array checks{
+      ReservationCheck{pending_requests_ + deferred_requests_,
+                       1U,
+                       capacity_.max_pending_requests,
+                       LifecycleTransactionCapacityKind::kPendingRequests},
+      ReservationCheck{pending_transactions_ + deferred_transactions_,
+                       create_transaction ? 1U : 0U,
+                       capacity_.max_pending_transactions,
+                       LifecycleTransactionCapacityKind::kPendingTransactions},
+      ReservationCheck{receipts_.size(),
+                       1U,
+                       capacity_.max_receipts,
+                       LifecycleTransactionCapacityKind::kReceipts},
+      ReservationCheck{fences_.size(),
+                       fence_delta,
+                       capacity_.max_fenced_operators,
+                       LifecycleTransactionCapacityKind::kFencedOperators},
+      ReservationCheck{reserved_events_,
+                       request.structural_event_delta,
+                       capacity_.max_events,
+                       LifecycleTransactionCapacityKind::kEvents},
+      ReservationCheck{receipts_.size(),
+                       1U,
+                       capacity_.max_audit_records,
+                       LifecycleTransactionCapacityKind::kAuditRecords},
+      ReservationCheck{quiesce_records_,
+                       membership_delta,
+                       capacity_.max_quiesce_records,
+                       LifecycleTransactionCapacityKind::kQuiesceRecords},
+      ReservationCheck{rollback_records_,
+                       membership_delta,
+                       capacity_.max_rollback_records,
+                       LifecycleTransactionCapacityKind::kRollbackRecords},
+  };
+  for (const auto& check : checks) {
+    if (check.delta > check.limit || check.used > check.limit - check.delta) {
+      return make_unexpected(
+          error(LifecycleTransactionKernelErrorCode::kCapacityExceeded, check.kind));
+    }
+  }
+  if (create_transaction) {
+    transaction = find_free_transaction_slot();
+    if (transaction == nullptr) {
+      return make_unexpected(error(LifecycleTransactionKernelErrorCode::kCapacityExceeded,
+                                   LifecycleTransactionCapacityKind::kPendingTransactions));
+    }
+    transaction->occupied = true;
+    transaction->exposed = false;
+    transaction->admission = AdmissionMode::kDeferred;
+    transaction->id = next_transaction_id_++;
+    transaction->state = LifecycleTransactionState::kWaitingForDrain;
+    transaction->fence_id = next_fence_id_++;
+    transaction->effective_stage = request.effective_stage;
+    transaction->compatibility = request.compatibility;
+    transaction->deferred_target = request.target;
+    transaction->deferred_requested_stage = request.requested_stage;
+    transaction->has_explicit_intent = true;
+    transaction->members.assign(request.closure.begin(), request.closure.end());
+    transaction->gates.push_back({.target = request.target.id, .required = 0U, .satisfied = 0U});
+    reserve_deferred_fences(request.closure);
+    quiesce_records_ += membership_delta;
+    rollback_records_ += membership_delta;
+    ++deferred_transactions_;
+  }
+  const LifecycleRestartReceipt receipt{
+      .receipt_id = next_receipt_id_++,
+      .acceptance_sequence = next_acceptance_sequence_++,
+      .target = request.target,
+      .requested_stage = request.requested_stage,
+  };
+  receipts_.push_back({
+      .view = {.receipt = receipt,
+               .state = LifecycleTransactionState::kWaitingForDrain,
+               .transaction_id = transaction->id,
+               .coalesced_into_transaction = create_transaction ? 0U : transaction->id,
+               .related_transaction_id = 0U,
+               .fence_id = transaction->fence_id,
+               .effective_stage = transaction->effective_stage,
+               .candidate_generation = 0U},
+      .reserved_events = request.structural_event_delta,
+      .required_gate = gate_bit(required_gate(request.target_state)),
+      .exposed = false,
+      .deferred = true,
+  });
+  reserved_events_ += request.structural_event_delta;
+  ++deferred_requests_;
+  return LifecycleDeferredReservation{
+      .receipt = receipt, .transaction_id = transaction->id, .fence_id = transaction->fence_id};
+}
+
+expected<void, LifecycleTransactionKernelError>
+LifecycleTransactionKernel::preflight_commit_deferred(
+    LifecycleDeferredReservation reservation) const noexcept {
+  if (!ingress_open_) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kIngressClosed));
+  }
+  if (find_reservation(reservation) == nullptr) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kUnknownReceipt));
+  }
+  const TransactionSlot* const transaction = find_transaction(reservation.transaction_id);
+  if (transaction == nullptr || transaction->admission != AdmissionMode::kDeferred ||
+      (transaction->exposed &&
+       !std::any_of(receipts_.begin(), receipts_.end(), [&reservation](const auto& record) {
+         return record.exposed && record.view.transaction_id == reservation.transaction_id &&
+                record.view.state == LifecycleTransactionState::kWaitingForDrain;
+       }))) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+  }
+  return {};
+}
+
+expected<void, LifecycleTransactionKernelError> LifecycleTransactionKernel::commit_deferred(
+    LifecycleDeferredReservation reservation) noexcept {
+  if (const auto checked = preflight_commit_deferred(reservation); !checked) {
+    return make_unexpected(checked.error());
+  }
+  ReceiptRecord* const receipt = find_receipt(reservation.receipt.receipt_id);
+  TransactionSlot* const transaction = find_transaction(reservation.transaction_id);
+  // Exact joins share one target. Only accepted contributions strengthen its gate.
+  GateRecord& gate = transaction->gates.front();
+  gate.required = static_cast<std::uint8_t>(gate.required | receipt->required_gate);
+  receipt->exposed = true;
+  transaction->exposed = true;
+  return {};
+}
+
+expected<void, LifecycleTransactionKernelError> LifecycleTransactionKernel::abort_deferred(
+    LifecycleDeferredReservation reservation) noexcept {
+  if (find_reservation(reservation) == nullptr) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kUnknownReceipt));
+  }
+  const auto record =
+      std::find_if(receipts_.begin(), receipts_.end(), [&reservation](const auto& value) {
+        return value.view.receipt.receipt_id == reservation.receipt.receipt_id;
+      });
+  reserved_events_ -= record->reserved_events;
+  --deferred_requests_;
+  receipts_.erase(record);
+  if (!std::any_of(receipts_.begin(), receipts_.end(), [&reservation](const auto& value) {
+        return value.view.transaction_id == reservation.transaction_id;
+      })) {
+    TransactionSlot* const transaction = find_transaction(reservation.transaction_id);
+    // An accepted transaction retains its cut until the caller explicitly releases it.
+    if (!transaction->exposed) {
+      release_transaction(*transaction, false);
+    }
+  }
+  return {};
+}
+
+expected<void, LifecycleTransactionKernelError>
+LifecycleTransactionKernel::preflight_promote_deferred(
+    LifecycleTransactionId transaction_id) const noexcept {
+  const TransactionSlot* const transaction = find_transaction(transaction_id);
+  if (transaction == nullptr || !transaction->exposed) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kUnknownTransaction));
+  }
+  if (stop_requested_ || transaction->admission != AdmissionMode::kDeferred ||
+      pending_transactions_ != 0U) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+  }
+  bool has_contributor = false;
+  for (const auto& receipt : receipts_) {
+    if (receipt.view.transaction_id != transaction_id) {
+      continue;
+    }
+    if (!receipt.exposed) {
+      return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+    }
+    has_contributor =
+        has_contributor || receipt.view.state == LifecycleTransactionState::kWaitingForDrain;
+  }
+  if (!has_contributor) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+  }
+  return {};
+}
+
+expected<void, LifecycleTransactionKernelError> LifecycleTransactionKernel::promote_deferred(
+    LifecycleTransactionId transaction_id) noexcept {
+  if (const auto checked = preflight_promote_deferred(transaction_id); !checked) {
+    return make_unexpected(checked.error());
+  }
+  TransactionSlot* const transaction = find_transaction(transaction_id);
+  for (const OperatorInstanceId owner : transaction->members) {
+    FenceRecord* const fence = find_fence(owner);
+    --fence->reserved_holders;
+    ++fence->holders;
+  }
+  for (auto& receipt : receipts_) {
+    if (receipt.view.transaction_id == transaction_id &&
+        receipt.view.state == LifecycleTransactionState::kWaitingForDrain) {
+      receipt.view.state = LifecycleTransactionState::kQueued;
+      --deferred_requests_;
+      ++pending_requests_;
+    }
+  }
+  transaction->admission = AdmissionMode::kPromotedDeferred;
+  transaction->state = LifecycleTransactionState::kQueued;
+  --deferred_transactions_;
+  ++pending_transactions_;
+  return {};
+}
+
+expected<void, LifecycleTransactionKernelError>
+LifecycleTransactionKernel::terminalize_deferred_receipt(LifecycleRestartReceipt receipt,
+                                                         LifecycleTransactionState state) noexcept {
+  const auto view = inspect(receipt);
+  if (!view) {
+    return make_unexpected(view.error());
+  }
+  ReceiptRecord* const record = find_receipt(receipt.receipt_id);
+  if (!record->deferred || (state != LifecycleTransactionState::kWithdrawn &&
+                            state != LifecycleTransactionState::kDrainExpired &&
+                            state != LifecycleTransactionState::kCanceled)) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+  }
+  if (is_terminal(record->view.state)) {
+    if (record->view.state == state) {
+      return {};
+    }
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+  }
+  if (record->view.state != LifecycleTransactionState::kWaitingForDrain) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+  }
+  terminalize_receipt(*record, state);
+  TransactionSlot* const transaction = find_transaction(record->view.transaction_id);
+  GateRecord& gate = transaction->gates.front();
+  // Deferred gates cannot be acknowledged before promotion. Retain only the requirements of
+  // committed receipts still waiting on this cut, excluding reservations and terminal tombstones.
+  gate.required = 0U;
+  for (const auto& contributor : receipts_) {
+    if (contributor.exposed && contributor.view.transaction_id == transaction->id &&
+        contributor.view.state == LifecycleTransactionState::kWaitingForDrain) {
+      gate.required = static_cast<std::uint8_t>(gate.required | contributor.required_gate);
+    }
+  }
+  return {};
+}
+
+expected<void, LifecycleTransactionKernelError> LifecycleTransactionKernel::release_deferred(
+    LifecycleTransactionId transaction_id) noexcept {
+  TransactionSlot* const transaction = find_transaction(transaction_id);
+  if (transaction == nullptr) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kUnknownTransaction));
+  }
+  if (transaction->admission != AdmissionMode::kDeferred ||
+      std::any_of(receipts_.begin(), receipts_.end(), [transaction_id](const auto& receipt) {
+        return receipt.view.transaction_id == transaction_id && !is_terminal(receipt.view.state);
+      })) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+  }
+  release_transaction(*transaction, false);
+  return {};
 }
 
 expected<void, LifecycleTransactionKernelError> LifecycleTransactionKernel::begin_quiescing(
@@ -667,7 +1057,7 @@ void LifecycleTransactionKernel::request_stop(LifecycleTransactionId cause) noex
   ingress_open_ = false;
   stop_requested_ = true;
   for (auto& receipt : receipts_) {
-    if (!is_terminal(receipt.view.state)) {
+    if (receipt.exposed && !is_terminal(receipt.view.state)) {
       terminalize_receipt(receipt, LifecycleTransactionState::kCanceled, cause);
     }
   }
@@ -678,19 +1068,15 @@ LifecycleTransactionKernel::complete_stop_cleanup() noexcept {
   if (!stop_requested_) {
     return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
   }
+  if (std::any_of(transactions_.begin(), transactions_.end(), [](const auto& transaction) {
+        return transaction.occupied && transaction.admission == AdmissionMode::kDeferred;
+      })) {
+    return make_unexpected(error(LifecycleTransactionKernelErrorCode::kInvalidTransition));
+  }
   for (auto& transaction : transactions_) {
-    if (!transaction.occupied) {
-      continue;
+    if (transaction.occupied) {
+      release_transaction(transaction, false);
     }
-    candidate_generations_ -= transaction.candidates.size();
-    quiesce_records_ -= transaction.members.size();
-    rollback_records_ -= transaction.members.size();
-    transaction.members.clear();
-    transaction.candidates.clear();
-    transaction.gates.clear();
-    transaction.occupied = false;
-    transaction.id = 0U;
-    transaction.state = LifecycleTransactionState::kRejected;
   }
   fences_.clear();
   pending_requests_ = 0U;
@@ -704,7 +1090,8 @@ expected<void, LifecycleTransactionKernelError> LifecycleTransactionKernel::reti
       std::find_if(receipts_.begin(), receipts_.end(), [&receipt](const auto& value) {
         return value.view.receipt.receipt_id == receipt.receipt_id;
       });
-  if (record == receipts_.end() || record->view.receipt.receipt_id != receipt.receipt_id ||
+  if (record == receipts_.end() || !record->exposed ||
+      record->view.receipt.receipt_id != receipt.receipt_id ||
       record->view.receipt.acceptance_sequence != receipt.acceptance_sequence ||
       record->view.receipt.target != receipt.target ||
       record->view.receipt.requested_stage != receipt.requested_stage) {
@@ -721,7 +1108,8 @@ expected<void, LifecycleTransactionKernelError> LifecycleTransactionKernel::reti
 expected<LifecycleTransactionReceiptView, LifecycleTransactionKernelError>
 LifecycleTransactionKernel::inspect(LifecycleRestartReceipt receipt) const noexcept {
   const ReceiptRecord* const record = find_receipt(receipt.receipt_id);
-  if (record == nullptr || record->view.receipt.receipt_id != receipt.receipt_id ||
+  if (record == nullptr || !record->exposed ||
+      record->view.receipt.receipt_id != receipt.receipt_id ||
       record->view.receipt.acceptance_sequence != receipt.acceptance_sequence ||
       record->view.receipt.target != receipt.target ||
       record->view.receipt.requested_stage != receipt.requested_stage) {
@@ -733,7 +1121,7 @@ LifecycleTransactionKernel::inspect(LifecycleRestartReceipt receipt) const noexc
 expected<LifecycleTransactionState, LifecycleTransactionKernelError>
 LifecycleTransactionKernel::transaction_state(LifecycleTransactionId transaction) const noexcept {
   const TransactionSlot* const record = find_transaction(transaction);
-  if (record == nullptr) {
+  if (record == nullptr || !record->exposed) {
     return make_unexpected(error(LifecycleTransactionKernelErrorCode::kUnknownTransaction));
   }
   return record->state;
@@ -743,7 +1131,7 @@ expected<ParamGeneration, LifecycleTransactionKernelError>
 LifecycleTransactionKernel::candidate_generation(LifecycleTransactionId transaction,
                                                  OperatorInstanceId owner) const noexcept {
   const TransactionSlot* const record = find_transaction(transaction);
-  if (record == nullptr) {
+  if (record == nullptr || !record->exposed) {
     return make_unexpected(error(LifecycleTransactionKernelErrorCode::kUnknownTransaction));
   }
   const auto candidate = std::find_if(
@@ -759,7 +1147,7 @@ LifecycleTransactionKernel::candidate_generation(LifecycleTransactionId transact
 expected<LifecycleStage, LifecycleTransactionKernelError>
 LifecycleTransactionKernel::effective_stage(LifecycleTransactionId transaction) const noexcept {
   const TransactionSlot* const record = find_transaction(transaction);
-  if (record == nullptr) {
+  if (record == nullptr || !record->exposed) {
     return make_unexpected(error(LifecycleTransactionKernelErrorCode::kUnknownTransaction));
   }
   return record->effective_stage;
@@ -768,14 +1156,15 @@ LifecycleTransactionKernel::effective_stage(LifecycleTransactionId transaction) 
 expected<std::span<const OperatorInstanceId>, LifecycleTransactionKernelError>
 LifecycleTransactionKernel::transaction_members(LifecycleTransactionId transaction) const noexcept {
   const TransactionSlot* const record = find_transaction(transaction);
-  if (record == nullptr) {
+  if (record == nullptr || !record->exposed) {
     return make_unexpected(error(LifecycleTransactionKernelErrorCode::kUnknownTransaction));
   }
   return std::span<const OperatorInstanceId>{record->members};
 }
 
 bool LifecycleTransactionKernel::is_fenced(OperatorInstanceId owner) const noexcept {
-  return find_fence(owner) != nullptr;
+  const FenceRecord* const fence = find_fence(owner);
+  return fence != nullptr && (fence->holders != 0U || fence->failed_stopped);
 }
 
 }  // namespace holoscan::detail

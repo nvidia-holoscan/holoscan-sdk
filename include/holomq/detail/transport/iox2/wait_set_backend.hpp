@@ -33,6 +33,9 @@
 namespace holomq::detail::transport {
 
 class Runtime;
+#if defined(_WIN32)
+class Iox2ReusableWake;
+#endif
 
 class Iox2WaitSetBackend {
  public:
@@ -197,8 +200,11 @@ class Iox2WaitSetBackend {
   std::uint64_t next_handle_id_{1};
   std::vector<AttachmentEntry> attachments_;
   std::vector<WaitSetHandle> ready_handles_;
-  /// The wake's eventfd, owned by its attachment entry; -1 until \ref attach_wake succeeds.
+  /// The wake's platform descriptor, owned by its attachment entry; -1 until attachment succeeds.
   int wake_descriptor_{-1};
+#if defined(_WIN32)
+  std::shared_ptr<Iox2ReusableWake> wake_owner_;
+#endif
 };
 
 template <typename Payload>

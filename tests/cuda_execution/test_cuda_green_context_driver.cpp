@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -84,6 +85,10 @@ constexpr std::uintptr_t kSecondFakeGreenContextHandle = kFakeGreenContextHandle
 constexpr std::uintptr_t kFirstFakeStreamHandle =
     kFirstFakeGreenContextHandle + kFakeStreamHandleOffset;
 
+// Inject a distinct post-creation validation failure in an already-created Green Context.
+// Used by PostCreationValidationFailureReleasesAllOwnersAndAllowsRetry.
+enum class ContextValidationFailure { kResourceQuery, kSMCount, kContextConversion, kNullContext };
+
 // Captures fake CUDA Driver inputs, generated handles, failure injection, and cleanup order for
 // deterministic Green Context driver tests. Used by
 // CudaGreenContextDriver.StructuredPoolUsesZeroSplitFlagsAndNeverUsesWeakRemainder.
@@ -99,6 +104,8 @@ struct FakeDriverState {
   std::uint32_t next_descriptor{1U};
   std::uint32_t next_context{1U};
   std::optional<std::uint32_t> fail_context_create_index;
+  std::optional<CUgreenCtx> fail_context_validation;
+  ContextValidationFailure validation_failure{ContextValidationFailure::kResourceQuery};
   std::optional<unsigned int> split_available_units;
   std::optional<unsigned int> split_created_units;
   std::optional<CUgreenCtx> stream_observed_context;
@@ -266,14 +273,31 @@ CUresult fake_green_context_get_resource(CUgreenCtx context, CUdevResource* reso
   if (found == fake_state->context_sms.end()) {
     return CUDA_ERROR_INVALID_CONTEXT;
   }
+  if (fake_state->fail_context_validation == context &&
+      fake_state->validation_failure == ContextValidationFailure::kResourceQuery) {
+    return CUDA_ERROR_INVALID_CONTEXT;
+  }
   *resource = fake_state->device_resource;
   resource->sm.smCount = found->second;
+  if (fake_state->fail_context_validation == context &&
+      fake_state->validation_failure == ContextValidationFailure::kSMCount) {
+    resource->sm.smCount += 8U;
+  }
   return CUDA_SUCCESS;
 }
 
 CUresult fake_context_from_green_context(CUcontext* context, CUgreenCtx green_context) {
   if (context == nullptr || green_context == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
+  }
+  if (fake_state->fail_context_validation == green_context) {
+    if (fake_state->validation_failure == ContextValidationFailure::kContextConversion) {
+      return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    if (fake_state->validation_failure == ContextValidationFailure::kNullContext) {
+      *context = nullptr;
+      return CUDA_SUCCESS;
+    }
   }
   *context =
       reinterpret_cast<CUcontext>(handle_value(green_context) + kFakeCudaContextHandleOffset);
@@ -723,6 +747,66 @@ TEST(CudaGreenContextDriver, PoolDestructionReleasesMaterializedContextsInRevers
   ASSERT_EQ(state.destroyed_contexts.size(), state.created_contexts.size());
   EXPECT_EQ(state.destroyed_contexts[0], state.created_contexts[1]);
   EXPECT_EQ(state.destroyed_contexts[1], state.created_contexts[0]);
+}
+
+// REQ: MEM-GREENCTX-009
+// REQ: MEM-GREENCTX-013
+TEST(CudaGreenContextDriver, PostCreationValidationFailureReleasesAllOwnersAndAllowsRetry) {
+  // Key setup: Fail the second created context, after the pool owns both handles.
+  const std::array cases{
+      std::pair{ContextValidationFailure::kResourceQuery, "cuGreenCtxGetDevResource failed"},
+      std::pair{ContextValidationFailure::kSMCount, "green context SM count"},
+      std::pair{ContextValidationFailure::kContextConversion, "cuCtxFromGreenCtx failed"},
+      std::pair{ContextValidationFailure::kNullContext, "null CUcontext"}};
+  for (const auto& [failure, message] : cases) {
+    SCOPED_TRACE(static_cast<int>(failure));
+    auto state = make_state();
+    state.fail_context_validation = reinterpret_cast<CUgreenCtx>(kSecondFakeGreenContextHandle);
+    state.validation_failure = failure;
+    const FakeDriverScope scope(state);
+    {
+      CudaGreenContextPool::Config config;
+      config.num_partitions = 4U;
+      config.sms_per_partition = {16, 16, 16, 32};
+      CudaGreenContextPool pool(config);
+      auto rejected = pool.initialize_pool();
+      ASSERT_FALSE(rejected);
+      EXPECT_EQ(rejected.error().code, ErrorCode::kFailure);
+      const auto diagnostic = runtime_error_message(rejected.error());
+      EXPECT_NE(diagnostic.find(message), std::string::npos);
+      EXPECT_NE(diagnostic.find("partition 1"), std::string::npos);
+      ASSERT_EQ(state.created_contexts.size(), 2U);
+      ASSERT_EQ(state.destroyed_contexts.size(), 2U);
+      // Key assertion: Every failure rolls back owners in reverse order and permits a clean retry.
+      EXPECT_EQ(state.destroyed_contexts[0], state.created_contexts[1]);
+      EXPECT_EQ(state.destroyed_contexts[1], state.created_contexts[0]);
+      EXPECT_FALSE(pool.green_context(0U));
+      EXPECT_FALSE(pool.cuda_context(0U));
+
+      state.fail_context_validation.reset();
+      ASSERT_TRUE(pool.initialize_pool());
+      ASSERT_EQ(pool.num_partitions(), 4U);
+      ASSERT_EQ(state.created_contexts.size(), 6U);
+      for (std::uint32_t index = 0U; index < 4U; ++index) {
+        auto context = pool.green_context(index);
+        ASSERT_TRUE(context);
+        EXPECT_EQ(*context, state.created_contexts[index + 2U]);
+        EXPECT_TRUE(pool.cuda_context(index));
+      }
+      EXPECT_EQ(state.destroyed_contexts.size(), 2U);
+      ASSERT_TRUE(pool.deinitialize_pool());
+      ASSERT_EQ(state.destroyed_contexts.size(), 6U);
+      for (std::size_t index = 0U; index < 4U; ++index) {
+        EXPECT_EQ(state.destroyed_contexts[index + 2U], state.created_contexts[5U - index]);
+      }
+    }
+    // Neither explicit shutdown nor destruction may release an already rolled-back handle twice.
+    EXPECT_EQ(state.destroyed_contexts.size(), state.created_contexts.size());
+    for (const auto context : state.created_contexts) {
+      EXPECT_EQ(
+          std::count(state.destroyed_contexts.begin(), state.destroyed_contexts.end(), context), 1);
+    }
+  }
 }
 
 TEST(CudaGreenContextDriver, NestedFakeDriverScopesRestorePriorState) {

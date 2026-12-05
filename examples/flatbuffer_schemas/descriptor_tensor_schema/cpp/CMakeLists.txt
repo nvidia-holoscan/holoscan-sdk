@@ -42,3 +42,5 @@ install(FILES descriptor_frame.fbs
     DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/flatbuffer_schemas/descriptor_tensor_schema/cpp"
     COMPONENT holoscan-core-examples
 )
+
+holoscan_require_example_contract_evidence()

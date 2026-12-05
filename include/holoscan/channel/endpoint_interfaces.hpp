@@ -89,12 +89,12 @@ class HOLOSCAN_CORE_EXPORT WaitSetSubscriber {
   /// @brief Construct a subscriber with no wait context; one is built on the first wait.
   /// @note Defined out of line because the cached wait context is an incomplete type here, and a
   /// defaulted constructor would need its deleter instantiated for construction-time unwinding.
-  HOLOSCAN_CORE_EXPORT WaitSetSubscriber();
+  WaitSetSubscriber();
   WaitSetSubscriber(const WaitSetSubscriber&) = delete;
   WaitSetSubscriber& operator=(const WaitSetSubscriber&) = delete;
   WaitSetSubscriber(WaitSetSubscriber&&) = delete;
   WaitSetSubscriber& operator=(WaitSetSubscriber&&) = delete;
-  HOLOSCAN_CORE_EXPORT virtual ~WaitSetSubscriber();
+  virtual ~WaitSetSubscriber();
 
   /// @brief Attach this subscriber to an opaque backend wait set.
   /// @param wait_set Non-null backend-private wait-set address retained by the caller.
@@ -148,12 +148,11 @@ class HOLOSCAN_CORE_EXPORT WaitSetSubscriber {
 
   /// @brief Claim the subscriber's single wait-owner slot for one complete wait operation.
   /// @return An RAII claim, or \ref ErrorCode::kInvalidArgument when another owner is active.
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<WaitOwnerGuard, Error> claim_wait_owner() noexcept;
+  [[nodiscard]] expected<WaitOwnerGuard, Error> claim_wait_owner() noexcept;
 
   /// @brief Claim the owner slot and release a cached private wait context before handle creation.
   /// @return An RAII claim, or a checked ownership or detach error.
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<WaitOwnerGuard, Error>
-  claim_readiness_owner() noexcept;
+  [[nodiscard]] expected<WaitOwnerGuard, Error> claim_readiness_owner() noexcept;
 
   /// @brief Block until this subscriber may have a sample, the deadline expires, or a stop is
   /// requested.
@@ -202,14 +201,14 @@ class HOLOSCAN_CORE_EXPORT WaitSetSubscriber {
   /// @note Public subscriber helpers retain one owner claim across their complete receive loop and
   /// call \ref wait_for_readiness_claimed. This unclaimed entry point remains exported for existing
   /// direct callers and acquires its own claim.
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> wait_for_readiness(
+  [[nodiscard]] expected<void, Error> wait_for_readiness(
       std::chrono::steady_clock::time_point deadline, const std::stop_token* stop_token) noexcept;
 
   /// @brief Wait while the caller retains a successful \ref claim_wait_owner result.
   /// @param deadline Steady-clock coordinate after which the wait reports a timeout.
   /// @param stop_token Optional borrowed cancellation observer.
   /// @return Empty success when readiness may exist, or a checked wait error.
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> wait_for_readiness_claimed(
+  [[nodiscard]] expected<void, Error> wait_for_readiness_claimed(
       std::chrono::steady_clock::time_point deadline, const std::stop_token* stop_token) noexcept;
 
   /// @brief Return the private transport runtime used to build this subscriber's wait context.
@@ -401,21 +400,19 @@ class HOLOSCAN_CORE_EXPORT InlinePayloadReceiveGuard {
    * @param subscriber Subscriber whose active loan will be released by this guard.
    * @param payload Exact used payload prefix borrowed from the transport.
    * @param metadata Metadata carried by the borrowed sample. */
-  HOLOSCAN_CORE_EXPORT InlinePayloadReceiveGuard(InlinePayloadSubscriber& subscriber,
-                                                 std::span<const std::byte> payload,
-                                                 SampleMetadata metadata) noexcept;
+  InlinePayloadReceiveGuard(InlinePayloadSubscriber& subscriber, std::span<const std::byte> payload,
+                            SampleMetadata metadata) noexcept;
   InlinePayloadReceiveGuard(const InlinePayloadReceiveGuard&) = delete;
   InlinePayloadReceiveGuard& operator=(const InlinePayloadReceiveGuard&) = delete;
   /** @brief Move ownership of an active subscriber payload loan.
    * @param other Guard whose loan ownership is transferred. */
-  HOLOSCAN_CORE_EXPORT InlinePayloadReceiveGuard(InlinePayloadReceiveGuard&& other) noexcept;
+  InlinePayloadReceiveGuard(InlinePayloadReceiveGuard&& other) noexcept;
   /** @brief Replace this guard's payload loan with another guard's loan.
    * @param other Guard whose loan ownership is transferred.
    * @return Reference to this guard after releasing its previous loan. */
-  HOLOSCAN_CORE_EXPORT InlinePayloadReceiveGuard& operator=(
-      InlinePayloadReceiveGuard&& other) noexcept;
+  InlinePayloadReceiveGuard& operator=(InlinePayloadReceiveGuard&& other) noexcept;
   /// @brief Release the active subscriber payload loan, if any.
-  HOLOSCAN_CORE_EXPORT ~InlinePayloadReceiveGuard() noexcept;
+  ~InlinePayloadReceiveGuard() noexcept;
 
   /// @brief Return the exact used payload prefix while this guard remains live.
   /// @return Borrowed transport bytes, or an empty span after a move.
@@ -459,7 +456,7 @@ class HOLOSCAN_CORE_EXPORT InlinePayloadWaitSet {
   InlinePayloadWaitSet& operator=(InlinePayloadWaitSet&&) = delete;
 
   /// @brief Release the facade's backend reference; subscriber attachments may retain it longer.
-  HOLOSCAN_CORE_EXPORT virtual ~InlinePayloadWaitSet();
+  virtual ~InlinePayloadWaitSet();
 
   /// @brief Attach one event-enabled subscriber and return its wait-set-local identity.
   /// @param subscriber Subscriber whose backend port is retained by the attachment.
@@ -500,7 +497,7 @@ class HOLOSCAN_CORE_EXPORT InlinePayloadPublisher {
   InlinePayloadPublisher& operator=(const InlinePayloadPublisher&) = delete;
   InlinePayloadPublisher(InlinePayloadPublisher&&) = delete;
   InlinePayloadPublisher& operator=(InlinePayloadPublisher&&) = delete;
-  HOLOSCAN_CORE_EXPORT virtual ~InlinePayloadPublisher();
+  virtual ~InlinePayloadPublisher();
 
   /** @brief Send inline payload bytes.
    * @param payload Bytes to send.
@@ -508,8 +505,8 @@ class HOLOSCAN_CORE_EXPORT InlinePayloadPublisher {
    * @return Recipient count after accepted publication, including zero when no subscriber was
    * connected; a pre-submit error; \ref ErrorCode::kPublicationPartial for a known strict subset;
    * or \ref ErrorCode::kPublicationIndeterminate after an uncertain submit failure. */
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<std::uint32_t, Error> emit(
-      std::span<const std::byte> payload, const SampleMetadata& metadata);
+  [[nodiscard]] expected<std::uint32_t, Error> emit(std::span<const std::byte> payload,
+                                                    const SampleMetadata& metadata);
   /// @brief Publish while preserving the private submit-boundary disposition.
   /// @param payload Bytes to send.
   /// @param metadata Public sample metadata.
@@ -589,7 +586,7 @@ class HOLOSCAN_CORE_EXPORT InlinePayloadSubscriber : public WaitSetSubscriber {
   InlinePayloadSubscriber& operator=(const InlinePayloadSubscriber&) = delete;
   InlinePayloadSubscriber(InlinePayloadSubscriber&&) = delete;
   InlinePayloadSubscriber& operator=(InlinePayloadSubscriber&&) = delete;
-  HOLOSCAN_CORE_EXPORT virtual ~InlinePayloadSubscriber();
+  virtual ~InlinePayloadSubscriber();
 
   /// @brief Return whether this subscriber's service currently reports at least one publisher.
   /// @return True when a publisher is connected; false otherwise.
@@ -769,7 +766,7 @@ class HOLOSCAN_CORE_EXPORT TensorSchemaPayloadPublisher {
   TensorSchemaPayloadPublisher& operator=(const TensorSchemaPayloadPublisher&) = delete;
   TensorSchemaPayloadPublisher(TensorSchemaPayloadPublisher&&) = delete;
   TensorSchemaPayloadPublisher& operator=(TensorSchemaPayloadPublisher&&) = delete;
-  HOLOSCAN_CORE_EXPORT virtual ~TensorSchemaPayloadPublisher();
+  virtual ~TensorSchemaPayloadPublisher();
 
   /** @brief Reserve transport state and ownership for canonically indexed Tensor fields.
    * @param tensors Tensors retained through the configured local or interprocess transport path.
@@ -862,21 +859,19 @@ class HOLOSCAN_CORE_EXPORT TensorSchemaPayloadReceiveGuard {
  public:
   /** @brief Construct a guard for an active subscriber payload loan.
    * @param subscriber Subscriber whose active loan will be released by this guard. */
-  HOLOSCAN_CORE_EXPORT explicit TensorSchemaPayloadReceiveGuard(
-      TensorSchemaPayloadSubscriber& subscriber, std::span<const std::byte> payload = {}) noexcept;
+  explicit TensorSchemaPayloadReceiveGuard(TensorSchemaPayloadSubscriber& subscriber,
+                                           std::span<const std::byte> payload = {}) noexcept;
   TensorSchemaPayloadReceiveGuard(const TensorSchemaPayloadReceiveGuard&) = delete;
   TensorSchemaPayloadReceiveGuard& operator=(const TensorSchemaPayloadReceiveGuard&) = delete;
   /** @brief Move ownership of an active payload loan.
    * @param other Guard whose loan ownership is transferred. */
-  HOLOSCAN_CORE_EXPORT TensorSchemaPayloadReceiveGuard(
-      TensorSchemaPayloadReceiveGuard&& other) noexcept;
+  TensorSchemaPayloadReceiveGuard(TensorSchemaPayloadReceiveGuard&& other) noexcept;
   /** @brief Replace this guard's payload loan with another guard's loan.
    * @param other Guard whose loan ownership is transferred.
    * @return Reference to this guard after releasing its previous loan. */
-  HOLOSCAN_CORE_EXPORT TensorSchemaPayloadReceiveGuard& operator=(
-      TensorSchemaPayloadReceiveGuard&& other) noexcept;
+  TensorSchemaPayloadReceiveGuard& operator=(TensorSchemaPayloadReceiveGuard&& other) noexcept;
   /** @brief Release the active subscriber payload loan, if any. */
-  HOLOSCAN_CORE_EXPORT ~TensorSchemaPayloadReceiveGuard() noexcept;
+  ~TensorSchemaPayloadReceiveGuard() noexcept;
 
   /// @brief Return the exact used descriptor-envelope prefix while this guard remains live.
   /// @return Borrowed transport bytes, or an empty span after a move.
@@ -895,7 +890,7 @@ class HOLOSCAN_CORE_EXPORT TensorSchemaPayloadSubscriber : public WaitSetSubscri
   TensorSchemaPayloadSubscriber& operator=(const TensorSchemaPayloadSubscriber&) = delete;
   TensorSchemaPayloadSubscriber(TensorSchemaPayloadSubscriber&&) = delete;
   TensorSchemaPayloadSubscriber& operator=(TensorSchemaPayloadSubscriber&&) = delete;
-  HOLOSCAN_CORE_EXPORT virtual ~TensorSchemaPayloadSubscriber();
+  virtual ~TensorSchemaPayloadSubscriber();
 
   /// @brief Return whether this subscriber currently observes a publisher.
   /// @return True when a publisher is connected; false otherwise.

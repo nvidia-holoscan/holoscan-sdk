@@ -13,6 +13,8 @@ from holoscan.schema import Header, Image, Imu, String, TensorPacket, Time
 from holoscan.schema.geometry import Matrix3f, Quaternionf, Vector3f
 from holoscan.schema.image import (
     UNKNOWN_IMAGE_SIGNIFICANT_BITS,
+    ChromaLocation,
+    ColorRange,
     ColorSpace,
     ImageEncoding,
     ImagePlaneLayout,
@@ -195,6 +197,8 @@ class ImageSource(hs.Operator):
             width=3,
             encoding=ImageEncoding.MONO8,
             color_space=ColorSpace.UNSPECIFIED,
+            color_range=ColorRange.LIMITED,
+            chroma_location=ChromaLocation.LEFT,
             significant_bits=UNKNOWN_IMAGE_SIGNIFICANT_BITS,
             exposure_time_ns=31,
             gain=1.5,
@@ -536,6 +540,9 @@ def test_image_round_trip_uses_custom_validation_and_preserves_tensor_lifetime()
     assert image.encoding is ImageEncoding.MONO8
     assert UNKNOWN_IMAGE_SIGNIFICANT_BITS == 255
     assert image.significant_bits == UNKNOWN_IMAGE_SIGNIFICANT_BITS
+    # The YUV code range and chroma siting a producer states survive the native round trip.
+    assert image.color_range is ColorRange.LIMITED
+    assert image.chroma_location is ChromaLocation.LEFT
     assert image.plane_layouts == []
     assert set(image.tensors) == {"data"}
     assert image.data.__class__ is hs.Tensor
@@ -549,6 +556,8 @@ def test_image_round_trip_uses_custom_validation_and_preserves_tensor_lifetime()
 # REQ: SCHEMA-PY-005
 # REQ: SCHEMA-PY-004
 # REQ: GRAPH-045
+# REQ: GRAPH-048
+# REQ: GRAPH-051
 @pytest.mark.parametrize(
     ("encoding", "channels"),
     [(ImageEncoding.RGB16, 3), (ImageEncoding.RGBA16, 4)],
@@ -616,6 +625,8 @@ def test_16_bit_image_tensor_field_projects_into_python_tensor_input(encoding, c
     assert isinstance(projection, hs.tensor.TensorProjection)
     assert projection.field_name == "data"
     assert projection.source.name == "out"
+    assert projection.graph_valid
+    assert repr(projection) == "<TensorProjection source.out field='data'>"
     with pytest.raises(
         hs.errors.InvalidArgumentError, match="GRAPH_PROJECTED_TENSOR_FIELD_UNKNOWN"
     ):
@@ -639,6 +650,8 @@ def test_16_bit_image_tensor_field_projects_into_python_tensor_input(encoding, c
 
 
 # REQ: GRAPH-045
+# REQ: GRAPH-048
+# REQ: GRAPH-051
 def test_tensor_field_projection_rejects_invalid_python_authoring():
     # Key setup: Reuse one generated Image output declaration across projection boundary failures.
     class Source(hs.Operator):

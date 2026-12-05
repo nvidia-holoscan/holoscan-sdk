@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 #include <holoscan/vision/holoscan_vision_export.h>
 #include <holoscan/core/errors.hpp>
@@ -73,6 +74,11 @@ HOLOSCAN_PARAM_SCHEMA(
 /// without copying pixel storage.
 class HOLOSCAN_VISION_EXPORT BayerDemosaicOp final : public Operator<BayerDemosaicOpParams> {
  public:
+  /// @brief Return the provider-owned identity for this exact concrete Operator.
+  /// @return Process-lifetime token while the Vision provider remains loaded.
+  [[nodiscard]] static const void* graph_operator_type_token(
+      std::type_identity<BayerDemosaicOp>) noexcept;
+
   /// @brief Construct an operator whose metadata scratch is prepared in `start()`.
   BayerDemosaicOp();
 

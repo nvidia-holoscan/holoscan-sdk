@@ -10,6 +10,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,6 +29,7 @@ inline constexpr std::string_view kSourceCUDAStream{"source_cuda_stream"};
 inline constexpr std::string_view kFixedTensorBuffer{"fixed_tensor_buffer"};
 inline constexpr std::string_view kCompleteTensorShapeBounds{"complete_tensor_shape_bounds"};
 inline constexpr std::string_view kImmutableCaptureState{"immutable_capture_state"};
+inline constexpr std::string_view kGPUResidentDeviceOnlyPolicy{"gpu_resident_device_only_policy"};
 inline constexpr std::string_view kExactTensorShape{"exact_tensor_shape"};
 inline constexpr std::string_view kRuntimePoolTensorOutput{"runtime_pool_tensor_output"};
 inline constexpr std::string_view kSingleTensorEmit{"single_tensor_emit"};
@@ -37,6 +39,24 @@ inline constexpr std::string_view kInternalCUDADeviceBuffer{"internal_cuda_devic
 inline constexpr std::string_view kCaptureCompatibleBoundaryBuffer{
     "capture_compatible_boundary_buffer"};
 }  // namespace cuda_graph_execution_rule
+
+/// Return the recorded GPU-resident selection reason after ordinary region admission.
+[[nodiscard]] std::string gpu_resident_selection_reason(const ExecutionPlanState& state,
+                                                        const CUDAGraphCapturePlanRecord& capture,
+                                                        const ExecutionPartitionRecord& partition,
+                                                        const CudaComputeStreamPlanRecord& stream);
+
+/// Identify a host policy that the persistent device graph cannot execute.
+struct GPUResidentPolicyViolation {
+  VertexId owner{};
+  PortId port{};
+  std::string_view reason;
+};
+
+/// Validate the complete member and connection policy before selecting or starting a device graph.
+/// Ordinary host source triggers remain governed by CUDA Graph region admission.
+[[nodiscard]] std::optional<GPUResidentPolicyViolation> gpu_resident_policy_violation(
+    const ExecutionPlanState& state, const CUDAGraphCapturePlanRecord& capture);
 
 /// Hold physically admitted fused-region plans and stable admission errors.
 struct CUDAGraphExecutionLoweringResult {

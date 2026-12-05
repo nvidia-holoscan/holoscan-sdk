@@ -13,7 +13,9 @@
 #include "../../src/channel/channel_tensor_test_access.hpp"
 #include "../../src/channel/holomq_tensor.hpp"
 #include "../../src/channel/tensor_stream_readiness.hpp"
+#include "../../src/core/domain/tensor_access.hpp"
 #include "../../src/runtime/channel_runtime_binding_access.hpp"
+#include "../../src/runtime/runtime_tensor_publisher.hpp"
 #include "../common/allocation_counter.hpp"
 #include "../common/cuda_test_utils.hpp"
 #include "channel_holomq_test_support.hpp"
@@ -27,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -39,11 +42,13 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #include <tuple>
 
 using namespace holoscan::channel_test;  // NOLINT(build/namespaces)
@@ -299,6 +304,7 @@ TEST(ChannelTensorTest, HoloMQBufferTensorOwnsMutableLease) {
 
 // Verifies an imported HoloMQ view becomes a read-only Tensor and keeps the imported lease checked
 // out until the Tensor is released.
+// REQ: CHAN-048
 TEST(ChannelTensorTest, HoloMQConstBufferTensorOwnsReadOnlyImportLease) {
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -404,6 +410,7 @@ TEST(ChannelTensorTest, HoloMQBufferTensorRejectsStridedExtentExceedingLeaseSize
 
 // Verifies host synchronization on an unsynchronized HoloMQ import consumes the ready generation
 // carried by the BufferHandle before exposing producer data to CPU access.
+// REQ: CHAN-056
 TEST(ChannelTensorTest, HoloMQImportedHostTensorWaitsForProducerReadiness) {
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -463,6 +470,7 @@ TEST(ChannelTensorTest, HoloMQImportedHostTensorWaitsForProducerReadiness) {
 
 // Verifies the interprocess Tensor descriptor captures the Tensor view metadata and embedded
 // HoloMQ buffer handle without exposing HoloMQ details to the public Tensor API.
+// REQ: CHAN-049
 TEST(ChannelTensorTest, HoloMQTensorDescriptorCapturesTensorMetadata) {
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -526,6 +534,7 @@ TEST(ChannelTensorTest, HoloMQTensorDescriptorCapturesTensorMetadata) {
 // Verifies schema-extracted Tensor metadata can be paired with a HoloMQ BufferHandle to build the
 // same descriptor shape used by the cross-process import path, without requiring a live Tensor
 // object at descriptor construction time.
+// REQ: CHAN-049
 TEST(ChannelTensorTest, HoloMQTensorDescriptorCanBeBuiltFromTensorMetadata) {
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -628,6 +637,7 @@ TEST(ChannelTensorTest, DescriptorEndpointPublishesBufferHandlePayloadDescriptor
 
 // Verifies a descriptor plus imported HoloMQ ConstBuffer can reconstruct a read-only Tensor view
 // with the expected shape, dtype, strides, and backing storage lifetime.
+// REQ: CHAN-049
 TEST(ChannelTensorTest, HoloMQConstBufferTensorCanBeWrappedFromDescriptor) {
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -681,6 +691,7 @@ TEST(ChannelTensorTest, HoloMQConstBufferTensorCanBeWrappedFromDescriptor) {
 
 // Verifies descriptor packing fails closed rather than truncating Tensor metadata when the rank is
 // larger than the fixed descriptor capacity.
+// REQ: CHAN-049
 TEST(ChannelTensorTest, HoloMQTensorDescriptorRejectsUnsupportedRank) {
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -833,7 +844,11 @@ TEST(ChannelTensorTest, HoloMQBufferTensorEmitRetainsOwnerUntilSubscriberRelease
 //   publisher --[kBufferHandle, device pool, S0 blocked]--> subscriber (S1)
 //   S1 captures S0 fence via synchronize_for_consumer_stream; slot held until S1 drains.
 // REQ: CHAN-143
+// REQ: CHAN-056
 TEST(ChannelTensorTest, HoloMQBufferTensorLocalClosePreservesImportedDeviceTensorStreamContract) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows device-pool buffer import requires native VMM handle exchange";
+#else
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
   ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
@@ -958,6 +973,7 @@ TEST(ChannelTensorTest, HoloMQBufferTensorLocalClosePreservesImportedDeviceTenso
   EXPECT_TRUE(
       wait_until([&fixture, &reused]() { return try_acquire_buffer(fixture->pool, reused); },
                  std::chrono::seconds(2)));
+#endif  // defined(_WIN32)
 }
 
 // Verifies a read-only imported Tensor can be relayed without releasing its pool claim before the
@@ -1066,7 +1082,11 @@ TEST(ChannelTensorTest, HoloMQImportedTensorRelayRetainsLeaseUntilDownstreamRece
 //
 //   upstream_pub --[kBufferHandle, S0 blocked]--> upstream_sub --[relay]-->
 //   downstream_pub --> downstream_sub (S1 must capture S0 fence; slot held until S1 drains)
+// REQ: CHAN-057
 TEST(ChannelTensorTest, HoloMQImportedTensorRelayPreservesStreamOrdering) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows device-pool buffer import requires native VMM handle exchange";
+#else
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
   ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
@@ -1202,6 +1222,7 @@ TEST(ChannelTensorTest, HoloMQImportedTensorRelayPreservesStreamOrdering) {
   EXPECT_TRUE(
       wait_until([&fixture, &reused]() { return try_acquire_buffer(fixture->pool, reused); },
                  std::chrono::seconds(2)));
+#endif  // defined(_WIN32)
 }
 
 // Verifies direct Tensor channels can use the BufferHandle transfer mode to send a HoloMQ-backed
@@ -1209,6 +1230,8 @@ TEST(ChannelTensorTest, HoloMQImportedTensorRelayPreservesStreamOrdering) {
 //
 //   parent publisher --[kBufferHandle, IPC]--> child subscriber
 //   Handshake via pipes: child signals ready (code=1), parent publishes, child validates.
+// REQ: CHAN-048
+// REQ: CHAN-049
 TEST(ChannelTensorTest, HoloMQBufferTensorChannelMaterializesImportedTensorInChild) {
   const char* const child_exe = HOLOSCAN_CHANNEL_TENSOR_INTERPROCESS_CHILD_EXE;
   ASSERT_NE(child_exe[0], '\0') << "HOLOSCAN_CHANNEL_TENSOR_INTERPROCESS_CHILD_EXE not configured";
@@ -1220,31 +1243,15 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelMaterializesImportedTensorInChi
   options.tensor_transfer_mode = holoscan::ChannelTensorTransferMode::kBufferHandle;
   const std::string channel_name = make_unique_channel_name();
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    const std::string expected_bytes = std::to_string(kHoloMQTensorBufferBytes);
-    const std::string expected_seed = std::to_string(kHoloMQTensorPatternSeed);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_NAME", channel_name.c_str(), 1));
-    static_cast<void>(
-        ::setenv("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES", expected_bytes.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED", expected_seed.c_str(), 1));
-    ::execl(child_exe, "channel_tensor_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup = ChildProcessCleanup::spawn(
+      child_exe,
+      {{"HOLOSCAN_CHANNEL_TENSOR_NAME", channel_name},
+       {"HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES", std::to_string(kHoloMQTensorBufferBytes)},
+       {"HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED", std::to_string(kHoloMQTensorPatternSeed)}},
+      "HOLOSCAN_CHANNEL_TENSOR_RESULT_FD",
+      "HOLOSCAN_CHANNEL_TENSOR_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -1264,10 +1271,10 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelMaterializesImportedTensorInChi
   std::uint8_t ready_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ready_code, sizeof(ready_code)));
   if (ready_code != 1U) {
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    FAIL() << "child failed before subscriber-ready handshake; exit=" << WEXITSTATUS(status)
+    ASSERT_TRUE(status.exited);
+    FAIL() << "child failed before subscriber-ready handshake; exit=" << status.exit_code
            << " validation code " << static_cast<unsigned>(ready_code);
   }
 
@@ -1292,7 +1299,7 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelMaterializesImportedTensorInChi
 
   std::string last_emit_error;
   bool child_exited_early = false;
-  int child_status = 0;
+  holoscan::channel_test::ProcessStatus child_status{};
   std::uint8_t early_child_code = 0xffU;
   const bool delivered = wait_until(
       [&publisher,
@@ -1311,7 +1318,7 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelMaterializesImportedTensorInChi
         if (!published && published.error().code != holoscan::ErrorCode::kNotReady) {
           last_emit_error = holoscan::runtime_error_message(published.error());
         }
-        const pid_t waited = ::waitpid(child, &child_status, WNOHANG);
+        const auto waited = child_cleanup.poll(&child_status);
         if (waited == child) {
           child_exited_early = true;
           static_cast<void>(
@@ -1323,8 +1330,8 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelMaterializesImportedTensorInChi
       std::chrono::seconds(5));
   if (child_exited_early) {
     child_cleanup.close_result();
-    ASSERT_TRUE(WIFEXITED(child_status));
-    FAIL() << "child exited before parent published; exit=" << WEXITSTATUS(child_status)
+    ASSERT_TRUE(child_status.exited);
+    FAIL() << "child exited before parent published; exit=" << child_status.exit_code
            << " validation code " << static_cast<unsigned>(early_child_code);
   }
   ASSERT_TRUE(delivered) << "failed to publish Tensor BufferHandle payload to child: "
@@ -1334,10 +1341,10 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelMaterializesImportedTensorInChi
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 }
@@ -1347,7 +1354,12 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelMaterializesImportedTensorInChi
 //
 //   parent publisher --[kBufferHandle, IPC, device pool, S0 blocked]--> child subscriber
 //   Child reports stream-wait enqueued (code=2) before parent releases S0; validates data.
+// REQ: CHAN-059
 TEST(ChannelTensorTest, HoloMQBufferTensorChannelOrdersStreamsAcrossProcesses) {
+#if defined(_WIN32)
+  GTEST_SKIP()
+      << "Windows cross-process device stream ordering requires native VMM handle exchange";
+#else
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
   ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
@@ -1361,32 +1373,16 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelOrdersStreamsAcrossProcesses) {
   options.tensor_transfer_mode = holoscan::ChannelTensorTransferMode::kBufferHandle;
   const std::string channel_name = make_unique_channel_name();
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    const std::string expected_bytes = std::to_string(kHoloMQTensorBufferBytes);
-    const std::string expected_seed = std::to_string(kHoloMQTensorPatternSeed);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_NAME", channel_name.c_str(), 1));
-    static_cast<void>(
-        ::setenv("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES", expected_bytes.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED", expected_seed.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_DEVICE_ASYNC", "1", 1));
-    ::execl(child_exe, "channel_tensor_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup = ChildProcessCleanup::spawn(
+      child_exe,
+      {{"HOLOSCAN_CHANNEL_TENSOR_NAME", channel_name},
+       {"HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES", std::to_string(kHoloMQTensorBufferBytes)},
+       {"HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED", std::to_string(kHoloMQTensorPatternSeed)},
+       {"HOLOSCAN_CHANNEL_TENSOR_DEVICE_ASYNC", "1"}},
+      "HOLOSCAN_CHANNEL_TENSOR_RESULT_FD",
+      "HOLOSCAN_CHANNEL_TENSOR_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto fixture = make_holomq_device_pool_fixture();
   ASSERT_NE(fixture, nullptr);
@@ -1461,12 +1457,13 @@ TEST(ChannelTensorTest, HoloMQBufferTensorChannelOrdersStreamsAcrossProcesses) {
   child_cleanup.close_result();
   ASSERT_EQ(cudaStreamSynchronize(producer_stream.get()), cudaSuccess);
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
+#endif  // defined(_WIN32)
 }
 
 class CudaCrossProcessTensorRetirementTest
@@ -1474,61 +1471,40 @@ class CudaCrossProcessTensorRetirementTest
 
 // A fresh exec'd consumer imports through the production Channel, with fast and gated readers.
 // A killed peer deliberately leaves its shared lease elevated; it must never be reclaimed early.
-// REQ: TENSOR-STORAGE-012
+// REQ: MQ-TRANSFER-002
 TEST_P(CudaCrossProcessTensorRetirementTest, FanoutLeaseOrPeerDeathCannotReusePendingGpuStorage) {
+#if defined(_WIN32)
+  if (!std::get<0>(GetParam())) {
+    GTEST_SKIP()
+        << "Windows device-pool cross-process retirement requires native VMM handle exchange";
+  }
+#endif
   if (!holoscan::test::has_cuda_device()) {
     GTEST_SKIP() << "CUDA device unavailable";
   }
   const auto [pinned, sdk, kill_peer] = GetParam();
   const auto channel_name = make_unique_channel_name();
-  std::array<int, 2U> results{};
-  std::array<int, 2U> commands{};
-  ASSERT_EQ(::pipe(results.data()), 0);
-  ASSERT_EQ(::pipe(commands.data()), 0);
-  // posix_spawn avoids running allocator/environment code after fork of a CUDA process.
-  std::vector<std::string> environment;
-  for (char** variable = ::environ; *variable != nullptr; ++variable) {
-    environment.emplace_back(*variable);
-  }
-  const auto add_environment = [&](std::string name, const std::string& value) {
-    environment.push_back(std::move(name) + "=" + value);
-  };
-  add_environment("HOLOSCAN_CHANNEL_TENSOR_RESULT_FD", std::to_string(results[1]));
-  add_environment("HOLOSCAN_CHANNEL_TENSOR_START_FD", std::to_string(commands[0]));
-  add_environment("HOLOSCAN_CHANNEL_TENSOR_NAME", channel_name);
-  add_environment("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES",
-                  std::to_string(kHoloMQTensorBufferBytes));
-  add_environment("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED",
-                  std::to_string(kHoloMQTensorPatternSeed));
-  add_environment("HOLOSCAN_CHANNEL_TENSOR_FANOUT", "1");
-  add_environment("HOLOSCAN_CHANNEL_TENSOR_SDK_STREAMS", sdk ? "1" : "0");
-  add_environment("HOLOSCAN_CHANNEL_TENSOR_HOLD_LEASE", kill_peer ? "1" : "0");
-  std::vector<char*> envp;
-  envp.reserve(environment.size() + 1U);
-  for (auto& entry : environment) {
-    envp.push_back(entry.data());
-  }
-  envp.push_back(nullptr);
-  posix_spawn_file_actions_t actions;
-  ASSERT_EQ(posix_spawn_file_actions_init(&actions), 0);
-  ASSERT_EQ(posix_spawn_file_actions_addclose(&actions, results[0]), 0);
-  ASSERT_EQ(posix_spawn_file_actions_addclose(&actions, commands[1]), 0);
-  const char* const executable = HOLOSCAN_CHANNEL_TENSOR_INTERPROCESS_CHILD_EXE;
-  std::array<char*, 2U> args{const_cast<char*>(executable), nullptr};
-  pid_t child{};
-  const auto spawned = posix_spawn(&child, executable, &actions, nullptr, args.data(), envp.data());
-  static_cast<void>(posix_spawn_file_actions_destroy(&actions));
-  ASSERT_EQ(spawned, 0);
-  ::close(results[1]);
-  ::close(commands[0]);
-  ChildProcessCleanup child_cleanup{child, results[0], commands[1]};
+  auto child_cleanup = ChildProcessCleanup::spawn(
+      HOLOSCAN_CHANNEL_TENSOR_INTERPROCESS_CHILD_EXE,
+      {{"HOLOSCAN_CHANNEL_TENSOR_NAME", channel_name},
+       {"HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES", std::to_string(kHoloMQTensorBufferBytes)},
+       {"HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED", std::to_string(kHoloMQTensorPatternSeed)},
+       {"HOLOSCAN_CHANNEL_TENSOR_FANOUT", "1"},
+       {"HOLOSCAN_CHANNEL_TENSOR_SDK_STREAMS", sdk ? "1" : "0"},
+       {"HOLOSCAN_CHANNEL_TENSOR_HOLD_LEASE", kill_peer ? "1" : "0"}},
+      "HOLOSCAN_CHANNEL_TENSOR_RESULT_FD",
+      "HOLOSCAN_CHANNEL_TENSOR_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
   const auto receive_status = [&]() {
-    pollfd descriptor{.fd = child_cleanup.result_fd(), .events = POLLIN, .revents = 0};
-    if (::poll(&descriptor, 1U, 5000) <= 0) {
-      return -1;
-    }
     std::uint8_t status{};
-    return read_exact(descriptor.fd, &status, sizeof(status)) ? static_cast<int>(status) : -1;
+    return holoscan::test::subprocess::read_exact(
+               child_cleanup.result_fd(),
+               &status,
+               sizeof(status),
+               std::chrono::steady_clock::now() + std::chrono::milliseconds{5000})
+               ? static_cast<int>(status)
+               : -1;
   };
   auto fixture =
       pinned ? make_holomq_pinned_host_pool_fixture() : make_holomq_device_pool_fixture();
@@ -1591,12 +1567,17 @@ TEST_P(CudaCrossProcessTensorRetirementTest, FanoutLeaseOrPeerDeathCannotReusePe
     EXPECT_FALSE(fixture->pool.acquire()) << "IPC lease dropped before slow GPU read completed";
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
-  int status{};
+  holoscan::channel_test::ProcessStatus status{};
   if (kill_peer) {
-    ASSERT_EQ(::kill(child, SIGKILL), 0);
+    ASSERT_TRUE(child_cleanup.terminate());
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFSIGNALED(status));
-    EXPECT_EQ(WTERMSIG(status), SIGKILL);
+#if defined(_WIN32)
+    ASSERT_TRUE(status.terminated_by_owner);
+    EXPECT_EQ(status.exit_code, holoscan::test::subprocess::kForcedTerminationExitCode);
+#else
+    ASSERT_TRUE((status.signal != 0));
+    EXPECT_EQ(status.signal, SIGKILL);
+#endif
     // Peer death is not completion evidence. The existing contract keeps this slot unavailable.
     static_cast<void>(publisher->update_connections());
     EXPECT_FALSE(fixture->pool.acquire());
@@ -1607,8 +1588,8 @@ TEST_P(CudaCrossProcessTensorRetirementTest, FanoutLeaseOrPeerDeathCannotReusePe
   ASSERT_TRUE(write_exact(child_cleanup.start_fd(), &kOpenSlow, sizeof(kOpenSlow)));
   EXPECT_EQ(receive_status(), 0);
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   std::optional<holomq::Buffer> recycled;
   ASSERT_TRUE(wait_until(
       [&] {
@@ -1737,7 +1718,11 @@ TEST(ChannelTensorTest, NullReadinessStreamClearsItsLifetimeAndPendingWait) {
   EXPECT_TRUE(readiness.consumer(cudaStreamPerThread));
 }
 
+// REQ: CHAN-056
 TEST(ChannelTensorTest, ImportedTensorNullStreamAsyncCopyCompletesBeforeReturning) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows device-pool buffer import requires native VMM handle exchange";
+#else
   holoscan::test::skip_without_cuda_device();
   if (testing::Test::IsSkipped()) {
     return;
@@ -1795,9 +1780,14 @@ TEST(ChannelTensorTest, ImportedTensorNullStreamAsyncCopyCompletesBeforeReturnin
   }
   imported = holoscan::Tensor{};
   EXPECT_TRUE(fixture->pool.acquire().has_value());
+#endif  // defined(_WIN32)
 }
 
+// REQ: CHAN-056
 TEST(ChannelTensorTest, BlockingImportedTensorCopyDoesNotRetainItsTemporaryStream) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows device-pool buffer import requires native VMM handle exchange";
+#else
   holoscan::test::skip_without_cuda_device();
   if (testing::Test::IsSkipped()) {
     return;
@@ -1839,6 +1829,163 @@ TEST(ChannelTensorTest, BlockingImportedTensorCopyDoesNotRetainItsTemporaryStrea
   std::optional<holomq::Buffer> reused;
   EXPECT_TRUE(wait_until([&] { return try_acquire_buffer(fixture->pool, reused); },
                          std::chrono::seconds(2)));
+#endif  // defined(_WIN32)
+}
+
+namespace {
+
+struct PublisherStatusQueryObservation {
+  const holoscan::detail::RuntimeTensorPublisher<holoscan::ManualTensorPublisher>* publisher{};
+  std::uint32_t entered{};
+  std::uint32_t completed{};
+};
+
+struct PublisherStatusQueryOwner {
+  std::shared_ptr<holoscan::DLManagedTensorContext> context;
+  std::weak_ptr<PublisherStatusQueryObservation> observation;
+
+  ~PublisherStatusQueryOwner() {
+    const auto query = observation.lock();
+    if (!query) {
+      return;
+    }
+    ++query->entered;
+    EXPECT_EQ(context.use_count(), 1);
+    EXPECT_FALSE(query->publisher->lock()->has_subscribers());
+    ++query->completed;
+    std::fputs("publisher callback status query completed\n", stderr);
+  }
+};
+
+void rejected_publication_queries_publisher_status() {
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  auto fixture = make_holomq_pinned_host_pool_fixture();
+  ASSERT_NE(fixture, nullptr);
+  auto runtime = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  holoscan::ChannelOptions options{};
+  options.tensor_transfer_mode = holoscan::ChannelTensorTransferMode::kBufferHandle;
+  auto created = create_tensor_publisher(*runtime, make_unique_channel_name(), options);
+  ASSERT_TRUE(created);
+  const holoscan::detail::RuntimeTensorPublisher<holoscan::ManualTensorPublisher> publisher{
+      std::move(*created)};
+  // Expiration disables queries before endpoint teardown, including assertion/exception unwinding.
+  const auto observation = std::make_shared<PublisherStatusQueryObservation>();
+  observation->publisher = &publisher;
+  auto buffer = fixture->pool.acquire();
+  ASSERT_TRUE(buffer);
+  const std::array<int64_t, 1> shape{static_cast<int64_t>(kHoloMQTensorBufferBytes)};
+  auto tensor = holoscan::channel_internal::make_tensor_from_holomq_buffer(
+      shape, DLDataType{kDLUInt, 8, 1}, std::nullopt, std::move(*buffer));
+  ASSERT_TRUE(tensor);
+  auto owner = std::make_shared<PublisherStatusQueryOwner>();
+  owner->context = holoscan::detail::TensorAccess::context(*tensor);
+  owner->observation = observation;
+  holoscan::Tensor observed{
+      std::shared_ptr<holoscan::DLManagedTensorContext>{owner, owner->context.get()}};
+  *tensor = holoscan::Tensor{};
+  owner.reset();
+  EXPECT_EQ(observation->entered, 0U);
+
+  // Missing required recipients retire the unsent envelope and invoke its real release callback
+  // before emit returns. The BufferHandle pool and context enclose the publisher's lifetime.
+  auto result = publisher.lock()->emit(std::move(observed));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, holoscan::ErrorCode::kNotReady);
+  EXPECT_EQ(observation->entered, 1U);
+  EXPECT_EQ(observation->completed, 1U);
+}
+
+}  // namespace
+
+// Qualifies private-wrapper callback status access, not nested graph Output emission semantics.
+// REQ: RUNTIME-100
+TEST(ChannelTensorDeathTest, RejectedPublicationFinalOwnerCanQueryPublisherStatus) {
+  if (!holoscan::test::has_cuda_device()) {
+    GTEST_SKIP() << "No CUDA device is available";
+  }
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        // A regressed nonrecursive gate must fail in a bounded child, not hang the test runner.
+        alarm(15);
+        rejected_publication_queries_publisher_status();
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0),
+      "publisher callback status query completed");
+}
+
+// Raw BufferHandle maintenance drops unsent loans without adding subscriber traffic.
+// REQ: RUNTIME-100
+TEST(ChannelTensorTest, MaintenanceDropsEmptyBufferHandleLoansWithoutSending) {
+  holoscan::test::skip_without_cuda_device();
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  auto pool = make_holomq_pool_fixture({.buffer_bytes = kHoloMQTensorBufferBytes,
+                                        .buffer_count = 2U,
+                                        .socket_prefix = "hsdk_maintenance_sequence",
+                                        .memory_kind = HoloMQTestMemoryKind::kPinnedHost});
+  ASSERT_NE(pool, nullptr);
+  auto runtime = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  const auto name = make_unique_channel_name();
+  const holoscan::ChannelOptions options{.tensor_transfer_mode =
+                                             holoscan::ChannelTensorTransferMode::kBufferHandle};
+  auto created = create_tensor_publisher(*runtime, name, options);
+  ASSERT_TRUE(created);
+  auto subscriber = runtime->create_subscriber<holoscan::Tensor>(name, options);
+  ASSERT_TRUE(subscriber);
+  ASSERT_TRUE(wait_for_subscribers(*created, std::chrono::seconds(2)));
+  const holoscan::detail::RuntimeTensorPublisher<holoscan::ManualTensorPublisher> publisher{
+      std::move(*created)};
+  auto* maintenance = publisher.maintenance();
+  ASSERT_NE(maintenance, nullptr);
+  EXPECT_TRUE(maintenance->needs_cuda_context());
+  for (std::uint64_t sequence = 1U; sequence <= 2U; ++sequence) {
+    for (std::size_t attempt = 0U; attempt < 128U; ++attempt) {
+      auto result = maintenance->try_reclaim();
+      ASSERT_TRUE(result);
+      ASSERT_TRUE(*result);
+    }
+    auto ready = subscriber->has_samples();
+    ASSERT_TRUE(ready);
+    EXPECT_FALSE(*ready);
+    auto buffer = pool->pool.acquire();
+    ASSERT_TRUE(buffer);
+    const std::array<std::int64_t, 1U> shape{16};
+    auto tensor = holoscan::channel_internal::make_tensor_from_holomq_buffer(
+        shape, DLDataType{kDLUInt, 32U, 1U}, std::nullopt, std::move(*buffer));
+    ASSERT_TRUE(tensor);
+    ASSERT_TRUE(publisher.lock()->emit_sample(holoscan::Sample<holoscan::Tensor>{
+        std::move(*tensor), holoscan::SampleMetadata{.sequence = 100U + sequence}}));
+    auto received = subscriber->receive_sample();
+    ASSERT_TRUE(received);
+    EXPECT_EQ(received->metadata.sequence, 100U + sequence);
+    EXPECT_EQ(received->data.nbytes(), kHoloMQTensorBufferBytes);
+  }
+}
+
+// REQ: RUNTIME-100
+TEST(ChannelTensorTest, SameProcessSidecarsHaveNoMaintenanceCapability) {
+  auto runtime = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto raw = create_tensor_publisher(*runtime, make_unique_channel_name());
+  ASSERT_TRUE(raw);
+  const holoscan::detail::RuntimeTensorPublisher<holoscan::ManualTensorPublisher> raw_owner{
+      std::move(*raw)};
+  EXPECT_EQ(raw_owner.maintenance(), nullptr);
+  EXPECT_FALSE(raw_owner.lock().owns_gate());
+
+  const std::array<std::size_t, 1U> offsets{0U};
+  auto schema = holoscan::detail::RuntimeChannelBindingAccess::create_tensor_schema_publisher(
+      *runtime, make_unique_channel_name(), sizeof(holoscan::PayloadDescriptor), offsets, {});
+  ASSERT_TRUE(schema) << holoscan::runtime_error_message(schema.error());
+  const holoscan::detail::RuntimeTensorPublisher<
+      std::unique_ptr<holoscan::channel_internal::TensorSchemaPayloadPublisher>>
+      schema_owner{std::move(*schema)};
+  EXPECT_EQ(schema_owner.maintenance(), nullptr);
+  EXPECT_FALSE(schema_owner.lock().owns_gate());
 }
 
 // Verifies blocking Tensor channels transfer the Tensor handle while preserving storage lifetime.
@@ -3427,6 +3574,7 @@ TEST(ChannelTensorTest, SidecarReplacementReleaseFindsRecipientBeyondVacantSlot)
 
 // Verifies same-process Tensor sidecar lookup fails closed for descriptors with invalid ABI,
 // payload kind, process id, token, or generation.
+// REQ: CHAN-012
 TEST(ChannelTensorTest, RejectsInvalidSameProcessDescriptors) {
   holoscan::TensorSidecarStore store(/*capacity=*/1U, /*expected_recipient_count=*/1U);
 
@@ -3441,7 +3589,8 @@ TEST(ChannelTensorTest, RejectsInvalidSameProcessDescriptors) {
   expect_tensor_receive_error(unexpected_payload);
 
   auto wrong_process = make_descriptor(22U);
-  wrong_process.process_id = static_cast<std::uint64_t>(::getpid()) + 1U;
+  wrong_process.process_id =
+      static_cast<std::uint64_t>(holoscan::test::subprocess::process_id()) + 1U;
   expect_tensor_receive_error(wrong_process);
 
   auto empty_token = make_descriptor(23U);

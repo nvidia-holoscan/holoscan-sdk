@@ -164,6 +164,11 @@ while [[ $# -gt 0 ]]; do
       shift # past argument
       shift # past value
       ;;
+    --hash)
+      EXPECTED_HASH="$2"
+      shift # past argument
+      shift # past value
+      ;;
     --model)
       IS_MODEL=YES
       shift # past argument
@@ -200,6 +205,8 @@ display_usage() {
     echo "  --download_name           =  Name of the directory where the data will be stored"
     echo "  --dataset_name            =  Name of the dataset to download (if not provided, defaults to --download_name value)"
     echo "  --md5                     =  MD5 checksum for the downloaded resource. Only works for single archive"
+    echo "  --hash                    =  Expected hash as <algorithm>=<value>, e.g. SHA256=abc... Supported: md5, sha1, sha224, sha256, sha384, sha512."
+    echo "                               An alternative to --md5, not a replacement; used in preference when both are given"
     echo "  --model                   =  Download a model instead of a resource"
     echo ""
 }
@@ -283,14 +290,44 @@ if [ "${download_command}" == "wget" ] || [ "${download_command}" == "curl" ]; t
     fi
 
     if [ "${download_command}" == "curl" ]; then
-        run_command curl -S -# -L -o ${zipfile} ${url}
+        # --fail so an HTTP error is an error. Without it curl exits 0 on a 401
+        # or a 404 and writes the response body to ${zipfile}, which is then
+        # checksummed and reported as an MD5 mismatch -- pointing at the
+        # published artifact instead of at the failed request. -S keeps the
+        # "returned error: 401" line visible now that there is no body to read.
+        run_command curl -S -# -L --fail -o ${zipfile} ${url}
         if [ $? -ne 0 ]; then
             fatal R "Unable to download ${url} via curl."
         fi
     fi
 
-    # check the md5
-    if [ $URL_MD5 ]; then
+    # Verify the archive. --hash is checked when supplied; --md5 is checked
+    # when it is not. Checking both would be a second way to fail the same
+    # build and would tell us nothing the first check did not, so a caller
+    # adopting a stronger digest does not have to keep an --md5 value in step
+    # with it. --md5 is unchanged and keeps working on its own.
+    if [ -n "${EXPECTED_HASH:-}" ]; then
+        hash_algo=$(echo "${EXPECTED_HASH%%=*}" | tr '[:upper:]' '[:lower:]')
+        hash_value="${EXPECTED_HASH#*=}"
+        if [ "${EXPECTED_HASH%%=*}" = "${EXPECTED_HASH}" ] || [ -z "${hash_value}" ]; then
+            fatal R "--hash expects <algorithm>=<value>, got '${EXPECTED_HASH}'"
+        fi
+        case "${hash_algo}" in
+            md5)    hash_tool=md5sum ;;
+            sha1)   hash_tool=sha1sum ;;
+            sha224) hash_tool=sha224sum ;;
+            sha256) hash_tool=sha256sum ;;
+            sha384) hash_tool=sha384sum ;;
+            sha512) hash_tool=sha512sum ;;
+            *) fatal R "--hash algorithm '${hash_algo}' is not supported. Use one of md5, sha1, sha224, sha256, sha384, sha512." ;;
+        esac
+        actual_hash=$(${hash_tool} "${zipfile}" | cut -f 1 -d ' ')
+        if [ "${actual_hash}" = "${hash_value}" ]; then
+            c_echo G "${hash_algo} matches!"
+        else
+            fatal R "${hash_algo} mismatch: got ${actual_hash} instead of ${hash_value}"
+        fi
+    elif [ -n "${URL_MD5:-}" ]; then
         md5=$(md5sum ${zipfile} | cut -f 1 -d ' ')
         if [ "${md5}" = "$URL_MD5" ]; then
             c_echo G "MD5 matches!"
@@ -344,6 +381,9 @@ if [ "${download_command}" == "gdown" ]; then
     # Note: MD5 checking is not reliably supported for Google Drive downloads
     if [ -n "${URL_MD5:-}" ]; then
         c_echo Y "Warning: MD5 checking is not supported for Google Drive downloads with gdown"
+    fi
+    if [ -n "${EXPECTED_HASH:-}" ]; then
+        c_echo Y "Warning: --hash is not supported for Google Drive downloads with gdown"
     fi
 
 fi

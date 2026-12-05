@@ -2947,7 +2947,17 @@ enum class ExclusiveWriteResult : std::uint8_t { kSuccess, kCollision, kFailure 
 
 enum class ExactFileMatch : std::uint8_t { kMatch, kMismatch, kFailure };
 
-std::atomic<bool> oversize_next_staged_catalog_for_test{false};
+// Retain eager initialization and the existing atomic test-hook protocol.
+struct CatalogSaveTestState {
+  std::atomic<bool> oversize_next_staged_catalog{false};
+
+  static CatalogSaveTestState& instance() noexcept { return instance_; }
+
+ private:
+  static CatalogSaveTestState instance_;
+};
+
+CatalogSaveTestState CatalogSaveTestState::instance_;
 
 // Compare in fixed chunks, then probe exactly one byte beyond the expected
 // length so even a concurrently grown file consumes at most expected.size()+1.
@@ -3049,11 +3059,13 @@ std::atomic<bool> oversize_next_staged_catalog_for_test{false};
 }  // namespace
 
 void detail::EndpointCatalogTestAccess::oversize_next_staged_save() noexcept {
-  oversize_next_staged_catalog_for_test.store(true, std::memory_order_relaxed);
+  CatalogSaveTestState::instance().oversize_next_staged_catalog.store(true,
+                                                                      std::memory_order_relaxed);
 }
 
 void detail::EndpointCatalogTestAccess::reset_save_faults() noexcept {
-  oversize_next_staged_catalog_for_test.store(false, std::memory_order_relaxed);
+  CatalogSaveTestState::instance().oversize_next_staged_catalog.store(false,
+                                                                      std::memory_order_relaxed);
 }
 
 expected<ChannelEndpointCatalog, Error> ChannelEndpointCatalog::parse_json(
@@ -3088,7 +3100,8 @@ expected<void, Error> ChannelEndpointCatalog::save_json(const std::filesystem::p
     return make_unexpected(catalog_error(ErrorCode::kInvalidArgument, "ENDPOINT_CATALOG_EMPTY"));
   }
   const bool oversize_staged_for_test =
-      oversize_next_staged_catalog_for_test.exchange(false, std::memory_order_relaxed);
+      CatalogSaveTestState::instance().oversize_next_staged_catalog.exchange(
+          false, std::memory_order_relaxed);
   std::error_code filesystem_error;
   if (std::filesystem::exists(path, filesystem_error)) {
     if (filesystem_error) {

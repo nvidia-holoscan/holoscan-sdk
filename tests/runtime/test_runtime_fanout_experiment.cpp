@@ -51,7 +51,8 @@ void use_experimental_partitions(SessionFixture& fixture, const std::uint32_t op
                                   .execution_lane = index,
                                   .process_group = ProcessGroupId{1U}});
   }
-  fixture.plan.fanout_experiment = ProcessLocalFanoutExperiment::kEmitRecipients;
+  fixture.plan.process_local_delivery.fanout_experiment =
+      ProcessLocalFanoutExperiment::kEmitRecipients;
   for (auto& service : fixture.plan.process_local_channel_services) {
     service.emit_admitted = service.delivery_kind == ProcessLocalChannelDeliveryKind::kHoloMQ;
   }
@@ -131,15 +132,9 @@ class ProbeObservingInlineSubscriber final : public channel_internal::InlinePayl
 // retry exactly its own subscriber and clear the blocked-head signal only when both are admitted.
 // REQ: RUNTIME-033
 // REQ: CHAN-136
-class RuntimeFanoutWakeOrder : public ::testing::TestWithParam<bool> {};
-
-TEST_P(RuntimeFanoutWakeOrder, RetiresBlockedHeadsWithoutPumpOrAnotherPublication) {
-  const bool concurrent_admission = GetParam();
+TEST(RuntimeFanoutWakeOrder, RetiresBlockedHeadsWithoutPumpOrAnotherPublication) {
   SessionFixture fixture;
   use_experimental_fanout(fixture);
-  auto control = std::make_shared<RuntimeFanoutTestControl>();
-  control->concurrent_admission = concurrent_admission;
-  fixture.plan.executable_factories.test_fanout_control = std::move(control);
   ASSERT_TRUE(valid_process_local_channel_plan(fixture.plan));
   auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
   ASSERT_TRUE(session) << runtime_error_message(session.error());
@@ -177,10 +172,8 @@ TEST_P(RuntimeFanoutWakeOrder, RetiresBlockedHeadsWithoutPumpOrAnotherPublicatio
   EXPECT_EQ(progress->published_deliveries, 4U);
   EXPECT_EQ(progress->received_deliveries, 2U);
   ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
-  if (concurrent_admission) {
-    // Key assertion: both second-publication heads are known blocked.
-    EXPECT_TRUE(RuntimeChannelSessionTestAccess::blocked_transport_retry_pending(**session));
-  }
+  // Key assertion: both second-publication heads are known blocked.
+  EXPECT_TRUE(RuntimeChannelSessionTestAccess::blocked_transport_retry_pending(**session));
 
   for (std::size_t index = 0U; index < bindings.size(); ++index) {
     ASSERT_TRUE(bindings[index]->retire(first_events[index].source_sequence));
@@ -189,11 +182,9 @@ TEST_P(RuntimeFanoutWakeOrder, RetiresBlockedHeadsWithoutPumpOrAnotherPublicatio
     progress = RuntimeChannelSessionTestAccess::process_local_progress_state(**session);
     ASSERT_TRUE(progress);
     EXPECT_EQ(progress->received_deliveries, 3U + index);
-    if (concurrent_admission) {
-      // Key assertion: the other recipient's head stays blocked until its own release.
-      EXPECT_EQ(RuntimeChannelSessionTestAccess::blocked_transport_retry_pending(**session),
-                index == 0U);
-    }
+    // Key assertion: the other recipient's head stays blocked until its own release.
+    EXPECT_EQ(RuntimeChannelSessionTestAccess::blocked_transport_retry_pending(**session),
+              index == 0U);
     auto next = wait_for_event(**session, *bindings[index]);
     ASSERT_TRUE(next) << runtime_error_message(next.error());
     EXPECT_GT(next->source_sequence, first_events[index].source_sequence);
@@ -208,8 +199,6 @@ TEST_P(RuntimeFanoutWakeOrder, RetiresBlockedHeadsWithoutPumpOrAnotherPublicatio
   (*session)->cancel();
   ASSERT_TRUE((*session)->join());
 }
-
-INSTANTIATE_TEST_SUITE_P(RecipientWakeOrder, RuntimeFanoutWakeOrder, ::testing::Bool());
 
 // A second producer (vertex 4) that feeds the second sink through its own blocking service.
 struct SecondProducer {
@@ -516,7 +505,6 @@ TEST(RuntimeFanoutExperiment, AdmissionObservationsUseTheirOwnReceiveReceipt) {
   } observations;
   observations.paused_target = fixture.plan.process_local_channel_subscribers[0U].target;
   auto control = std::make_shared<RuntimeFanoutTestControl>();
-  control->concurrent_admission = true;
   control->context = &observations;
   control->observe = [](void* opaque,
                         const PortId target,

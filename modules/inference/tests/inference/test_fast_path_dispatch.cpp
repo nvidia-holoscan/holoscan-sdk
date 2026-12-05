@@ -36,6 +36,7 @@ TEST(FastPathSelection, SingleTrtModel_SelectsKFast) {
                                                "trt",
                                                {},
                                                /*input_on_cuda=*/true,
+                                               /*output_on_cuda=*/true,
                                                /*dynamic_input_dims=*/false,
                                                /*parallel_inference=*/true);
   EXPECT_EQ(sel.kind, DispatchKind::kFast);
@@ -47,8 +48,15 @@ TEST(FastPathSelection, SingleTrtModel_DynamicDims_SelectsKDynFast) {
   const std::map<std::string, std::vector<std::string>> input_map{{"model_1", {"m1_in"}}};
   const std::map<std::string, std::vector<std::string>> output_map{{"model_1", {"m1_out"}}};
 
-  auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "trt", {}, true, /*dynamic_input_dims=*/true, true);
+  auto sel = eligibility::select_dispatch_kind(model_path_map,
+                                               input_map,
+                                               output_map,
+                                               "trt",
+                                               {},
+                                               true,
+                                               /*output_on_cuda=*/true,
+                                               /*dynamic_input_dims=*/true,
+                                               true);
   EXPECT_EQ(sel.kind, DispatchKind::kDynFast);
 }
 
@@ -60,8 +68,15 @@ TEST(FastPathSelection, MultiTrtModel_Sequential_SelectsKSeqFast) {
   const std::map<std::string, std::vector<std::string>> output_map{{"model_1", {"m1_out"}},
                                                                    {"model_2", {"m2_out"}}};
 
-  auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "trt", {}, true, false, /*parallel_inference=*/false);
+  auto sel = eligibility::select_dispatch_kind(model_path_map,
+                                               input_map,
+                                               output_map,
+                                               "trt",
+                                               {},
+                                               true,
+                                               /*output_on_cuda=*/true,
+                                               false,
+                                               /*parallel_inference=*/false);
   EXPECT_EQ(sel.kind, DispatchKind::kSeqFast);
 }
 
@@ -73,8 +88,15 @@ TEST(FastPathSelection, MultiTrtModel_Parallel_SelectsKParFast) {
   const std::map<std::string, std::vector<std::string>> output_map{{"model_1", {"m1_out"}},
                                                                    {"model_2", {"m2_out"}}};
 
-  auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "trt", {}, true, false, /*parallel_inference=*/true);
+  auto sel = eligibility::select_dispatch_kind(model_path_map,
+                                               input_map,
+                                               output_map,
+                                               "trt",
+                                               {},
+                                               true,
+                                               /*output_on_cuda=*/true,
+                                               false,
+                                               /*parallel_inference=*/true);
   EXPECT_EQ(sel.kind, DispatchKind::kParFast);
 }
 
@@ -87,7 +109,7 @@ TEST(FastPathSelection, MultiTrtModel_Parallel_DynamicDims_SelectsKDynParFast) {
                                                                    {"model_2", {"m2_out"}}};
 
   auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "trt", {}, true, true, true);
+      model_path_map, input_map, output_map, "trt", {}, true, /*output_on_cuda=*/true, true, true);
   EXPECT_EQ(sel.kind, DispatchKind::kDynParFast);
 }
 
@@ -101,7 +123,7 @@ TEST(FastPathSelection, ChainedModels_FallsBackToKStandard) {
                                                                    {"model_2", {"m2_out"}}};
 
   auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "trt", {}, true, false, true);
+      model_path_map, input_map, output_map, "trt", {}, true, /*output_on_cuda=*/true, false, true);
   EXPECT_EQ(sel.kind, DispatchKind::kStandard);
 }
 
@@ -114,7 +136,7 @@ TEST(FastPathSelection, ChainedModels_DynamicDims_FallsBackToKStandard) {
                                                                    {"model_2", {"m2_out"}}};
 
   auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "trt", {}, true, true, true);
+      model_path_map, input_map, output_map, "trt", {}, true, /*output_on_cuda=*/true, true, true);
   EXPECT_EQ(sel.kind, DispatchKind::kStandard);
 }
 
@@ -123,9 +145,62 @@ TEST(FastPathSelection, HostInput_FallsBackToKStandard) {
   const std::map<std::string, std::vector<std::string>> input_map{{"model_1", {"m1_in"}}};
   const std::map<std::string, std::vector<std::string>> output_map{{"model_1", {"m1_out"}}};
 
-  auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "trt", {}, /*input_on_cuda=*/false, false, true);
+  auto sel = eligibility::select_dispatch_kind(model_path_map,
+                                               input_map,
+                                               output_map,
+                                               "trt",
+                                               {},
+                                               /*input_on_cuda=*/false,
+                                               /*output_on_cuda=*/true,
+                                               false,
+                                               true);
   EXPECT_EQ(sel.kind, DispatchKind::kStandard);
+}
+
+// The multi-model fast paths do not copy device outputs into the host output buffers.
+// REQ: INFERENCE-002
+TEST(FastPathSelection, MultiModelHostOutput_FallsBackToKStandard) {
+  const std::map<std::string, std::string> model_path_map{{"model_1", "m1.onnx"},
+                                                          {"model_2", "m2.onnx"}};
+  const std::map<std::string, std::vector<std::string>> input_map{{"model_1", {"m1_in"}},
+                                                                  {"model_2", {"m2_in"}}};
+  const std::map<std::string, std::vector<std::string>> output_map{{"model_1", {"m1_out"}},
+                                                                   {"model_2", {"m2_out"}}};
+
+  for (const bool dynamic_input_dims : {false, true}) {
+    for (const bool parallel_inference : {false, true}) {
+      auto sel = eligibility::select_dispatch_kind(model_path_map,
+                                                   input_map,
+                                                   output_map,
+                                                   "trt",
+                                                   {},
+                                                   /*input_on_cuda=*/true,
+                                                   /*output_on_cuda=*/false,
+                                                   dynamic_input_dims,
+                                                   parallel_inference);
+      EXPECT_EQ(sel.kind, DispatchKind::kStandard) << "dynamic_input_dims=" << dynamic_input_dims
+                                                   << " parallel_inference=" << parallel_inference;
+    }
+  }
+}
+
+// The single-model fast paths dispatch through the backend path that stages host outputs.
+// REQ: INFERENCE-002
+TEST(FastPathSelection, SingleModelHostOutput_KeepsKFast) {
+  const std::map<std::string, std::string> model_path_map{{"model_1", "m1.onnx"}};
+  const std::map<std::string, std::vector<std::string>> input_map{{"model_1", {"m1_in"}}};
+  const std::map<std::string, std::vector<std::string>> output_map{{"model_1", {"m1_out"}}};
+
+  auto sel = eligibility::select_dispatch_kind(model_path_map,
+                                               input_map,
+                                               output_map,
+                                               "trt",
+                                               {},
+                                               /*input_on_cuda=*/true,
+                                               /*output_on_cuda=*/false,
+                                               /*dynamic_input_dims=*/false,
+                                               /*parallel_inference=*/true);
+  EXPECT_EQ(sel.kind, DispatchKind::kFast);
 }
 
 TEST(FastPathSelection, NonTrtBackend_FallsBackToKStandard) {
@@ -133,8 +208,15 @@ TEST(FastPathSelection, NonTrtBackend_FallsBackToKStandard) {
   const std::map<std::string, std::vector<std::string>> input_map{{"model_1", {"m1_in"}}};
   const std::map<std::string, std::vector<std::string>> output_map{{"model_1", {"m1_out"}}};
 
-  auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "onnxrt", {}, true, false, true);
+  auto sel = eligibility::select_dispatch_kind(model_path_map,
+                                               input_map,
+                                               output_map,
+                                               "onnxrt",
+                                               {},
+                                               true,
+                                               /*output_on_cuda=*/true,
+                                               false,
+                                               true);
   EXPECT_EQ(sel.kind, DispatchKind::kStandard);
 }
 
@@ -147,8 +229,15 @@ TEST(FastPathSelection, MixedBackendMap_FallsBackToKStandard) {
                                                                    {"model_2", {"m2_out"}}};
   const std::map<std::string, std::string> backend_map{{"model_1", "trt"}, {"model_2", "onnxrt"}};
 
-  auto sel = eligibility::select_dispatch_kind(
-      model_path_map, input_map, output_map, "", backend_map, true, false, true);
+  auto sel = eligibility::select_dispatch_kind(model_path_map,
+                                               input_map,
+                                               output_map,
+                                               "",
+                                               backend_map,
+                                               true,
+                                               /*output_on_cuda=*/true,
+                                               false,
+                                               true);
   EXPECT_EQ(sel.kind, DispatchKind::kStandard);
 }
 

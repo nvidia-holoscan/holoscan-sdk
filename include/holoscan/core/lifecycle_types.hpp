@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string_view>
 #include <type_traits>
@@ -85,6 +86,27 @@ struct LifecycleRestartOptions {
   LifecycleRestartReason reason{};  ///< Registered audit reason with no hot-path text.
 };
 
+/// @brief Select fail-fast admission or a finite accepted-prefix drain.
+enum class LifecycleRestartAdmission : std::uint8_t {
+  kRejectIfBusy = 0,      ///< Reject when affected continuation work owns live obligations.
+  kDrainThenRestart = 1,  ///< Seal a finite prefix and enter only after it settles.
+};
+
+/// @brief Add continuation admission without changing LifecycleRestartOptions ABI.
+/// A draining plain restart retains its lifecycle epoch, profile, scope and authored timeout.
+/// Independently admissible NextCompute parameter updates remain available; lifecycle callbacks
+/// use the then-current published Parameters. This request does not freeze parameter values.
+/// Overlapping parameter-driven lifecycle restarts are separate effects and cannot join it.
+/// Invariant: kRejectIfBusy requires zero drain_timeout; kDrainThenRestart requires a positive
+/// representable duration. This mutable aggregate is checked again on every submission; invalid
+/// combinations fail before a receipt, fence or reservation is created.
+struct LifecycleRestartAdmissionOptions {
+  LifecycleRestartOptions restart{};  ///< Existing stage and per-receipt audit reason.
+  LifecycleRestartAdmission admission{LifecycleRestartAdmission::kRejectIfBusy};
+  /// Strictly positive finite duration for draining; zero for fail-fast admission.
+  std::chrono::nanoseconds drain_timeout{};
+};
+
 /// @brief Identify one lifecycle transaction within a run session.
 using LifecycleTransactionId = std::uint64_t;
 
@@ -112,6 +134,9 @@ enum class LifecycleTransactionState : std::uint8_t {
   kCanceled = 7,          ///< Stop or activation failure won before publication.
   kRolledBack = 8,        ///< Forward failure restored the prior published epoch.
   kFailedStopped = 9,     ///< Recovery could not restore a coherent active epoch.
+  kWaitingForDrain = 10,  ///< Accepted prefix is draining; native restart has not entered.
+  kWithdrawn = 11,        ///< This contribution was withdrawn before native restart entry.
+  kDrainExpired = 12,     ///< Drain deadline expired before native restart entry.
 };
 
 /// @brief Record the bounded stage decision for one accepted lifecycle transaction.

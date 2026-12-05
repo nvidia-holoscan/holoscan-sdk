@@ -464,8 +464,9 @@ class DiscoverSource final : public holoscan::Operator<> {
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnClock{.period = 1ms})
-        .complete_after(holoscan::ComputeCalls{.limit = 1U});
+    // Keep this source live until the observer requests stop after the compute-time rate query.
+    // Natural completion could otherwise race the example's explicit stopped-session oracle.
+    result.trigger(holoscan::OnClock{.period = 1ms});
     return result;
   }
 

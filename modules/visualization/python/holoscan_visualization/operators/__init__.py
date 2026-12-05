@@ -130,15 +130,20 @@ def _lower_declaration(value: object) -> object:
     return value if hook is None else hook()
 
 
+# Layer kinds that take a view, and the typed declaration that accepts a ``ViewTransform``.
+_TYPED_VIEW_LAYERS = {"image": "ImageLayer", "lut": "LutLayer"}
+
+
 def _reject_typed_view_in_dict_layer(index: int, layer: object) -> None:
     if (
         isinstance(layer, dict)
-        and layer.get("kind") == "image"
+        and layer.get("kind") in _TYPED_VIEW_LAYERS
         and isinstance(layer.get("view"), ViewTransform)
     ):
+        typed = _TYPED_VIEW_LAYERS[layer["kind"]]
         raise TypeError(
-            f"layers[{index}].view: ViewTransform is supported inside ImageLayer, but not inside "
-            "a layer dictionary; use ImageLayer(..., view=ViewTransform(...)) or a view "
+            f"layers[{index}].view: ViewTransform is supported inside {typed}, but not inside "
+            f"a layer dictionary; use {typed}(..., view=ViewTransform(...)) or a view "
             'dictionary such as {"scale_x": 0.5}.'
         )
 
@@ -241,6 +246,8 @@ class ImageLayer:
     yuv_model: YuvModel | str | None = None
     yuv_range: YuvRange | str | None = None
     view: ViewTransform | dict[str, float] | None = None
+    # Layer opacity in [0, 1], multiplied into the layer's straight alpha.
+    opacity: float = 1.0
 
     def __post_init__(self) -> None:
         if isinstance(self.view, dict):
@@ -254,6 +261,7 @@ class ImageLayer:
             "max_width": self.max_width,
             "max_height": self.max_height,
             "color_space": _enum_str(self.color_space),
+            "opacity": self.opacity,
         }
         # Only the C++-optional fields are omitted when ``None``.
         if self.yuv_model is not None:
@@ -277,10 +285,20 @@ class GeometryLayer:
     topologies: _Sequence[GeometryTopology | str]
     max_primitives: int
     default_line_width: float = 1.0
+    # Straight RGBA in [0, 1]; the drawn alpha is ``color[3] * opacity``.
+    color: _Sequence[float] = (1.0, 1.0, 1.0, 1.0)
+    # Layer opacity in [0, 1], multiplied into the layer's straight alpha.
+    opacity: float = 1.0
 
     def __post_init__(self) -> None:
         if isinstance(self.topologies, _Sequence) and not isinstance(self.topologies, str):
             object.__setattr__(self, "topologies", tuple(self.topologies))
+        # An array color, such as a NumPy RGBA vector, becomes a list first.
+        tolist = getattr(self.color, "tolist", None)
+        if callable(tolist):
+            object.__setattr__(self, "color", tolist())
+        if isinstance(self.color, _Sequence) and not isinstance(self.color, str):
+            object.__setattr__(self, "color", tuple(self.color))
 
     def _holoscan_parameters(self) -> dict[str, object]:
         return {
@@ -289,6 +307,8 @@ class GeometryLayer:
             "topologies": _enum_strs(self.topologies),
             "max_primitives": self.max_primitives,
             "default_line_width": self.default_line_width,
+            "color": list(self.color) if isinstance(self.color, tuple) else self.color,
+            "opacity": self.opacity,
         }
 
 
@@ -301,6 +321,8 @@ class TextLayer:
     max_glyphs: int
     # Interpret record x/y as framebuffer fractions instead of the default pixel coordinates.
     normalized_coordinates: bool = False
+    # Layer opacity in [0, 1], multiplied into the layer's straight alpha.
+    opacity: float = 1.0
 
     def _holoscan_parameters(self) -> dict[str, object]:
         return {
@@ -308,27 +330,75 @@ class TextLayer:
             "kind": self.kind,
             "max_glyphs": self.max_glyphs,
             "normalized_coordinates": self.normalized_coordinates,
+            "opacity": self.opacity,
         }
 
 
 @_dataclass(frozen=True, kw_only=True, slots=True)
 class LutLayer:
-    """Typed form of the ``{"kind": "lut", ...}`` layer declaration."""
+    """Typed form of the ``{"kind": "lut", ...}`` layer declaration.
+
+    The color table comes from ``color_lut``, from the graph, or from both. ``color_lut_input``
+    adds an input port named ``<port_name>_color_lut``; each host ``float32`` tensor of shape
+    ``(K, 4)`` that arrives there replaces the table. ``lut_size`` is the capacity of the table,
+    1 to 65536 entries; 0 uses the size of ``color_lut``. The layer draws nothing until it has a
+    table.
+    """
 
     kind: _ClassVar[_Literal["lut"]] = "lut"
     port_name: str
-    lut_size: int
     max_width: int
     max_height: int
+    # Capacity of the color table in entries; 0 uses the size of ``color_lut``.
+    lut_size: int = 0
+    # The initial table: straight RGBA colors with components in [0, 1], one per index.
+    color_lut: _Sequence[_Sequence[float]] = ()
+    # Bind the ``<port_name>_color_lut`` input port, which replaces the table from the graph.
+    color_lut_input: bool = False
+    view: ViewTransform | dict[str, float] | None = None
+    # Layer opacity in [0, 1], multiplied into the layer's straight alpha.
+    opacity: float = 1.0
+
+    def __post_init__(self) -> None:
+        # An array palette, such as a NumPy (K, 4) colormap, becomes nested lists first.
+        tolist = getattr(self.color_lut, "tolist", None)
+        if callable(tolist):
+            object.__setattr__(self, "color_lut", tolist())
+        # Snapshot the caller's palette so later changes to it have no effect.
+        if isinstance(self.color_lut, _Sequence) and not isinstance(self.color_lut, str):
+            object.__setattr__(
+                self,
+                "color_lut",
+                tuple(
+                    tuple(entry)
+                    if isinstance(entry, _Sequence) and not isinstance(entry, str)
+                    else entry
+                    for entry in self.color_lut
+                ),
+            )
+        if isinstance(self.view, dict):
+            object.__setattr__(self, "view", _FrozenView(self.view))
 
     def _holoscan_parameters(self) -> dict[str, object]:
-        return {
+        lowered: dict[str, object] = {
             "port_name": self.port_name,
             "kind": self.kind,
-            "lut_size": self.lut_size,
             "max_width": self.max_width,
             "max_height": self.max_height,
+            "color_lut": (
+                [list(entry) if isinstance(entry, tuple) else entry for entry in self.color_lut]
+                if isinstance(self.color_lut, tuple)
+                else self.color_lut
+            ),
+            "opacity": self.opacity,
+            "lut_size": self.lut_size,
+            "color_lut_input": self.color_lut_input,
         }
+        if isinstance(self.view, dict):
+            lowered["view"] = dict(self.view)
+        elif self.view is not None:
+            lowered["view"] = _lower_declaration(self.view)
+        return lowered
 
 
 @_dataclass(frozen=True, kw_only=True, slots=True)
@@ -406,10 +476,14 @@ class CudaSink:
 
 @_dataclass(frozen=True, kw_only=True, slots=True)
 class LayerTrigger:
-    """Typed form of the ``{"kind": "layer", ...}`` frame trigger."""
+    """Typed form of the ``{"kind": "layer", ...}`` frame trigger.
+
+    ``layer`` names the layer that drives rendering, by its declared index or by its
+    ``port_name``.
+    """
 
     kind: _ClassVar[_Literal["layer"]] = "layer"
-    layer: int = 0
+    layer: int | str = 0
 
     def _holoscan_parameters(self) -> dict[str, object]:
         return {"kind": self.kind, "layer": self.layer}
@@ -436,11 +510,11 @@ class ClockTrigger:
 # ---- Operator facade ------------------------------------------------------------------------
 
 
-class _HolovizOpType:
-    """Callable module facade for the registered C++ HolovizOp."""
+class _OperatorFacade:
+    """Registry metadata shared by the module's callable operator facades."""
 
-    def __init__(self) -> None:
-        self._registered = _resolve("holoscan.visualization.HolovizOp", kind="operator")
+    def __init__(self, registry_name: str) -> None:
+        self._registered = _resolve(registry_name, kind="operator")
 
     @property
     def Handle(self) -> object:  # noqa: N802
@@ -474,6 +548,16 @@ class _HolovizOpType:
     def required_parameters(self) -> frozenset[str]:
         return self._registered.required_parameters
 
+    def __repr__(self) -> str:
+        return repr(self._registered)
+
+
+class _HolovizOpType(_OperatorFacade):
+    """Callable module facade for the registered C++ HolovizOp."""
+
+    def __init__(self) -> None:
+        super().__init__("holoscan.visualization.HolovizOp")
+
     def __call__(
         self,
         graph: _Any,
@@ -494,17 +578,124 @@ class _HolovizOpType:
             params["max_input_age_ns"] = _duration_nanoseconds(max_input_age)
         return self._registered(graph, instance_name, **params)
 
-    def __repr__(self) -> str:
-        return repr(self._registered)
+
+class _DirectDisplayOpType(_OperatorFacade):
+    """Callable module facade for the registered C++ DirectDisplayOp."""
+
+    def __init__(self) -> None:
+        super().__init__("holoscan.visualization.DirectDisplayOp")
+
+    def __call__(
+        self,
+        graph: _Any,
+        instance_name: str,
+        *,
+        display_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        refresh_hz: int = 0,
+        present_mode: str = "auto",
+    ) -> object:
+        return self._registered(
+            graph,
+            instance_name,
+            display_name=display_name,
+            width=width,
+            height=height,
+            refresh_hz=refresh_hz,
+            present_mode=present_mode,
+        )
+
+
+class _WindowDisplayOpType(_OperatorFacade):
+    """Callable module facade for the registered C++ WindowDisplayOp."""
+
+    def __init__(self) -> None:
+        super().__init__("holoscan.visualization.WindowDisplayOp")
+
+    def __call__(
+        self,
+        graph: _Any,
+        instance_name: str,
+        *,
+        title: str = "Holoscan",
+        width: int = 0,
+        height: int = 0,
+        resizable: bool = False,
+        present_mode: str = "auto",
+    ) -> object:
+        return self._registered(
+            graph,
+            instance_name,
+            title=title,
+            width=width,
+            height=height,
+            resizable=resizable,
+            present_mode=present_mode,
+        )
+
+
+class _FullscreenWindowDisplayOpType(_OperatorFacade):
+    """Callable module facade for the registered C++ FullscreenWindowDisplayOp."""
+
+    def __init__(self) -> None:
+        super().__init__("holoscan.visualization.FullscreenWindowDisplayOp")
+
+    def __call__(
+        self,
+        graph: _Any,
+        instance_name: str,
+        *,
+        display_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        refresh_hz: int = 0,
+        present_mode: str = "auto",
+    ) -> object:
+        return self._registered(
+            graph,
+            instance_name,
+            display_name=display_name,
+            width=width,
+            height=height,
+            refresh_hz=refresh_hz,
+            present_mode=present_mode,
+        )
+
+
+class _CompositorOpType(_OperatorFacade):
+    """Callable module facade for the registered C++ CompositorOp."""
+
+    def __init__(self) -> None:
+        super().__init__("holoscan.visualization.CompositorOp")
+
+    def __call__(
+        self,
+        graph: _Any,
+        instance_name: str,
+        *,
+        input_count: int = 2,
+        max_input_age: _Duration | _timedelta = _timedelta(milliseconds=100),
+    ) -> object:
+        return self._registered(
+            graph, instance_name, input_count=input_count, max_input_age=max_input_age
+        )
 
 
 HolovizOp = _HolovizOpType()
+DirectDisplayOp = _DirectDisplayOpType()
+WindowDisplayOp = _WindowDisplayOpType()
+FullscreenWindowDisplayOp = _FullscreenWindowDisplayOpType()
+CompositorOp = _CompositorOpType()
 
 __all__ = [
     "ClockTrigger",
     "ColorSpace",
+    "CompositorOp",
     "CudaSink",
+    "DirectDisplayOp",
     "ExclusiveDisplaySink",
+    "FullscreenWindowDisplayOp",
     "GeometryLayer",
     "GeometryTopology",
     "HolovizOp",
@@ -515,6 +706,7 @@ __all__ = [
     "PresentMode",
     "TextLayer",
     "ViewTransform",
+    "WindowDisplayOp",
     "WindowSink",
     "YuvModel",
     "YuvRange",

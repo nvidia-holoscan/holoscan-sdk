@@ -355,14 +355,15 @@ int main() {
   // (A third style lives one step earlier still: contract violations like a
   // selector on an OnEach driver port are compile-time C++ rejections.)
   {
-    holoscan::Graph clockless{"finale-clockless"};
-    const auto src = clockless.op<FlakySource>("src", kDeliveryTarget);
-    const auto dst = clockless.op<DeliverySink>("dst");
-    (void)clockless.add_flow(src->out, dst->in);
-    // Deliberate: OnClock needs a default clock, and none is declared.
-    const holoscan::ExecutionPlan broken = holoscan::compile(clockless);
+    holoscan::Graph unselected{"finale-unselected-clock"};
+    (void)unselected.add_clock<holoscan::RealtimeClock>("unselected");
+    const auto src = unselected.op<FlakySource>("src", kDeliveryTarget);
+    const auto dst = unselected.op<DeliverySink>("dst");
+    (void)unselected.add_flow(src->out, dst->in);
+    // Deliberate: a declared clock must be selected with set_default_clock().
+    const holoscan::ExecutionPlan broken = holoscan::compile(unselected);
     if (broken.ok()) {
-      std::cerr << "errors_as_values: clockless graph unexpectedly compiled\n";
+      std::cerr << "errors_as_values: unselected-clock graph unexpectedly compiled\n";
       return 2;
     }
     std::cout << "[failure-styles] compile rejection tokens:";

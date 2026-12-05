@@ -9,6 +9,9 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <holoscan/core/tensor_contract.hpp>
@@ -64,43 +67,104 @@ class PyTensorBoundaryContract {
   std::optional<MemoryConversionPolicy> memory_conversion_;
 };
 
+// Owns the dtype list and bounds that one C++ Tensor alternative borrows.
+class PyTensorAlternative {
+ public:
+  PyTensorAlternative(nb::handle memory_kind, nb::handle dtype, nb::handle rank, nb::handle strides,
+                      nb::handle ranks, nb::handle dtypes, nb::handle bounds,
+                      nb::handle axis_layout);
+
+  [[nodiscard]] TensorAlternative value() const;
+  [[nodiscard]] const TensorRepresentation& representation() const noexcept;
+  [[nodiscard]] nb::object ranks() const;
+  [[nodiscard]] nb::object dtypes() const;
+  [[nodiscard]] const PyTensorBounds* bounds() const noexcept;
+
+ private:
+  TensorRepresentation representation_;
+  TensorRankSet ranks_;
+  std::vector<DLDataType> dtypes_;
+  std::optional<PyTensorBounds> bounds_;
+};
+
+// Owns Python-authored alternatives and the C++ views a spec borrows from them. The views are
+// rebuilt on each conversion, so a copied owner never exposes another owner's storage.
+class PyTensorAlternatives {
+ public:
+  explicit PyTensorAlternatives(nb::handle alternatives);
+
+  [[nodiscard]] std::span<const TensorAlternative> views() const noexcept;
+  [[nodiscard]] const std::vector<PyTensorAlternative>& alternatives() const noexcept;
+
+ private:
+  std::vector<PyTensorAlternative> alternatives_;
+  mutable std::vector<TensorAlternative> views_;
+};
+
 // Owns the optional nested values backing a Python-authored C++ Tensor input declaration.
 class PyTensorInputSpec {
  public:
   PyTensorInputSpec(nb::handle memory_kind, nb::handle dtype, nb::handle rank, nb::handle strides,
-                    nb::handle bounds, nb::handle memory_conversion);
+                    nb::handle bounds, nb::handle memory_conversion, nb::handle alternatives,
+                    nb::handle ranks, nb::handle dtypes, nb::handle axis_layout);
 
-  [[nodiscard]] TensorInputSpec value() const noexcept;
+  [[nodiscard]] TensorInputSpec value() const;
   [[nodiscard]] const TensorRepresentation& representation() const noexcept;
+  [[nodiscard]] nb::object ranks() const;
+  [[nodiscard]] nb::object dtypes() const;
   [[nodiscard]] const PyTensorBounds* bounds() const noexcept;
   [[nodiscard]] const std::optional<MemoryConversionPolicy>& memory_conversion() const noexcept;
+  [[nodiscard]] const std::vector<PyTensorAlternative>& alternatives() const noexcept;
 
  private:
   TensorRepresentation representation_;
   std::optional<PyTensorBounds> bounds_;
   std::optional<MemoryConversionPolicy> memory_conversion_;
+  PyTensorAlternatives alternatives_;
+  PyTensorAlternative sets_;
 };
 
 // Owns the optional nested values backing a Python-authored C++ Tensor output declaration.
 class PyTensorOutputSpec {
  public:
   PyTensorOutputSpec(nb::handle storage, nb::handle memory_kind, nb::handle dtype, nb::handle rank,
-                     nb::handle strides, nb::handle bounds, nb::handle transfer);
+                     nb::handle strides, nb::handle bounds, nb::handle transfer,
+                     nb::handle alternatives, nb::handle ranks, nb::handle dtypes,
+                     nb::handle axis_layout);
 
-  [[nodiscard]] TensorOutputSpec value() const noexcept;
+  [[nodiscard]] static PyTensorOutputSpec bounded_shape(nb::handle shape, nb::handle dtype,
+                                                        MemoryKind memory_kind);
+  [[nodiscard]] nb::object max_shape() const;
+  [[nodiscard]] TensorOutputSpec value() const;
   [[nodiscard]] TensorOutputStorage storage() const noexcept;
   [[nodiscard]] const TensorRepresentation& representation() const noexcept;
+  [[nodiscard]] nb::object ranks() const;
+  [[nodiscard]] nb::object dtypes() const;
   [[nodiscard]] const PyTensorBounds* bounds() const noexcept;
   [[nodiscard]] const TensorTransferPolicy* transfer() const noexcept;
+  [[nodiscard]] const std::vector<PyTensorAlternative>& alternatives() const noexcept;
 
  private:
   TensorRepresentation representation_;
   std::optional<PyTensorBounds> bounds_;
   TensorOutputStorage storage_{TensorOutputStorage::kPassThrough};
+  std::optional<TensorShape> max_shape_;
   std::optional<TensorTransferPolicy> transfer_;
+  PyTensorAlternatives alternatives_;
+  PyTensorAlternative sets_;
 };
 
-[[nodiscard]] DLDataType python_tensor_dtype(nb::handle value);
+[[nodiscard]] DLDataType python_tensor_dtype(nb::handle value, std::string_view field = "dtype");
+
+/// Scalar element types with a NumPy-style name such as "uint8", in their documented order.
+[[nodiscard]] std::span<const std::pair<std::string_view, DLDataType>>
+named_tensor_dtypes() noexcept;
+
+/// Return the element type a NumPy-style name spells, or nullopt for an unknown name.
+[[nodiscard]] std::optional<DLDataType> named_tensor_dtype(std::string_view name) noexcept;
+
+/// Return the NumPy-style name of an element type, or nullopt when it has none.
+[[nodiscard]] std::optional<std::string_view> tensor_dtype_name(DLDataType dtype) noexcept;
 
 void init_tensor_authoring(nb::module_& module);
 

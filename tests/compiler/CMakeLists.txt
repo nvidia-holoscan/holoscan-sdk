@@ -29,6 +29,8 @@ add_executable(compile_test
     $<TARGET_OBJECTS:holoscan_lifecycle_plan_private_objects>
     test_compile.cpp
     test_compile_completeness.cpp
+    test_compile_continuation.cpp
+    test_compile_condition_artifact.cpp
     test_compile_deployment.cpp
     test_compile_imported_topic_device.cpp
     test_compile_derivation_diagnostics.cpp
@@ -45,14 +47,24 @@ add_executable(compile_test
     test_compile_physical_plan_artifact.cpp
     test_compile_physical_plan_tensor.cpp
     test_compile_physical_plan_validation.cpp
+    test_compile_port_contract_validation.cpp
+    test_compile_tensor_alternatives.cpp
+    test_compile_tensor_preservation.cpp
+    test_compile_tensor_axis_layout.cpp
+    test_compile_schema_field_constraints.cpp
+    test_compile_tensor_lifecycle_facts.cpp
     test_compile_process_placement.cpp
     test_compile_rate.cpp
     test_compile_temporal.cpp
+    test_compile_default_contract.cpp
+    test_compile_default_clock.cpp
+    test_resolved_defaults.cpp
     test_cuda_graph_region_lowering.cpp
     test_cuda_graph_execution_lowering.cpp
     test_compile_tensor_byte_span_derivation.cpp
     test_compile_tensor_byte_span_projection.cpp
     test_compile_tensor_memory_kind_derivation.cpp
+    test_compile_tensor_dtype_derivation.cpp
     test_compile_memory_kind_boolean_diagnostics.cpp
     test_execution_plan_contracts.cpp
     test_execution_plan_identity.cpp
@@ -86,28 +98,38 @@ set(compiler_artifact_golden_dir
     "${CMAKE_CURRENT_BINARY_DIR}/testdata")
 file(MAKE_DIRECTORY "${compiler_artifact_golden_dir}")
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/zero_binding_tensor_graph.v9.normalized.json"
-    "${compiler_artifact_golden_dir}/zero_binding_tensor_graph.v9.normalized.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/zero_binding_tensor_graph.v14.normalized.json"
+    "${compiler_artifact_golden_dir}/zero_binding_tensor_graph.v14.normalized.json"
     COPYONLY
 )
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/green_context_partitions.v9.normalized.json"
-    "${compiler_artifact_golden_dir}/green_context_partitions.v9.normalized.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/green_context_partitions.v14.normalized.json"
+    "${compiler_artifact_golden_dir}/green_context_partitions.v14.normalized.json"
     COPYONLY
 )
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/cuda_graph_declaration.v9.normalized.json"
-    "${compiler_artifact_golden_dir}/cuda_graph_declaration.v9.normalized.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/cuda_graph_declaration.v14.normalized.json"
+    "${compiler_artifact_golden_dir}/cuda_graph_declaration.v14.normalized.json"
     COPYONLY
 )
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/lifecycle_on_each_inverse_rate_horizons.v9.normalized.json"
-    "${compiler_artifact_golden_dir}/lifecycle_on_each_inverse_rate_horizons.v9.normalized.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/lifecycle_on_each_inverse_rate_horizons.v14.normalized.json"
+    "${compiler_artifact_golden_dir}/lifecycle_on_each_inverse_rate_horizons.v14.normalized.json"
+    COPYONLY
+)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/port_contract_lifecycle.v14.normalized.json"
+    "${compiler_artifact_golden_dir}/port_contract_lifecycle.v14.normalized.json"
     COPYONLY
 )
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/testdata/tensor_byte_span_derivation.v2.json"
     "${compiler_artifact_golden_dir}/tensor_byte_span_derivation.v2.json"
+    COPYONLY
+)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/testdata/condition_receiver_forms.v14.normalized.json"
+    "${compiler_artifact_golden_dir}/condition_receiver_forms.v14.normalized.json"
     COPYONLY
 )
 target_compile_definitions(compile_test
@@ -121,6 +143,7 @@ target_link_libraries(compile_test
         holoscan::schema
         holoscan::sensor_io
         interprocess_test_operators
+        prepared_descriptor_schema_generated
         GTest::gtest_main
 )
 
@@ -129,6 +152,47 @@ gtest_discover_tests(compile_test
     TEST_PREFIX COMPILE.
     WORKING_DIRECTORY ${holoscan_BINARY_DIR}
 )
+
+# Real provider declarations qualify their own populated artifact without adding
+# mandatory adapters to the Core compiler conformance target.
+if(TARGET holoscan::essential AND TARGET holoscan::rdma_readiness)
+    add_executable(readiness_artifact_test
+        $<TARGET_OBJECTS:holoscan_compiler_private_objects>
+        $<TARGET_OBJECTS:holoscan_lifecycle_plan_private_objects>
+        test_compile_readiness_artifact.cpp
+        artifact_test_support.cpp
+    )
+    holoscan_configure_test_clang_tidy(readiness_artifact_test)
+    holoscan_test_precompile_headers(readiness_artifact_test
+        <gtest/gtest.h>
+        <holoscan/core/compile.hpp>
+        [["compiler/execution_plan_state.hpp"]]
+    )
+    holoscan_apply_logging_policy(readiness_artifact_test)
+    target_include_directories(readiness_artifact_test PRIVATE
+        ${holoscan_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_compile_definitions(readiness_artifact_test PRIVATE
+        HOLOSCAN_COMPILER_TEST_DATA_DIR="${compiler_artifact_golden_dir}"
+    )
+    target_link_libraries(readiness_artifact_test PRIVATE
+        holoscan::core
+        holoscan::essential
+        holoscan::rdma_readiness
+        GTest::gtest_main
+    )
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/testdata/external_readiness_bindings.v14.normalized.json"
+        "${compiler_artifact_golden_dir}/external_readiness_bindings.v14.normalized.json"
+        COPYONLY
+    )
+    gtest_discover_tests(readiness_artifact_test
+        DISCOVERY_MODE PRE_TEST
+        TEST_PREFIX READINESS_ARTIFACT.
+        WORKING_DIRECTORY ${holoscan_BINARY_DIR}
+    )
+endif()
 
 # The accepted-plan warning must remain visible with an inherited logger override.
 foreach(logger_environment IN ITEMS OFF ERROR CRITICAL)

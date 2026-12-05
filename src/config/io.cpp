@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -1955,10 +1956,12 @@ struct DestinationObservation {
   UniqueFd output{::openat(
       parent, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
   if (output.get() < 0) {
-    return tl::make_unexpected(failure(config::ConfigErrorCode::kIoError,
-                                       "unable to create sibling temporary file",
-                                       config::ConfigOperationStage::kWriteTemporary,
-                                       config::ConfigDestinationState::kUnchanged));
+    const int error_number = errno;
+    return tl::make_unexpected(failure(
+        config::ConfigErrorCode::kIoError,
+        std::string("unable to create sibling temporary file: ") + std::strerror(error_number),
+        config::ConfigOperationStage::kWriteTemporary,
+        config::ConfigDestinationState::kUnchanged));
   }
   return output;
 }

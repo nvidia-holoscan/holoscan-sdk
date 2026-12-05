@@ -28,6 +28,8 @@
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/errors.hpp>
 
+#include "core/domain/dlpack_metadata_cache.hpp"
+#include "core/domain/tensor_access.hpp"
 #include "imported_tensor.hpp"
 #include "integer_tuple.hpp"
 
@@ -100,6 +102,9 @@ nb::object protocol_attribute(nb::handle obj, const nb::str& name, bool strict =
 
 std::shared_ptr<Tensor> adopt_read_only_tensor(std::shared_ptr<DLManagedTensorContext> context) {
   if (context != nullptr) {
+    // Keep context construction uniform for native and imported Tensors. Read-only imports
+    // cannot use borrowed export, but retain the same complete owned metadata invariant.
+    detail::cache_implicit_dlpack_strides(*context);
     context->tensor.flags |= DLPACK_FLAG_BITMASK_READ_ONLY;
   }
   return std::make_shared<Tensor>(std::move(context));
@@ -996,7 +1001,21 @@ int holoscan_dlpack_dltensor_from_py_object_no_sync(void* py_object, DLTensor* o
       return -1;
     }
     const auto shape = tensor->shape_span();
-    const auto strides = tensor->dlpack_strides_span();
+    auto strides = tensor->dlpack_strides_span();
+    if (!shape.empty() && strides.empty()) {
+      const auto& context = detail::TensorAccess::context(*tensor);
+      if (context != nullptr) {
+        strides = context->dl_strides;
+      }
+    }
+    // DLPack 1.2+ requires explicit strides for non-scalars. This borrowed callback must not
+    // allocate temporary metadata, whose pointers would expire before the consumer uses them.
+    if (!shape.empty() && strides.size() != shape.size()) {
+      PyErr_SetString(PyExc_BufferError,
+                      "DLPack borrowed stride metadata is unavailable; use __dlpack__ or the "
+                      "managed export");
+      return -1;
+    }
     const auto byte_offset = tensor->byte_offset();
     const auto logical_address = reinterpret_cast<uintptr_t>(tensor->data());
     if (logical_address < byte_offset) {

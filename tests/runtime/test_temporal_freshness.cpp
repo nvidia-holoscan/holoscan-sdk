@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <holoscan/core/condition.hpp>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -53,6 +54,7 @@
 #include "compiler/compile_internal.hpp"
 #include "compiler/execution_plan_state.hpp"
 #include "core/source_id_internal.hpp"
+#include "runtime/physical_readiness_binding.hpp"
 #include "runtime/port_binding.hpp"
 #include "runtime/run_session_internal.hpp"
 #include "runtime/runtime_channel_binding.hpp"
@@ -372,7 +374,8 @@ class CrossSourceIncompleteBinding final : public detail::PortBinding {
         next_due_(start_coordinate.timestamp_ns + kPeriod.count(), start_coordinate.clock_id),
         next_sequence_(request.initial_source_sequence + 1U) {}
 
-  [[nodiscard]] expected<void, Error> poll(TimePoint observed_at) noexcept override {
+  [[nodiscard]] expected<void, Error> poll(TimePoint observed_at,
+                                           detail::ReadinessErrorOrigin*) noexcept override {
     if (!observed_at.valid() || observed_at.clock_id != request_.reference_clock) {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
     }
@@ -391,7 +394,8 @@ class CrossSourceIncompleteBinding final : public detail::PortBinding {
     return {};
   }
 
-  [[nodiscard]] expected<void, Error> poll_blocking(TimePoint) noexcept override {
+  [[nodiscard]] expected<void, Error> poll_blocking(
+      TimePoint, detail::ReadinessErrorOrigin*) noexcept override {
     CrossSourceRecoveryProbe::blocking_poll_calls.fetch_add(1U, std::memory_order_relaxed);
     return make_unexpected(Error{ErrorCode::kFailure, "INJECTED_UNRELATED_RECOVERY_POLL"});
   }
@@ -411,7 +415,8 @@ class CrossSourceIncompleteBinding final : public detail::PortBinding {
   [[nodiscard]] SourceId source() const noexcept override { return request_.source; }
 
   [[nodiscard]] expected<std::size_t, Error> drain(
-      std::span<detail::RuntimeEvent> destination) noexcept override {
+      std::span<detail::RuntimeEvent> destination,
+      detail::ReadinessErrorOrigin*) noexcept override {
     if (!pending_ || destination.empty()) {
       return 0U;
     }
@@ -469,13 +474,18 @@ class CrossSourceIncompleteFactory final : public detail::RuntimePortBindingFact
 class CrossSourceFreshnessConsumer final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
-    spec.spin_source(activation_, "activation").capacity(1U);
+    activation_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.input(data_, "data").queue_depth(1U);
   }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = activation_})
+    result
+        .trigger(OnCondition{
+            activation_, holoscan::ConditionFiring::kRisingEdge, activation_condition_clock_})
         .input(data_, LatestWithin{.max_age = 1s})
         .on_missing(data_, SafeDefault{});
     return result;
@@ -493,7 +503,9 @@ class CrossSourceFreshnessConsumer final : public Operator<> {
   static constexpr std::size_t kActivationLimit{8U};
 
   // Public only for graph authoring in the test below.
-  SpinSource activation_;
+  holoscan::ConditionBinding activation_;
+  holoscan::ClockKey activation_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   Input<std::uint64_t> data_;
 };
 
@@ -1330,6 +1342,12 @@ class FiniteReuseSource final : public Operator<> {
         .source_clock_id = context.activation_time().clock_id};
     constexpr std::uint64_t kFinalDataCall = Selector == FiniteReuseSelector::kExact ? 2U : 3U;
     constexpr std::uint64_t kFinalDriverCall = kFinalDataCall + 1U;
+    // Coalesced clock ticks need not be evenly spaced. Select sample 2 by its actual capture.
+    constexpr std::uint64_t kFinalWitnessDataCall =
+        Selector == FiniteReuseSelector::kLatestWithin &&
+                Witness == FiniteReuseWitness::kIneligibleOnly
+            ? 2U
+            : kFinalDataCall;
     if (calls_ <= kFinalDataCall) {
       if constexpr (Witness == FiniteReuseWitness::kCaptureAbsentThird) {
         if (calls_ == 2U) {
@@ -1342,7 +1360,7 @@ class FiniteReuseSource final : public Operator<> {
       if (!emitted) {
         return emitted;
       }
-      if (calls_ == kFinalDataCall) {
+      if (calls_ == kFinalWitnessDataCall) {
         final_data_metadata_ = metadata;
       }
     }
@@ -1351,7 +1369,8 @@ class FiniteReuseSource final : public Operator<> {
       return driver.emit(Sample<std::uint64_t>{calls_, metadata});
     }
     if (calls_ == kFinalDriverCall) {
-      if constexpr (Witness == FiniteReuseWitness::kIneligibleOnly) {
+      if constexpr (Witness == FiniteReuseWitness::kIneligibleOnly &&
+                    Selector == FiniteReuseSelector::kExact) {
         SampleMetadata ineligible = first_data_metadata_;
         ineligible.capture_timestamp_ns += (final_data_metadata_.capture_timestamp_ns -
                                             first_data_metadata_.capture_timestamp_ns) /
@@ -2580,12 +2599,12 @@ class FreshnessPeerSink final : public Operator<> {
 
 // A 1 ms source fans out on blocking edges to a 2 ms LatestWithin consumer on a depth-one edge and
 // a fast peer. The fanout family lowers to eventless transport, so the private emit-time experiment
-// admits it. With concurrent admission, admission and post-compute cuts skip the consumer's head
+// admits it, concurrently: admission and post-compute cuts skip the consumer's head
 // while it is known to be blocked; only the freshness reconcile can hand the newer staged sample to
 // the selector. Its handoff releases capacity on unknown subscribers and takes the complete cut.
 // Abandoned-reservation recovery retries the input's own subscribers. The consumer period stays
 // well inside the 5 ms graph blocking budget: a slower clock consumer would fail the source with
-// kPublicationIndeterminate in either admission mode.
+// kPublicationIndeterminate.
 //
 // The peer only makes the family a fanout. Its deep edge keeps a descheduled peer from pacing the
 // source or adding its own known-blocked skips. A loaded host can still deschedule the consumer
@@ -2597,8 +2616,7 @@ constexpr std::int64_t kBlockingFreshnessConsumerUs = 2000;
 constexpr std::uint32_t kBlockingFreshnessPeerDepth = 64U;
 
 template <MissingPolicy Missing>
-void run_blocking_fanout_freshness_graph(const bool concurrent_admission,
-                                         const std::size_t wanted_activations, bool& observed,
+void run_blocking_fanout_freshness_graph(const std::size_t wanted_activations, bool& observed,
                                          detail::RuntimePhaseCounters::Snapshot& snapshot) {
   Graph graph{test::make_host_unique_test_name("temporal-blocking-fanout-freshness")};
   auto source =
@@ -2627,11 +2645,6 @@ void run_blocking_fanout_freshness_graph(const bool concurrent_admission,
   ASSERT_EQ(state->process_local_channel_services.size(), 1U);
   EXPECT_EQ(state->process_local_channel_services.front().delivery_kind,
             detail::ProcessLocalChannelDeliveryKind::kHoloMQ);
-  if (concurrent_admission) {
-    auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
-    control->concurrent_admission = true;
-    plan = detail::RuntimeTestPlanAccess::with_fanout_test_control(plan, std::move(control));
-  }
   auto counters = std::make_shared<detail::RuntimePhaseCounters>();
   plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
   ASSERT_TRUE(plan.ok()) << plan.json();
@@ -2675,23 +2688,18 @@ void expect_blocking_fanout_freshness(const bool observed) {
 }
 
 // Concurrent admission must not strand a LatestWithin consumer behind a head it skips as known
-// blocked. Each activation still selects a sample within a few source periods, exactly as with
-// the emit-time experiment under the channel scan lock, and the run stops cleanly.
+// blocked. Each activation still selects a sample within a few source periods, and the run stops
+// cleanly.
 // REQ: RUNTIME-017
 // REQ: CHAN-136
 TEST(TemporalFreshnessTest, ConcurrentAdmissionKeepsBlockingFanoutLatestWithinFresh) {
-  for (const bool concurrent : {false, true}) {
-    SCOPED_TRACE(::testing::Message() << "concurrent_admission=" << concurrent);
-    bool observed = false;
-    detail::RuntimePhaseCounters::Snapshot snapshot{};
-    ASSERT_NO_FATAL_FAILURE((run_blocking_fanout_freshness_graph<MissingPolicy::kSkip>(
-        concurrent, kBlockingFreshnessActivations, observed, snapshot)));
-    expect_blocking_fanout_freshness(observed);
-    if (concurrent) {
-      // Key assertion: heads really were skipped as known blocked, yet freshness held.
-      EXPECT_GE(phase_value(snapshot, detail::RuntimePhaseCounter::kChannelKnownBlockedSkips), 1U);
-    }
-  }
+  bool observed = false;
+  detail::RuntimePhaseCounters::Snapshot snapshot{};
+  ASSERT_NO_FATAL_FAILURE((run_blocking_fanout_freshness_graph<MissingPolicy::kSkip>(
+      kBlockingFreshnessActivations, observed, snapshot)));
+  expect_blocking_fanout_freshness(observed);
+  // Key assertion: heads really were skipped as known blocked, yet freshness held.
+  EXPECT_GE(phase_value(snapshot, detail::RuntimePhaseCounter::kChannelKnownBlockedSkips), 1U);
 }
 
 // The same guarantee for a ReuseLast input, whose staged successor is replacement-capable and so
@@ -2699,22 +2707,17 @@ TEST(TemporalFreshnessTest, ConcurrentAdmissionKeepsBlockingFanoutLatestWithinFr
 // REQ: RUNTIME-017
 // REQ: CHAN-136
 TEST(TemporalFreshnessTest, ConcurrentAdmissionKeepsBlockingFanoutReuseLastFresh) {
-  for (const bool concurrent : {false, true}) {
-    SCOPED_TRACE(::testing::Message() << "concurrent_admission=" << concurrent);
-    bool observed = false;
-    detail::RuntimePhaseCounters::Snapshot snapshot{};
-    ASSERT_NO_FATAL_FAILURE((run_blocking_fanout_freshness_graph<MissingPolicy::kReuseLast>(
-        concurrent, kBlockingFreshnessActivations, observed, snapshot)));
-    expect_blocking_fanout_freshness(observed);
-    // Key assertion: the reconcile handed the retained record off to newer samples, the path whose
-    // retry releases capacity on unknown subscribers.
-    EXPECT_GE(phase_value(snapshot, detail::RuntimePhaseCounter::kTemporalRetentionEvictions), 1U)
-        << FreshnessProbe::describe();
-    if (concurrent) {
-      // Key assertion: the replacement-capable ReuseLast subscriber is never skipped.
-      EXPECT_EQ(phase_value(snapshot, detail::RuntimePhaseCounter::kChannelKnownBlockedSkips), 0U);
-    }
-  }
+  bool observed = false;
+  detail::RuntimePhaseCounters::Snapshot snapshot{};
+  ASSERT_NO_FATAL_FAILURE((run_blocking_fanout_freshness_graph<MissingPolicy::kReuseLast>(
+      kBlockingFreshnessActivations, observed, snapshot)));
+  expect_blocking_fanout_freshness(observed);
+  // Key assertion: the reconcile handed the retained record off to newer samples, the path whose
+  // retry releases capacity on unknown subscribers.
+  EXPECT_GE(phase_value(snapshot, detail::RuntimePhaseCounter::kTemporalRetentionEvictions), 1U)
+      << FreshnessProbe::describe();
+  // Key assertion: the replacement-capable ReuseLast subscriber is never skipped.
+  EXPECT_EQ(phase_value(snapshot, detail::RuntimePhaseCounter::kChannelKnownBlockedSkips), 0U);
 }
 
 // REQ: RUNTIME-017
@@ -2890,7 +2893,15 @@ TEST(TemporalFreshnessTest, ForcedHoloMqOrdinaryLatestWithinHandoffConsumesThePo
   EXPECT_TRUE(terminal) << "the injected post-commit retry failure never reached the run";
   EXPECT_EQ(session.termination(), RunTermination::kFailed);
   ASSERT_FALSE(session.diagnostics().empty());
-  EXPECT_EQ(session.diagnostics().front().token, "RUNTIME_PORT_BINDING_UNAVAILABLE");
+  const Diagnostic& failure = session.diagnostics().front();
+  EXPECT_EQ(failure.token, "RUNTIME_PORT_BINDING_UNAVAILABLE");
+  // The report names the Runtime step and the input it was reconciling.
+  EXPECT_EQ(failure.service, "freshness_reconcile");
+  const auto input = std::ranges::find_if(plan.ports(), [](const auto& port) {
+    return port.local_name == "data" && port.direction == PortDirection::kInput;
+  });
+  ASSERT_NE(input, plan.ports().end());
+  EXPECT_EQ(failure.source.port, input->id);
 }
 
 // Reuse-only recovery passes have a complete counter identity even when no replacement is staged.
@@ -3386,6 +3397,7 @@ struct DrainCutProbe {
   static inline std::atomic<std::int64_t> tail_published_at{};
   static inline bool capture_preserved{true};
   static inline std::atomic<bool> stage_tail{};
+  static inline std::atomic<bool> stage_last{true};
   static inline std::atomic<bool> timed_out{};
   static inline std::atomic<std::uint32_t> zero_credit_passes{};
   static inline std::mutex mutex;
@@ -3413,7 +3425,7 @@ class DrainCutBindControl final : public detail::RuntimeChannelSessionBindTestCo
   bool exhausted_{};
 };
 
-template <bool Captured>
+template <bool Captured, bool GateLast = false>
 class DrainCutSource final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override { spec.output(output, "output"); }
@@ -3428,6 +3440,11 @@ class DrainCutSource final : public Operator<> {
     }
     if (published_ == 2U && !DrainCutProbe::stage_tail.load(std::memory_order_acquire)) {
       return {};
+    }
+    if constexpr (GateLast) {
+      if (published_ == 3U && !DrainCutProbe::stage_last.load(std::memory_order_acquire)) {
+        return {};
+      }
     }
     ++published_;
     if constexpr (Captured) {
@@ -3456,15 +3473,20 @@ class DrainCutSource final : public Operator<> {
   std::uint64_t published_{};
 };
 
+template <ConditionFiring Firing = ConditionFiring::kRisingEdge, bool Timed = false>
 class DrainCutConsumer final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
-    spec.spin_source(tick, "tick").capacity(1U);
+    tick = holoscan::condition(
+        "tick",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.poll_period = Timed ? std::optional{2ms} : std::nullopt,
+                                   .invocation_budget = std::chrono::milliseconds{500}});
     spec.input(data, "data").queue_depth(2U);
   }
   Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = tick}).input(data, DrainAll{});
+    result.trigger(OnCondition{tick, Firing, tick_condition_clock_}).input(data, DrainAll{});
     return result;
   }
   expected<void, Error> compute(ExecutionContext&) override {
@@ -3485,14 +3507,17 @@ class DrainCutConsumer final : public Operator<> {
     DrainCutProbe::cv.notify_all();
     return {};
   }
-  SpinSource tick;
+  holoscan::ConditionBinding tick;
+  holoscan::ClockKey tick_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   Input<std::uint64_t> data;
 };
 
 class DrainCutBinding final : public detail::PortBinding {
  public:
   explicit DrainCutBinding(detail::RuntimePortBindingRequest request) : request_(request) {}
-  expected<void, Error> poll(TimePoint observed_at) noexcept override {
+  expected<void, Error> poll(TimePoint observed_at,
+                             detail::ReadinessErrorOrigin*) noexcept override {
     if (pending_ || outstanding_ || sequence_ > 2U) {
       return {};
     }
@@ -3550,8 +3575,8 @@ class DrainCutBinding final : public detail::PortBinding {
                                          .reference_clock = request_.reference_clock};
   }
   SourceId source() const noexcept override { return request_.source; }
-  expected<std::size_t, Error> drain(
-      std::span<detail::RuntimeEvent> destination) noexcept override {
+  expected<std::size_t, Error> drain(std::span<detail::RuntimeEvent> destination,
+                                     detail::ReadinessErrorOrigin*) noexcept override {
     if (!pending_ || destination.empty()) {
       return 0U;
     }
@@ -3603,7 +3628,7 @@ void run_drain_cut_graph(bool forced_holomq, bool defer_recovery, bool late_poll
   DrainCutProbe::zero_credit_passes.store(0U, std::memory_order_relaxed);
   Graph graph{test::make_host_unique_test_name("drain-finite-survivor-cut")};
   auto source = graph.op<DrainCutSource<Captured>>("source");
-  auto consumer = graph.op<DrainCutConsumer>("consumer");
+  auto consumer = graph.op<DrainCutConsumer<>>("consumer");
   graph.add_flow(source->output,
                  consumer->data,
                  ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 2U});
@@ -3832,6 +3857,224 @@ TEST(TemporalFreshnessTest, DepthTwoDropOldestDrainAllKeepsTheNewestTwoInOrder) 
   }
   return counters.partition_snapshot()[static_cast<std::size_t>(consumer - runners.begin())]
                                       [detail::RuntimePhaseCounters::index(counter)];
+}
+
+// Unlike the scripted DrainCutBinding, this fixture never holds the owner in its evaluator.
+// The real timed Condition owns one accepted credit while the refill seam keeps its input cut
+// reserved. This distinguishes a completed controller park from an evaluator or callback block.
+class HeldConditionDrainCut final : public detail::RuntimePortBindingFactory,
+                                    public detail::RuntimeChannelSessionBindTestControl {
+ public:
+  explicit HeldConditionDrainCut(ConditionFiring firing) : firing_(firing) {}
+
+  expected<void, Error> bind(detail::RuntimeChannelSession& session) noexcept override {
+    DrainCutProbe::channels.store(&session, std::memory_order_release);
+    return {};
+  }
+
+  std::size_t freshness_refill_credit(std::size_t credit) noexcept override {
+    if (DrainCutProbe::stage_tail.load(std::memory_order_acquire) &&
+        !released.load(std::memory_order_acquire)) {
+      held.store(true, std::memory_order_release);
+      return 0U;
+    }
+    return credit;
+  }
+
+  expected<std::unique_ptr<detail::PortBinding>, Error> bind(
+      const detail::RuntimePortBindingRequest& request, TimePoint start) noexcept override {
+    detail::PhysicalReadinessBindingDescriptor descriptor{
+        .request = request,
+        .wake_mode = WakeMode::kSleepingWaitset,
+        .execution_lane = request.execution_lane,
+        .poll_state = this,
+        .poll_asserted = &sample,
+        .condition = ConditionRecord{.name = "tick",
+                                     .options = {.poll_period = 2ms, .invocation_budget = 500ms},
+                                     .firing = firing_}};
+    auto factory = detail::PhysicalReadinessBindingFactory::create(
+        std::span<const detail::PhysicalReadinessBindingDescriptor>{&descriptor, 1U});
+    if (!factory) {
+      return make_unexpected(std::move(factory.error()));
+    }
+    auto binding = (*factory)->bind(request, start);
+    if (!binding) {
+      return make_unexpected(std::move(binding.error()));
+    }
+    auto control = (*factory)->control(
+        request.source, request.plan_generation, request.run_generation, request.source_generation);
+    if (!control) {
+      return make_unexpected(std::move(control.error()));
+    }
+    physical_ = std::move(*factory);
+    control_ = std::move(*control);
+    bound.store(true, std::memory_order_release);
+    return binding;
+  }
+
+  std::size_t outstanding() const noexcept {
+    return bound.load(std::memory_order_acquire) ? control_.outstanding() : 0U;
+  }
+
+  std::atomic<bool> bound{};
+  std::atomic<bool> held{};
+  std::atomic<bool> released{};
+  std::atomic<bool> asserted{true};
+  std::atomic<std::uint64_t> samples{};
+  std::atomic<std::uint64_t> false_samples{};
+
+ private:
+  static expected<bool, Error> sample(void* state) noexcept {
+    auto& self = *static_cast<HeldConditionDrainCut*>(state);
+    self.samples.fetch_add(1U, std::memory_order_relaxed);
+    auto* channels = DrainCutProbe::channels.load(std::memory_order_acquire);
+    if (channels == nullptr) {
+      return false;
+    }
+    auto inventory =
+        detail::RuntimeChannelSessionTestAccess::input_reset_state(*channels, DrainCutProbe::input);
+    if (!DrainCutProbe::stage_tail.load(std::memory_order_acquire)) {
+      if (inventory && inventory->retired_temporal_samples == 2U) {
+        DrainCutProbe::stage_tail.store(true, std::memory_order_release);
+      }
+      return false;
+    }
+    if (!self.staged_) {
+      self.staged_ = inventory && inventory->pending_direct_ingress_samples == 2U;
+      // Even the first true sample's observation coordinate follows the staging acknowledgment.
+      return false;
+    }
+    const std::lock_guard lock{DrainCutProbe::mutex};
+    const bool value =
+        DrainCutProbe::batches.size() < 2U && self.asserted.load(std::memory_order_acquire);
+    if (!value) {
+      self.false_samples.fetch_add(1U, std::memory_order_release);
+    }
+    return value;
+  }
+
+  ConditionFiring firing_;
+  bool staged_{};  // Accessed only by the Condition's partition owner.
+  std::shared_ptr<detail::PhysicalReadinessBindingFactory> physical_;
+  detail::PhysicalReadinessControl control_;
+};
+
+template <ConditionFiring Firing>
+void expect_held_condition_owner_parks() {
+  DrainCutProbe::channels.store(nullptr, std::memory_order_release);
+  DrainCutProbe::stage_tail.store(false, std::memory_order_release);
+  DrainCutProbe::stage_last.store(false, std::memory_order_release);
+  DrainCutProbe::late_poll = false;
+  DrainCutProbe::batches.clear();
+  Graph graph{test::make_host_unique_test_name("condition-held-drain-cut")};
+  auto source = graph.op<DrainCutSource<true, true>>("source");
+  auto consumer = graph.op<DrainCutConsumer<Firing, true>>("consumer");
+  graph.add_flow(source->output,
+                 consumer->data,
+                 ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 2U});
+  graph.partition("source").add(source);
+  graph.partition("consumer").add(consumer);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto input = std::ranges::find_if(plan.ports(), [](const auto& port) {
+    return port.local_name == "data" && port.direction == PortDirection::kInput;
+  });
+  ASSERT_NE(input, plan.ports().end());
+  DrainCutProbe::input = input->id;
+  auto fixture = std::make_shared<HeldConditionDrainCut>(Firing);
+  auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  plan = detail::RuntimeTestPlanAccess::with_port_binding_factory(plan, fixture);
+  plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(plan, fixture);
+  plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
+  RunSession session = run_async(plan);
+  const auto wait_for = [](auto predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    return predicate();
+  };
+  const auto batch_count = [] {
+    const std::lock_guard lock{DrainCutProbe::mutex};
+    return DrainCutProbe::batches.size();
+  };
+  // Freeze a finite cut containing C before permitting D. Unlike the old evaluator-blocking
+  // fixture, the owner remains runnable while the producer stages its tail. The exact first
+  // batch is therefore B/C, and D belongs to the second activation.
+  EXPECT_TRUE(wait_for([&] {
+    return phase_value(counters->snapshot(),
+                       detail::RuntimePhaseCounter::kTemporalRetentionDeferredForCredit) != 0U;
+  }));
+  DrainCutProbe::stage_last.store(true, std::memory_order_release);
+  const bool held = wait_for([&] {
+    return fixture->held.load(std::memory_order_acquire) && fixture->outstanding() == 1U;
+  });
+  EXPECT_TRUE(held);
+  // Wait past the advertised sampling period before taking the accounting baseline. Two cap
+  // returns then exclude both startup accounting and any single already-in-flight wait.
+  const auto elapsed_period = std::chrono::steady_clock::now() + 2ms;
+  static_cast<void>(wait_for([&] { return std::chrono::steady_clock::now() >= elapsed_period; }));
+  const auto samples = fixture->samples.load(std::memory_order_relaxed);
+  const auto waits =
+      consumer_partition_signals(plan, *counters, detail::RuntimePartitionCounter::kWaits);
+  const auto caps =
+      consumer_partition_signals(plan, *counters, detail::RuntimePartitionCounter::kCapReturns);
+  EXPECT_TRUE(waits.has_value());
+  EXPECT_TRUE(caps.has_value());
+  const bool parked =
+      held && waits && caps && wait_for([&] {
+        const auto new_waits =
+            consumer_partition_signals(plan, *counters, detail::RuntimePartitionCounter::kWaits);
+        const auto new_caps = consumer_partition_signals(
+            plan, *counters, detail::RuntimePartitionCounter::kCapReturns);
+        return new_waits && new_caps && *new_waits >= *waits + 2U && *new_caps >= *caps + 2U;
+      });
+  EXPECT_TRUE(parked) << "held Condition owner did not complete two bounded parks";
+  EXPECT_EQ(batch_count(), 0U);
+  EXPECT_EQ(fixture->outstanding(), 1U);
+  // Both modes hide the held-credit timed deadline. Other scans for the retained input cut
+  // may still sample a due rising Condition; level remains suppressed until full retirement.
+  if constexpr (Firing == ConditionFiring::kLevelTriggered) {
+    EXPECT_EQ(fixture->samples.load(std::memory_order_relaxed), samples);
+  }
+
+  fixture->released.store(true, std::memory_order_release);
+  EXPECT_TRUE(wait_for([&] { return batch_count() >= 1U; }));
+  if constexpr (Firing == ConditionFiring::kRisingEdge) {
+    const auto false_samples = fixture->false_samples.load(std::memory_order_acquire);
+    fixture->asserted.store(false, std::memory_order_release);
+    EXPECT_TRUE(wait_for(
+        [&] { return fixture->false_samples.load(std::memory_order_acquire) > false_samples; }));
+    EXPECT_EQ(fixture->outstanding(), 0U);
+    EXPECT_EQ(batch_count(), 1U);
+    fixture->asserted.store(true, std::memory_order_release);
+  }
+  EXPECT_TRUE(wait_for([&] { return batch_count() == 2U && fixture->outstanding() == 0U; }));
+  EXPECT_GT(fixture->samples.load(std::memory_order_relaxed), samples);
+  session.request_stop();
+  EXPECT_TRUE(session.wait_for(5s));
+  session.wait();
+  EXPECT_TRUE(session.diagnostics().empty());
+  EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  EXPECT_EQ(fixture->outstanding(), 0U);
+  ASSERT_EQ(DrainCutProbe::batches.size(), 2U);
+  EXPECT_EQ(DrainCutProbe::batches[0], (std::vector<std::uint64_t>{2U, 3U}));
+  EXPECT_EQ(DrainCutProbe::batches[1], (std::vector<std::uint64_t>{4U}));
+}
+
+// REQ: OPERATOR-079
+// REQ: OPERATOR-086
+// REQ: RUNTIME-087
+TEST(TemporalFreshnessTest, RisingConditionParksWhileItsDrainCutHoldsCredit) {
+  expect_held_condition_owner_parks<ConditionFiring::kRisingEdge>();
+}
+
+// REQ: OPERATOR-079
+// REQ: OPERATOR-086
+// REQ: RUNTIME-087
+TEST(TemporalFreshnessTest, LevelConditionParksWhileItsDrainCutHoldsCredit) {
+  expect_held_condition_owner_parks<ConditionFiring::kLevelTriggered>();
 }
 
 // Retention protection does not grant Tensor-backed inputs the scalar path's long-park policy.

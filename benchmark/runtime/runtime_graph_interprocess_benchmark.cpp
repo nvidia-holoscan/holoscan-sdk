@@ -112,6 +112,8 @@ constexpr std::size_t kPhaseTraceRecordsPerSample = 32U;
 // records in proportion to the delay rather than to the samples. Leave room for that on a loaded
 // host; an overflow still invalidates the trace and reports the pump's retry counts.
 constexpr std::size_t kPhaseTraceBlockedRetryRecords = std::size_t{1} << 18U;
+constexpr std::size_t kPhaseTracePointCount =
+    static_cast<std::size_t>(detail::RuntimePhaseTracePoint::kInlinePayloadEmitCompleted) + 1U;
 constexpr std::size_t kDefaultTensorBytes = 1U << 20U;
 constexpr std::uint8_t kDescriptorTensorFillByte = 0xA5U;
 constexpr std::size_t kMaximumImageSinkComputeAllocations = 6U;
@@ -1073,21 +1075,34 @@ void append_trace_delta(IngressWakeTraceSummary& summary, std::vector<std::uint6
   summary.readiness_poll_elided = readiness_polls.empty();
   const bool readiness_complete =
       summary.readiness_poll_elided || readiness_polls.size() == expected;
-  const bool complete = transport_waits.size() >= expected && ingress_records.size() == expected &&
-                        pump_wakes.size() <= expected && readiness_complete &&
-                        frozen_candidates.size() == expected &&
+  const bool complete = ingress_records.size() == expected && pump_wakes.size() <= expected &&
+                        readiness_complete && frozen_candidates.size() == expected &&
                         compute_dispatches.size() == expected && summary.dropped == 0U;
   if (!complete) {
     summary.valid = false;
     summary.invalid_reason =
         "incomplete trace for " + std::to_string(expected) +
-        " sequences: transport_waits=" + std::to_string(transport_waits.size()) + " (at least " +
-        std::to_string(expected) + ") ingress=" + std::to_string(ingress_records.size()) +
+        " sequences: transport_waits=" + std::to_string(transport_waits.size()) +
+        " ingress=" + std::to_string(ingress_records.size()) +
         " pump_wakes=" + std::to_string(pump_wakes.size()) + " (at most " +
         std::to_string(expected) + ") readiness_polls=" + std::to_string(readiness_polls.size()) +
         " (all or none) frozen_candidates=" + std::to_string(frozen_candidates.size()) +
         " compute_dispatches=" + std::to_string(compute_dispatches.size()) +
         " dropped=" + std::to_string(summary.dropped);
+    std::array<std::size_t, kPhaseTracePointCount> point_counts{};
+    for (const detail::RuntimePhaseTraceRecord& record : counters.trace_records()) {
+      const auto point = static_cast<std::size_t>(record.point);
+      if (point < point_counts.size()) {
+        ++point_counts[point];
+      }
+    }
+    summary.invalid_reason += " records_by_point=";
+    for (std::size_t point = 0U; point < point_counts.size(); ++point) {
+      if (point_counts[point] != 0U) {
+        summary.invalid_reason +=
+            std::to_string(point) + ':' + std::to_string(point_counts[point]) + ' ';
+      }
+    }
     if (summary.dropped != 0U) {
       // A pump that retries a blocked transport head records each immediate wait return.
       const auto snapshot = counters.snapshot();
@@ -1135,6 +1150,8 @@ void append_trace_delta(IngressWakeTraceSummary& summary, std::vector<std::uint6
       return summary;
     }
 
+    // One scan can retain several samples, including arrivals after a wait timeout. Attribute a
+    // ready wait at most once and leave wait latency absent for samples without a distinct wait.
     while (transport_index + 1U < transport_waits.size() &&
            transport_waits[transport_index + 1U] <= ingress.timestamp_ns) {
       ++transport_index;
@@ -1298,13 +1315,10 @@ void append_trace_delta(IngressWakeTraceSummary& summary, std::vector<std::uint6
     ++frozen_candidate_index;
     ++compute_dispatch_index;
   }
-  if (summary.valid && (summary.samples != state.options().samples ||
-                        summary.transport_wait_samples != state.options().samples)) {
+  if (summary.valid && summary.samples != state.options().samples) {
     summary.valid = false;
-    summary.invalid_reason =
-        "measured samples=" + std::to_string(summary.samples) +
-        " transport_wait_samples=" + std::to_string(summary.transport_wait_samples) +
-        " (both must equal " + std::to_string(state.options().samples) + ")";
+    summary.invalid_reason = "measured samples=" + std::to_string(summary.samples) +
+                             " (must equal " + std::to_string(state.options().samples) + ")";
   }
   return summary;
 }
@@ -1351,12 +1365,9 @@ void append_trace_delta(IngressWakeTraceSummary& summary, std::vector<std::uint6
       50,
       51);
   const IngressWakeTraceSummary summary = summarize_ingress_wake_trace(state, counters);
-  if (!include_transport_wait) {
-    return !summary.valid && summary.samples == 0U && summary.transport_wait_samples == 0U;
-  }
   return summary.valid && summary.readiness_poll_elided == !include_readiness_poll &&
          summary.samples == 1U && summary.parked_wake_samples == 0U &&
-         summary.transport_wait_samples == 1U &&
+         summary.transport_wait_samples == (include_transport_wait ? 1U : 0U) &&
          summary.pump_wake_samples == (include_late_pump_wake ? 1U : 0U) &&
          summary.active_controller_samples == 1U && summary.pump_wake_to_readiness_poll.empty() &&
          summary.ingress_to_pump_wake == (include_late_pump_wake ? std::vector<std::uint64_t>{40U}
@@ -1374,11 +1385,74 @@ void append_trace_delta(IngressWakeTraceSummary& summary, std::vector<std::uint6
          summary.compute_dispatch_to_callback_entry == std::vector<std::uint64_t>{10U};
 }
 
+[[nodiscard]] bool trace_correlation_batched_self_test(
+    const bool include_warmup, const bool include_final_wait,
+    const std::optional<detail::RuntimePhaseTracePoint> omitted_final_point = std::nullopt) {
+  Options options;
+  options.role = Role::kConsumer;
+  options.samples = 2U;
+  options.warmup = include_warmup ? 1U : 0U;
+  options.runtime_phase_trace = true;
+  RunState state{std::move(options)};
+
+  std::array<detail::RuntimePhaseTraceRecord, 16U> trace_storage{};
+  detail::RuntimePhaseCounters counters{trace_storage};
+  constexpr SourceId kSource = detail::make_source_id(1U);
+  const auto trace = [&](const detail::RuntimePhaseTracePoint point,
+                         const std::uint64_t sequence,
+                         const std::int64_t timestamp_ns) {
+    if (sequence == state.final_sequence() && omitted_final_point == point) {
+      return;
+    }
+    counters.trace(point, 0U, kSource, sequence);
+    trace_storage[counters.trace_records().size() - 1U].timestamp_ns = timestamp_ns;
+  };
+  for (std::uint64_t sequence = 1U; sequence <= state.final_sequence(); ++sequence) {
+    const auto timestamp_ns = static_cast<std::int64_t>(sequence) * 100;
+    if (sequence == 1U || (include_final_wait && sequence == state.final_sequence())) {
+      trace(detail::RuntimePhaseTracePoint::kChannelTransportWaitReturned,
+            sequence,
+            timestamp_ns - 10);
+    }
+    trace(detail::RuntimePhaseTracePoint::kChannelIngressRetained, sequence, timestamp_ns);
+    trace(detail::RuntimePhaseTracePoint::kCandidateFrozen, sequence, timestamp_ns + 15);
+    trace(detail::RuntimePhaseTracePoint::kComputeDispatchStarted, sequence, timestamp_ns + 20);
+    state.record_delivery(
+        BenchmarkPOD64{.sequence = sequence, .source_start_time_ns = 1, .send_time_ns = 1},
+        timestamp_ns + 30,
+        timestamp_ns + 31);
+  }
+
+  const IngressWakeTraceSummary summary = summarize_ingress_wake_trace(state, counters);
+  if (omitted_final_point) {
+    return !summary.valid;
+  }
+  const std::size_t matched_waits = (include_warmup ? 0U : 1U) + (include_final_wait ? 1U : 0U);
+  return summary.valid && summary.samples == 2U &&
+         summary.transport_wait_samples == matched_waits &&
+         summary.transport_wait_to_ingress == std::vector<std::uint64_t>(matched_waits, 10U) &&
+         summary.transport_wait_to_callback_entry ==
+             std::vector<std::uint64_t>(matched_waits, 40U) &&
+         summary.candidate_to_compute_dispatch == std::vector<std::uint64_t>(2U, 5U) &&
+         summary.compute_dispatch_to_callback_entry == std::vector<std::uint64_t>(2U, 10U);
+}
+
 [[nodiscard]] bool trace_correlation_self_test() {
   return trace_correlation_self_test_case(false, false) &&
          trace_correlation_self_test_case(true, false) &&
          trace_correlation_self_test_case(true, true) &&
-         trace_correlation_self_test_case(true, false, false);
+         trace_correlation_self_test_case(true, false, false) &&
+         trace_correlation_self_test_case(false, false, false) &&
+         trace_correlation_batched_self_test(false, false) &&
+         trace_correlation_batched_self_test(false, true) &&
+         trace_correlation_batched_self_test(true, false) &&
+         trace_correlation_batched_self_test(true, true) &&
+         trace_correlation_batched_self_test(
+             false, false, detail::RuntimePhaseTracePoint::kChannelIngressRetained) &&
+         trace_correlation_batched_self_test(
+             false, false, detail::RuntimePhaseTracePoint::kCandidateFrozen) &&
+         trace_correlation_batched_self_test(
+             false, false, detail::RuntimePhaseTracePoint::kComputeDispatchStarted);
 }
 
 class BenchmarkProducer final : public Operator<> {
@@ -1543,7 +1617,14 @@ class BenchmarkSchemaProducer final : public Operator<> {
   friend ExecutionPlan make_plan(const Options& options);
 };
 
-[[nodiscard]] bool initialize_pinned_device_source(const Options& options, void*& source,
+struct CUDADeviceDeleter {
+  void operator()(void* pointer) const noexcept { static_cast<void>(cudaFree(pointer)); }
+};
+
+using CUDADeviceAllocation = std::unique_ptr<void, CUDADeviceDeleter>;
+
+[[nodiscard]] bool initialize_pinned_device_source(const Options& options,
+                                                   CUDADeviceAllocation& source,
                                                    const std::string_view payload_name) noexcept {
   if (options.tensor_storage != TensorStorage::kPinnedHost ||
       options.pinned_host_writer != PinnedHostWriter::kCuda) {
@@ -1556,14 +1637,15 @@ class BenchmarkSchemaProducer final : public Operator<> {
               << cudaGetErrorString(selected) << ")\n";
     return false;
   }
-  const cudaError_t allocated = cudaMalloc(&source, options.tensor_bytes);
+  void* allocation{};
+  const cudaError_t allocated = cudaMalloc(&allocation, options.tensor_bytes);
   if (allocated != cudaSuccess) {
     std::cerr << payload_name << " pinned-host staging failed to allocate " << options.tensor_bytes
               << " bytes on CUDA device " << options.tensor_device << ": "
               << cudaGetErrorName(allocated) << " (" << cudaGetErrorString(allocated) << ")\n";
-    source = nullptr;
     return false;
   }
+  source.reset(allocation);
   return true;
 }
 
@@ -1604,12 +1686,7 @@ class BenchmarkTensorProducer final : public Operator<> {
     state.record_start(Role::kProducer);
   }
 
-  void stop() override {
-    if (pinned_device_source_ != nullptr) {
-      static_cast<void>(cudaFree(pinned_device_source_));
-      pinned_device_source_ = nullptr;
-    }
-  }
+  void stop() override { pinned_device_source_.reset(); }
 
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   [[nodiscard]] expected<void, Error> compute(ExecutionContext& context) override {
@@ -1638,7 +1715,7 @@ class BenchmarkTensorProducer final : public Operator<> {
         state.options().bulk_work_profile == BulkWorkProfile::kDescriptorOnly;
     const std::uint8_t fill =
         descriptor_only ? kDescriptorTensorFillByte : static_cast<std::uint8_t>(next_sequence_);
-    void* const pinned_device_source = pinned_device_source_;
+    void* const pinned_device_source = pinned_device_source_.get();
     bool initializes_descriptor_backing{};
     const auto should_write_payload = [this, descriptor_only, &initializes_descriptor_backing](
                                           const TensorOutputWriteGuard& writer) noexcept {
@@ -1785,7 +1862,7 @@ class BenchmarkTensorProducer final : public Operator<> {
   Output<Tensor> output_;
   NotificationSource notification_;
   std::uint64_t next_sequence_{1U};
-  void* pinned_device_source_{};
+  CUDADeviceAllocation pinned_device_source_;
   void* loan_backing_{};
   void* last_initialized_backing_{};
   std::vector<void*> initialized_backings_;
@@ -1832,12 +1909,7 @@ class BenchmarkImageProducer final : public Operator<> {
     state.record_start(Role::kProducer);
   }
 
-  void stop() override {
-    if (pinned_device_source_ != nullptr) {
-      static_cast<void>(cudaFree(pinned_device_source_));
-      pinned_device_source_ = nullptr;
-    }
-  }
+  void stop() override { pinned_device_source_.reset(); }
 
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   [[nodiscard]] expected<void, Error> compute(ExecutionContext& context) override {
@@ -1879,7 +1951,7 @@ class BenchmarkImageProducer final : public Operator<> {
     };
     expected<void, Error> committed;
     if (cuda_written_storage(state.options())) {
-      void* const pinned_device_source = pinned_device_source_;
+      void* const pinned_device_source = pinned_device_source_.get();
       const ::cuda::stream_ref stream = context.cuda_stream();
       if (stream.get() == nullptr) {
         state.fail(ErrorCode::kNotReady);
@@ -2034,7 +2106,7 @@ class BenchmarkImageProducer final : public Operator<> {
   Output<schema::ImageT> output_;
   NotificationSource notification_;
   std::uint64_t next_sequence_{1U};
-  void* pinned_device_source_{};
+  CUDADeviceAllocation pinned_device_source_;
   void* loan_backing_{};
   void* last_initialized_backing_{};
   std::vector<void*> initialized_backings_;
@@ -4150,6 +4222,8 @@ void print_help(std::ostream& output) {
           : (benchmark_options.role == Role::kRelay
                  ? benchmark_options.relay_pump_cpu
                  : benchmark_options.consumer_pump_cpus[benchmark_options.consumer_index]);
+  const bool publisher_maintenance =
+      tensor_backed_payload(benchmark_options.payload) && benchmark_options.role != Role::kConsumer;
   const auto thread_control = std::make_shared<BenchmarkSupportThreadControl>(
       std::vector<SupportThreadBinding>{
           {.role = SupportThreadRole::kController,
@@ -4159,6 +4233,10 @@ void print_help(std::ostream& output) {
            .requested_cpu = pump_cpu,
            .required = benchmark_options.role != Role::kProducer,
            .forbidden = benchmark_options.role == Role::kProducer},
+          {.role = SupportThreadRole::kPublisherMaintenance,
+           .requested_cpu = pump_cpu,
+           .required = publisher_maintenance,
+           .forbidden = !publisher_maintenance},
       },
       true);
   ExecutionPlan plan = detail::RuntimeTestPlanAccess::with_support_thread_control(

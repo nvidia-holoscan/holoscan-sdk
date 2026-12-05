@@ -38,6 +38,7 @@ endfunction()
 
 holoviz_operator_add_unittest_target(holoviz_test_image_input test_image_input.cpp)
 holoviz_operator_add_unittest_target(holoviz_test_text_input test_text_input.cpp)
+holoviz_operator_add_unittest_target(holoviz_test_lut_input test_lut_input.cpp)
 
 holoviz_operator_add_unittest_target(holoviz_test_layer_enums test_enums.cpp)
 # All layer shader interface headers in one translation unit: proves each shader's PushConstants
@@ -80,6 +81,13 @@ holoviz_operator_add_unittest_target(holoviz_test_backend_geometry test_holoviz_
 holoviz_operator_add_unittest_target(holoviz_test_backend_image test_holoviz_backend_image.cpp)
 holoviz_operator_add_unittest_target(holoviz_test_backend_lut test_holoviz_backend_lut.cpp)
 
+# The image presenter's per-frame admission (plan_frame): pure mapping, needs only a CUDA device.
+holoviz_operator_add_unittest_target(holoviz_test_image_presenter_frame_plan
+    test_image_presenter_frame_plan.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../src/image_presenter/frame_plan.cpp"
+)
+target_link_libraries(holoviz_test_image_presenter_frame_plan PRIVATE CUDA::cudart)
+
 # HolovizOp image-layer Tensor admission through the production operator path. The operator
 # object libraries are linked into the test alongside the backend object library (never the DSO,
 # see above), which also gives the test the operator-private impl header. Needs holoscan::core's
@@ -94,6 +102,11 @@ if(NOT holoscan_visualization_IS_TOP_LEVEL)
     # target from the function above gets it transitively; only CUDA::cudart is specific to this
     # target.
     target_link_libraries(holoviz_test_holoviz_op_image_admission PRIVATE CUDA::cudart)
+    if(HOLOSCAN_BUILD_VISION)
+        target_link_libraries(holoviz_test_holoviz_op_image_admission PRIVATE holoscan::vision)
+        target_compile_definitions(holoviz_test_holoviz_op_image_admission
+            PRIVATE HOLOSCAN_TEST_VISION=1)
+    endif()
     target_include_directories(holoviz_test_holoviz_op_image_admission
         PRIVATE
             ${holoscan_SOURCE_DIR}/src
@@ -107,13 +120,112 @@ if(NOT holoscan_visualization_IS_TOP_LEVEL)
         test_holoviz_op_text_admission.cpp)
     target_link_libraries(holoviz_test_holoviz_op_text_admission
         PRIVATE op_holoviz_display_objects op_holoviz_operator_objects)
-    target_link_libraries(holoviz_test_holoviz_op_text_admission PRIVATE CUDA::cudart)
+    target_link_libraries(holoviz_test_holoviz_op_text_admission PRIVATE CUDA::cudart CUDA::cuda_driver)
     target_include_directories(holoviz_test_holoviz_op_text_admission
         PRIVATE
             ${holoscan_SOURCE_DIR}/src
             ${holoscan_SOURCE_DIR}/tests/core
     )
     set_tests_properties(holoviz_test_holoviz_op_text_admission PROPERTIES RUN_SERIAL TRUE)
+
+    # DirectDisplayOp through its production compute() path with the same synthetic fixture, on a
+    # free exclusive display; the oracle is the image presenter's texture cache.
+    set(_direct_display_src "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+    holoviz_operator_add_unittest_target(holoviz_test_direct_display_op_admission
+        test_direct_display_op_admission.cpp
+        "${_direct_display_src}/direct_display_op/direct_display_op.cpp"
+        "${_direct_display_src}/direct_display_op/direct_display_op_impl.cpp"
+    )
+    unset(_direct_display_src)
+    target_link_libraries(holoviz_test_direct_display_op_admission
+        PRIVATE op_image_presenter_objects op_holoviz_display_objects CUDA::cudart
+            magic_enum::magic_enum)
+    target_include_directories(holoviz_test_direct_display_op_admission
+        PRIVATE
+            ${holoscan_SOURCE_DIR}/src
+            ${holoscan_SOURCE_DIR}/tests/core
+    )
+    set_tests_properties(holoviz_test_direct_display_op_admission PROPERTIES RUN_SERIAL TRUE)
+
+    # WindowDisplayOp through the same path and fixture in a real window; skips without a window
+    # system.
+    set(_window_display_src "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+    holoviz_operator_add_unittest_target(holoviz_test_window_display_op_admission
+        test_window_display_op_admission.cpp
+        "${_window_display_src}/window_display_op/window_display_op.cpp"
+        "${_window_display_src}/window_display_op/window_display_op_impl.cpp"
+    )
+    unset(_window_display_src)
+    target_link_libraries(holoviz_test_window_display_op_admission
+        PRIVATE op_image_presenter_objects op_holoviz_display_objects CUDA::cudart
+            magic_enum::magic_enum)
+    target_include_directories(holoviz_test_window_display_op_admission
+        PRIVATE
+            ${holoscan_SOURCE_DIR}/src
+            ${holoscan_SOURCE_DIR}/tests/core
+    )
+    set_tests_properties(holoviz_test_window_display_op_admission PROPERTIES RUN_SERIAL TRUE)
+
+    # FullscreenWindowDisplayOp through the same path and fixture in a real fullscreen window, plus
+    # its pure window-description mapping; the window tests skip without a window system.
+    set(_fullscreen_window_display_src "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+    holoviz_operator_add_unittest_target(holoviz_test_fullscreen_window_display_op_admission
+        test_fullscreen_window_display_op_admission.cpp
+        "${_fullscreen_window_display_src}/fullscreen_window_display_op/fullscreen_window_display_op.cpp"
+        "${_fullscreen_window_display_src}/fullscreen_window_display_op/fullscreen_window_display_op_impl.cpp"
+    )
+    unset(_fullscreen_window_display_src)
+    target_link_libraries(holoviz_test_fullscreen_window_display_op_admission
+        PRIVATE op_image_presenter_objects op_holoviz_display_objects CUDA::cudart
+            magic_enum::magic_enum)
+    target_include_directories(holoviz_test_fullscreen_window_display_op_admission
+        PRIVATE
+            ${holoscan_SOURCE_DIR}/src
+            ${holoscan_SOURCE_DIR}/tests/core
+    )
+    set_tests_properties(holoviz_test_fullscreen_window_display_op_admission
+        PROPERTIES RUN_SERIAL TRUE)
+
+    # ImGuiOp through the same path and fixture in a real window, with an overlay that builds ImGui
+    # UI; skips without a window system.
+    set(_imgui_src "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+    holoviz_operator_add_unittest_target(holoviz_test_imgui_op_admission
+        test_imgui_op_admission.cpp
+        "${_imgui_src}/imgui_op/imgui_op.cpp"
+        "${_imgui_src}/imgui_op/imgui_op_impl.cpp"
+    )
+    unset(_imgui_src)
+    target_link_libraries(holoviz_test_imgui_op_admission
+        PRIVATE op_image_presenter_objects op_holoviz_display_objects CUDA::cudart
+            fmt::fmt-header-only magic_enum::magic_enum)
+    target_include_directories(holoviz_test_imgui_op_admission
+        PRIVATE
+            ${holoscan_SOURCE_DIR}/src
+            ${holoscan_SOURCE_DIR}/tests/core
+    )
+    set_tests_properties(holoviz_test_imgui_op_admission PROPERTIES RUN_SERIAL TRUE)
 endif()
+
+# CompositorOp's blend kernel against a host reference. The kernel source is compiled into the
+# test (the DSO keeps it hidden); nothing here links HoloViz. Needs a CUDA device (skips otherwise).
+add_executable(holoviz_test_compositor_kernel
+    test_compositor_kernel.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../src/compositor_op/composite_kernel.cu"
+    "${_holoviz_module_unit_dir}/holoviz_test_main.cpp"
+)
+target_include_directories(holoviz_test_compositor_kernel
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/.."
+)
+target_link_libraries(holoviz_test_compositor_kernel PRIVATE CUDA::cudart GTest::gtest)
+target_compile_features(holoviz_test_compositor_kernel PRIVATE cxx_std_20)
+set_target_properties(holoviz_test_compositor_kernel PROPERTIES CUDA_STANDARD 17)
+add_test(NAME holoviz_test_compositor_kernel COMMAND holoviz_test_compositor_kernel)
+set_tests_properties(holoviz_test_compositor_kernel PROPERTIES
+    LABELS "compositor;visualization"
+    SKIP_RETURN_CODE 77
+)
+add_dependencies(holoscan_visualization_test holoviz_test_compositor_kernel)
 
 unset(_holoviz_module_unit_dir)

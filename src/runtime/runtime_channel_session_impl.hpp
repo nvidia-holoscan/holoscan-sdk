@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -19,6 +20,7 @@
 #include <semaphore>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -43,6 +45,8 @@
 #include "../time/clock_registry_internal.hpp"
 #include "bounded_lock.hpp"
 #include "channel_runtime_binding_access.hpp"
+#include "clock_tick_retention.hpp"
+#include "core/diagnostic_context.hpp"
 #include "core/diagnostic_reporting.hpp"
 #include "endpoint_clock_health_runtime.hpp"
 #include "runtime_channel_binding.hpp"
@@ -51,6 +55,7 @@
 #include "runtime_phase_counters.hpp"
 #include "runtime_support_thread_control.hpp"
 #include "runtime_support_thread_placement.hpp"
+#include "runtime_tensor_publisher.hpp"
 #include "runtime_tensor_resources.hpp"
 #include "temporal_preselection.hpp"
 
@@ -88,7 +93,7 @@ inline void trace_output_emit_phase(RuntimePhaseCounters* counters, RuntimePhase
   return error;
 }
 
-inline void corrupt_process_local_schema_frame(
+[[nodiscard]] inline std::span<const std::byte> corrupt_process_local_schema_frame(
     std::span<std::byte> frame,
     const channel_internal::CatalogSchemaFrameCorruption corruption) noexcept {
   constexpr std::size_t kSchemaIdOffset = 8U;
@@ -119,7 +124,10 @@ inline void corrupt_process_local_schema_frame(
     case channel_internal::CatalogSchemaFrameCorruption::kEnvelopeAbi:
       channel_internal::schema_envelope_detail::store_little<std::uint32_t>(frame, 0U, 0U);
       break;
+    case channel_internal::CatalogSchemaFrameCorruption::kTruncatedPayload:
+      return frame.first(frame.size() - 1U);
   }
+  return frame;
 }
 
 [[nodiscard]] inline bool valid_input_selection(const InputSelection selection) noexcept {
@@ -223,6 +231,12 @@ class CountedMutex {
 /// source-tree test-access translation unit.
 // Preserve reverse-order teardown of bindings and worker state before the Channel runtime.
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
+/// The error for an accepted publication whose exact recipient count differs from the frozen
+/// expectation: kPublicationPartial with both counts for a strict subset, and a protocol error
+/// naming both counts when more recipients accepted than expected.
+[[nodiscard]] Error publication_recipient_count_error(std::uint32_t delivered,
+                                                      std::uint32_t expected) noexcept;
+
 class RuntimeChannelSession::Impl {
  public:
   /// Own unpublished Channel construction state until one complete session can be committed.
@@ -305,6 +319,8 @@ class RuntimeChannelSession::Impl {
     EndpointClockHealthDisposition clock_health_disposition{
         EndpointClockHealthDisposition::kNotApplicable};
     std::uint64_t clock_health_generation{};
+    // Nonzero only for an exact-slot cooperative publication claim; protected by mutex.
+    std::uint64_t direct_attempt{};
     bool occupied{};
     bool event_emitted{};
     bool witness_retired{};
@@ -369,9 +385,11 @@ class RuntimeChannelSession::Impl {
     std::optional<DirectAffineClockEdge> capture_to_reference;
     RuntimePhaseCounters* phase_counters{};
     ReadinessBinding* readiness_binding{};
-    // A producer publishes this equality-only dirty epoch after completing typed cache mutation.
+    // Typed cache mutations and catalog transport activity publish this equality-only dirty epoch.
     // Aliasing an observed value would require one complete uint64_t cycle between polls.
     std::atomic<std::uint64_t> readiness_revision{};
+    // Temporal selections still reconcile retained/staged data on independent trigger scans.
+    bool temporal_selection{};
     bool capture_time_required{};
     // Capture-less arrivals are ordered by their publication coordinate, which is on this input's
     // reference clock, instead of by when the owner happens to poll them (side-only inputs).
@@ -391,16 +409,12 @@ class RuntimeChannelSession::Impl {
     bool destructive{};
     bool reuse_last{};
     bool private_depth_one_reuse_slot{};
-    // A DrainAll selection. Its drop-oldest subscribers provision one staging slot beyond the
-    // authored depth, which startup enables once the owner proves tick-reconcilable.
+    // A DrainAll selection. Only clock-driven side inputs provision the extra tick survivors.
     bool drain_all{};
     // Its owner reconciles it once per tick, so a trade waits for the subscriber mutex rather than
     // declining when the producer holds it.
     bool tick_reconciled{};
-    // The owner's next tick, in reference-clock nanoseconds, published before it parks. Promotion
-    // keeps an unwitnessed typed record at or before it rather than replacing it with a record
-    // published after it, so the tick still finds its newest eligible sample.
-    std::atomic<std::int64_t> tick_fence_ns{std::numeric_limits<std::int64_t>::max()};
+    std::shared_ptr<ClockTickRetention> clock_tick_retention;
     bool selection_prepared{};
     bool staged_now{};
     bool predicate_view_constructed{};
@@ -448,6 +462,26 @@ class RuntimeChannelSession::Impl {
         .batch = &batch_read,
     };
   };
+
+  // A retained typed record that a freshness reconcile may hand off: still the selector's retained
+  // claim on this slot, neither selected, retiring nor reserved for ingress, the input's reuse slot
+  // when it is reuse-retained, and with any emitted witness already retired. Callers hold the
+  // subscriber's cache mutex.
+  [[nodiscard]] static bool freshness_retained_slot_reclaimable(
+      const InputPortState& input, const SampleSlot& slot,
+      const TemporalSampleRecord& retained) noexcept {
+    return slot.occupied && !slot.direct_ingress_unread && slot.temporal == retained &&
+           slot.temporal_retained && !slot.active_selected && !slot.retirement_selected &&
+           !slot.typed_ingress_reserved &&
+           (!slot.reuse_retained || input.reuse_slot.load(std::memory_order_acquire) == &slot) &&
+           (!slot.event_emitted || slot.witness_retired);
+  }
+
+  // A record's capture time in its input's compiler-selected reference clock. A capture on any
+  // clock but the input's bound capture clock, or one without an admitted conversion, fails with
+  // RUNTIME_CLOCK_BINDING_UNAVAILABLE naming both clocks.
+  [[nodiscard]] static expected<TimePoint, Error> capture_reference(const InputPortState& input,
+                                                                    TimePoint capture) noexcept;
 
   // The readiness coordinate a newly stored record carries: its publication coordinate when it
   // has no capture time and its input is ordered by publication; invalid otherwise.
@@ -508,9 +542,9 @@ class RuntimeChannelSession::Impl {
     std::uint32_t direct_ingress_capacity{};
     std::uint32_t active_typed_slot_capacity{};
     std::uint32_t active_direct_ingress_capacity{};
-    // One physical staging slot beyond the authored depth is provisioned for a direct-retained
-    // DrainAll drop-oldest subscriber; extra_staging_survivor enables it, so staging keeps N + 1
-    // survivors.
+    // Two fixed staging slots beyond authored depth protect frozen and future clock cuts for
+    // local DrainAll drop-oldest inputs. Fixed-fence binding enables one; binding a
+    // coalescing clock enables both.
     bool tick_staging_reserve{};
     bool extra_staging_survivor{};
     std::optional<std::uint32_t> candidate_typed_slot_capacity;
@@ -521,12 +555,10 @@ class RuntimeChannelSession::Impl {
     // In pump_subscribers_: it receives through its transport endpoint, the only path that can set
     // transport_head_blocked. Set once by initialize_pump_indices().
     bool transport_inventory{};
-    // A blocking direct-retained subscriber whose consumer runs on a different execution lane
-    // than its producer. Publications wait for its typed capacity within the graph blocking budget.
-    bool direct_cross_lane{};
-    // A blocking transported subscriber whose consumer runs on a different execution lane than its
-    // producer. A credited publication may wait for its transport capacity.
-    bool credit_cross_lane{};
+    // A blocking direct-retained or process-local transported subscriber whose consumer runs on a
+    // different execution lane than its producer. A publication may wait, within the graph blocking
+    // budget, for its typed capacity when direct or for its transport credit when transported.
+    bool blocking_cross_lane{};
     bool cross_process_transport{};
     bool process_local_transport{};
     // A process-local HoloMQ Tensor-bearing subscriber, whose staged arrivals the compiler budgets
@@ -536,6 +568,8 @@ class RuntimeChannelSession::Impl {
     // retirement, and never scanned by the pump.
     bool emit_admitted{};
     bool externally_driven_import{};
+    // Frozen owner placement: these catalog imports receive directly, without pump attachment.
+    bool catalog_owner_busy_poll{};
     bool catalog_tensor_import{};
     InputPortState* input{};
     std::unique_ptr<channel_internal::InlinePayloadSubscriber> endpoint;
@@ -549,6 +583,7 @@ class RuntimeChannelSession::Impl {
     DeviceId tensor_device{};
     std::vector<TensorFieldServiceStorageContract> tensor_fields;
     std::vector<DescriptorTensorTopicFieldRecord> tensor_logical_fields;
+    std::vector<TensorFieldConfigurationRecord> tensor_field_contracts;
     std::vector<PayloadDescriptor> descriptor_tensor_scratch;
     std::vector<Tensor> tensor_schema_scratch;
     // Occupied-slot replacement is prepared away from the incumbent so every fallible decode or
@@ -566,8 +601,20 @@ class RuntimeChannelSession::Impl {
     std::optional<TensorRepresentation> pass_through_tensor_layout;
     std::optional<TensorContractRecord> pass_through_tensor_contract;
     std::optional<TensorBoundaryContractRecord> tensor_logical_requirements;
+    // The consumer's enum field requirements that the producer's promise does not already prove.
+    // A producer without a promise is admitted at compile with a warning, so its values are
+    // checked here before they reach the consumer.
+    std::vector<SchemaFieldConstraintRecord> field_requirements;
+    // Cold "producer.port -> consumer.port" text naming the connection in a rejected Tensor's
+    // diagnostic. Empty when the plan did not name both endpoints.
+    std::string tensor_edge_label;
     std::uint64_t wait_handle{};
     std::uint64_t terminal_wait_handle{};
+    std::uint64_t health_wait_handle{};
+    // Mask every catalog lane while its owner handles a transport notification. The pump
+    // only announces activity; ordered health/data/EOS receives remain on the owner lane.
+    std::shared_ptr<std::atomic<bool>> catalog_activity_mask;
+    std::atomic<bool> suppress_next_catalog_announcement_for_test{};
     AlignedBlock scratch;
     std::size_t scratch_size{};
     std::vector<std::byte> native_scratch;
@@ -664,6 +711,27 @@ class RuntimeChannelSession::Impl {
     }
 
     [[nodiscard]] bool uses_device_affine_descriptor_import() const noexcept;
+
+    [[nodiscard]] channel_internal::WaitSetSubscriber* wait_set_subscriber() noexcept {
+      if (endpoint != nullptr) {
+        return endpoint.get();
+      }
+      if (tensor_endpoint.has_value()) {
+        return RuntimeChannelBindingAccess::wait_set_subscriber(*tensor_endpoint);
+      }
+      return tensor_schema_endpoint.get();
+    }
+
+    [[nodiscard]] std::uint64_t clock_health_wait_set_handle() noexcept {
+      auto* subscriber = wait_set_subscriber();
+      return subscriber != nullptr
+                 ? channel_internal::clock_health_wait_handle(*subscriber).value_or(0U)
+                 : 0U;
+    }
+
+    [[nodiscard]] std::array<std::uint64_t, 3U> wait_handles() const noexcept {
+      return {wait_handle, terminal_wait_handle, health_wait_handle};
+    }
 
     [[nodiscard]] expected<std::uint64_t, Error> attach_wait_set(
         channel_internal::InlinePayloadWaitSet& wait_set) {
@@ -1035,6 +1103,51 @@ class RuntimeChannelSession::Impl {
 
   struct OutputState;
 
+  enum class DirectAttemptOutcome : std::uint8_t { kCommitted, kBlocked };
+  struct DirectSlotClaim {
+    SubscriberState* subscriber{};
+    std::size_t slot_index{};
+    std::uint64_t producer_epoch{};
+    std::uint64_t attempt{};
+  };
+  struct DirectAttemptFailureSink {
+    void* state{};
+    void (*poison)(void*, ErrorCode) noexcept {};
+  };
+  // Borrow only cold-sized claim storage. Every claim retires before the publication returns.
+  struct DirectPublicationAttempt {
+    explicit DirectPublicationAttempt(OutputState& state) noexcept;
+    ~DirectPublicationAttempt();
+    DirectPublicationAttempt(const DirectPublicationAttempt&) = delete;
+    DirectPublicationAttempt& operator=(const DirectPublicationAttempt&) = delete;
+    OutputState& output;
+    RunGenerationId run{};
+    std::uint64_t activation_generation{};
+    std::uint64_t identity{};
+    std::size_t reserved{};
+    std::uint32_t delivered{};
+  };
+
+  [[nodiscard]] expected<bool, Error> reserve_direct_attempt(
+      OutputState& output, DirectPublicationAttempt& attempt) noexcept;
+  [[nodiscard]] expected<void, Error> rollback_direct_attempt(
+      DirectPublicationAttempt& attempt) noexcept;
+  [[nodiscard]] expected<bool, Error> direct_capacity_ready(const OutputState& output,
+                                                            bool* publication_stopped) noexcept;
+  [[nodiscard]] expected<void, Error> store_reserved_inline(
+      DirectPublicationAttempt& attempt, std::size_t recipient, std::span<const std::byte> payload,
+      SampleMetadata metadata, DeferredSampleReleases& releases) noexcept;
+  [[nodiscard]] expected<void, Error> store_reserved_object(
+      DirectPublicationAttempt& attempt, std::size_t recipient, const void* payload,
+      SampleMetadata metadata, DeferredSampleReleases& releases) noexcept;
+  [[nodiscard]] expected<void, Error> store_reserved_tensor(
+      DirectPublicationAttempt& attempt, const Sample<Tensor>& sample,
+      DeferredSampleReleases& releases) noexcept;
+  template <typename Store>
+  [[nodiscard]] expected<void, Error> store_reserved_direct(DirectPublicationAttempt& attempt,
+                                                            std::size_t recipient,
+                                                            Store&& store) noexcept;
+
   struct LoanControl {
     OutputState* owner{};
     std::atomic<std::uint32_t>* live_credit{};
@@ -1070,8 +1183,7 @@ class RuntimeChannelSession::Impl {
 
     void accept(std::uint32_t deliveries,
                 std::span<SubscriberState* const> activation_cut_subscribers = {},
-                std::span<SubscriberState* const> emit_recipients = {},
-                std::uint64_t publication_sequence = 0U) noexcept;
+                std::span<SubscriberState* const> emit_recipients = {}) noexcept;
 
     void reject() noexcept;
 
@@ -1228,6 +1340,59 @@ class RuntimeChannelSession::Impl {
     std::vector<SubscriberState*> direct_fanout;
     // Whether any direct fanout recipient is blocking, so emit() checks capacity first.
     bool direct_fanout_blocking{};
+    // Claims preserve publication order; the index vector orders reservation and reverse unwind.
+    std::vector<DirectSlotClaim> direct_attempt_claims;
+    std::vector<std::size_t> direct_attempt_reservation_order;
+    std::uint64_t next_direct_attempt{1U};
+    ErrorCode direct_attempt_error{ErrorCode::kSuccess};
+    const char* direct_attempt_unsupported_reason{"not_prepared"};
+    std::string direct_attempt_location;
+    OperatorInstanceId direct_attempt_operator_id{};
+    std::uint8_t direct_attempt_path_size{};
+    bool direct_attempt_path_truncated{};
+    bool direct_attempt_name_truncated{};
+    [[nodiscard]] std::string_view direct_attempt_operator_path() const noexcept {
+      return std::string_view{direct_attempt_location}.substr(0U, direct_attempt_path_size);
+    }
+    [[nodiscard]] std::string_view direct_attempt_output_name() const noexcept {
+      return std::string_view{direct_attempt_location}.substr(direct_attempt_path_size);
+    }
+    struct AttemptDiagnosticLocation {
+      OperatorInstanceId operator_id{};
+      std::string_view operator_path;
+      std::string_view output_name;
+      bool operator_path_truncated{};
+      bool output_name_truncated{};
+    };
+    [[nodiscard]] AttemptDiagnosticLocation attempt_diagnostic_location() const noexcept;
+    [[nodiscard]] Error direct_attempt_unsupported_error(
+        const char* cause = nullptr, const char* remedy = nullptr) const noexcept;
+    DirectAttemptFailureSink direct_attempt_failure_sink;
+    ErrorCode (*validate_work_publication)(void*) noexcept {};
+    std::optional<std::size_t> fail_direct_after_commits_for_test;
+
+    [[nodiscard]] expected<void, Error> prepare_direct_attempt_storage() noexcept;
+    [[nodiscard]] expected<DirectAttemptOutcome, Error> try_emit_payload(
+        std::span<const std::byte> payload, SampleMetadata metadata) noexcept;
+    [[nodiscard]] static expected<DirectAttemptOutcome, Error> try_emit_process_local_object(
+        OutputState& state, const void* payload, SampleMetadata metadata) noexcept;
+    [[nodiscard]] static expected<DirectAttemptOutcome, Error> try_emit_tensor_sample(
+        OutputState& state, const Sample<Tensor>& supplied) noexcept;
+    [[nodiscard]] static expected<DirectAttemptOutcome, Error> try_emit_tensor_value(
+        OutputState& state, const Tensor& value, SampleMetadata metadata) noexcept;
+    [[nodiscard]] static expected<EmitAttempt, Error> try_value(void*, const void*,
+                                                                EmitOptions) noexcept;
+    [[nodiscard]] static expected<EmitAttempt, Error> try_sample(void*, const void*) noexcept;
+    [[nodiscard]] expected<EmitAttempt, Error> try_publication(const void*,
+                                                               SampleMetadata) noexcept;
+    [[nodiscard]] expected<DirectAttemptOutcome, Error> try_typed_publication(
+        const void* value, SampleMetadata metadata) noexcept;
+    void poison_direct_attempt(ErrorCode error) noexcept;
+    [[nodiscard]] expected<DirectAttemptOutcome, Error> finish_direct_attempt(
+        DirectPublicationAttempt& attempt, expected<void, Error> result) noexcept;
+    template <typename Store>
+    [[nodiscard]] expected<DirectAttemptOutcome, Error> try_direct_publication(
+        SampleMetadata metadata, const Store& store) noexcept;
 
     // Every direct-retained recipient: the fanout family, the single fanout-one recipient, or none.
     [[nodiscard]] std::span<SubscriberState* const> direct_recipients() const noexcept {
@@ -1246,7 +1411,7 @@ class RuntimeChannelSession::Impl {
     const RuntimePortTypeOps* type_ops{};
     std::vector<EndpointState> endpoints;
     struct TensorEndpointState {
-      ManualTensorPublisher publisher;
+      RuntimeTensorPublisher<ManualTensorPublisher> publisher;
       std::string process_local_service;
       std::vector<SubscriberState*> activation_cut_subscribers;
       std::vector<SubscriberState*> emit_recipients;
@@ -1259,7 +1424,7 @@ class RuntimeChannelSession::Impl {
     };
     std::vector<TensorEndpointState> tensor_endpoints;
     struct CatalogTensorEndpointState {
-      ChannelPublisher<Tensor> publisher;
+      RuntimeTensorPublisher<ChannelPublisher<Tensor>> publisher;
       cudaStream_t staging_stream{};
       std::shared_ptr<const holomq::cuda::StreamLifetime> staging_lifetime;
       ClockId plan_capture_clock{};
@@ -1271,7 +1436,8 @@ class RuntimeChannelSession::Impl {
     };
     std::vector<CatalogTensorEndpointState> catalog_tensor_endpoints;
     struct TensorSchemaEndpointState {
-      std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher> publisher;
+      RuntimeTensorPublisher<std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher>>
+          publisher;
       std::string process_local_service;
       std::vector<SubscriberState*> activation_cut_subscribers;
       std::vector<SubscriberState*> emit_recipients;
@@ -1298,7 +1464,9 @@ class RuntimeChannelSession::Impl {
     DeviceId tensor_device{};
     std::optional<TensorRepresentation> tensor_layout;
     std::optional<TensorContractRecord> tensor_contract;
+    std::vector<SchemaFieldConstraintRecord> field_constraints;  ///< Promised enum field values.
     std::vector<TensorFieldServiceStorageContract> tensor_fields;
+    std::vector<TensorFieldConfigurationRecord> tensor_field_contracts;
     std::vector<DescriptorTensorTopicFieldRecord> tensor_logical_fields;
     std::vector<Tensor> tensor_schema_scratch;
     std::optional<TensorBoundaryContractRecord> catalog_tensor_requirements;
@@ -1313,7 +1481,7 @@ class RuntimeChannelSession::Impl {
     RuntimeTensorOutputTestControl* tensor_test_control{};
     std::optional<std::size_t> throw_tensor_fanout_after_accepts_for_test;
     std::vector<LoanControl*> loans;
-    // S2: the error that the latest publication on this output returned after the accepted stop
+    // The error that the latest publication on this output returned after the accepted stop
     // cancelled its wait, and that publication's activation generation (zero when none has).
     // Written only by the owner's activation, like next_sequence.
     Error stop_cancelled_error{};
@@ -1421,7 +1589,7 @@ class RuntimeChannelSession::Impl {
           if (endpoint.terminal_resolved) {
             continue;
           }
-          auto refreshed = endpoint.publisher.update_connections();
+          auto refreshed = endpoint.publisher.lock()->update_connections();
           if (!refreshed) {
             return make_unexpected(std::move(refreshed).error());
           }
@@ -1430,7 +1598,7 @@ class RuntimeChannelSession::Impl {
           if (endpoint.terminal_resolved) {
             continue;
           }
-          auto refreshed = endpoint.publisher.update_connections();
+          auto refreshed = endpoint.publisher.lock()->update_connections();
           if (!refreshed) {
             return make_unexpected(std::move(refreshed).error());
           }
@@ -1439,7 +1607,7 @@ class RuntimeChannelSession::Impl {
           if (endpoint.terminal_resolved) {
             continue;
           }
-          auto refreshed = endpoint.publisher->update_connections();
+          auto refreshed = endpoint.publisher.lock()->update_connections();
           if (!refreshed) {
             return make_unexpected(std::move(refreshed).error());
           }
@@ -1461,8 +1629,27 @@ class RuntimeChannelSession::Impl {
 
         const channel_internal::InlinePayloadEncoder* encoder = nullptr) noexcept;
 
-    [[nodiscard]] static expected<void, Error> validate_emit_authority(
-        const OutputState& state) noexcept;
+    // Report inactive authority, sticky attempt failures, work publication refusals,
+    // then emit/sequence limits, in that order. Success requires no Error construction.
+    [[nodiscard]] static ErrorCode emit_authority_refusal(const OutputState& state) noexcept {
+      if (!state.active) {
+        return ErrorCode::kStaleEndpoint;
+      }
+      if (state.direct_attempt_error != ErrorCode::kSuccess) {
+        return state.direct_attempt_error;
+      }
+      if (state.validate_work_publication != nullptr) {
+        const auto code = state.validate_work_publication(state.direct_attempt_failure_sink.state);
+        if (code != ErrorCode::kSuccess) {
+          return code;
+        }
+      }
+      if (state.emitted_this_activation == state.max_emits_per_activation ||
+          state.next_sequence == std::numeric_limits<std::uint64_t>::max()) {
+        return ErrorCode::kResourceExhausted;
+      }
+      return ErrorCode::kSuccess;
+    }
 
     [[nodiscard]] static expected<void, Error> classify_tensor_publication(
         OutputState& state, expected<std::uint32_t, Error> published, bool& submitted) noexcept;
@@ -1475,6 +1662,26 @@ class RuntimeChannelSession::Impl {
 
     [[nodiscard]] static expected<void, Error> validate_catalog_tensor_metadata(
         const OutputState& state, const SampleMetadata& metadata) noexcept;
+
+    // Check one catalog leg's capture-clock projection before any leg accepts the sample. The
+    // plan and catalog clocks are a frozen pair, so a pair with only one valid clock is an
+    // internal inconsistency (kProtocolError). Capture metadata that does not match the plan clock
+    // is the caller's error (kInvalidArgument).
+    template <typename Endpoint>
+    [[nodiscard]] static expected<void, Error> validate_catalog_capture_projection(
+        const Endpoint& endpoint, const SampleMetadata& metadata) noexcept {
+      if (endpoint.plan_capture_clock.valid() != endpoint.catalog_capture_clock.valid()) {
+        return make_unexpected(Error{ErrorCode::kProtocolError});
+      }
+      const bool matches =
+          endpoint.plan_capture_clock.valid()
+              ? metadata.source_clock_id == endpoint.plan_capture_clock
+              : !metadata.source_clock_id.valid() && metadata.capture_timestamp_ns == 0;
+      if (!matches) {
+        return make_unexpected(Error{ErrorCode::kInvalidArgument});
+      }
+      return {};
+    }
 
     [[nodiscard]] static expected<void, Error> emit_internal_tensor_endpoints(
         OutputState& state, Sample<Tensor>& normalized, bool& submitted);
@@ -1518,6 +1725,10 @@ class RuntimeChannelSession::Impl {
     void capture_tensor_rejection(const Tensor& tensor, const TensorAccessSnapshot& snapshot,
                                   bool native_contract_matches,
                                   bool port_contract_matches) noexcept;
+    /// Record the first fact a direct recipient's contract rejects, attributed to this output.
+    void capture_recipient_rejection(const SubscriberState& recipient, const Tensor& tensor,
+                                     const TensorAccessSnapshot& snapshot,
+                                     const SampleMetadata& metadata) noexcept;
 
     [[nodiscard]] static expected<void, Error> emit_tensor_sample(
         OutputState& state, const Sample<Tensor>& supplied) noexcept;
@@ -1526,6 +1737,36 @@ class RuntimeChannelSession::Impl {
         OutputState& state, const void* payload, std::span<const Tensor> tensors,
         std::span<std::byte> destination, const SampleMetadata& metadata,
         bool require_direct_export) noexcept;
+
+    // Encode one leg's descriptor-schema root and check that its descriptor table fits inside it.
+    [[nodiscard]] static expected<std::size_t, Error> encode_schema_root(
+        const OutputState& state, const void* payload, std::span<const Tensor> tensors,
+        const SampleMetadata& metadata, std::uint64_t endpoint_generation,
+        std::span<std::byte> destination, bool separate_tensor) noexcept;
+
+    // Write each reserved field's descriptor, tagged with this output's schema, into an encoded
+    // root.
+    [[nodiscard]] static expected<void, Error> write_reserved_descriptors(
+        const OutputState& state,
+        const channel_internal::TensorSchemaPayloadReservation& reservation,
+        std::size_t field_count, std::span<std::byte> destination) noexcept;
+
+    // Prepare one schema leg's metadata under the caller's publisher token. A catalog leg refreshes
+    // its connections, takes its
+    // endpoint's operation sequence, and projects capture and publication clocks into the catalog
+    // namespace. Returns false for an optional catalog leg with no peer, which publishes nothing.
+    [[nodiscard]] static expected<bool, Error> prepare_schema_leg(
+        OutputState& state, TensorSchemaEndpointState& endpoint,
+        channel_internal::TensorSchemaPayloadPublisher& publisher,
+        SampleMetadata& endpoint_metadata, bool submitted) noexcept;
+
+    // Settle one schema leg's publication: record the spent sequence, accept or withdraw the
+    // process-local admission, and check the exact recipient count. Returns whether a recipient
+    // took the sample; an optional endpoint's unobserved drop does not count as submitted.
+    [[nodiscard]] static expected<bool, Error> settle_schema_publication(
+        OutputState& state, TensorSchemaEndpointState& endpoint,
+        ProcessLocalPublicationScope& publication, expected<std::uint32_t, Error> published,
+        std::uint64_t sequence, bool submitted) noexcept;
 
     struct TensorSchemaEncodeContext {
       OutputState* output{};
@@ -1566,6 +1807,19 @@ class RuntimeChannelSession::Impl {
     [[nodiscard]] static expected<std::size_t, Error> encode_generated_schema(
         void* opaque, std::span<std::byte> destination) noexcept;
 
+    // Count one emit's outcome and mark a failure the stop's cancellation caused.
+    void finish_emit(expected<void, Error>& published) noexcept {
+      if (published) [[likely]] {
+        count_phase(phase_counters, RuntimePhaseCounter::kChannelEmitAccepted);
+        return;
+      }
+      finish_failed_emit(published.error());
+    }
+    void finish_failed_emit(Error& error) noexcept;
+
+    [[nodiscard]] static expected<void, Error> validate_schema_fields(OutputState& state,
+                                                                      const void* payload) noexcept;
+
     [[nodiscard]] static expected<void, Error> emit_generated_schema_payload(
         OutputState& state, const void* payload, const SampleMetadata& metadata,
         std::uint64_t emitted_sequence) noexcept;
@@ -1584,6 +1838,10 @@ class RuntimeChannelSession::Impl {
     [[nodiscard]] static expected<void, Error> observed_emit_loan(void* opaque,
                                                                   RuntimeLoanBinding* binding,
                                                                   EmitOptions options) noexcept;
+    [[nodiscard]] static expected<EmitAttempt, Error> observed_try_value(void* opaque, const void*,
+                                                                         EmitOptions) noexcept;
+    [[nodiscard]] static expected<EmitAttempt, Error> observed_try_sample(void* opaque,
+                                                                          const void*) noexcept;
     [[nodiscard]] static expected<void, Error> emit_ref(void* opaque, const void* payload,
                                                         EmitOptions options) noexcept;
 
@@ -1601,7 +1859,7 @@ class RuntimeChannelSession::Impl {
     [[nodiscard]] static expected<void, Error> emit_loan(void* opaque, RuntimeLoanBinding* binding,
                                                          EmitOptions options) noexcept;
 
-    /// S2: when the accepted stop cancelled this failed publication's wait, mark `error` as
+    /// When the accepted stop cancelled this failed publication's wait, mark `error` as
     /// stopped and record it. Takes the per-thread cancellation record, so call it after every
     /// failed publication.
     void note_publication_failure(Error& error) noexcept;
@@ -1623,6 +1881,9 @@ class RuntimeChannelSession::Impl {
     };
 
     std::vector<InputPortState*> inputs;
+    // Startup binds the owner's single clock to its fenced inputs. Unrelated owners never scan
+    // inputs or lock a clock during activation preparation; fenced owners release it once.
+    ClockTickRetention* clock_tick_retention{};
     std::vector<SubscriberState*> subscribers;
     std::vector<OutputState*> outputs;
     // Cold, session-local topology decision populated after the destination readiness binding
@@ -1703,22 +1964,38 @@ class RuntimeChannelSession::Impl {
   void cache_direct_continuation_candidate(VertexId destination,
                                            ReadinessBinding& binding) noexcept;
 
+  // Whether a causal chain may continue into `subscriber`: a same-session direct process-local
+  // subscriber of a named service with a blocking or drop-oldest queue.
+  [[nodiscard]] static bool subscriber_admits_continuation(
+      const SubscriberState& subscriber) noexcept {
+    return subscriber.direct_process_local && !subscriber.cross_process_transport &&
+           !subscriber.externally_driven_import && !subscriber.service.empty() &&
+           (subscriber.queue_policy == QueuePolicy::kBlocking ||
+            subscriber.queue_policy == QueuePolicy::kDropOldest);
+  }
+
+  // The owner's only output with a direct subscriber, or null when it has none or several.
+  [[nodiscard]] static OutputState* sole_direct_output(const ActivationOwnerState& owner) noexcept;
+
   // Bind `producer`'s direct continuation to the recipient that feeds `destination_input`, through
   // a fanout output or into an owner with other inputs. Returns false and changes nothing unless
   // that recipient is a same-session direct subscriber on the producer's only direct output.
   [[nodiscard]] bool enable_chain_continuation(VertexId producer,
                                                PortId destination_input) noexcept;
 
+  // The continuation target of `producer`, whose owner state the caller has already looked up
+  // (null when it has none). A target exists only for an owner with a continuation output, and it
+  // names that output's port.
   [[nodiscard]] std::optional<RuntimeChannelDirectContinuationTarget> direct_continuation_target(
-      VertexId producer, std::uint32_t execution_lane, bool require_clean_revision,
-      bool require_empty_binding) const noexcept;
+      const ActivationOwnerState* producer_state, VertexId producer, std::uint32_t execution_lane,
+      bool require_clean_revision, bool require_empty_binding) const noexcept;
 
   void note_direct_continuation_publication(OutputState& output, SubscriberState& subscriber,
                                             std::uint64_t publication_sequence,
                                             std::uint64_t prior_revision,
                                             std::uint64_t destination_revision) noexcept;
 
-  enum class PumpScanLockSite : std::uint8_t { kEmit, kCut, kPump };
+  enum class PumpScanLockSite : std::uint8_t { kCut, kPump };
 
   // Acquire pump_scan_mutex_. Uninstrumented sessions lock directly; instrumented sessions also
   // record contended acquisitions and the time spent waiting for the lock at each site. A
@@ -1729,14 +2006,11 @@ class RuntimeChannelSession::Impl {
       return std::unique_lock<std::timed_mutex>{pump_scan_mutex_};
     }
     const auto index = static_cast<std::size_t>(site);
-    constexpr std::array acquisitions{RuntimePhaseCounter::kChannelScanLockAcquisitionsEmit,
-                                      RuntimePhaseCounter::kChannelScanLockAcquisitionsCut,
+    constexpr std::array acquisitions{RuntimePhaseCounter::kChannelScanLockAcquisitionsCut,
                                       RuntimePhaseCounter::kChannelScanLockAcquisitionsPump};
-    constexpr std::array contended{RuntimePhaseCounter::kChannelScanLockContendedEmit,
-                                   RuntimePhaseCounter::kChannelScanLockContendedCut,
+    constexpr std::array contended{RuntimePhaseCounter::kChannelScanLockContendedCut,
                                    RuntimePhaseCounter::kChannelScanLockContendedPump};
-    constexpr std::array waited{RuntimePhaseCounter::kChannelScanLockWaitNsEmit,
-                                RuntimePhaseCounter::kChannelScanLockWaitNsCut,
+    constexpr std::array waited{RuntimePhaseCounter::kChannelScanLockWaitNsCut,
                                 RuntimePhaseCounter::kChannelScanLockWaitNsPump};
     phase_counters_->increment(acquisitions[index]);
     std::unique_lock<std::timed_mutex> lock{pump_scan_mutex_, std::try_to_lock};
@@ -1993,6 +2267,19 @@ class RuntimeChannelSession::Impl {
 
   [[nodiscard]] expected<void, Error> initialize_pump_indices();
 
+  // Visit every process-local transported endpoint of every output, in all three endpoint
+  // families, stopping at the first error the visitor returns.
+  template <typename Visit>
+  [[nodiscard]] expected<void, Error> for_each_process_local_endpoint(const Visit& visit);
+
+  // A handle-less subscriber of `service` that a process-local endpoint delivers to through its
+  // transport: not direct-retained, not cross-process, and not attached to a wait set.
+  [[nodiscard]] static bool transported_recipient_of(const SubscriberState& subscriber,
+                                                     const std::string& service) noexcept {
+    return subscriber.process_local_transport && subscriber.service == service &&
+           subscriber.wait_handle == 0U && subscriber.terminal_wait_handle == 0U;
+  }
+
   [[nodiscard]] expected<void, Error> initialize_activation_cut_subscriber_index();
   // Publication credits: list each process-local endpoint's blocking transported recipients.
   [[nodiscard]] expected<void, Error> initialize_publication_credit_index();
@@ -2041,81 +2328,64 @@ class RuntimeChannelSession::Impl {
     };
   }
 
+  [[nodiscard]] bool process_local_pump_required() const noexcept;
+  void update_process_local_pump_mode() noexcept;
   [[nodiscard]] bool background_pump_required() const noexcept;
+  [[nodiscard]] expected<void, Error> bind_catalog_activity_mask(SubscriberState& subscriber);
+  void announce_catalog_activity(SubscriberState& subscriber,
+                                 bool terminal_activity = false) noexcept;
+  // Clear a held catalog activity mask; true when this call released it.
+  [[nodiscard]] static bool release_catalog_activity(SubscriberState& subscriber) noexcept;
+  void rearm_catalog_activity(SubscriberState& subscriber) noexcept;
 
   [[nodiscard]] static expected<void, Error> prepare_tensor_input_access(
       InputPortState& input, cudaStream_t consumer_stream,
       const std::shared_ptr<const holomq::cuda::StreamLifetime>& lifetime) noexcept;
 
-  [[nodiscard]] bool replace_wait_handles(
-      SubscriberState& subscriber, const std::uint64_t replacement,
-      const std::optional<std::uint64_t> terminal_replacement) noexcept {
-    if (subscriber.wait_handle == 0U || replacement == 0U ||
-        (subscriber.terminal_wait_handle != 0U) != terminal_replacement.has_value() ||
-        (terminal_replacement &&
-         (*terminal_replacement == 0U || replacement == *terminal_replacement))) {
-      return false;
-    }
-    const std::uint64_t original = subscriber.wait_handle;
-    const std::uint64_t original_terminal = subscriber.terminal_wait_handle;
-    const auto owned_handle = [&](const std::uint64_t handle) {
-      const auto found = wait_subscriber_by_handle_.find(handle);
-      return found != wait_subscriber_by_handle_.end() && found->second == &subscriber;
-    };
-    if (!owned_handle(original) || (original_terminal != 0U && !owned_handle(original_terminal))) {
-      return false;
-    }
-    const auto replacement_available = [&](const std::uint64_t handle) {
-      return !wait_subscriber_by_handle_.contains(handle) || handle == original ||
-             handle == original_terminal;
-    };
-    if (!replacement_available(replacement) ||
-        (terminal_replacement && !replacement_available(*terminal_replacement))) {
-      return false;
-    }
-
-    using WaitHandleNode = decltype(wait_subscriber_by_handle_)::node_type;
-    WaitHandleNode node = wait_subscriber_by_handle_.extract(original);
-    WaitHandleNode terminal_node;
-    if (original_terminal != 0U) {
-      terminal_node = wait_subscriber_by_handle_.extract(original_terminal);
-    }
-    const auto restore = [&](WaitHandleNode&& restore_node, const std::uint64_t handle) noexcept {
-      if (restore_node.empty()) {
+  [[nodiscard]] bool replace_wait_handles(SubscriberState& subscriber,
+                                          const std::uint64_t replacement,
+                                          const std::optional<std::uint64_t> terminal_replacement,
+                                          const std::uint64_t health_replacement) noexcept {
+    const auto original = subscriber.wait_handles();
+    const std::array replacements{
+        replacement, terminal_replacement.value_or(0U), health_replacement};
+    for (std::size_t index = 0U; index < original.size(); ++index) {
+      if ((original[index] == 0U) != (replacements[index] == 0U)) {
         return false;
       }
-      restore_node.key() = handle;
-      return wait_subscriber_by_handle_.insert(std::move(restore_node)).inserted;
-    };
-    if (node.empty() || node.mapped() != &subscriber ||
-        (original_terminal != 0U &&
-         (terminal_node.empty() || terminal_node.mapped() != &subscriber))) {
-      static_cast<void>(restore(std::move(node), original));
-      static_cast<void>(restore(std::move(terminal_node), original_terminal));
-      return false;
+      if (original[index] == 0U) {
+        continue;
+      }
+      const auto found = wait_subscriber_by_handle_.find(original[index]);
+      if (found == wait_subscriber_by_handle_.end() || found->second != &subscriber ||
+          (wait_subscriber_by_handle_.contains(replacements[index]) &&
+           std::ranges::find(original, replacements[index]) == original.end())) {
+        return false;
+      }
+      for (std::size_t prior = 0U; prior < index; ++prior) {
+        if (replacements[prior] == replacements[index]) {
+          return false;
+        }
+      }
     }
-
-    node.key() = replacement;
-    auto inserted = wait_subscriber_by_handle_.insert(std::move(node));
-    if (!inserted.inserted) {
-      static_cast<void>(restore(std::move(inserted.node), original));
-      static_cast<void>(restore(std::move(terminal_node), original_terminal));
-      return false;
+    // Validation precedes extraction. Any unexpected insertion failure terminalizes the
+    // already-destructive rebind; the caller does not restore the retired attachment or map.
+    using WaitHandleNode = decltype(wait_subscriber_by_handle_)::node_type;
+    std::array<WaitHandleNode, 3U> nodes;
+    for (std::size_t index = 0U; index < original.size(); ++index) {
+      if (original[index] != 0U) {
+        nodes[index] = wait_subscriber_by_handle_.extract(original[index]);
+      }
     }
-    if (original_terminal == 0U) {
-      return true;
+    for (std::size_t index = 0U; index < original.size(); ++index) {
+      if (!nodes[index].empty()) {
+        nodes[index].key() = replacements[index];
+        if (!wait_subscriber_by_handle_.insert(std::move(nodes[index])).inserted) {
+          return false;
+        }
+      }
     }
-
-    // A nonzero original terminal key establishes the replacement above.
-    terminal_node.key() = *terminal_replacement;  // NOLINT(bugprone-unchecked-optional-access)
-    auto terminal_inserted = wait_subscriber_by_handle_.insert(std::move(terminal_node));
-    if (terminal_inserted.inserted) {
-      return true;
-    }
-    auto inserted_node = wait_subscriber_by_handle_.extract(replacement);
-    static_cast<void>(restore(std::move(inserted_node), original));
-    static_cast<void>(restore(std::move(terminal_inserted.node), original_terminal));
-    return false;
+    return true;
   }
 
   [[nodiscard]] static InputPortState* find_activation_input(ActivationOwnerState& owner,
@@ -2129,12 +2399,14 @@ class RuntimeChannelSession::Impl {
 
     ~ReadinessBinding() override;
 
-    [[nodiscard]] expected<void, Error> poll(TimePoint observed_at) noexcept override;
+    [[nodiscard]] expected<void, Error> poll(TimePoint observed_at,
+                                             detail::ReadinessErrorOrigin*) noexcept override;
 
-    [[nodiscard]] expected<void, Error> poll_blocking(TimePoint observed_at) noexcept override;
+    [[nodiscard]] expected<void, Error> poll_blocking(
+        TimePoint observed_at, detail::ReadinessErrorOrigin*) noexcept override;
 
     [[nodiscard]] expected<void, Error> poll_after_contention(
-        TimePoint observed_at) noexcept override;
+        TimePoint observed_at, detail::ReadinessErrorOrigin*) noexcept override;
 
     [[nodiscard]] expected<void, Error> poll_with_acquisition(
         TimePoint observed_at, RuntimeChannelIncompletePollKind flavour) noexcept;
@@ -2149,6 +2421,7 @@ class RuntimeChannelSession::Impl {
       return last_poll_lock_contended_;
     }
 
+    void probe_stalled_progress() noexcept override;
     [[nodiscard]] std::optional<PortBindingPollTarget> poll_target() const noexcept override;
 
     [[nodiscard]] expected<void, Error> enqueue_window_timeout(
@@ -2159,12 +2432,13 @@ class RuntimeChannelSession::Impl {
     [[nodiscard]] expected<std::uint64_t, Error> advance_source_generation() noexcept override;
 
     [[nodiscard]] expected<std::size_t, Error> drain(
-        std::span<RuntimeEvent> destination) noexcept override;
+        std::span<RuntimeEvent> destination, detail::ReadinessErrorOrigin*) noexcept override;
 
     [[nodiscard]] std::size_t capacity() const noexcept override;
     [[nodiscard]] bool closed() const noexcept override;
     [[nodiscard]] expected<void, Error> terminal_status() const noexcept override;
-    // Process-local deliveries and their terminal records wake the owner; external imports poll.
+    // Arrival-only imports can rely on transport events. Temporal selections retain their
+    // freshness reconciliation fallback.
     [[nodiscard]] bool progress_announced() const noexcept override {
       return !polls_external_transport_;
     }
@@ -2228,6 +2502,8 @@ class RuntimeChannelSession::Impl {
     std::size_t terminal_sources_retired_{};
     std::uint64_t next_source_sequence_{request_.initial_source_sequence};
     bool polls_external_transport_{};
+    // Owner-only, including synchronous dispatch on its selected lane.
+    bool force_catalog_poll_{};
     bool ring_retry_pending_{};
     // Written by the owning partition; another partition's direct-continuation arming reads it.
     std::atomic<bool> closed_{};
@@ -2238,7 +2514,7 @@ class RuntimeChannelSession::Impl {
     friend class RuntimeChannelSessionTestAccess;
   };
 
-  Impl(ChannelRuntime runtime, PlanGenerationId plan_generation, RunGenerationId run_generation,
+  Impl(ChannelRuntime runtime, const ExecutionPlanState& plan, RunGenerationId run_generation,
        std::span<const ClockConversionRecord> clock_conversions,
        std::span<const SupportThreadAffinityPlanRecord> support_thread_affinities,
        std::shared_ptr<RuntimeSupportThreadControl> support_thread_control,
@@ -2247,8 +2523,9 @@ class RuntimeChannelSession::Impl {
        const bool track_concurrent_process_local_publications, RuntimePhaseCounters* phase_counters,
        RuntimeChannelReadinessWake readiness_wake)
       : runtime_(std::move(runtime)),
-        plan_generation_(plan_generation),
+        plan_generation_(plan.plan_generation),
         run_generation_(run_generation),
+        diagnostic_plan_(&plan),
         clock_conversions_(clock_conversions.begin(), clock_conversions.end()),
         support_thread_affinities_(support_thread_affinities),
         support_thread_control_(std::move(support_thread_control)),
@@ -2273,6 +2550,7 @@ class RuntimeChannelSession::Impl {
     wait_set_.reset();
     wait_subscriber_by_handle_.clear();
     pump_subscribers_.clear();
+    catalog_wake_subscribers_.clear();
     subscribers_.clear();
     activation_owners_.clear();
     // The cold observation owner remains alive throughout this destructor body; destroy every
@@ -2396,6 +2674,8 @@ class RuntimeChannelSession::Impl {
     created->phase_counters = phase_counters_;
     created->tensor_test_control = tensor_test_control;
     created->max_emits_per_activation = port_plan.max_emits_per_compute;
+    // Every publisher topology checks the output's promised enum field values on each emit.
+    created->field_constraints = port_plan.field_constraints;
     if (replay.type_ops->codec_family == RuntimePayloadCodecFamily::kCustomPod) {
       if (!port_plan.payload_identity.pod) {
         return make_unexpected(Error{ErrorCode::kProtocolError});
@@ -2440,6 +2720,7 @@ class RuntimeChannelSession::Impl {
             selection->reuse_max_age_ns <= 0))) {
         return make_unexpected(Error{ErrorCode::kInvalidArgument});
       }
+      created->temporal_selection = true;
       created->reference_clock = selection->reference_clock;
       created->conversion_id = selection->conversion_id;
       created->capture_time_required = selection->selector != InputSelectorKind::kDrainAll;
@@ -2550,7 +2831,9 @@ class RuntimeChannelSession::Impl {
       }
       subscriber.wait_handle = *attached;
       subscriber.terminal_wait_handle = subscriber.secondary_wait_set_handle().value_or(0U);
-      wait_attachment_count_ += subscriber.terminal_wait_handle == 0U ? 1U : 2U;
+      subscriber.health_wait_handle = subscriber.clock_health_wait_set_handle();
+      wait_attachment_count_ +=
+          1U + (subscriber.terminal_wait_handle != 0U) + (subscriber.health_wait_handle != 0U);
     }
 
     InputPortState& input = *subscriber.input;
@@ -2718,6 +3001,18 @@ class RuntimeChannelSession::Impl {
     return std::min<std::size_t>(subscriber.active_typed_slot_capacity - occupied, free_slots);
   }
 
+  // What one poll of a cross-lane wait observed: the awaited state, nothing yet, or a state the
+  // wait cannot outlast (the blocking recipient moved onto the producer's lane).
+  enum class CrossLaneProbe : std::uint8_t { kReady, kWait, kAbandon };
+  // How a cross-lane wait ended. kStopped means an accepted stop ended it, which is counted and
+  // noted as a cancelled publication; kExpired covers the budget, cancellation, a terminal failure
+  // and an abandoned wait.
+  enum class CrossLaneWait : std::uint8_t { kReady, kExpired, kStopped };
+  // Poll `probe` within the graph blocking retry budget: yield briefly for a recipient that is
+  // already retiring, then poll at a short fixed period.
+  template <typename Probe>
+  [[nodiscard]] CrossLaneWait bounded_cross_lane_wait(const Probe& probe) noexcept;
+
   // A blocking direct-retained edge has no transport queue. When its consumer runs concurrently on
   // another lane, lag is ordinary pressure: wait for a typed slot within the same per-recipient
   // budget as a transported blocking send, without consuming the publication. Only this producer
@@ -2818,16 +3113,27 @@ class RuntimeChannelSession::Impl {
     return oldest;
   }
 
-  [[nodiscard]] SampleSlot* writable_direct_ingress_slot(SubscriberState& subscriber) noexcept;
+  [[nodiscard]] static ClockTickRetention::Guard protect_tick(
+      const SubscriberState& subscriber) noexcept {
+    if (subscriber.input->clock_tick_retention) {
+      return subscriber.input->clock_tick_retention->protect();
+    }
+    return {};
+  }
 
-  /// Restore the authored direct-ingress depth before abandoning an uncommitted refill target.
-  ///
-  /// A fenced target occupies the one preallocated headroom slot and is excluded from the
-  /// authored staging depth. If a producer used that headroom, releasing the fence must discard
-  /// the oldest staged record so the newest-N survivor invariant remains true. A concurrent typed
-  /// ingress reservation defers the release instead of reclaiming storage still being written.
-  [[nodiscard]] static bool normalize_direct_ingress_after_freshness_release(
-      SubscriberState& subscriber, DeferredSampleReleases& releases) noexcept;
+  [[nodiscard]] SampleSlot* writable_direct_ingress_slot(
+      SubscriberState& subscriber, const ClockTickRetention::Guard* tick_guard = nullptr) noexcept;
+
+  enum class DirectIngressNormalization : std::uint8_t { kRelease, kReceive };
+
+  /// Restore bounded unread staging after receive or abandonment of an uncommitted cut.
+  /// Receive protects the live cut and excludes its target from authored depth. Release returns
+  /// every abandoned cut member to drop-oldest. Both protect the clock survivors and skip any
+  /// in-flight typed destination; a temporary lack of a safe victim defers the operation.
+  [[nodiscard]] static bool normalize_direct_ingress(
+      SubscriberState& subscriber, DeferredSampleReleases& releases,
+      DirectIngressNormalization mode,
+      const ClockTickRetention::Guard* tick_guard = nullptr) noexcept;
 
   [[nodiscard]] std::optional<TypedIngressReservation> reserve_typed_ingress_destination_locked(
       SubscriberState& subscriber) noexcept;
@@ -2960,7 +3266,8 @@ class RuntimeChannelSession::Impl {
       SubscriberState& subscriber, DeferredSampleReleases& releases,
       std::optional<std::uint64_t> first_arrival_order = std::nullopt,
       SampleSlot* freshness_refill = nullptr, std::int64_t* promoted_capture_ns = nullptr,
-      SampleSlot* released_typed_capacity = nullptr) noexcept;
+      SampleSlot* released_typed_capacity = nullptr,
+      const ClockTickRetention::Guard* tick_guard = nullptr) noexcept;
 
   [[nodiscard]] expected<void, Error> commit_typed_ingress_reservation(
       SubscriberState& subscriber, TypedIngressReservation& reservation,
@@ -2978,12 +3285,99 @@ class RuntimeChannelSession::Impl {
   }
 
   [[nodiscard]] expected<std::optional<std::uint64_t>, Error>
-  reserve_immediate_direct_ingress_promotion(SubscriberState& subscriber,
-                                             DeferredSampleReleases& releases) noexcept;
+  reserve_immediate_direct_ingress_promotion(
+      SubscriberState& subscriber, DeferredSampleReleases& releases,
+      const ClockTickRetention::Guard* tick_guard = nullptr) noexcept;
 
   [[nodiscard]] expected<void, Error> validate_and_translate_catalog_capture(
       const SubscriberState& subscriber, SampleMetadata& metadata,
       std::optional<StructuralDiagnosticId>* terminal_diagnostic) const noexcept;
+
+  /// The payload family an ingress diagnostic names.
+  enum class IngressFamily : std::uint8_t { kScalar, kTensor, kTensorSchema };
+
+  [[nodiscard]] static constexpr std::string_view ingress_family_label(
+      const IngressFamily family) noexcept {
+    switch (family) {
+      case IngressFamily::kTensor:
+        return "Tensor Channel sample";
+      case IngressFamily::kTensorSchema:
+        return "Tensor-bearing schema sample";
+      case IngressFamily::kScalar:
+        break;
+    }
+    return "Channel sample";
+  }
+
+  /// Whether a sample's capture clock is its input's capture clock, or either is absent.
+  [[nodiscard]] static bool capture_domain_admitted(const SubscriberState& subscriber,
+                                                    const SampleMetadata& metadata) noexcept {
+    return !metadata.source_clock_id.valid() || !subscriber.input->capture_clock.valid() ||
+           metadata.source_clock_id == subscriber.input->capture_clock;
+  }
+
+  /// Whether a sample's semantic header is one every ingress family admits, checked before any
+  /// catalog translation: version 1.0, a nonzero producer sequence, only defined flags, and the
+  /// payload kind and size the input expects. A rejected header is explained by
+  /// ingress_header_rejection().
+  [[nodiscard]] static bool ingress_header_admitted(const SampleMetadata& metadata,
+                                                    PayloadKind expected_kind,
+                                                    bool size_admitted) noexcept {
+    return metadata.version.major == 1U && metadata.version.minor == 0U &&
+           metadata.sequence != 0U && (static_cast<std::uint32_t>(metadata.flags) & ~0x3U) == 0U &&
+           metadata.payload_kind == expected_kind && size_admitted;
+  }
+
+  /// Whether a sample's clock coordinates are admissible after any catalog translation: a capture
+  /// timestamp carries its clock, the publication coordinate is admissible here, and the capture
+  /// clock is the input's. A rejection is explained by ingress_clock_rejection().
+  [[nodiscard]] bool ingress_clocks_admitted(const SubscriberState& subscriber,
+                                             const SampleMetadata& metadata,
+                                             bool externally_imported) const noexcept {
+    return (metadata.source_clock_id.valid() || metadata.capture_timestamp_ns == 0) &&
+           publication_coordinate_admitted(metadata, externally_imported) &&
+           capture_domain_admitted(subscriber, metadata);
+  }
+
+  // The kProtocolError, with a message naming the port and the first failed cause, for a header or
+  // clock coordinate the predicates above rejected. Built only on failure.
+  [[nodiscard]] static Error ingress_header_rejection(const SubscriberState& subscriber,
+                                                      const SampleMetadata& metadata,
+                                                      IngressFamily family,
+                                                      PayloadKind expected_kind,
+                                                      std::uint64_t size_bound) noexcept;
+  [[nodiscard]] Error ingress_clock_rejection(const SubscriberState& subscriber,
+                                              const SampleMetadata& metadata, IngressFamily family,
+                                              bool externally_imported) const noexcept;
+
+  /// The slot one ingress writes and the arrival identities reserved for it.
+  struct IngressDestination {
+    // Hold the clock witness stable through sample construction and staged promotion.
+    ClockTickRetention::Guard tick_guard;
+    SampleSlot* slot{};
+    // The written slot's population: staged behind a pinned typed slot, or typed.
+    bool staged{};
+    // The caller's reserved slot is this destination and was reserved as staged.
+    bool reserved_staged{};
+    std::optional<std::uint64_t> immediate_arrival_order;
+    std::uint64_t arrival_order{};
+    std::optional<std::uint64_t> staged_evidence_arrival_order;
+  };
+
+  /// Choose and reserve one ingress destination: the direct-ingress or staged population, the
+  /// producer-order check, the writable slot and the arrival identities. Nothing is published.
+  [[nodiscard]] expected<IngressDestination, Error> reserve_ingress_destination(
+      SubscriberState& subscriber, DeferredSampleReleases& releases, const SampleMetadata& metadata,
+      IngressFamily family, SampleSlot* reserved_destination,
+      bool reserved_destination_staged) noexcept;
+
+  /// Publish a destination whose sample is already constructed: its temporal identity, the slot
+  /// state, and either staged promotion or typed readiness.
+  [[nodiscard]] expected<void, Error> commit_ingress_slot(
+      SubscriberState& subscriber, DeferredSampleReleases& releases,
+      const IngressDestination& destination, const SampleMetadata& metadata,
+      EndpointClockHealthDisposition clock_health_disposition,
+      std::uint64_t clock_health_generation) noexcept;
 
   // Retention validates the complete metadata, clock, sequence, capacity, and claim contract
   // before committing one sample slot; the fail-closed branches intentionally remain explicit.
@@ -3024,6 +3418,27 @@ class RuntimeChannelSession::Impl {
                                                     const Tensor& tensor,
                                                     const TensorAccessSnapshot& snapshot,
                                                     const SampleMetadata& metadata) noexcept;
+  /// Record in \p mismatch the first fact that tensor_recipient_admits() rejects for
+  /// \p subscriber. Runs only after a rejection.
+  static void capture_recipient_mismatch(const SubscriberState& subscriber, const Tensor& tensor,
+                                         const TensorAccessSnapshot& snapshot,
+                                         const SampleMetadata& metadata,
+                                         TensorContractMismatchCapture& mismatch) noexcept;
+  /// Explain a sample that tensor_recipient_admits() rejected, naming the connection and the first
+  /// failing fact with its observed and required values. Runs only after a rejection.
+  [[nodiscard]] static Error tensor_recipient_rejection(const SubscriberState& subscriber,
+                                                        const Tensor& tensor,
+                                                        const TensorAccessSnapshot& snapshot,
+                                                        const SampleMetadata& metadata) noexcept;
+  /// The first of \p fields whose value in the descriptor-schema \p payload it does not admit, or
+  /// null when all are admitted. \p value receives that field's value, or -1 when unreadable.
+  [[nodiscard]] static const SchemaFieldConstraintRecord* first_unadmitted_schema_field(
+      const RuntimePortTypeOps& type_ops, const void* payload,
+      std::span<const SchemaFieldConstraintRecord> fields, std::int64_t& value) noexcept;
+  /// Record the rejected \p field, its \p value, and the values it admits in \p mismatch.
+  static void capture_schema_field_mismatch(const SchemaFieldConstraintRecord& field,
+                                            std::int64_t value,
+                                            TensorContractMismatchCapture& mismatch) noexcept;
   /// The same for the Tensor fields of a descriptor-schema sample.
   [[nodiscard]] static bool tensor_schema_recipient_admits(const SubscriberState& subscriber,
                                                            std::span<const Tensor> tensors,
@@ -3135,11 +3550,11 @@ class RuntimeChannelSession::Impl {
       std::span<SubscriberState* const> subscribers,
       std::optional<CudaDeviceCursor>& import_device) noexcept;
 
-  // Private emit experiment: retain the scan/cache locks and probe a cold exact-recipient list.
-  // Uncertain submissions explicitly select the complete inventory; an empty exact list is invalid.
-  void materialize_experimental_publication(DrainScope scope,
-                                            std::span<SubscriberState* const> recipients = {},
-                                            std::uint64_t publication_sequence = 0U) noexcept;
+  // Deliver an accepted publication inside emit() by admitting its exact recipient list, each
+  // under its own transport mutex. An uncertain submission selects the complete inventory instead;
+  // an empty exact list is invalid.
+  void admit_emit_recipients(DrainScope scope,
+                             std::span<SubscriberState* const> recipients = {}) noexcept;
 
   // Record test-control checkpoints around the owner wake for one receive (see
   // signal_owner_receive_progress()).
@@ -3247,7 +3662,7 @@ class RuntimeChannelSession::Impl {
 
   [[nodiscard]] expected<void, Error> wait_for_transport_activity() noexcept;
 
-  [[nodiscard]] bool enter_pump_support_thread() noexcept;
+  [[nodiscard]] bool enter_channel_support_thread(bool publisher_maintenance) noexcept;
 
   void freeze_descriptor_import_inventory();
 
@@ -3262,6 +3677,19 @@ class RuntimeChannelSession::Impl {
 
   void pump_with_thread_usage() noexcept;
 
+  [[nodiscard]] bool support_thread_joinable() const noexcept {
+    return pump_thread_.joinable() || publisher_maintenance_thread_.joinable();
+  }
+
+  void freeze_publisher_maintenance_inventory();
+  [[nodiscard]] expected<void, Error> arm_publisher_maintenance() noexcept;
+  [[nodiscard]] bool attempt_publisher_maintenance(RuntimePublisherMaintenance& publisher,
+                                                   DeviceId selected,
+                                                   CudaDeviceCursor* device) noexcept;
+  void publisher_maintenance() noexcept;
+  void publisher_maintenance_with_thread_usage() noexcept;
+  void quiesce_publisher_maintenance() noexcept;
+
   void fail(const Error& error, const VertexId owner = {},
             const std::optional<StructuralDiagnosticId> terminal_diagnostic = {}) noexcept {
     bool expected = false;
@@ -3272,8 +3700,9 @@ class RuntimeChannelSession::Impl {
       terminal_diagnostic_.store(
           terminal_diagnostic ? static_cast<std::uint32_t>(*terminal_diagnostic) : 0U,
           std::memory_order_relaxed);
+      terminal_failure_capture_.append(error.code, error.message);
       // Publish the code only after the winner's bounded detail is complete. Readers acquire this
-      // store before observing the reason/owner, while losing failures cannot overwrite either.
+      // store before observing the cause/owner, while losing failures cannot overwrite either.
       terminal_error_.store(error.code, std::memory_order_release);
     }
     closed_.store(true, std::memory_order_release);
@@ -3420,9 +3849,14 @@ class RuntimeChannelSession::Impl {
   std::string process_local_transport_scope_;
   PlanGenerationId plan_generation_{};
   RunGenerationId run_generation_{};
+  // Same retained-plan lifetime as support_thread_affinities_. Only rejected attempts consult
+  // this metadata; ordinary outputs need no copied diagnostic identity or successful-path lookup.
+  const ExecutionPlanState* diagnostic_plan_{};
   std::vector<ClockConversionRecord> clock_conversions_;
   // Borrowed from the retained ExecutionPlanState, which outlives every RunSession channel.
   std::span<const SupportThreadAffinityPlanRecord> support_thread_affinities_;
+  // Saved before controller placement; only unbound publisher maintenance restores this mask.
+  std::optional<CPUAffinity> unbound_maintenance_affinity_;
   // Borrowed from the RunSession clock registry generation. Invalid until RunSession binds it,
   // which keeps hand-authored test plans publishing canonical absent publication time.
   // Read at every publication; the session is destroyed before its registry generation.
@@ -3438,6 +3872,8 @@ class RuntimeChannelSession::Impl {
   // source-tree test widens it before the session is armed.
   std::chrono::nanoseconds contention_retry_budget_{kContentionRetryBudget};
   bool force_process_local_channel_pump_{};
+  // Refreshed with the pump joined, published before thread startup, and immutable until join.
+  bool process_local_pump_required_{};
   // Some process-local service is emit-admitted. Admission then runs concurrently, without the
   // scan lock, on producer lanes, beside any pump that serves the other services.
   bool emit_admission_{};
@@ -3459,6 +3895,7 @@ class RuntimeChannelSession::Impl {
   std::vector<DeviceId> descriptor_import_devices_;
   std::unordered_map<std::uint64_t, SubscriberState*> wait_subscriber_by_handle_;
   std::vector<SubscriberState*> pump_subscribers_;
+  std::vector<SubscriberState*> catalog_wake_subscribers_;
   // pump_subscribers_ without emit-admitted recipients: what the background pump scans. Cuts and
   // uncertain sends still drain the complete pump_subscribers_ inventory.
   std::vector<SubscriberState*> pump_scan_subscribers_;
@@ -3489,6 +3926,7 @@ class RuntimeChannelSession::Impl {
   std::atomic<bool> armed_{};
   std::atomic<bool> cancel_requested_{};
   std::atomic<bool> closed_{};
+  DiagnosticCapture terminal_failure_capture_;
   std::atomic<ErrorCode> terminal_error_{ErrorCode::kSuccess};
   std::atomic_bool terminal_failure_claimed_{false};
   std::atomic<std::uint32_t> terminal_diagnostic_{};
@@ -3507,9 +3945,14 @@ class RuntimeChannelSession::Impl {
   // Retry latch for sessions without concurrent admission; read through
   // blocked_transport_retry_pending().
   std::atomic<bool> blocked_transport_retry_required_{};
-  // Private concurrent-admission state; see RuntimeFanoutTestControl::concurrent_admission and
-  // retry_blocked_process_local_transport(). The scratch list is guarded by pump_scan_mutex_ and
-  // reserved for the whole pump inventory when armed.
+  // Concurrent admission, set when armed whenever delivery inside emit() serves a service:
+  // - Admission relies on each recipient's transport mutex instead of the channel scan lock.
+  // - A retirement retries only the blocked heads of the subscribers it released, also without
+  //   that lock; flags are read under each subscriber's transport mutex.
+  // - Admission and post-compute cuts skip heads known to be blocked. Complete retirement cuts,
+  //   terminal cuts, and pump scans keep the lock and try every head.
+  // See retry_blocked_process_local_transport(). The scratch list is guarded by pump_scan_mutex_
+  // and reserved for the whole pump inventory when armed.
   bool concurrent_admission_{};
   // Check transport credit at every blocking process-local HoloMQ recipient before submission.
   // Off for plans with restart authority and under the private disable control.
@@ -3537,6 +3980,22 @@ class RuntimeChannelSession::Impl {
   // Cold ownership stays after ordinary fields to preserve their offsets. ~Impl explicitly
   // clears outputs_ while this owner is still alive; quarantine retains the complete Impl.
   std::shared_ptr<RuntimeFixtureObservation> fixture_observation_;
+
+  // Asynchronous transport support, cold-selected only for concrete Tensor publishers. These
+  // borrowers and the worker remain after ordinary fields to keep unaffected owner offsets stable.
+  struct PublisherMaintenanceEntry {
+    RuntimePublisherMaintenance* publisher{};
+    DeviceId device{};
+  };
+  std::vector<PublisherMaintenanceEntry> publisher_maintenance_inventory_;
+  std::vector<DeviceId> publisher_maintenance_devices_;
+  std::thread publisher_maintenance_thread_;
+  std::binary_semaphore publisher_maintenance_startup_{0};
+  bool publisher_maintenance_needs_cuda_{};
+  std::atomic<bool> publisher_maintenance_stop_{};
+  std::mutex publisher_maintenance_wait_mutex_;
+  std::condition_variable publisher_maintenance_wake_;
+  RuntimePublisherMaintenanceWaitTestControl* publisher_maintenance_wait_test_control_{};
 };
 
 }  // namespace holoscan::detail

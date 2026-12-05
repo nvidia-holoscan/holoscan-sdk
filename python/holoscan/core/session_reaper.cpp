@@ -14,7 +14,9 @@
 #include <thread>
 #include <utility>
 
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 
 #include <holoscan/logger/logger.hpp>
 
@@ -38,6 +40,7 @@ std::atomic<RunSessionReaper::RetirementNotifier>& retirement_notifier() {
   return *notifier;
 }
 
+#if !defined(_WIN32)
 void prepare_reaper_fork() noexcept {
   reaper_instance_mutex().lock();
 }
@@ -52,6 +55,7 @@ void finish_reaper_fork_child() noexcept {
   reaper_instance().store(nullptr, std::memory_order_release);
   reaper_instance_mutex().unlock();
 }
+#endif
 
 void log_reaper_failure(const char* message) noexcept {
   try {
@@ -64,6 +68,7 @@ void log_reaper_failure(const char* message) noexcept {
 }  // namespace
 
 RunSessionReaper& RunSessionReaper::instance() {
+#if !defined(_WIN32)
   static const bool fork_handlers_registered = [] {
     if (pthread_atfork(
             &prepare_reaper_fork, &finish_reaper_fork_parent, &finish_reaper_fork_child) != 0) {
@@ -72,6 +77,7 @@ RunSessionReaper& RunSessionReaper::instance() {
     return true;
   }();
   static_cast<void>(fork_handlers_registered);
+#endif
 
   const std::lock_guard lock(reaper_instance_mutex());
   RunSessionReaper* reaper = reaper_instance().load(std::memory_order_acquire);

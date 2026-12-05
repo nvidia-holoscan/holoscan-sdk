@@ -87,8 +87,15 @@ function(holoscan_generate_dependency_patch_command output_variable)
 endfunction()
 
 function(_holoscan_run_git_apply result_variable error_variable source_directory)
+    # Archive dependencies may sit below the SDK's Git checkout. Stop discovery
+    # before that parent repository, whose path prefix would silently skip the
+    # dependency-relative patch paths. A dependency's own .git remains usable.
+    get_filename_component(_holoscan_source_parent "${source_directory}" DIRECTORY)
     execute_process(
-        COMMAND "${HOLOSCAN_PATCH_GIT_EXECUTABLE}" apply --ignore-whitespace ${ARGN}
+        COMMAND "${CMAKE_COMMAND}" -E env
+            --unset=GIT_DIR --unset=GIT_WORK_TREE
+            "GIT_CEILING_DIRECTORIES=${_holoscan_source_parent}"
+            "${HOLOSCAN_PATCH_GIT_EXECUTABLE}" apply --ignore-whitespace ${ARGN}
         WORKING_DIRECTORY "${source_directory}"
         RESULT_VARIABLE _holoscan_git_apply_result
         OUTPUT_QUIET

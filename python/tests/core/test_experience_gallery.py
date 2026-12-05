@@ -97,7 +97,7 @@ def test_failure_gallery_preserves_tokens_message_shape_and_suggestions():
     rejected_source = rejected_graph.op(CounterSource, "source")
     rejected_sink = rejected_graph.op(Sink, "sink")
     rejected_graph.add_flow(rejected_source.out, rejected_sink["in"])
-    rejected_plan = hs.compile(rejected_graph)
+    rejected_plan = hs.compile(rejected_graph, hs.CompileOptions(require_explicit_clock=True))
 
     assert not rejected_plan
     assert repr(rejected_plan).startswith("<holoscan.Plan 'rejected-gallery': REJECTED,")

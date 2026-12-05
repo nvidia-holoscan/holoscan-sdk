@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -2411,9 +2412,11 @@ TEST(ParameterConfigBinding, DecodeLimitsDistinguishInvalidOptionsFromCapacityPr
 }
 
 // Builds a synthetic ParameterCatalogView for a single "required" field on operator "op".
+// An optional second field supplies the portable-scalar matrix with an unconstrained exact shape.
 // Wires external_access=kTuning and range constraints from the schema descriptor so that
 // RuntimeDecodeUsesRestrictedCatalogAndConstraints can exercise out-of-range rejection (>100).
-[[nodiscard]] ParameterCatalogView runtime_catalog() {
+[[nodiscard]] ParameterCatalogView runtime_catalog(
+    const ParamFieldTypeShape* second_shape = nullptr) {
   const ParamSchemaDescriptor* const schema = param_schema_descriptor<ConfigBindingParams>();
   const ParamFieldDescriptor& descriptor = schema->fields.front();
   auto operator_path = OperatorPath::parse("op");
@@ -2457,10 +2460,118 @@ TEST(ParameterConfigBinding, DecodeLimitsDistinguishInvalidOptionsFromCapacityPr
   };
   ParamCatalogDigest digest{};
   digest.value.front() = std::byte{1U};
+  std::vector<ParamFieldCatalogRecord> fields{field};
+  if (second_shape != nullptr) {
+    field.instance = 2U;
+    ++field.address.field;
+    field.path = *ParamPath::parse("second");
+    field.logical_type = second_shape->type;
+    field.type_shape = *second_shape;
+    field.constraints = {};
+    fields.push_back(std::move(field));
+  }
   return holoscan::detail::ParameterCatalogAccess::make(
-      digest,
-      std::vector<OperatorParamRecord>{std::move(op)},
-      std::vector<ParamFieldCatalogRecord>{std::move(field)});
+      digest, std::vector<OperatorParamRecord>{std::move(op)}, std::move(fields));
+}
+
+// REQ: PARAM-033
+TEST(ParameterConfigBinding,
+     ScalarProjectionAndRuntimeDecodePreserveExactTypesAndRejectWholeBatch) {
+  struct ScalarCase {
+    std::string_view name;
+    ParamFieldTypeShape shape;
+    ParamValue value;
+  };
+  const auto scalar_case = [](std::string_view name, auto value) {
+    using Scalar = decltype(value);
+    return ScalarCase{name, holoscan::detail::field_type_shape<Scalar>(), ParamValue::from(value)};
+  };
+  const std::array cases{
+      scalar_case("bool", true),
+      scalar_case("i8", std::int8_t{-128}),
+      scalar_case("i16", std::int16_t{-32768}),
+      scalar_case("i32", std::int32_t{-100000}),
+      scalar_case("i64", std::numeric_limits<std::int64_t>::min()),
+      scalar_case("u8", std::uint8_t{255}),
+      scalar_case("u16", std::uint16_t{65535}),
+      scalar_case("u32", std::numeric_limits<std::uint32_t>::max()),
+      scalar_case("u64", std::numeric_limits<std::uint64_t>::max()),
+      scalar_case("f32", -1.25F),
+      scalar_case("f64", 1.0000000000000002),
+      scalar_case("duration", std::chrono::nanoseconds{-123456789}),
+  };
+  // Key setup: Project a valid first field plus each exact scalar family into one runtime batch.
+  const RuntimeParamConfigBinding binding{
+      .operator_path = *OperatorPath::parse("op"),
+      .values_path = path("/values"),
+      .expected_generation_path = path("/generation"),
+  };
+  for (const auto& item : cases) {
+    SCOPED_TRACE(item.name);
+    const auto catalog = runtime_catalog(&item.shape);
+    ParamSnapshotOperatorRecord record{.path = *OperatorPath::parse("op")};
+    record.fields.push_back(ParamSnapshotFieldRecord{.path = *ParamPath::parse("required"),
+                                                     .projection = ParamProjectionStatus::kIncluded,
+                                                     .value = ParamValue::from(std::int32_t{42})});
+    record.fields.push_back(ParamSnapshotFieldRecord{.path = *ParamPath::parse("second"),
+                                                     .projection = ParamProjectionStatus::kIncluded,
+                                                     .value = item.value});
+    const auto snapshot = holoscan::detail::ParamSnapshotArchiveAccess::snapshot(
+        {},
+        {},
+        {},
+        {},
+        ParamReadView::kPublished,
+        ParamCaptureConsistency::kRequireStopped,
+        ParamSnapshotScope::root(),
+        std::nullopt,
+        std::nullopt,
+        {std::move(record)});
+    auto edit = to_config_edit(snapshot, path("/values"));
+    ASSERT_TRUE(edit) << edit.error().token();
+    const auto source = document(object({
+        {"values", edit->value()},
+        {"generation", value_or_null(config::ConfigValue::try_unsigned_integer(7U))},
+    }));
+    auto decoded = decode_runtime_patches(source, catalog, binding);
+    ASSERT_TRUE(decoded) << decoded.error().token();
+    ASSERT_EQ(decoded->size(), 2U);
+    EXPECT_EQ(decoded->front().value.scalar(), ParamScalarValue::from(std::int32_t{42}));
+    EXPECT_EQ(decoded->back().value.scalar(), item.value.scalar());
+    for (const auto& patch : *decoded) {
+      EXPECT_EQ(patch.expected_generation, 7U);
+      EXPECT_EQ(patch.target.operator_instance, catalog.fields().front().address.operator_instance);
+    }
+
+    config::ConfigValue invalid = config::ConfigValue::string("invalid-scalar");
+    const auto width = item.value.bit_width();
+    if (item.shape.type == ParamLogicalType::kSignedInteger ||
+        item.shape.type == ParamLogicalType::kDuration) {
+      const std::uint64_t first_out_of_range = std::uint64_t{1} << (width - 1U);
+      invalid = width < 64U
+                    ? value_or_null(config::ConfigValue::try_signed_integer(
+                          static_cast<std::int64_t>(first_out_of_range)))
+                    : value_or_null(config::ConfigValue::try_unsigned_integer(first_out_of_range));
+    } else if (item.shape.type == ParamLogicalType::kUnsignedInteger) {
+      invalid =
+          width < 64U
+              ? value_or_null(config::ConfigValue::try_unsigned_integer(std::uint64_t{1} << width))
+              : value_or_null(config::ConfigValue::try_signed_integer(-1));
+    } else if (item.name == "f32") {
+      invalid = value_or_null(config::ConfigValue::try_floating(3.5e38));
+    }
+    auto malformed = source.try_replace("/values/second", std::move(invalid));
+    ASSERT_TRUE(malformed);
+    auto rejected = decode_runtime_patches(*malformed, catalog, binding);
+    // Key assertion: A value just outside the declared width rejects the whole batch.
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().token(), "PARAM_CONFIG_SCALAR_INVALID");
+    auto recovered = decode_runtime_patches(source, catalog, binding);
+    ASSERT_TRUE(recovered) << recovered.error().token();
+    ASSERT_EQ(recovered->size(), 2U);
+    EXPECT_EQ(recovered->back().value.scalar(), item.value.scalar());
+    EXPECT_EQ(recovered->back().target, decoded->back().target);
+  }
 }
 
 // REQ: PARAM-033

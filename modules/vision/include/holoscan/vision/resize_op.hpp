@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 #include <holoscan/vision/holoscan_vision_export.h>
 #include <holoscan/core/errors.hpp>
@@ -75,6 +76,10 @@ HOLOSCAN_PARAM_SCHEMA(
 /// these metadata claims. Color space is preserved.
 class HOLOSCAN_VISION_EXPORT ResizeOp final : public Operator<ResizeOpParams> {
  public:
+  /// @brief Return the provider-owned identity for this exact concrete Operator.
+  /// @return Process-lifetime token while the Vision provider remains loaded.
+  [[nodiscard]] static const void* graph_operator_type_token(std::type_identity<ResizeOp>) noexcept;
+
   /// @brief Construct an operator whose output capacity is derived from its Parameters.
   ResizeOp();
 

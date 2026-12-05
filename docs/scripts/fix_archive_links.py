@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from collections import defaultdict
@@ -20,6 +21,7 @@ from check_doc_links import (
     _strip_code,
     _walk_nav,
 )
+from mdx_codeblock_links import codeblock_link_maps
 
 _VERSIONED_PREFIX_PATTERN = r"\d+-\d+/"
 
@@ -133,15 +135,33 @@ def version_site_links(archive_dir: Path, version: str, *, write: bool = True) -
             (*match.span(), f"{match.group('lead')}{versioned}")
             for match in pattern.finditer(_mask_fenced_code(text))
         ]
+        changed_targets = 0
+        changed_maps = 0
+        for mapping in codeblock_link_maps(text):
+            rewritten = {}
+            for token, target in mapping.links.items():
+                # Full docs.nvidia.com SDK URLs have the same archive semantics
+                # as root-relative SDK routes. Other external URLs remain intact.
+                site_target = re.sub(r"^(?:https:)?//docs\.nvidia\.com(?=/)", "", target)
+                if site_target.startswith(base) and not re.match(
+                    _VERSIONED_PREFIX_PATTERN, site_target[len(base) :]
+                ):
+                    rewritten[token] = versioned + site_target[len(base) :]
+                    changed_targets += 1
+                else:
+                    rewritten[token] = target
+            if rewritten != mapping.links:
+                changed_maps += 1
+                replacements.append((mapping.start, mapping.end, json.dumps(rewritten)))
         if not replacements:
             continue
         updated = text
-        for start, end, replacement in reversed(replacements):
+        for start, end, replacement in sorted(replacements, reverse=True):
             updated = f"{updated[:start]}{replacement}{updated[end:]}"
         if write:
             path.write_text(updated, encoding="utf-8")
         updated_files += 1
-        updated_links += len(replacements)
+        updated_links += len(replacements) - changed_maps + changed_targets
     return updated_files, updated_links
 
 

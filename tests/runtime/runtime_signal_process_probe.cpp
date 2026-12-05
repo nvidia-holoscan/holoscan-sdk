@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <holoscan/core/late_shutdown_signals.hpp>
 #include <holoscan/core/managed_shutdown_signals.hpp>
 #include <holoscan/core/run.hpp>
 
@@ -609,6 +611,7 @@ struct ProcessResourceSnapshot {
 
 enum class ManagedChildMode : std::uint8_t {
   kTransient,
+  kTransientResult,
   kAdoptedBlocking,
   kExplicitAsync,
 };
@@ -623,8 +626,15 @@ enum class ManagedChildMode : std::uint8_t {
   const ProcessResourceSnapshot resources_before = capture_process_resources();
 
   const auto sink = std::make_shared<ProcessSignalSink>();
-  if (mode == ManagedChildMode::kTransient) {
-    const int result = holoscan::run(make_plan(sink));
+  if (mode == ManagedChildMode::kTransient || mode == ManagedChildMode::kTransientResult) {
+    const int result = [&] {
+      // REQ: RUNTIME-098
+      if (mode == ManagedChildMode::kTransientResult) {
+        const auto session = holoscan::run_and_wait(make_plan(sink));
+        return session.termination() == holoscan::RunTermination::kStopped ? 1 : 0;
+      }
+      return holoscan::run(make_plan(sink));
+    }();
     const auto detail = sink->event_detail("RUNTIME_MANAGED_SIGNAL_RECEIVED");
     return result != 0 && managed_signal_mask_matches(initially_blocked) &&
                    process_resources_match(resources_before) &&
@@ -1201,7 +1211,10 @@ enum class AutomaticMultiOwnerSignalExpectation : std::uint8_t {
   }
   auto signals = std::move(created).value();
   holoscan::test::RuntimeProbeState::reset();
-  const int adopted_result = holoscan::run(make_plan());
+  const auto adopted_result = [] {
+    const auto session = holoscan::run_and_wait(make_plan());
+    return session.termination();
+  }();
 
   holoscan::test::RuntimeProbeState::reset();
   const auto spent_sink = std::make_shared<ProcessSignalSink>();
@@ -1223,9 +1236,13 @@ enum class AutomaticMultiOwnerSignalExpectation : std::uint8_t {
   }
   auto fresh = std::move(recreated).value();
   holoscan::test::RuntimeProbeState::reset();
-  const int fresh_result = holoscan::run(make_plan());
+  const auto fresh_result = [] {
+    const auto session = holoscan::run_and_wait(make_plan());
+    return session.termination();
+  }();
   const auto fresh_closed = fresh.close();
-  return adopted_result == 0 && spent_rejected && closed && fresh_result == 0 && fresh_closed &&
+  return adopted_result == holoscan::RunTermination::kCompleted && spent_rejected && closed &&
+                 fresh_result == holoscan::RunTermination::kCompleted && fresh_closed &&
                  process_resources_match(resources_before)
              ? 0
              : 1;
@@ -2055,6 +2072,7 @@ void fork_while_registry_locked(const holoscan::detail::RuntimeManagedSignalTest
   return 0;
 }
 
+// REQ: RUNTIME-109
 [[nodiscard]] int run_worker_start_failure() {
   const std::size_t descriptors_before = count_directory_entries("/proc/self/fd");
   const std::size_t threads_before = count_directory_entries("/proc/self/task");
@@ -2069,11 +2087,29 @@ void fork_while_registry_locked(const holoscan::detail::RuntimeManagedSignalTest
       holoscan::detail::RuntimeManagedSignalTestPoint::kWorkerStart, EIO);
   const auto plan = holoscan::detail::RuntimeTestPlanAccess::with_managed_signal_test_control(
       make_plan(sink), control);
-  auto session = holoscan::run_async(plan, signals);
+  auto state = std::make_shared<holoscan::detail::ExecutionPlanState>(
+      *holoscan::detail::ExecutionPlanAccess::retain(plan));
+  const auto partition = state->execution_partitions.front().id;
+  state->cuda_graph_execution_regions.push_back(
+      {.partition = partition,
+       .process_group = state->vertex_process_placements.front().process_group,
+       .gpu_resident = true});
+  auto session = holoscan::run_async(holoscan::detail::ExecutionPlanAccess::make(state), signals);
   session.wait();
-  const bool failed = session.termination() == holoscan::RunTermination::kFailed &&
-                      session_has_diagnostic(session, "RUNTIME_WORKER_START_FAILED") &&
-                      control->hits() == 1U;
+  // Terminal completion must resolve status without requiring request_stop(). Bound the wait
+  // and exit the isolated probe on regression, before destroying its blocked async future.
+  const auto status = session.partition(partition).gpu_resident();
+  auto waiter = std::async(std::launch::async, [status] { return status.wait_until_running(); });
+  const bool resolved = waiter.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+  if (!resolved) {
+    std::fprintf(stderr, "GPU-resident status did not resolve after worker-start failure\n");
+    std::_Exit(1);
+  }
+  const auto observed = waiter.get();
+  const bool failed =
+      resolved && !observed && observed.error().code == holoscan::ErrorCode::kFailure &&
+      !status.is_running() && session.termination() == holoscan::RunTermination::kFailed &&
+      session_has_diagnostic(session, "RUNTIME_WORKER_START_FAILED") && control->hits() == 1U;
   if (!signals.close()) {
     return 1;
   }
@@ -3609,8 +3645,178 @@ void capture_thread_id(const holoscan::detail::RuntimeManagedSignalTestPoint,
              : 1;
 }
 
+// REQ: RUNTIME-095
+/// @brief Verify mutual exclusion and readmission of late and managed signal owners.
+/// @param managed_first Whether to hold a managed session before attempting late ownership.
+/// @return Zero if competing ownership is rejected and ownership becomes available after close.
+[[nodiscard]] int run_late_ownership(const bool managed_first) {
+  holoscan::test::RuntimeProbeState::reset();
+  if (managed_first) {
+    Pipe release;
+    if (!release.open()) {
+      return 1;
+    }
+    auto managed = holoscan::ManagedShutdownSignals::create();
+    if (!managed) {
+      return 1;
+    }
+    holoscan::test::RuntimeProbeState::reset(
+        holoscan::test::RuntimeProbeMode::kWaitForExternalRelease);
+    holoscan::test::RuntimeProbeState::bind_external_stop_gate_fd(release.fd[0]);
+    auto session = holoscan::run_async(make_plan(), *managed);
+    const bool entered = holoscan::test::RuntimeProbeState::wait_until_compute_enters();
+    const auto rejected = holoscan::LateShutdownSignals::create();
+    const std::uint8_t released{1U};
+    const bool notified = write(release.fd[1], &released, sizeof(released)) == sizeof(released);
+    session.wait();
+    if (!entered || !notified || rejected ||
+        rejected.error().code != holoscan::ErrorCode::kResourceExhausted ||
+        session.termination() != holoscan::RunTermination::kCompleted || !managed->close()) {
+      return 1;
+    }
+    auto late = holoscan::LateShutdownSignals::create();
+    if (!late || !late->close()) {
+      return 1;
+    }
+  } else {
+    auto late = holoscan::LateShutdownSignals::create();
+    if (!late) {
+      return 1;
+    }
+    const auto rejected = holoscan::ManagedShutdownSignals::create();
+    const auto sink = std::make_shared<ProcessSignalSink>();
+    const int result = holoscan::run(make_plan(sink));
+    if (rejected || rejected.error().code != holoscan::ErrorCode::kResourceExhausted ||
+        result == 0 || !sink->contains("RUNTIME_MANAGED_SIGNAL_OWNER_BUSY") ||
+        late->stop_requested() || !late->close()) {
+      return 1;
+    }
+  }
+  auto managed = holoscan::ManagedShutdownSignals::create();
+  return managed && managed->close() ? 0 : 1;
+}
+
+// REQ: RUNTIME-095
+/// @brief Verify a signal on a pre-existing peer thread stops and joins a running session.
+/// @return Zero if the late adapter observes the signal and the session terminates as stopped.
+[[nodiscard]] int run_late_wait() {
+  holoscan::test::RuntimeProbeState::reset(holoscan::test::RuntimeProbeMode::kWaitForStop);
+  // This thread predates the adapter, which is the fallback's intended use case.
+  std::atomic<bool> send_signal{};
+  std::jthread peer([&send_signal](std::stop_token stop) {
+    while (!send_signal.load() && !stop.stop_requested()) {
+      std::this_thread::yield();
+    }
+    if (!stop.stop_requested()) {
+      static_cast<void>(raise(SIGINT));
+    }
+  });
+  auto late = holoscan::LateShutdownSignals::create();
+  if (!late) {
+    return 1;
+  }
+  auto session = holoscan::run_async(make_plan());
+  if (!holoscan::test::RuntimeProbeState::wait_until_compute_enters()) {
+    session.request_stop();
+    session.wait();
+    return 1;
+  }
+  send_signal.store(true);
+  const auto waited = late->wait(session);
+  peer.join();
+  return waited && session.termination() == holoscan::RunTermination::kStopped && late->close() ? 0
+                                                                                                : 1;
+}
+
+// REQ: RUNTIME-096
+/// @brief Verify wrong-thread destruction blocks new owners without claiming state restoration.
+/// @return Zero if both ownership paths are rejected and the creator mask remains unrestored.
+/// @note Run in a dedicated process because registry poisoning is irreversible.
+[[nodiscard]] int run_late_wrong_thread_destruction() {
+  sigset_t terminate{};
+  sigemptyset(&terminate);
+  sigaddset(&terminate, SIGTERM);
+  if (pthread_sigmask(SIG_BLOCK, &terminate, nullptr) != 0) {
+    return 1;
+  }
+  auto created = holoscan::LateShutdownSignals::create();
+  if (!created) {
+    return 1;
+  }
+  struct sigaction late_interrupt{};
+  struct sigaction late_terminate{};
+  if (sigaction(SIGINT, nullptr, &late_interrupt) != 0 ||
+      sigaction(SIGTERM, nullptr, &late_terminate) != 0) {
+    return 1;
+  }
+  std::thread peer([owner = std::move(created).value()]() mutable {
+    // Make destruction occur on this thread, independently of callable-storage retirement.
+    auto destroy_on_worker = std::move(owner);
+  });
+  peer.join();
+
+  struct sigaction after_interrupt{};
+  struct sigaction after_terminate{};
+  sigset_t creator_mask{};
+  if (sigaction(SIGINT, nullptr, &after_interrupt) != 0 ||
+      sigaction(SIGTERM, nullptr, &after_terminate) != 0 ||
+      pthread_sigmask(SIG_BLOCK, nullptr, &creator_mask) != 0) {
+    return 1;
+  }
+  const auto late = holoscan::LateShutdownSignals::create();
+  const auto managed = holoscan::ManagedShutdownSignals::create();
+  const auto sink = std::make_shared<ProcessSignalSink>();
+  const int result = holoscan::run(make_plan(sink));
+  return !late && late.error().code == holoscan::ErrorCode::kResourceExhausted && !managed &&
+                 managed.error().code == holoscan::ErrorCode::kResourceExhausted && result != 0 &&
+                 sink->contains("RUNTIME_MANAGED_SIGNAL_OWNER_BUSY") &&
+                 after_interrupt.sa_handler == late_interrupt.sa_handler &&
+                 after_terminate.sa_handler == late_terminate.sa_handler &&
+                 sigismember(&creator_mask, SIGTERM) == 0
+             ? 0
+             : 1;
+}
+
+// REQ: RUNTIME-095
+/// @brief Verify repeated-signal default termination and mixed-signal cooperative stop.
+/// @param first Shutdown signal to latch in the isolated child process.
+/// @param second Signal to repeat or mix with the first.
+/// @return Zero if repetition terminates by signal and mixing permits a clean close.
+[[nodiscard]] int run_late_escalation(const int first, const int second) {
+  const pid_t child = fork();
+  if (child < 0) {
+    return 1;
+  }
+  if (child == 0) {
+    // Even a previously ignored signal must use its default action on repetition.
+    struct sigaction ignored{};
+    ignored.sa_handler = SIG_IGN;
+    sigemptyset(&ignored.sa_mask);
+    if (sigaction(first, &ignored, nullptr) != 0) {
+      _exit(2);
+    }
+    auto late = holoscan::LateShutdownSignals::create();
+    if (!late || raise(first) != 0 || !late->stop_requested() || raise(second) != 0) {
+      _exit(3);
+    }
+    _exit(first != second && late->close() ? 0 : 4);
+  }
+  int status{};
+  if (waitpid(child, &status, 0) != child) {
+    return 1;
+  }
+  return first == second ? (WIFSIGNALED(status) && WTERMSIG(status) == second ? 0 : 1)
+                         : (WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1);
+}
+
 }  // namespace
 
+/// @brief Dispatch a process-isolated signal regression scenario selected by CTest.
+/// @param argc Argument count, including optional descriptor counts for exec-mask observers.
+/// @param argv Executable name, scenario name, and any observer-specific arguments.
+/// @return The scenario result, or 64 for an unrecognized scenario or invalid argument count.
+// REQ: RUNTIME-098
+// REQ: RUNTIME-109
 int main(const int argc, char** argv) {
   if (argc != 2 && argc != 4) {
     return 64;
@@ -3629,8 +3835,25 @@ int main(const int argc, char** argv) {
   if (argc != 2) {
     return 64;
   }
+  if (scenario == "late-managed-first" || scenario == "late-first") {
+    return run_late_ownership(scenario == "late-managed-first");
+  }
+  if (scenario == "late-wrong-thread-destruction") {
+    return run_late_wrong_thread_destruction();
+  }
+  if (scenario == "late-wait") {
+    return run_late_wait();
+  }
+  if (scenario == "late-repeat-int" || scenario == "late-repeat-term" || scenario == "late-mixed") {
+    const int first = scenario == "late-repeat-term" ? SIGTERM : SIGINT;
+    const int second = scenario == "late-repeat-int" ? SIGINT : SIGTERM;
+    return run_late_escalation(first, second);
+  }
   if (scenario == "complete") {
     return holoscan::run(make_plan());
+  }
+  if (scenario == "result-sigint") {
+    return supervise_first_signal(ManagedChildMode::kTransientResult, SIGINT);
   }
   if (scenario == "sigint") {
     return supervise_first_signal(ManagedChildMode::kTransient, SIGINT);

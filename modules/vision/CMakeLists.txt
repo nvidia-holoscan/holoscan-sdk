@@ -22,11 +22,7 @@ else()
     set(HOLOSCAN_VISION_EXAMPLES_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/holoscan/examples")
 endif()
 
-# CV-CUDA's package configuration consumes the nvcv_types target without discovering it.
-find_package(nvcv_types
-    ${HOLOSCAN_VISION_CVCUDA_VERSION_MIN}...<${HOLOSCAN_VISION_CVCUDA_VERSION_MAX}
-    CONFIG REQUIRED
-)
+# CV-CUDA's package configuration discovers the nvcv_types target itself.
 find_package(cvcuda
     ${HOLOSCAN_VISION_CVCUDA_VERSION_MIN}...<${HOLOSCAN_VISION_CVCUDA_VERSION_MAX}
     CONFIG REQUIRED
@@ -48,9 +44,12 @@ if(NOT TARGET ${_holoscan_vision_npp_target})
     )
 endif()
 
-# The CV-CUDA tensor and image-metadata helpers are compiled once for the library and for the unit
-# tests that exercise them directly (the library keeps them hidden), with the library's flags.
+# Compile private helpers once for the library, unit tests, and conversion benchmark.
+# The library keeps these symbols hidden; each consumer uses the same production objects.
 add_library(vision_detail_objects OBJECT
+    src/detail/conversion_kernel.cu
+    src/detail/conversion_plan.cpp
+    src/detail/conversion_executor.cpp
     src/detail/cvcuda_tensor.cpp
     src/detail/image_metadata.cpp
 )
@@ -74,6 +73,9 @@ target_compile_definitions(vision_detail_objects
     PUBLIC $<$<NOT:$<BOOL:${BUILD_SHARED_LIBS}>>:HOLOSCAN_VISION_STATIC_DEFINE>
 )
 set_target_properties(vision_detail_objects PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED YES
+    CUDA_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     POSITION_INDEPENDENT_CODE ON
     VISIBILITY_INLINES_HIDDEN YES
@@ -81,6 +83,8 @@ set_target_properties(vision_detail_objects PROPERTIES
 
 add_library(vision
     src/bayer_demosaic_op.cpp
+    src/color_space_converter_op.cpp
+    src/pixel_format_converter_op.cpp
     src/convert_to_op.cpp
     src/copy_make_border_op.cpp
     src/custom_crop_op.cpp
@@ -129,6 +133,9 @@ generate_export_header(vision
         "${CMAKE_CURRENT_BINARY_DIR}/include/holoscan/vision/holoscan_vision_export.h"
 )
 set_target_properties(vision PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED YES
+    CUDA_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     EXPORT_NAME vision
     OUTPUT_NAME holoscan_vision
@@ -200,11 +207,27 @@ install(FILES
     DESTINATION "${_holoscan_vision_cmake_install_dir}"
     COMPONENT holoscan-vision
 )
+# Ship this module's legal files with its own package.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-vision"
+    RENAME NOTICE
+    COMPONENT holoscan-vision
+)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-vision"
+    COMPONENT holoscan-vision
+)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-vision"
+    RENAME copyright
+    COMPONENT holoscan-vision
+)
 unset(_holoscan_vision_cmake_install_dir)
 unset(_holoscan_vision_package_dir)
 
 if(HOLOSCAN_BUILD_EXAMPLES)
-    add_subdirectory(examples/vision_pipeline/cpp)
+    add_subdirectory(examples/vision_pipeline)
+    add_subdirectory(examples/pixel_color_conversion)
 endif()
 
 if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)

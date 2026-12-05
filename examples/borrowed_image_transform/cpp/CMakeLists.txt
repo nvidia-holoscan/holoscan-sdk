@@ -24,3 +24,5 @@ endif()
 install(TARGETS borrowed_image_transform
     RUNTIME DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/borrowed_image_transform/cpp"
     COMPONENT holoscan-core-examples)
+
+holoscan_require_example_contract_evidence()

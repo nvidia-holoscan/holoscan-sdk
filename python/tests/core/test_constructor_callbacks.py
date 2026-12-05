@@ -3,6 +3,7 @@
 
 """Python callables passed as SDK callback constructor handles."""
 
+import asyncio
 import gc
 import importlib.util
 import os
@@ -261,6 +262,92 @@ def test_abandoning_a_running_session_still_stops_the_sensor():
 
 
 # REQ: PY-API-025
+# REQ: PY-API-041
+def test_async_wait_retains_callbacks_until_join_and_then_releases_them():
+    # Key setup: Only the live session owns the sensor; a passive timeout must keep it usable.
+    async def exercise():
+        sensor = PythonSensor()
+        started, stopped = sensor.started, sensor.stopped
+        graph, _ = _graph("callback-async-wait", sensor)
+        session = hs.run_async(hs.compile(graph))
+        sensor_ref = weakref.ref(sensor)
+        del sensor, graph
+        try:
+            assert await asyncio.to_thread(started.wait, 5.0)
+            assert not await session.wait_async(timeout=0)
+            gc.collect()
+            assert sensor_ref() is not None
+        finally:
+            session.request_stop()
+            assert await session.wait_async()
+
+        # Key assertion: Successful async waiting includes join and releases the callback root.
+        assert stopped.is_set()
+        gc.collect()
+        assert sensor_ref() is None
+
+    asyncio.run(exercise())
+
+
+# REQ: PY-API-025
+# REQ: PY-API-041
+def test_async_context_exit_joins_before_releasing_callbacks():
+    async def exercise():
+        sensor = PythonSensor()
+        started, stopped = sensor.started, sensor.stopped
+        graph, _ = _graph("callback-async-context", sensor)
+        sensor_ref = weakref.ref(sensor)
+        async with hs.run_async(hs.compile(graph)):
+            del sensor, graph
+            assert await asyncio.to_thread(started.wait, 5.0)
+            gc.collect()
+            assert sensor_ref() is not None
+
+        # Key assertion: Owning context exit calls stop while callbacks are live, then releases.
+        assert stopped.is_set()
+        gc.collect()
+        assert sensor_ref() is None
+
+    asyncio.run(exercise())
+
+
+# REQ: PY-API-025
+# REQ: PY-API-041
+def test_cancelled_async_wait_keeps_callback_ownership_until_cleanup():
+    async def exercise():
+        sensor = PythonSensor()
+        started, stopped = sensor.started, sensor.stopped
+        graph, _ = _graph("callback-cancelled-wait", sensor)
+        session = hs.run_async(hs.compile(graph))
+        sensor_ref = weakref.ref(sensor)
+        del sensor, graph
+        try:
+            assert await asyncio.to_thread(started.wait, 5.0)
+            entered = asyncio.Event()
+
+            async def passive_wait():
+                entered.set()
+                return await session.wait_async()
+
+            waiter = asyncio.create_task(passive_wait())
+            await entered.wait()
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            gc.collect()
+            assert not stopped.is_set()
+            assert sensor_ref() is not None
+        finally:
+            session.request_stop()
+            assert await session.wait_async()
+        gc.collect()
+        assert stopped.is_set()
+        assert sensor_ref() is None
+
+    asyncio.run(exercise())
+
+
+# REQ: PY-API-025
 def test_a_plan_without_python_owners_fails_with_a_bounded_token():
     # Key setup: Remove the Plan's own ownership after the Graph is gone, so nothing owns the
     # callables when the run starts.
@@ -299,20 +386,25 @@ def test_non_callable_callback_is_rejected_before_mutation():
 
 
 # REQ: PY-API-025
-def test_interpreter_exit_with_live_python_callbacks_is_clean():
-    # Key setup: Exit the interpreter while a compiled plan still owns Python callbacks.
+# REQ: PY-API-051
+@pytest.mark.parametrize("run_live", [False, True])
+def test_interpreter_exit_with_live_python_callbacks_is_clean(run_live):
+    # Key setup: Exit with callbacks owned by a compiled plan or solely by a live session.
     script = textwrap.dedent(
         """
         import holoscan_constructor_handle_provider as provider
         import holoscan_test_support
         import holoscan as hs
+        import threading
+
+        started = threading.Event()
 
         class Sensor:
             def start(self):
-                pass
+                started.set()
 
             def stop(self):
-                pass
+                print("sensor stopped", flush=True)
 
         sensor = Sensor()
         graph = hs.Graph("callback-exit")
@@ -328,6 +420,15 @@ def test_interpreter_exit_with_live_python_callbacks_is_clean():
         print("authored")
         """
     )
+    if run_live:
+        script += textwrap.dedent(
+            """
+            SESSION = hs.run_async(PLAN)
+            assert started.wait(5.0)
+            del PLAN, graph, sensor, receiver, sink
+            print("running", flush=True)
+            """
+        )
     completed = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
@@ -340,6 +441,9 @@ def test_interpreter_exit_with_live_python_callbacks_is_clean():
     # Key assertion: Finalization releases or skips the callbacks without crashing or hanging.
     assert completed.returncode == 0, completed.stderr
     assert "authored" in completed.stdout
+    if run_live:
+        assert completed.stdout.count("sensor stopped") == 1, completed.stdout
+        assert "nanobind: leaked" not in completed.stderr
 
 
 # REQ: PY-API-025

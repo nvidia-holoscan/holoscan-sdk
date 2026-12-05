@@ -4,8 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -15,7 +17,17 @@
 #include <holoscan/core/execution_plan.hpp>
 #include <holoscan/core/graph.hpp>
 #include <holoscan/time/manual_clock.hpp>
+#include <holoscan/vision/bayer_demosaic_op.hpp>
+#include <holoscan/vision/color_space_converter_op.hpp>
+#include <holoscan/vision/convert_to_op.hpp>
+#include <holoscan/vision/copy_make_border_op.hpp>
+#include <holoscan/vision/custom_crop_op.hpp>
+#include <holoscan/vision/non_maximum_suppression_op.hpp>
+#include <holoscan/vision/normalize_op.hpp>
 #include <holoscan/vision/operator_catalog.hpp>
+#include <holoscan/vision/pixel_format_converter_op.hpp>
+#include <holoscan/vision/reformat_op.hpp>
+#include <holoscan/vision/remap_op.hpp>
 #include <holoscan/vision/resize_op.hpp>
 
 namespace holoscan::vision {
@@ -32,9 +44,11 @@ struct OperatorExpectation {
   std::size_t required_parameter_count;
 };
 
-constexpr std::array<OperatorExpectation, 9U> kOperatorExpectations{
+constexpr std::array<OperatorExpectation, 11U> kOperatorExpectations{
     OperatorExpectation{"holoscan.vision.BayerDemosaicOp", 2U, 0U},
     OperatorExpectation{"holoscan.vision.ConvertToOp", 2U, 0U},
+    OperatorExpectation{"holoscan.vision.PixelFormatConverterOp", 2U, 0U},
+    OperatorExpectation{"holoscan.vision.ColorSpaceConverterOp", 2U, 1U},
     OperatorExpectation{"holoscan.vision.CopyMakeBorderOp", 2U, 3U},
     OperatorExpectation{"holoscan.vision.CustomCropOp", 2U, 1U},
     OperatorExpectation{"holoscan.vision.NonMaximumSuppressionOp", 3U, 2U},
@@ -43,6 +57,106 @@ constexpr std::array<OperatorExpectation, 9U> kOperatorExpectations{
     OperatorExpectation{"holoscan.vision.RemapOp", 3U, 1U},
     OperatorExpectation{"holoscan.vision.ResizeOp", 2U, 1U},
 };
+
+// Exercise the real module catalog thunk, not a consumer-local registration copy.
+// Representative test: VisionOperatorCatalog.ExportedIdentitiesSurviveLookupAndReconstruction.
+template <typename Op>
+void check_exported_operator_identity(std::string_view registry_name, std::size_t port_count) {
+  SCOPED_TRACE(registry_name);
+  const auto row = authoring::authoring_registry().operator_type(registry_name);
+  ASSERT_TRUE(row);
+  auto graph = std::make_unique<Graph>("vision-exported-identity");
+  const auto provider_created = row->get().add_to_graph(*graph, "provider", nullptr);
+  auto recovered = graph->handle<Op>("provider");
+  EXPECT_TRUE(provider_created.graph_valid());
+  EXPECT_TRUE(recovered.graph_valid());
+  EXPECT_EQ(recovered.name(), "provider");
+  const auto consumer_erased = authoring::OpaqueOperatorRef::from_handle(recovered);
+  EXPECT_EQ(row->get().ports(consumer_erased).size(), port_count);
+
+  // Whole-aggregate replacement recreates the prototype but must retain both handles.
+  auto replacement_params = recovered->params();
+  if constexpr (std::is_same_v<Op, ColorSpaceConverterOp>) {
+    // Discovery permits defaults; replacement requires a destination color space.
+    replacement_params.output_color_space = schema::ColorSpace_REC709;
+  }
+  recovered.set_params(replacement_params);
+  EXPECT_TRUE(provider_created.graph_valid());
+  EXPECT_TRUE(recovered.graph_valid());
+  EXPECT_EQ(row->get().ports(consumer_erased).size(), port_count);
+
+  auto lifecycle = graph->lifecycle();
+  row->get().lifecycle_allow_self_restart(lifecycle, consumer_erased);
+  lifecycle.allow_external_restart(recovered);
+  const auto view = graph->view();
+  ASSERT_EQ(view.vertices().size(), 1U);
+  ASSERT_EQ(view.lifecycle_restart_permissions().size(), 2U);
+  EXPECT_EQ(view.lifecycle_restart_permissions()[0].origin, LifecycleRestartOrigin::kSelf);
+  EXPECT_EQ(view.lifecycle_restart_permissions()[1].origin, LifecycleRestartOrigin::kExternal);
+  for (const auto& permission : view.lifecycle_restart_permissions()) {
+    EXPECT_EQ(permission.target, view.vertices().front().id);
+    EXPECT_FALSE(permission.requester.has_value());
+  }
+  EXPECT_THROW(row->get().lifecycle_allow_self_restart(lifecycle, consumer_erased), RuntimeError);
+  EXPECT_EQ(graph->view().lifecycle_restart_permissions().size(), 2U);
+  try {
+    (void)graph->handle<Operator<typename Op::Params>>("provider");
+    FAIL() << "a Params-compatible base was accepted as the concrete Operator";
+  } catch (const RuntimeError& error) {
+    EXPECT_EQ(error.code(), ErrorCode::kIncompatible);
+    EXPECT_EQ(make_error(error).message, "GRAPH_OPERATOR_TYPE_MISMATCH");
+  }
+  graph.reset();
+  EXPECT_FALSE(provider_created.graph_valid());
+  EXPECT_FALSE(recovered.graph_valid());
+  EXPECT_FALSE(consumer_erased.graph_valid());
+  EXPECT_THROW((void)recovered->params(), RuntimeError);
+  EXPECT_THROW(row->get().lifecycle_allow_external_restart(lifecycle, consumer_erased),
+               RuntimeError);
+}
+
+// REQ: GRAPH-035
+// REQ: PARAM-013
+// REQ: GRAPH-016
+TEST(VisionOperatorCatalog, ExportedIdentitiesSurviveLookupAndReconstruction) {
+  ASSERT_TRUE(register_vision_operator_catalog());
+  const std::array identities{
+      BayerDemosaicOp::graph_operator_type_token(std::type_identity<BayerDemosaicOp>{}),
+      ConvertToOp::graph_operator_type_token(std::type_identity<ConvertToOp>{}),
+      ColorSpaceConverterOp::graph_operator_type_token(std::type_identity<ColorSpaceConverterOp>{}),
+      PixelFormatConverterOp::graph_operator_type_token(
+          std::type_identity<PixelFormatConverterOp>{}),
+      CopyMakeBorderOp::graph_operator_type_token(std::type_identity<CopyMakeBorderOp>{}),
+      CustomCropOp::graph_operator_type_token(std::type_identity<CustomCropOp>{}),
+      NonMaximumSuppressionOp::graph_operator_type_token(
+          std::type_identity<NonMaximumSuppressionOp>{}),
+      NormalizeOp::graph_operator_type_token(std::type_identity<NormalizeOp>{}),
+      ReformatOp::graph_operator_type_token(std::type_identity<ReformatOp>{}),
+      RemapOp::graph_operator_type_token(std::type_identity<RemapOp>{}),
+      ResizeOp::graph_operator_type_token(std::type_identity<ResizeOp>{}),
+  };
+  ASSERT_EQ(identities.size(), kOperatorExpectations.size());
+  for (std::size_t first = 0U; first < identities.size(); ++first) {
+    ASSERT_NE(identities[first], nullptr);
+    for (std::size_t second = first + 1U; second < identities.size(); ++second) {
+      EXPECT_NE(identities[first], identities[second]);
+    }
+  }
+  check_exported_operator_identity<BayerDemosaicOp>("holoscan.vision.BayerDemosaicOp", 2U);
+  check_exported_operator_identity<ConvertToOp>("holoscan.vision.ConvertToOp", 2U);
+  check_exported_operator_identity<ColorSpaceConverterOp>("holoscan.vision.ColorSpaceConverterOp",
+                                                          2U);
+  check_exported_operator_identity<PixelFormatConverterOp>("holoscan.vision.PixelFormatConverterOp",
+                                                           2U);
+  check_exported_operator_identity<CopyMakeBorderOp>("holoscan.vision.CopyMakeBorderOp", 2U);
+  check_exported_operator_identity<CustomCropOp>("holoscan.vision.CustomCropOp", 2U);
+  check_exported_operator_identity<NonMaximumSuppressionOp>(
+      "holoscan.vision.NonMaximumSuppressionOp", 3U);
+  check_exported_operator_identity<NormalizeOp>("holoscan.vision.NormalizeOp", 2U);
+  check_exported_operator_identity<ReformatOp>("holoscan.vision.ReformatOp", 2U);
+  check_exported_operator_identity<RemapOp>("holoscan.vision.RemapOp", 3U);
+  check_exported_operator_identity<ResizeOp>("holoscan.vision.ResizeOp", 2U);
+}
 
 // REQ: AUTHOR-017
 // REQ: AUTHOR-022

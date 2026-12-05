@@ -21,7 +21,22 @@
 
 namespace holoscan::detail {
 
+class RuntimeWakeState;
+
+// Installed before start; never changed while lane workers are running.
+struct ExecutionLaneDispatchTestControl {
+  void* state{};
+  void (*preparing)(void*) noexcept = nullptr;
+  void (*before_idle_wait)(void*) = nullptr;
+  void (*observe_idle_wake)(void*, RuntimeWakeState*) noexcept = nullptr;
+  void (*after_task_handoff)(void*) noexcept = nullptr;
+  void (*before_task_retirement)(void*) noexcept = nullptr;
+  void (*worker_failed)(void*) noexcept = nullptr;
+};
+
 class RuntimePhaseCounters;
+class RuntimeWakeState;
+class ExecutionLaneSetTestAccess;
 
 /// @brief Describe only the operating-system state applied by one Runtime lane.
 ///
@@ -223,11 +238,21 @@ class ExecutionLaneSet {
   /// @return A typed task failure, invalid-state, or self-wait error otherwise.
   [[nodiscard]] expected<void, Error> wait_owner_tasks() noexcept;
 
+  /// @brief Park an actually selected GPU-resident lane between owner tasks and callbacks.
+  /// Ordinary and CPU-driven fallback lanes retain their admitted wake mode.
+  [[nodiscard]] expected<void, Error> park_gpu_resident_idle_lane(std::uint32_t execution_lane);
+
   /// @brief Cooperatively reject new work and stop every idle lane.
   void request_stop() noexcept;
 
   /// @brief Stop and join every lane exactly once.
   [[nodiscard]] expected<void, Error> join() noexcept;
+
+  /// @brief Return whether threads have joined and borrowed callbacks have drained.
+  [[nodiscard]] bool join_completed() const noexcept;
+
+  /// @brief Consume one joined worker failure not already returned through dispatch.
+  [[nodiscard]] std::optional<Error> take_unreported_worker_failure() noexcept;
 
   /// @brief Return whether the all-lanes startup barrier is open.
   [[nodiscard]] bool ready() const noexcept;
@@ -244,10 +269,19 @@ class ExecutionLaneSet {
   [[nodiscard]] std::vector<ExecutionLaneStartupEvidence> take_startup_evidence() noexcept;
 
  private:
+  friend class ExecutionLaneSetTestAccess;
   struct Impl;
   explicit ExecutionLaneSet(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;
+};
+
+// Source-tree-only access for tests that control worker lifetime and synchronization.
+class ExecutionLaneSetTestAccess final {
+ public:
+  [[nodiscard]] static RuntimeWakeState* idle_wake(ExecutionLaneSet&, std::uint32_t id);
+  static void set_dispatch_control(ExecutionLaneSet&,
+                                   std::shared_ptr<ExecutionLaneDispatchTestControl>);
 };
 
 /// @brief Create the guarded system placement adapter.

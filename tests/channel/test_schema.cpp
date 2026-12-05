@@ -37,8 +37,10 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "channel_holomq_test_support.hpp"
 #include "channel_test_support.hpp"
@@ -517,6 +519,7 @@ TEST(ChannelSchemaPayloadTest, OwningGeneratedSchemaCloseIsOrderedAndCarriesNoTy
 // adding a schema-specific Channel specialization.
 // REQ: CHAN-075
 // REQ: CHAN-120
+// REQ: CHAN-028
 TEST(ChannelSchemaPayloadTest, BlockingPublishesAndReceivesStringFlatBuffer) {
   //   publisher --[kBlocking, depth=8]--> subscriber
   auto runtime = holoscan::ChannelRuntime::create();
@@ -576,6 +579,7 @@ TEST(ChannelSchemaPayloadTest,
 
 // Verifies a small self-contained schema payload can cross a real process boundary through the
 // production Channel API. This narrows interprocess failures before exercising BufferHandle import.
+// REQ: CHAN-028
 TEST(ChannelSchemaPayloadTest, BlockingPublishesStringFlatBufferToChildProcess) {
   const char* const child_exe = HOLOSCAN_CHANNEL_SCHEMA_INTERPROCESS_CHILD_EXE;
   ASSERT_NE(child_exe[0], '\0') << "HOLOSCAN_CHANNEL_SCHEMA_INTERPROCESS_CHILD_EXE not configured";
@@ -583,27 +587,13 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesStringFlatBufferToChildProcess) 
   const auto options = make_options(holoscan::ChannelQueuePolicy::kBlocking);
   const std::string channel_name = make_unique_channel_name();
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_NAME", channel_name.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_MODE", "string", 1));
-    ::execl(child_exe, "channel_schema_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup = ChildProcessCleanup::spawn(
+      child_exe,
+      {{"HOLOSCAN_CHANNEL_SCHEMA_NAME", channel_name}, {"HOLOSCAN_CHANNEL_SCHEMA_MODE", "string"}},
+      "HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD",
+      "HOLOSCAN_CHANNEL_SCHEMA_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -622,16 +612,16 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesStringFlatBufferToChildProcess) 
   std::uint8_t ready_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ready_code, sizeof(ready_code)));
   if (ready_code != 1U) {
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    FAIL() << "child failed before subscriber-ready handshake; exit=" << WEXITSTATUS(status)
+    ASSERT_TRUE(status.exited);
+    FAIL() << "child failed before subscriber-ready handshake; exit=" << status.exit_code
            << " validation code " << static_cast<unsigned>(ready_code);
   }
 
   std::string last_emit_error;
   bool child_exited_early = false;
-  int child_status = 0;
+  holoscan::channel_test::ProcessStatus child_status{};
   std::uint8_t early_child_code = 0xffU;
   const bool delivered = wait_until(
       [&publisher,
@@ -650,7 +640,7 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesStringFlatBufferToChildProcess) 
         if (!published && published.error().code != holoscan::ErrorCode::kNotReady) {
           last_emit_error = holoscan::runtime_error_message(published.error());
         }
-        const pid_t waited = ::waitpid(child, &child_status, WNOHANG);
+        const auto waited = child_cleanup.poll(&child_status);
         if (waited == child) {
           child_exited_early = true;
           static_cast<void>(
@@ -662,8 +652,8 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesStringFlatBufferToChildProcess) 
       std::chrono::seconds(5));
   if (child_exited_early) {
     child_cleanup.close_result();
-    ASSERT_TRUE(WIFEXITED(child_status));
-    FAIL() << "child exited before parent published; exit=" << WEXITSTATUS(child_status)
+    ASSERT_TRUE(child_status.exited);
+    FAIL() << "child exited before parent published; exit=" << child_status.exit_code
            << " validation code " << static_cast<unsigned>(early_child_code);
   }
   ASSERT_TRUE(delivered) << "failed to publish String schema payload to child: " << last_emit_error;
@@ -672,10 +662,10 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesStringFlatBufferToChildProcess) 
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 }
@@ -694,27 +684,14 @@ TEST(ChannelSchemaPayloadTest, OwningGeneratedSchemaAndEOSCrossExecBoundary) {
                                                                   endpoint_name);
   ASSERT_TRUE(catalog) << holoscan::runtime_error_message(catalog.error());
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_NAME", endpoint_name.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_MODE", "owning_string", 1));
-    ::execl(child_exe, "channel_schema_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup =
+      ChildProcessCleanup::spawn(child_exe,
+                                 {{"HOLOSCAN_CHANNEL_SCHEMA_NAME", endpoint_name},
+                                  {"HOLOSCAN_CHANNEL_SCHEMA_MODE", "owning_string"}},
+                                 "HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD",
+                                 "HOLOSCAN_CHANNEL_SCHEMA_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -748,7 +725,7 @@ TEST(ChannelSchemaPayloadTest, OwningGeneratedSchemaAndEOSCrossExecBoundary) {
   auto closed = publisher->close();
   if (!closed) {
     child_cleanup.close_result();
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     static_cast<void>(child_cleanup.wait(&status));
     FAIL() << "failed to publish generated-schema EOS: "
            << holoscan::runtime_error_message(closed.error());
@@ -756,15 +733,16 @@ TEST(ChannelSchemaPayloadTest, OwningGeneratedSchemaAndEOSCrossExecBoundary) {
 
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 }
 // Verifies depth-one drop-oldest semantics for self-contained schema payloads keep only the newest
 // unread Time FlatBuffer for a slow receiver.
+// REQ: CHAN-028
 TEST(ChannelSchemaPayloadTest, DropOldestDepthOneKeepsNewestTimeFlatBuffer) {
   //   publisher --[kDropOldest, depth=1]--> subscriber (slow; reads newest)
   auto runtime = holoscan::ChannelRuntime::create();
@@ -800,6 +778,7 @@ TEST(ChannelSchemaPayloadTest, DropOldestDepthOneKeepsNewestTimeFlatBuffer) {
 }
 
 // Verifies a blocking self-contained Imu FlatBuffer is delivered to every connected subscriber.
+// REQ: CHAN-028
 TEST(ChannelSchemaPayloadTest, BlockingFanoutPublishesImuFlatBuffer) {
   //   publisher --[kBlocking, recipients=3]--> subscriber_a
   //                                        --> subscriber_b
@@ -852,6 +831,7 @@ TEST(ChannelSchemaPayloadTest, BlockingFanoutPublishesImuFlatBuffer) {
 // Verifies application-defined FlatBuffer roots can specialize FlatBufferSchemaBinding and use the
 // shared inline payload wrapper without adding any Channel specialization.
 // REQ: SCHEMA-006
+// REQ: CHAN-031
 TEST(ChannelSchemaPayloadTest, CustomSchemaTraitPublishesAndReceivesApplicationFlatBuffer) {
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -937,27 +917,13 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesCustomSchemaFlatBufferToChildPro
   const auto options = make_options(holoscan::ChannelQueuePolicy::kBlocking);
   const std::string channel_name = make_unique_channel_name();
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_NAME", channel_name.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_MODE", "custom", 1));
-    ::execl(child_exe, "channel_schema_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup = ChildProcessCleanup::spawn(
+      child_exe,
+      {{"HOLOSCAN_CHANNEL_SCHEMA_NAME", channel_name}, {"HOLOSCAN_CHANNEL_SCHEMA_MODE", "custom"}},
+      "HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD",
+      "HOLOSCAN_CHANNEL_SCHEMA_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -976,16 +942,16 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesCustomSchemaFlatBufferToChildPro
   std::uint8_t ready_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ready_code, sizeof(ready_code)));
   if (ready_code != 1U) {
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    FAIL() << "child failed before subscriber-ready handshake; exit=" << WEXITSTATUS(status)
+    ASSERT_TRUE(status.exited);
+    FAIL() << "child failed before subscriber-ready handshake; exit=" << status.exit_code
            << " validation code " << static_cast<unsigned>(ready_code);
   }
 
   std::string last_emit_error;
   bool child_exited_early = false;
-  int child_status = 0;
+  holoscan::channel_test::ProcessStatus child_status{};
   std::uint8_t early_child_code = 0xffU;
   const bool delivered = wait_until(
       [&publisher,
@@ -1004,7 +970,7 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesCustomSchemaFlatBufferToChildPro
         if (!published && published.error().code != holoscan::ErrorCode::kNotReady) {
           last_emit_error = holoscan::runtime_error_message(published.error());
         }
-        const pid_t waited = ::waitpid(child, &child_status, WNOHANG);
+        const auto waited = child_cleanup.poll(&child_status);
         if (waited == child) {
           child_exited_early = true;
           static_cast<void>(
@@ -1016,8 +982,8 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesCustomSchemaFlatBufferToChildPro
       std::chrono::seconds(5));
   if (child_exited_early) {
     child_cleanup.close_result();
-    ASSERT_TRUE(WIFEXITED(child_status));
-    FAIL() << "child exited before parent published; exit=" << WEXITSTATUS(child_status)
+    ASSERT_TRUE(child_status.exited);
+    FAIL() << "child exited before parent published; exit=" << child_status.exit_code
            << " validation code " << static_cast<unsigned>(early_child_code);
   }
   ASSERT_TRUE(delivered) << "failed to publish CustomControl schema payload to child: "
@@ -1027,10 +993,10 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesCustomSchemaFlatBufferToChildPro
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 }

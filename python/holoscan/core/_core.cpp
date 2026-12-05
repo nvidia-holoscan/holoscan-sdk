@@ -25,7 +25,10 @@
 #include "payload.hpp"
 #include "plan.hpp"
 #include "py_object_payload.hpp"
+#include "readiness.hpp"
 #include "registry.hpp"
+#include "resolved_defaults.hpp"
+#include "resources.hpp"
 #include "sensor_io.hpp"
 #include "session.hpp"
 #include "temporal.hpp"
@@ -43,6 +46,8 @@ NB_MODULE(_core, module) {
   holoscan::init_py_object_payload(module);
   holoscan::init_payload(module);
   holoscan::init_lifecycle_authoring(module);
+  holoscan::init_readiness(module);
+  holoscan::init_resources(module);
   holoscan::init_native_operator(module);
   holoscan::init_native_io(module);
   holoscan::init_sensor_io(module);
@@ -54,6 +59,7 @@ NB_MODULE(_core, module) {
   holoscan::init_graph(module);
   holoscan::init_config(module);
   holoscan::init_plan(module);
+  holoscan::init_resolved_defaults(module);
   holoscan::init_channel(module);
   holoscan::init_registry(module);
   // atexit is LIFO: stop sessions before joining the imported-Tensor release worker.

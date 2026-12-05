@@ -6,8 +6,9 @@
 #include "buffer_pool/ref_count/shm_ref_count.hpp"
 
 #include <holomq/logger.hpp>
+#include "buffer_pool/csprng_id.hpp"
 #include "buffer_pool/pool_layout.hpp"
-#include "buffer_pool/splitmix64_id.hpp"
+#include "platform/host_utils.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -19,12 +20,15 @@
 #include <new>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace holomq {
 
@@ -45,12 +49,12 @@ namespace {
   return static_cast<std::byte*>(mapped_base) + sizeof(ShmRefCountTable::Header);
 }
 
-/// Return the next per-process ref-count SHM segment id (\c buffer_pool/splitmix64_id.hpp).
+/// Return the next per-process ref-count SHM segment id (\c buffer_pool/csprng_id.hpp).
 [[nodiscard]] std::uint32_t allocate_shm_ref_count_id() noexcept {
-  const std::uint32_t id = static_cast<std::uint32_t>(detail::next_splitmix64_nonzero_id());
-  return id == 0U ? 1U : id;
+  return detail::next_csprng_nonzero_u32_id();
 }
 
+#if !defined(_WIN32)
 /// Unlink a stale ref-count SHM object left behind after a prior crash in this process.
 ///
 /// Opens \p shm_name read-only and unlinks it only when the mapped header's \c owner_pid matches
@@ -114,24 +118,32 @@ namespace {
   return ::shm_unlink(shm_name.c_str()) == 0;
 }
 
-/// Create the ref-count SHM object named \p shm_name with \c O_CREAT | \c O_EXCL.
+#endif
+
+/// Exclusively create the ref-count shared-memory object named \p shm_name.
 ///
-/// On \c EEXIST, call try_unlink_stale_ref_count_segment and retry once. Returns empty when
-/// creation still fails.
+/// POSIX may reclaim a verified stale name and retry once. Windows never reclaims a name retained
+/// by a live mapping handle. Return empty when creation fails.
 [[nodiscard]] std::optional<SharedMemory> open_ref_count_shm_for_create(
-    const std::string& shm_name, const std::uint64_t owner_pid) noexcept {
-  SharedMemory shm(shm_name, true);
+    const std::string& shm_name, const std::uint64_t owner_pid, const std::size_t size) noexcept {
+  SharedMemory shm = SharedMemory::create(shm_name, size);
   if (static_cast<bool>(shm)) {
     return shm;
   }
 
-  if (errno == EEXIST && try_unlink_stale_ref_count_segment(shm_name, owner_pid)) {
-    shm = SharedMemory(shm_name, true);
+#if !defined(_WIN32)
+  if (shm.error() == std::errc::file_exists &&
+      try_unlink_stale_ref_count_segment(shm_name, owner_pid)) {
+    shm = SharedMemory::create(shm_name, size);
     if (static_cast<bool>(shm)) {
       return shm;
     }
   }
 
+#else
+  // A native mapping name exists while any peer retains it. Never reclaim a live peer's name.
+  static_cast<void>(owner_pid);
+#endif
   return std::nullopt;
 }
 
@@ -237,7 +249,7 @@ std::uint32_t ShmRefCountTable::ref_count(const std::uint32_t index) const noexc
 }
 
 ShmRefCountMapping::ShmRefCountMapping(ShmRefCountTable table, SharedMemory shm) noexcept
-    : table_(table), shm_(std::move(shm)) {}
+    : shm_(std::move(shm)), table_(table) {}
 
 ShmRefCountMapping::ShmRefCountMapping(ShmRefCountMapping&& other) noexcept : ShmRefCountMapping() {
   swap(*this, other);
@@ -259,7 +271,13 @@ auto ShmRefCountMapping::create(const std::uint32_t buffer_count) noexcept
     return std::nullopt;
   }
 
-  const std::uint64_t owner_pid = static_cast<std::uint64_t>(::getpid());
+  const std::size_t mapped_size = ShmRefCountTable::mapped_size_bytes(buffer_count);
+  if (mapped_size == 0U) {
+    HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: mapped size overflow");
+    return std::nullopt;
+  }
+
+  const std::uint64_t owner_pid = static_cast<std::uint64_t>(platform::process_id());
 
   // Retry with a fresh shm_ref_count_id when O_EXCL fails (e.g. orphaned segment after a prior
   // crash with the same owner PID). Fail closed after a bounded number of attempts.
@@ -267,24 +285,14 @@ auto ShmRefCountMapping::create(const std::uint32_t buffer_count) noexcept
     const std::uint32_t shm_ref_count_id = allocate_shm_ref_count_id();
     const std::string shm_name = generate_shm_name(owner_pid, shm_ref_count_id);
 
-    auto shm_or = open_ref_count_shm_for_create(shm_name, owner_pid);
+    auto shm_or = open_ref_count_shm_for_create(shm_name, owner_pid, mapped_size);
     if (!shm_or.has_value()) {
       continue;
     }
     SharedMemory shm = std::move(shm_or).value();
 
-    const std::size_t mapped_size = ShmRefCountTable::mapped_size_bytes(buffer_count);
-    if (mapped_size == 0U) {
-      HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: mapped size overflow");
-      return std::nullopt;
-    }
-    if (::ftruncate(shm.fd_get(), static_cast<off_t>(mapped_size)) != 0) {
-      HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: ftruncate failed");
-      return std::nullopt;
-    }
-
-    if (!shm.map(mapped_size)) {
-      HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: mmap failed");
+    if (!shm.map_and_seal(mapped_size)) {
+      HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: {}", shm.error().message());
       return std::nullopt;
     }
 
@@ -299,8 +307,7 @@ auto ShmRefCountMapping::create(const std::uint32_t buffer_count) noexcept
     return mapping;
   }
 
-  HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: shm_open failed after retries (%s)",
-                   std::strerror(errno));
+  HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: exclusive creation failed after retries");
   return std::nullopt;
 }
 
@@ -313,31 +320,29 @@ auto ShmRefCountMapping::attach(const std::uint64_t owner_pid,
   }
 
   // Attach to the shared memory object
-  SharedMemory shm(generate_shm_name(owner_pid, shm_ref_count_id), false);
+  SharedMemory shm = SharedMemory::open(generate_shm_name(owner_pid, shm_ref_count_id));
   if (!shm) {
-    HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: shm_open failed");
+    HOLOMQ_LOG_ERROR("SHM ref-count open failed: {}", shm.error().message());
     return std::nullopt;
   }
 
-  // Validate the shared memory object
-  struct ::stat st{};
-  if (::fstat(shm.fd_get(), &st) != 0 || st.st_size <= 0) {
-    HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: fstat failed");
+  // Windows returns the captured logical size; POSIX preserves its native fstat size.
+  std::uint64_t segment_bytes = 0U;
+  if (!shm.size_bytes(&segment_bytes)) {
+    HOLOMQ_LOG_ERROR("SHM ref-count size query failed: {}", shm.error().message());
     return std::nullopt;
   }
-
-  const std::size_t mapped_size = static_cast<std::size_t>(st.st_size);
+  const std::size_t mapped_size = static_cast<std::size_t>(segment_bytes);
   if (mapped_size < sizeof(ShmRefCountTable::Header)) {
     HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: segment too small");
     return std::nullopt;
   }
 
   // Map the shared memory
-  if (!shm.map(mapped_size)) {
-    HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: mmap failed");
+  if (!shm.map_and_seal(mapped_size)) {
+    HOLOMQ_LOG_ERROR("SHM ref-count mapping failed: {}", shm.error().message());
     return std::nullopt;
   }
-
   // Create the ref-count table
   const ShmRefCountTable table(shm.mapped_base());
   if (table.buffer_count() == 0U) {

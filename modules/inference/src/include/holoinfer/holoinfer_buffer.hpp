@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +28,17 @@ namespace inference {
  * @return Bytes used in storing element type
  */
 uint32_t get_element_size(holoinfer_datatype element_type) noexcept;
+
+/// @brief Compute the element count of a tensor shape with overflow checks
+///
+/// @param dims Extents of the tensor. Each must be non-negative.
+/// @param element_bytes Bytes per element, used to check that the total byte size also fits.
+/// @param count Receives the element count on success. A shape with any zero extent has count 0.
+///
+/// @return false if an extent is negative, or the element count or total byte size overflows
+///         size_t. \p count is left unchanged in that case.
+bool checked_element_count(std::span<const int64_t> dims, uint32_t element_bytes,
+                           std::size_t& count) noexcept;
 
 /**
  * @brief Cuda memory allocator Functor
@@ -405,7 +417,7 @@ struct InferenceSpecs {
   /// SM partition's CUDA context, not just the default/build-time context.
   std::vector<CUcontext> green_context_partition_contexts_;
 
-  /// @brief True exactly when InferenceOp::start()'s decide_capture_protection() chose
+  /// @brief True exactly when InferenceOp's Discover-time decide_capture_protection() chose
   /// CaptureProtectionOutcome::kGreenContextIsolated for this operator's configuration. When
   /// true, ManagerInfer's runtime dispatch is executing under real per-partition CUDA-context
   /// isolation, so the process-wide capture_serialization_mutex_ safety net (designed for the

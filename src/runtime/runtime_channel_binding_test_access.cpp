@@ -21,6 +21,139 @@
 
 namespace holoscan::detail {
 #if defined(HOLOSCAN_RUNTIME_CHANNEL_TEST_ACCESS)
+
+expected<void, Error> RuntimeChannelSessionTestAccess::prepare_direct_attempt(
+    RuntimeChannelSession& session, PortId output, void* state,
+    void (*poison)(void*, ErrorCode) noexcept) noexcept {
+  if (!session.impl_ || state == nullptr || poison == nullptr ||
+      session.impl_->armed_.load(std::memory_order_acquire)) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  const auto found = std::ranges::find_if(
+      session.impl_->outputs_, [&](const auto& candidate) { return candidate->port == output; });
+  if (found == session.impl_->outputs_.end())
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  auto prepared = (*found)->prepare_direct_attempt_storage();
+  if (!prepared)
+    return prepared;
+  (*found)->direct_attempt_failure_sink = {.state = state, .poison = poison};
+  return {};
+}
+
+expected<bool, Error> RuntimeChannelSessionTestAccess::try_emit_scalar(
+    RuntimeChannelSession& session, PortId output, std::int32_t value) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire))
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  const auto found = std::ranges::find_if(
+      session.impl_->outputs_, [&](const auto& candidate) { return candidate->port == output; });
+  if (found == session.impl_->outputs_.end())
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  auto result = (*found)->try_emit_payload(std::as_bytes(std::span{&value, 1U}), {});
+  if (!result)
+    return make_unexpected(result.error());
+  return *result == RuntimeChannelSession::Impl::DirectAttemptOutcome::kCommitted;
+}
+
+expected<bool, Error> RuntimeChannelSessionTestAccess::try_emit_tensor(
+    RuntimeChannelSession& session, PortId output, const Sample<Tensor>& sample) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire))
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  const auto found = std::ranges::find_if(
+      session.impl_->outputs_, [&](const auto& candidate) { return candidate->port == output; });
+  if (found == session.impl_->outputs_.end())
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  auto result = RuntimeChannelSession::Impl::OutputState::try_emit_tensor_sample(**found, sample);
+  if (!result)
+    return make_unexpected(result.error());
+  return *result == RuntimeChannelSession::Impl::DirectAttemptOutcome::kCommitted;
+}
+
+expected<std::size_t, Error> RuntimeChannelSessionTestAccess::direct_reserved_slots(
+    const RuntimeChannelSession& session, PortId input) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire))
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  const auto found = std::ranges::find_if(session.impl_->subscribers_, [&](const auto& candidate) {
+    return candidate->target == input;
+  });
+  if (found == session.impl_->subscribers_.end())
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  const std::scoped_lock lock{(*found)->mutex};
+  return static_cast<std::size_t>(std::ranges::count_if(
+      (*found)->slots, [](const auto& slot) { return slot.typed_ingress_reserved; }));
+}
+
+expected<std::uint64_t, Error> RuntimeChannelSessionTestAccess::direct_attempt_sequence(
+    const RuntimeChannelSession& session, PortId output) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire))
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  const auto found = std::ranges::find_if(
+      session.impl_->outputs_, [&](const auto& candidate) { return candidate->port == output; });
+  if (found == session.impl_->outputs_.end())
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  return (*found)->next_sequence;
+}
+
+expected<void, Error> RuntimeChannelSessionTestAccess::fail_direct_attempt_after_commits(
+    RuntimeChannelSession& session, PortId output, std::size_t committed) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire))
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  const auto found = std::ranges::find_if(
+      session.impl_->outputs_, [&](const auto& candidate) { return candidate->port == output; });
+  if (found == session.impl_->outputs_.end())
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  (*found)->fail_direct_after_commits_for_test = committed;
+  return {};
+}
+
+expected<bool, Error> RuntimeChannelSessionTestAccess::stale_direct_attempt_preserves_new_claim(
+    RuntimeChannelSession& session, PortId output) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire))
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  const auto found = std::ranges::find_if(
+      session.impl_->outputs_, [&](const auto& candidate) { return candidate->port == output; });
+  if (found == session.impl_->outputs_.end())
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  auto& state = **found;
+  if (state.direct_attempt_claims.size() != 1U)
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  RuntimeChannelSession::Impl::DirectPublicationAttempt stale{state};
+  auto reserved = session.impl_->reserve_direct_attempt(state, stale);
+  if (!reserved || !*reserved)
+    return reserved ? make_unexpected(Error{ErrorCode::kBackpressured})
+                    : make_unexpected(reserved.error());
+  auto& claim = state.direct_attempt_claims.front();
+  auto& subscriber = *claim.subscriber;
+  {
+    const std::scoped_lock lock{subscriber.mutex};
+    auto& slot = subscriber.slots[claim.slot_index];
+    // Emulate a destructive generation cut plus a new attempt, without touching payload storage.
+    slot.typed_ingress_reserved = false;
+    slot.direct_attempt = 0U;
+    claim.attempt = 0U;
+    ++subscriber.producer_epoch;
+  }
+  RuntimeChannelSession::Impl::DirectPublicationAttempt current{state};
+  auto replaced = session.impl_->reserve_direct_attempt(state, current);
+  if (!replaced || !*replaced)
+    return replaced ? make_unexpected(Error{ErrorCode::kBackpressured})
+                    : make_unexpected(replaced.error());
+  RuntimeChannelSession::Impl::DeferredSampleReleases releases{*state.type_ops, 0U};
+  const std::int32_t value = 42;
+  auto rejected = session.impl_->store_reserved_inline(
+      stale, 0U, std::as_bytes(std::span{&value, 1U}), {}, releases);
+  auto stale_cleanup = session.impl_->rollback_direct_attempt(stale);
+  bool intact = false;
+  {
+    const std::scoped_lock lock{subscriber.mutex};
+    const auto& slot = subscriber.slots[claim.slot_index];
+    intact = slot.typed_ingress_reserved && slot.direct_attempt == current.identity &&
+             claim.attempt == current.identity;
+  }
+  auto cleanup = session.impl_->rollback_direct_attempt(current);
+  return !rejected && rejected.error().code == ErrorCode::kStaleEndpoint && !stale_cleanup &&
+         intact && cleanup.has_value();
+}
+
 expected<std::uint32_t, Error> RuntimeChannelSessionTestAccess::active_queue_depth(
     const RuntimeChannelSession& session, EdgeId edge) noexcept {
   if (session.impl_ == nullptr || !edge) {
@@ -190,7 +323,7 @@ namespace {
 template <typename Impl>
 [[nodiscard]] auto cold_input_subscriber(Impl& impl, const PortId input) noexcept
     -> expected<decltype(impl.subscribers_.front().get()), Error> {
-  if (!input || impl.armed_.load(std::memory_order_acquire) || impl.pump_thread_.joinable()) {
+  if (!input || impl.armed_.load(std::memory_order_acquire) || impl.support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber =
@@ -235,13 +368,73 @@ expected<std::size_t, Error> RuntimeChannelSessionTestAccess::resolved_output_te
                                   resolved(state.tensor_schema_endpoints));
 }
 
+expected<std::size_t, Error> RuntimeChannelSessionTestAccess::publisher_maintenance_endpoint_count(
+    const RuntimeChannelSession& session) noexcept {
+  if (!session.impl_) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  const auto count = [](const auto& endpoints) {
+    return std::ranges::count_if(endpoints, [](const auto& endpoint) {
+      return endpoint.publisher.maintenance() != nullptr;
+    });
+  };
+  std::size_t result{};
+  for (const auto& output : session.impl_->outputs_) {
+    result += count(output->tensor_endpoints) + count(output->catalog_tensor_endpoints) +
+              count(output->tensor_schema_endpoints);
+  }
+  return result;
+}
+
+expected<void, Error> RuntimeChannelSessionTestAccess::with_output_publisher_gate(
+    RuntimeChannelSession& session, const PortId output, const std::size_t endpoint_index,
+    void* const state, void (*const callback)(void*) noexcept) noexcept {
+  if (!session.impl_ || !output || callback == nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  const auto found = std::ranges::find_if(
+      session.impl_->outputs_, [&](const auto& candidate) { return candidate->port == output; });
+  if (found == session.impl_->outputs_.end()) {
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  }
+  const auto invoke = [&](auto& endpoints) -> expected<void, Error> {
+    if (endpoint_index >= endpoints.size() ||
+        endpoints[endpoint_index].publisher.maintenance() == nullptr) {
+      return make_unexpected(Error{ErrorCode::kNotFound});
+    }
+    auto locked = endpoints[endpoint_index].publisher.lock();
+    callback(state);
+    return {};
+  };
+  auto& target = **found;
+  if (!target.tensor_endpoints.empty()) {
+    return invoke(target.tensor_endpoints);
+  }
+  if (!target.catalog_tensor_endpoints.empty()) {
+    return invoke(target.catalog_tensor_endpoints);
+  }
+  return invoke(target.tensor_schema_endpoints);
+}
+
+expected<void, Error> RuntimeChannelSessionTestAccess::bind_publisher_maintenance_wait_control(
+    RuntimeChannelSession& session, RuntimePublisherMaintenanceWaitTestControl& control) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire) ||
+      session.impl_->support_thread_joinable() || control.state == nullptr ||
+      control.predicate == nullptr || control.joining_stop == nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  session.impl_->publisher_maintenance_wait_test_control_ = &control;
+  return {};
+}
+
 expected<void, Error>
 RuntimeChannelSessionTestAccess::replace_output_with_nonlocal_tensor_schema_publisher(
     RuntimeChannelSession& session, const PortId output,
-    std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher> publisher) noexcept {
+    std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher> publisher,
+    const bool peer_required) noexcept {
   if (!session.impl_ || !output || publisher == nullptr ||
       session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto found = std::find_if(session.impl_->outputs_.begin(),
@@ -257,6 +450,7 @@ RuntimeChannelSessionTestAccess::replace_output_with_nonlocal_tensor_schema_publ
   auto& endpoint = state.tensor_schema_endpoints.front();
   endpoint.publisher = std::move(publisher);
   endpoint.refresh_before_emit = true;
+  endpoint.peer_required = peer_required;
   endpoint.process_local_transport = false;
   endpoint.activation_cut_subscribers.clear();
   return {};
@@ -271,10 +465,31 @@ expected<void, Error> RuntimeChannelSessionTestAccess::throw_tensor_fanout_after
   return session.impl_->throw_tensor_fanout_after_accepts_for_test(output, accepted_count);
 }
 
+expected<void, Error> RuntimeChannelSessionTestAccess::replace_later_catalog_tensor_publisher(
+    RuntimeChannelSession& session, const PortId output,
+    ChannelPublisher<Tensor> publisher) noexcept {
+  if (!session.impl_ || !output || session.impl_->armed_.load(std::memory_order_acquire) ||
+      session.impl_->support_thread_joinable() ||
+      !session.impl_->publisher_maintenance_inventory_.empty()) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  const auto found = std::ranges::find_if(
+      session.impl_->outputs_, [&](const auto& candidate) { return candidate->port == output; });
+  if (found == session.impl_->outputs_.end()) {
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  }
+  auto& state = **found;
+  if (state.active || state.catalog_tensor_endpoints.size() != 2U) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  state.catalog_tensor_endpoints.back().publisher = std::move(publisher);
+  return {};
+}
+
 expected<void, Error> RuntimeChannelSessionTestAccess::fail_next_catalog_tensor_terminal_pre_submit(
     RuntimeChannelSession& session, const PortId output) noexcept {
   if (!session.impl_ || !output || session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto found = std::find_if(session.impl_->outputs_.begin(),
@@ -288,11 +503,11 @@ expected<void, Error> RuntimeChannelSessionTestAccess::fail_next_catalog_tensor_
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   auto& publisher = endpoints.front().publisher;
-  if (!publisher.has_subscribers()) {
+  if (!publisher.lock()->has_subscribers()) {
     return make_unexpected(Error{ErrorCode::kNotReady});
   }
   if (!channel_internal::TensorPublishLoanAccess::fail_next_catalog_terminal_pre_submit_for_test(
-          publisher)) {
+          *publisher.lock())) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   return {};
@@ -301,7 +516,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::fail_next_catalog_tensor_
 expected<void, Error> RuntimeChannelSessionTestAccess::exhaust_catalog_tensor_operation_sequence(
     RuntimeChannelSession& session, const PortId output) noexcept {
   if (!session.impl_ || !output || session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto found = std::find_if(session.impl_->outputs_.begin(),
@@ -315,11 +530,11 @@ expected<void, Error> RuntimeChannelSessionTestAccess::exhaust_catalog_tensor_op
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   auto& publisher = endpoints.front().publisher;
-  if (!publisher.has_subscribers()) {
+  if (!publisher.lock()->has_subscribers()) {
     return make_unexpected(Error{ErrorCode::kNotReady});
   }
   if (!channel_internal::TensorPublishLoanAccess::exhaust_catalog_operation_sequence_for_test(
-          publisher)) {
+          *publisher.lock())) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   return {};
@@ -362,6 +577,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::replace_input_subscriber(
   }
   state.endpoint = std::move(replacement);
   state.refresh_staged_data_endpoint();
+  session.impl_->update_process_local_pump_mode();
   return {};
 }
 
@@ -384,8 +600,23 @@ expected<void, Error> RuntimeChannelSessionTestAccess::receive_one(RuntimeChanne
   return {};
 }
 
+/// Acquire the input's mask value; an input without a mask is reported as unmasked.
+/// Propagate invalid-session and subscriber-lookup errors from the retained-mask accessor.
 expected<bool, Error> RuntimeChannelSessionTestAccess::blocked_head_masked(
     const RuntimeChannelSession& session, const PortId input) noexcept {
+  auto mask = blocked_head_readiness_mask(session, input);
+  if (!mask) {
+    return make_unexpected(std::move(mask).error());
+  }
+  return *mask != nullptr && (*mask)->load(std::memory_order_acquire);
+}
+
+/// Retain the subscriber's existing atomic flag without sampling or replacing it.
+/// Resolve the subscriber while the caller keeps the session cold; later atomic loads are safe
+/// independently of the session's lifetime because the returned pointer shares flag ownership.
+expected<std::shared_ptr<const std::atomic<bool>>, Error>
+RuntimeChannelSessionTestAccess::blocked_head_readiness_mask(const RuntimeChannelSession& session,
+                                                             const PortId input) noexcept {
   if (!session.impl_) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
@@ -393,8 +624,20 @@ expected<bool, Error> RuntimeChannelSessionTestAccess::blocked_head_masked(
   if (!subscriber) {
     return make_unexpected(std::move(subscriber).error());
   }
-  const auto& mask = (*subscriber)->blocked_head_mask;
-  return mask != nullptr && mask->load(std::memory_order_acquire);
+  return std::shared_ptr<const std::atomic<bool>>{(*subscriber)->blocked_head_mask};
+}
+
+expected<void, Error> RuntimeChannelSessionTestAccess::suppress_next_catalog_announcement(
+    RuntimeChannelSession& session, const PortId input) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire)) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  auto subscriber = cold_input_subscriber(*session.impl_, input);
+  if (!subscriber || !(*subscriber)->catalog_activity_mask) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  (*subscriber)->suppress_next_catalog_announcement_for_test.store(true);
+  return {};
 }
 
 expected<RuntimeChannelPumpWaitObservation, Error> RuntimeChannelSessionTestAccess::wait_as_pump(
@@ -426,6 +669,40 @@ expected<RuntimeChannelPumpWaitObservation, Error> RuntimeChannelSessionTestAcce
       .ready = *waited,
       .input_ready = std::ranges::find(reported, handle) != reported.end(),
   };
+}
+
+/// Install a preallocated decorator before arming, preserving the delegate's existing attachments.
+/// Reject invalid inputs before transfer. After transfer, a mask-binding error leaves the wrapper
+/// owning the delegate for teardown; callers must not arm a session after such an error.
+expected<void, Error> RuntimeChannelSessionTestAccess::decorate_wait_set(
+    RuntimeChannelSession& session, std::unique_ptr<channel_internal::InlinePayloadWaitSet> wrapper,
+    void (*take_delegate)(
+        channel_internal::InlinePayloadWaitSet&,
+        std::unique_ptr<channel_internal::InlinePayloadWaitSet>) noexcept) noexcept {
+  if (!session.impl_ || session.impl_->armed_.load(std::memory_order_acquire) ||
+      session.impl_->pump_thread_.joinable() || !session.impl_->wait_set_ ||
+      session.impl_->blocked_head_wait_set_ == nullptr || !wrapper || take_delegate == nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  auto* const capability = channel_internal::blocked_head_wait_set(*wrapper);
+  if (capability == nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  take_delegate(*wrapper, std::move(session.impl_->wait_set_));
+  session.impl_->wait_set_ = std::move(wrapper);
+  session.impl_->blocked_head_wait_set_ = capability;
+  // The delegate already owns its wake attachment. Only replay masks so the decorator can observe
+  // Runtime's original flags; initialization would attach a second wake and reset those flags.
+  for (const auto* subscriber : session.impl_->pump_subscribers_) {
+    if (subscriber->blocked_head_mask != nullptr) {
+      auto bound =
+          capability->set_readiness_mask(subscriber->wait_handle, subscriber->blocked_head_mask);
+      if (!bound) {
+        return make_unexpected(std::move(bound).error());
+      }
+    }
+  }
+  return {};
 }
 
 expected<void, Error> RuntimeChannelSessionTestAccess::enable_concurrent_admission(
@@ -491,8 +768,8 @@ expected<void, Error> RuntimeChannelSessionTestAccess::admit_recipients(
     }
     recipients.push_back(*subscriber);
   }
-  session.impl_->materialize_experimental_publication(
-      RuntimeChannelSession::Impl::DrainScope::kRecipients, recipients, 0U);
+  session.impl_->admit_emit_recipients(RuntimeChannelSession::Impl::DrainScope::kRecipients,
+                                       recipients);
   return session.impl_->status();
 }
 
@@ -530,7 +807,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::receive_one_observed(
     const std::shared_ptr<RuntimeChannelQueueObservationTestControl>& control) noexcept {
   if (!session.impl_ || !input || !edge || control == nullptr || capture == nullptr ||
       session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber = std::find_if(
@@ -719,7 +996,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::receive_one_observed(
 expected<void, Error> RuntimeChannelSessionTestAccess::set_observation_target_alias(
     RuntimeChannelSession& session, const EdgeId edge, const PortId target) noexcept {
   if (!session.impl_ || !edge || !target || session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber = std::ranges::find_if(
@@ -803,7 +1080,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::with_reuse_replacement_re
     void (*callback)(void*) noexcept) noexcept {
   if (!session.impl_ || !input || callback == nullptr ||
       session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber =
@@ -950,7 +1227,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::fail_next_freshness_hando
 expected<void, Error> RuntimeChannelSessionTestAccess::drain_external_inputs(
     RuntimeChannelSession& session, const VertexId owner) noexcept {
   if (!session.impl_ || !owner || session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const RuntimeChannelSession::Impl::ActivationOwnerState* const activation_owner =
@@ -1043,7 +1320,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_single_occupied_witne
 expected<void, Error> RuntimeChannelSessionTestAccess::set_pre_witness_replacement_allowed(
     RuntimeChannelSession& session, const PortId input, const bool allowed) noexcept {
   if (!session.impl_ || !input || session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber =
@@ -1098,7 +1375,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_single_occupied_claim
 expected<void, Error> RuntimeChannelSessionTestAccess::make_staged_sample_older_than_typed_sample(
     RuntimeChannelSession& session, const PortId input) noexcept {
   if (!session.impl_ || !input || session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber =
@@ -1144,7 +1421,7 @@ RuntimeChannelSessionTestAccess::commit_staged_reservation_after_newer_typed_ove
     RuntimeChannelSession& session, const PortId input,
     const bool staged_is_committed_freshness_target) noexcept {
   if (!session.impl_ || !input || session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber =
@@ -1236,7 +1513,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_freshness_subscriber_
     const bool include) noexcept {
   if (!session.impl_ || !input || !subscriber_input || input == subscriber_input ||
       session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   auto* const destination = session.impl_->find_input(input);
@@ -1266,7 +1543,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_freshness_subscriber_
 expected<void, Error> RuntimeChannelSessionTestAccess::saturate_single_occupied_reset_state(
     RuntimeChannelSession& session, const PortId input) noexcept {
   if (!session.impl_ || !input || session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber =
@@ -1321,7 +1598,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::inject_direct_inline_payl
     SampleMetadata metadata) noexcept {
   if (!session.impl_ || !input || payload.empty() ||
       session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber =
@@ -1473,9 +1750,9 @@ expected<void, Error> RuntimeChannelSessionTestAccess::fail_next_activation_reti
 }
 
 void RuntimeChannelSessionTestAccess::fail(RuntimeChannelSession& session,
-                                           const ErrorCode code) noexcept {
+                                           const Error& error) noexcept {
   if (session.impl_) {
-    session.impl_->fail(code);
+    session.impl_->fail(error);
   }
 }
 
@@ -1500,7 +1777,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_clock_health_lock_obs
   if (!session.impl_ || state == nullptr || observer == nullptr ||
       session.impl_->clock_health_serialization_mutex_ == nullptr ||
       session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable() ||
+      session.impl_->support_thread_joinable() ||
       session.impl_->clock_health_lock_observer_ != nullptr) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
@@ -1523,7 +1800,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_input_reset_counters(
   }
   auto* input_state = session.impl_->find_input(input);
   if (input_state == nullptr || input_state->active || input_state->predicate_view_constructed ||
-      session.impl_->pump_thread_.joinable() ||
+      session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(
         Error{input_state == nullptr ? ErrorCode::kNotFound : ErrorCode::kBackpressured});
@@ -1549,7 +1826,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_arrival_counters(
   }
   auto* input_state = session.impl_->find_input(input);
   if (input_state == nullptr || input_state->active || input_state->predicate_view_constructed ||
-      session.impl_->pump_thread_.joinable() ||
+      session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(
         Error{input_state == nullptr ? ErrorCode::kNotFound : ErrorCode::kBackpressured});
@@ -1605,7 +1882,7 @@ RuntimeChannelSessionTestAccess::process_local_progress_state(
 expected<void, Error> RuntimeChannelSessionTestAccess::inject_received_metadata(
     RuntimeChannelSession& session, const PortId input, const SampleMetadata metadata,
     std::optional<StructuralDiagnosticId>* const terminal_diagnostic) noexcept {
-  if (!session.impl_ || !input || session.impl_->pump_thread_.joinable() ||
+  if (!session.impl_ || !input || session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
@@ -1630,9 +1907,29 @@ expected<void, Error> RuntimeChannelSessionTestAccess::inject_received_metadata(
                                        terminal_diagnostic);
 }
 
+expected<void, Error> RuntimeChannelSessionTestAccess::set_ingress_sequence_trackers(
+    RuntimeChannelSession& session, const PortId input, const std::uint64_t last_producer_sequence,
+    const std::uint64_t last_direct_ingress_sequence) noexcept {
+  if (!session.impl_ || !input || session.impl_->pump_thread_.joinable() ||
+      session.impl_->armed_.load(std::memory_order_acquire)) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  const auto subscriber =
+      std::find_if(session.impl_->subscribers_.begin(),
+                   session.impl_->subscribers_.end(),
+                   [&](const auto& candidate) { return candidate->target == input; });
+  if (subscriber == session.impl_->subscribers_.end()) {
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  }
+  const std::scoped_lock lock{(*subscriber)->mutex};
+  (*subscriber)->last_producer_sequence = last_producer_sequence;
+  (*subscriber)->last_direct_ingress_sequence = last_direct_ingress_sequence;
+  return {};
+}
+
 expected<void, Error> RuntimeChannelSessionTestAccess::inject_received_tensor(
     RuntimeChannelSession& session, const PortId input, Sample<Tensor> sample) noexcept {
-  if (!session.impl_ || !input || session.impl_->pump_thread_.joinable() ||
+  if (!session.impl_ || !input || session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
@@ -1652,13 +1949,53 @@ expected<void, Error> RuntimeChannelSessionTestAccess::inject_received_tensor(
   return session.impl_->store_received_tensor(**subscriber, releases, std::move(sample));
 }
 
+expected<void, Error> RuntimeChannelSessionTestAccess::validate_catalog_capture_projection(
+    const ClockId plan_capture_clock, const ClockId catalog_capture_clock,
+    const SampleMetadata& metadata) noexcept {
+  struct Leg {
+    ClockId plan_capture_clock;
+    ClockId catalog_capture_clock;
+  };
+  return RuntimeChannelSession::Impl::OutputState::validate_catalog_capture_projection(
+      Leg{.plan_capture_clock = plan_capture_clock, .catalog_capture_clock = catalog_capture_clock},
+      metadata);
+}
+
+Error RuntimeChannelSessionTestAccess::publication_recipient_count_error(
+    const std::uint32_t delivered, const std::uint32_t expected) noexcept {
+  return detail::publication_recipient_count_error(delivered, expected);
+}
+
+expected<void, Error> RuntimeChannelSessionTestAccess::inject_received_tensor_schema(
+    RuntimeChannelSession& session, const PortId input, const std::span<Tensor> tensors,
+    const SampleMetadata metadata) noexcept {
+  if (!session.impl_ || !input || session.impl_->pump_thread_.joinable() ||
+      session.impl_->armed_.load(std::memory_order_acquire)) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  const auto subscriber =
+      std::find_if(session.impl_->subscribers_.begin(),
+                   session.impl_->subscribers_.end(),
+                   [&](const auto& candidate) { return candidate->target == input; });
+  if (subscriber == session.impl_->subscribers_.end()) {
+    return make_unexpected(Error{ErrorCode::kNotFound});
+  }
+  if ((*subscriber)->input->type_ops->descriptor_tensor_static_count == 0U) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  RuntimeChannelSession::Impl::DeferredSampleReleases releases{*(*subscriber)->input->type_ops,
+                                                               (*subscriber)->slots.size() + 1U};
+  const std::scoped_lock lock{(*subscriber)->mutex};
+  return session.impl_->store_received_tensor_schema(**subscriber, releases, {}, tensors, metadata);
+}
+
 expected<void, Error> RuntimeChannelSessionTestAccess::set_external_tensor_contract(
     RuntimeChannelSession& session, const PortId input,
     TensorBoundaryContractRecord requirements) noexcept {
   if (!session.impl_ || !input || !requirements.max_byte_span ||
       *requirements.max_byte_span == 0U || requirements.memory_kind != MemoryKind::kHost ||
       requirements.strides != TensorStridePolicy::kContiguousOnly ||
-      session.impl_->pump_thread_.joinable() ||
+      session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
@@ -1691,7 +2028,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_external_metadata_con
     RuntimeChannelSession& session, const PortId input, const ClockId catalog_capture_clock,
     const ClockId plan_capture_clock) noexcept {
   if (!session.impl_ || !input || catalog_capture_clock.valid() != plan_capture_clock.valid() ||
-      session.impl_->pump_thread_.joinable() ||
+      session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
@@ -1722,7 +2059,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_external_metadata_con
 expected<RuntimeChannelSessionTestAccess::InputResourceState, Error>
 RuntimeChannelSessionTestAccess::input_resource_state(const RuntimeChannelSession& session,
                                                       const PortId input) noexcept {
-  if (!session.impl_ || !input || session.impl_->pump_thread_.joinable() ||
+  if (!session.impl_ || !input || session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
@@ -1845,39 +2182,57 @@ expected<RuntimeChannelPumpIndexState, Error> RuntimeChannelSessionTestAccess::p
   if (!session.impl_) {
     return make_unexpected(Error{ErrorCode::kClosed});
   }
+  return pump_index_state(*session.impl_);
+}
+
+expected<RuntimeChannelSessionTestAccess::PumpIndexReader, Error>
+RuntimeChannelSessionTestAccess::pump_index_reader(const RuntimeChannelSession& session) {
+  if (!session.impl_) {
+    return make_unexpected(Error{ErrorCode::kClosed});
+  }
+  return PumpIndexReader{[impl = session.impl_.get()] { return pump_index_state(*impl); }};
+}
+
+void RuntimeChannelSessionTestAccess::reset_session_with_cleared_owner(
+    RuntimeChannelSession& session) noexcept {
+  auto impl = std::move(session.impl_);
+  impl.reset();
+}
+
+RuntimeChannelPumpIndexState RuntimeChannelSessionTestAccess::pump_index_state(
+    const RuntimeChannelSession::Impl& impl) noexcept {
   const bool wait_index_exact =
-      session.impl_->wait_subscriber_by_handle_.size() == session.impl_->wait_attachment_count_ &&
-      std::all_of(session.impl_->wait_subscriber_by_handle_.begin(),
-                  session.impl_->wait_subscriber_by_handle_.end(),
+      impl.wait_subscriber_by_handle_.size() == impl.wait_attachment_count_ &&
+      std::all_of(impl.wait_subscriber_by_handle_.begin(),
+                  impl.wait_subscriber_by_handle_.end(),
                   [](const auto& indexed) {
                     return indexed.first != 0U && indexed.second != nullptr &&
                            (indexed.second->wait_handle == indexed.first ||
-                            indexed.second->terminal_wait_handle == indexed.first);
+                            indexed.second->terminal_wait_handle == indexed.first ||
+                            indexed.second->health_wait_handle == indexed.first);
                   });
-  const auto drain_eligible = std::count_if(
-      session.impl_->subscribers_.begin(),
-      session.impl_->subscribers_.end(),
-      [](const auto& subscriber) {
+  const auto drain_eligible =
+      std::count_if(impl.subscribers_.begin(), impl.subscribers_.end(), [](const auto& subscriber) {
         return !subscriber->direct_process_local && !subscriber->clock_health_endpoint &&
                (!subscriber->externally_driven_import ||
-                (subscriber->catalog_tensor_import && subscriber->tensor_endpoint.has_value()));
+                (subscriber->catalog_tensor_import && subscriber->tensor_endpoint.has_value() &&
+                 !subscriber->catalog_owner_busy_poll));
       });
   const bool drain_index_exact =
-      session.impl_->pump_subscribers_.size() == static_cast<std::size_t>(drain_eligible) &&
+      impl.pump_subscribers_.size() == static_cast<std::size_t>(drain_eligible) &&
       std::all_of(
-          session.impl_->pump_subscribers_.begin(),
-          session.impl_->pump_subscribers_.end(),
-          [](const auto* subscriber) {
+          impl.pump_subscribers_.begin(), impl.pump_subscribers_.end(), [](const auto* subscriber) {
             return subscriber != nullptr && !subscriber->direct_process_local &&
                    !subscriber->clock_health_endpoint &&
                    (!subscriber->externally_driven_import ||
-                    (subscriber->catalog_tensor_import && subscriber->tensor_endpoint.has_value()));
+                    (subscriber->catalog_tensor_import && subscriber->tensor_endpoint.has_value() &&
+                     !subscriber->catalog_owner_busy_poll));
           });
   return RuntimeChannelPumpIndexState{
-      .wait_handle_count = session.impl_->wait_subscriber_by_handle_.size(),
-      .drain_subscriber_count = session.impl_->pump_subscribers_.size(),
-      .background_thread_required = session.impl_->background_pump_required(),
-      .background_thread_running = session.impl_->pump_thread_.joinable(),
+      .wait_handle_count = impl.wait_subscriber_by_handle_.size(),
+      .drain_subscriber_count = impl.pump_subscribers_.size(),
+      .background_thread_required = impl.background_pump_required(),
+      .background_thread_running = impl.pump_thread_.joinable(),
       .exact = wait_index_exact && drain_index_exact,
   };
 }
@@ -1898,7 +2253,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::configure_descriptor_impo
     RuntimeChannelSession& session, const PortId input, const DeviceId device) noexcept {
   if (!session.impl_ || !input || !device.valid() ||
       session.impl_->armed_.load(std::memory_order_acquire) ||
-      session.impl_->pump_thread_.joinable()) {
+      session.impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   const auto subscriber =
@@ -2008,7 +2363,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::set_output_next_sequence(
 
 expected<std::uint64_t, Error> RuntimeChannelSessionTestAccess::output_next_sequence(
     const RuntimeChannelSession& session, const PortId output) noexcept {
-  if (!session.impl_ || !output || session.impl_->pump_thread_.joinable() ||
+  if (!session.impl_ || !output || session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
@@ -2064,7 +2419,7 @@ expected<void, Error> RuntimeChannelSessionTestAccess::fail_next_restart_after_t
   if (!current) {
     return make_unexpected(std::move(current).error());
   }
-  if (session.impl_->pump_thread_.joinable() ||
+  if (session.impl_->support_thread_joinable() ||
       session.impl_->armed_.load(std::memory_order_acquire) ||
       session.impl_->restart_post_discard_failure_for_test_ != ErrorCode::kSuccess) {
     return make_unexpected(Error{ErrorCode::kBackpressured});

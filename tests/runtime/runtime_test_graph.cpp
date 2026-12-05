@@ -4,10 +4,12 @@
  */
 
 #include "runtime_test_graph.hpp"
+#include <chrono>
+#include <holoscan/core/condition.hpp>
+#include <type_traits>
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -21,6 +23,7 @@
 #include "channel/process_identity.hpp"
 #include "compiler/compile_internal.hpp"
 #include "compiler/process_placement_internal.hpp"
+#include "runtime_restart_rollback_probe.hpp"
 
 namespace holoscan {
 [[nodiscard]] expected<std::vector<std::byte>, Error> PredicateConfigCodec<
@@ -635,7 +638,7 @@ void RuntimeProbeOperator::setup(OperatorSpec& spec) {
     throw std::runtime_error{"runtime test setup failure"};
   }
 #endif
-  spec.spin_source(spin_, "activation").capacity(1);
+  spec.readable_source(readiness_, "activation");
 }
 
 [[nodiscard]] Contract RuntimeProbeOperator::contract() const {
@@ -644,7 +647,7 @@ void RuntimeProbeOperator::setup(OperatorSpec& spec) {
       RuntimeProbeMode::kMismatchedContract) {
     return result;
   }
-  result.trigger(OnSpin{.event = spin_});
+  result.trigger(OnReadable{readiness_});
   return result;
 }
 
@@ -900,7 +903,10 @@ LifecycleParamProbeOperator::LifecycleParamProbeOperator(std::int32_t identity) 
     : identity_(identity) {}
 
 void LifecycleParamProbeOperator::setup(OperatorSpec& spec) {
-  spec.spin_source(spin_, "activation").capacity(1);
+  spin_ = holoscan::condition(
+      "activation",
+      &std::remove_cvref_t<decltype(*this)>::condition_ready,
+      holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
   spec.lifecycle()
       .stage(LifecycleStage::kAllocate, &LifecycleParamProbeOperator::allocate)
       .stage(LifecycleStage::kWarmUp, &LifecycleParamProbeOperator::warm_up)
@@ -912,7 +918,7 @@ void LifecycleParamProbeOperator::setup(OperatorSpec& spec) {
 
 [[nodiscard]] Contract LifecycleParamProbeOperator::contract() const {
   Contract result;
-  result.trigger(OnSpin{.event = spin_});
+  result.trigger(OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
   return result;
 }
 
@@ -1043,12 +1049,15 @@ void RuntimeParamProbeState::release_stop_callback() {
 }
 
 void RuntimeParamProbeOperator::setup(OperatorSpec& spec) {
-  spec.spin_source(spin_, "activation").capacity(1);
+  spin_ = holoscan::condition(
+      "activation",
+      &std::remove_cvref_t<decltype(*this)>::condition_ready,
+      holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
 }
 
 [[nodiscard]] Contract RuntimeParamProbeOperator::contract() const {
   Contract result;
-  result.trigger(OnSpin{.event = spin_});
+  result.trigger(OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
   return result;
 }
 
@@ -1149,12 +1158,15 @@ void RuntimeDeadlineParamProbeState::reset() noexcept {
 }
 
 void RuntimeDeadlineParamProbeOperator::setup(OperatorSpec& spec) {
-  spec.spin_source(spin_, "activation").capacity(1);
+  spin_ = holoscan::condition(
+      "activation",
+      &std::remove_cvref_t<decltype(*this)>::condition_ready,
+      holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
 }
 
 [[nodiscard]] Contract RuntimeDeadlineParamProbeOperator::contract() const {
   Contract result;
-  result.trigger(OnSpin{.event = spin_})
+  result.trigger(OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_})
       .max_start_delay(param_ref<&RuntimeDeadlineProbeParams::deadline>())
       .on_violation(
           RuntimeDeadlineParamProbeState::replay_violation.load(std::memory_order_relaxed));
@@ -1809,7 +1821,9 @@ void RuntimeWindowChannelSourceOperator::setup(OperatorSpec& spec) {
 }
 
 void RuntimeWindowChannelRelayOperator::setup(OperatorSpec& spec) {
-  spec.input(input, "input").queue_depth(2U);
+  // The finite source emits three anchors before EOS; admit all three even if this owner
+  // is delayed, so restart setup does not depend on the 5 ms cross-lane retry budget.
+  spec.input(input, "input").queue_depth(3U);
   spec.output(anchor, "anchor").max_emits_per_compute(1U);
   spec.output(windowed, "windowed").max_emits_per_compute(1U);
 }
@@ -1829,12 +1843,22 @@ void RuntimeWindowChannelRelayOperator::setup(OperatorSpec& spec) {
 }
 
 void RuntimeWindowChannelSinkOperator::setup(OperatorSpec& spec) {
+  if (restart_ != RuntimeWindowRestartMode::kNone) {
+    spec.lifecycle().stage(LifecycleStage::kStart, &RuntimeWindowChannelSinkOperator::on_start);
+  }
   if (optional_side_) {
     spec.input(side, "side").optional();
   }
   spec.input(anchor, "anchor").queue_depth(8U);
   spec.input(windowed, "windowed").queue_depth(16U);
   spec.output(output, "output").max_emits_per_compute(1U);
+}
+
+LifecycleStatus RuntimeWindowChannelSinkOperator::on_start(LifecycleContext& context) noexcept {
+  return restart_ == RuntimeWindowRestartMode::kRollback &&
+                 context.transition_phase() == LifecycleTransitionPhase::kRestartForward
+             ? LifecycleStatus::kFatalFailure
+             : LifecycleStatus::kOk;
 }
 
 [[nodiscard]] Contract RuntimeWindowChannelSinkOperator::contract() const {
@@ -2355,6 +2379,30 @@ void RuntimeInputPredicateChannelSinkOperator::setup(OperatorSpec& spec) {
   return {};
 }
 
+void RuntimeRestartRollbackProbeState::reset() {
+  const std::lock_guard lock(mutex);
+  rollback_pre_dispatch_control.reset();
+  rollback_pause_observed.store(false, std::memory_order_relaxed);
+  rollback_first_sink_count_at_pause.store(0U, std::memory_order_relaxed);
+  second_sink_observed_before_restart.store(false, std::memory_order_relaxed);
+  sink_values_by_owner = {};
+  sink_counts_by_owner = {};
+}
+
+void RuntimeRestartRollbackProbeState::record_sink(const std::uint32_t value,
+                                                   const bool first_sink) noexcept {
+  if (rollback_pre_dispatch_control == nullptr) {
+    return;
+  }
+  const std::lock_guard lock(mutex);
+  const std::size_t owner = first_sink ? 0U : 1U;
+  const std::size_t index = sink_counts_by_owner[owner]++;
+  if (index < sink_values_by_owner[owner].size()) {
+    sink_values_by_owner[owner][index] = value;
+  }
+  cv.notify_all();
+}
+
 std::mutex RuntimeComputeCallChannelProbeState::mutex{};
 std::condition_variable RuntimeComputeCallChannelProbeState::cv{};
 std::atomic<std::size_t> RuntimeComputeCallChannelProbeState::source_count{};
@@ -2493,7 +2541,25 @@ void RuntimeComputeCallSourceOperator::setup(OperatorSpec& spec) {
     return make_unexpected(
         Error{ErrorCode::kTimeout, "timed out draining samples before the restart boundary"});
   }
-  auto emitted = output.emit(static_cast<std::uint32_t>(76U + call));
+  const auto sample = static_cast<std::uint32_t>(76U + call);
+  auto emitted = output.emit(sample);
+  if (action_ == RuntimeComputeCallAction::kRetryRejectedPublication) {
+    // A slow held slot can exhaust Runtime's 5 ms retry budget. Startup can also report
+    // kNotReady while the receiver attaches, even after its idle scan. This inline output
+    // returns those statuses only for proven unobserved attempts; retry the same value.
+    // Accepted, partial and indeterminate publications never enter this loop.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    while (!emitted &&
+           (emitted.error().code == ErrorCode::kBackpressured ||
+            emitted.error().code == ErrorCode::kNotReady) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::microseconds{100});
+      if (std::chrono::steady_clock::now() >= deadline) {
+        break;
+      }
+      emitted = output.emit(sample);
+    }
+  }
   if (!emitted) {
     return make_unexpected(std::move(emitted).error());
   }
@@ -2527,6 +2593,37 @@ void RuntimeComputeCallSourceOperator::setup(OperatorSpec& spec) {
       case RuntimeComputeCallAction::kRestartAfterFirst:
       case RuntimeComputeCallAction::kRestartAfterComputeCalls:
       case RuntimeComputeCallAction::kRestartRollbackAfterFirst: {
+        const auto& control = RuntimeRestartRollbackProbeState::rollback_pre_dispatch_control;
+        if (action_ == RuntimeComputeCallAction::kRestartRollbackAfterFirst && control != nullptr) {
+          const bool paused = control->wait_until_paused(std::chrono::seconds{5});
+          RuntimeRestartRollbackProbeState::rollback_pause_observed.store(
+              paused, std::memory_order_release);
+          if (!paused) {
+            control->release();
+            return make_unexpected(
+                Error{ErrorCode::kTimeout, "rollback probe did not freeze the first sink"});
+          }
+          // Establish the second fanout arm before requesting restart, so the base loss
+          // oracle has exactly one vulnerable frozen activation rather than two.
+          {
+            std::unique_lock lock(RuntimeRestartRollbackProbeState::mutex);
+            const bool consumed =
+                RuntimeRestartRollbackProbeState::cv.wait_for(lock, std::chrono::seconds{5}, [] {
+                  return RuntimeRestartRollbackProbeState::sink_counts_by_owner[1] == 1U &&
+                         RuntimeRestartRollbackProbeState::sink_values_by_owner[1][0] == 77U;
+                });
+            RuntimeRestartRollbackProbeState::second_sink_observed_before_restart.store(
+                consumed, std::memory_order_release);
+            if (!consumed) {
+              control->release();
+              return make_unexpected(
+                  Error{ErrorCode::kTimeout, "rollback probe did not observe the second sink"});
+            }
+          }
+          RuntimeRestartRollbackProbeState::rollback_first_sink_count_at_pause.store(
+              RuntimeComputeCallChannelProbeState::first_sink_count.load(std::memory_order_acquire),
+              std::memory_order_release);
+        }
         auto receipt = context.request_restart();
         if (receipt) {
           RuntimeComputeCallChannelProbeState::restart_accepted.store(true,
@@ -2535,9 +2632,16 @@ void RuntimeComputeCallSourceOperator::setup(OperatorSpec& spec) {
           RuntimeComputeCallChannelProbeState::restart_error.store(receipt.error().code,
                                                                    std::memory_order_relaxed);
         }
+        // Accept restart before releasing the paused sink. If the request is rejected,
+        // release only to let cleanup finish; rejection is a setup failure, not evidence
+        // that rollback lost a sample.
+        if (action_ == RuntimeComputeCallAction::kRestartRollbackAfterFirst && control != nullptr) {
+          control->release();
+        }
         break;
       }
       case RuntimeComputeCallAction::kNone:
+      case RuntimeComputeCallAction::kRetryRejectedPublication:
       case RuntimeComputeCallAction::kSkipFinalPublication:
       case RuntimeComputeCallAction::kObserveCallbackProgress:
       case RuntimeComputeCallAction::kFailOnSecond:
@@ -2644,6 +2748,7 @@ void RuntimeComputeCallSinkOperator::setup(OperatorSpec& spec) {
     return make_unexpected(std::move(sample).error());
   }
   RuntimeComputeCallChannelProbeState::record_sink(sample->data);
+  RuntimeRestartRollbackProbeState::record_sink(sample->data, first_sink_);
   if (first_sink_) {
     RuntimeComputeCallChannelProbeState::first_sink_count.fetch_add(1U, std::memory_order_release);
   }
@@ -2948,9 +3053,8 @@ void RuntimeComputeCallSinkOperator::setup(OperatorSpec& spec) {
 [[nodiscard]] ExecutionPlan make_runtime_compute_call_channel_plan(
     const std::uint64_t limit, const RuntimeComputeCallAction action,
     const std::uint64_t restart_after_successful_compute_calls, const bool separate_partitions,
-    const bool force_event_wake, const detail::ProcessLocalFanoutExperiment experiment,
-    const bool busy_poll, const QueuePolicy second_policy, const bool pump_delivery,
-    const bool force_holomq_fanout, const std::uint32_t queue_depth) {
+    const detail::ProcessLocalDeliveryControls& delivery, const bool busy_poll,
+    const QueuePolicy second_policy, const std::uint32_t queue_depth) {
   Graph graph{unique_runtime_compute_call_graph_name()};
   const auto source = graph.op<RuntimeComputeCallSourceOperator>(
       "source", limit, action, restart_after_successful_compute_calls);
@@ -2991,19 +3095,7 @@ void RuntimeComputeCallSinkOperator::setup(OperatorSpec& spec) {
       action == RuntimeComputeCallAction::kRestartRollbackAfterFirst) {
     options.lifecycle_transactions = restart_lifecycle_options();
   }
-  if (experiment != detail::ProcessLocalFanoutExperiment::kDisabled) {
-    return detail::compile_with_process_local_fanout_experiment(
-        graph, std::move(options), experiment, force_event_wake);
-  }
-  if (force_event_wake) {
-    return detail::compile_with_process_local_holomq_event_wake(graph, std::move(options));
-  }
-  if (pump_delivery) {
-    return detail::compile_with_process_local_pump_delivery(graph, std::move(options));
-  }
-  return force_holomq_fanout
-             ? detail::compile_with_process_local_holomq_fanout(graph, std::move(options))
-             : compile(graph, std::move(options));
+  return detail::compile_with_process_local_delivery(graph, std::move(options), delivery);
 }
 
 [[nodiscard]] ExecutionPlan make_runtime_idle_recipient_plan(const std::uint64_t limit,
@@ -3229,15 +3321,20 @@ void RuntimeComputeCallSinkOperator::setup(OperatorSpec& spec) {
 
 // Graph used by RunSessionTest.OptionalWindowSidePreservesSuccessfulAndDegradedWindowSelection:
 //   source.{anchor,windowed} --> sink.{anchor,windowed}; sink.side is unwired if enabled.
-// Terminal-drain variant:
-//   source.anchor --> relay.input
-//   relay.{anchor,windowed} --> sink.{anchor,windowed}
-//   sink.output --> drain.input
+// Terminal-drain variant with separate_execution_partitions: four single-operator owners.
+//   [runtime-window-source] source.anchor --(depth 3)--> relay.input [runtime-window-relay]
+//   [runtime-window-relay] relay.{anchor,windowed}
+//                         --(depth 8,16)--> sink.{anchor,windowed} [runtime-window-sink]
+//   [runtime-window-sink] sink.output --(depth 2)--> drain.input [runtime-window-drain]
+// A restart mode admits external sink restart; kRollback fails its forward Start.
+// Used by RunSessionTest.RolledBackRestartPreservesFrozenWindowEndOfStreamDecisions and
+// RunSessionTest.PublishedRestartRetiresFrozenWindowEndOfStreamBeforeOwnerResumes.
 [[nodiscard]] ExecutionPlan make_runtime_window_channel_plan(bool separate_execution_partitions,
-                                                             bool optional_side) {
+                                                             bool optional_side,
+                                                             RuntimeWindowRestartMode restart) {
   Graph graph{"runtime-window-channel"};
   auto source = graph.op<RuntimeWindowChannelSourceOperator>("source");
-  auto sink = graph.op<RuntimeWindowChannelSinkOperator>("sink", optional_side);
+  auto sink = graph.op<RuntimeWindowChannelSinkOperator>("sink", optional_side, restart);
   const bool terminal_drain =
       RuntimeWindowChannelProbeState::script.load(std::memory_order_relaxed) ==
       RuntimeWindowChannelScript::kEndOfStreamDrain;
@@ -3250,7 +3347,7 @@ void RuntimeComputeCallSinkOperator::setup(OperatorSpec& spec) {
       graph.partition("runtime-window-sink").add(sink);
       graph.partition("runtime-window-drain").add(drain);
     }
-    graph.add_flow(source->anchor, relay->input, ConnectionOptions{.queue_depth = 2U});
+    graph.add_flow(source->anchor, relay->input, ConnectionOptions{.queue_depth = 3U});
     graph.add_flow(relay->anchor, sink->anchor, ConnectionOptions{.queue_depth = 8U});
     graph.add_flow(relay->windowed, sink->windowed, ConnectionOptions{.queue_depth = 16U});
     graph.add_flow(sink->output, drain->input, ConnectionOptions{.queue_depth = 2U});
@@ -3264,7 +3361,12 @@ void RuntimeComputeCallSinkOperator::setup(OperatorSpec& spec) {
   }
   const ClockKey default_clock = graph.add_clock<RealtimeClock>("runtime-test-clock");
   graph.set_default_clock(default_clock);
-  return compile(graph);
+  CompileOptions options;
+  if (restart != RuntimeWindowRestartMode::kNone) {
+    graph.lifecycle().allow_external_restart(sink);
+    options.lifecycle_transactions = restart_lifecycle_options();
+  }
+  return compile(graph, std::move(options));
 }
 
 [[nodiscard]] ExecutionPlan make_runtime_multi_lane_test_plan() {

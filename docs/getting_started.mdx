@@ -1,9 +1,9 @@
-Welcome to Holoscan SDK 5.0. This Getting Started track takes you from an
-empty project to a running multi-rate sensor-fusion pipeline: a 60 Hz camera
-and a high-rate IMU feeding a fusion operator that drives a control output.
-Each chapter adds exactly one capability, and every chapter's code builds on
-the previous one, so by the end you have written — not just read about — a
-complete application that composes, compiles, and runs.
+Welcome to Holoscan SDK 5. This Getting Started track introduces the
+compose → compile → run lifecycle with a small application. It generates a
+sequence of numbers, doubles each one, and prints the results.
+The chapters explain the concepts used in that complete application, then
+introduce tensor payloads. The camera + IMU fusion pipeline below shows how
+those concepts extend to the guide's later sensor-processing examples.
 
 Application graphs can be authored in C++ or Python. This track's operator
 implementation and deep reference chapters are C++ topics; Python applications
@@ -17,6 +17,16 @@ supported surfaces are equivalent.
   - Which chapters define C++ operators and which also apply to Python applications
   - Where to find runnable examples and language-specific guidance
 </Note>
+
+## Choose a starting point
+
+| Your goal | Start with |
+| --- | --- |
+| Evaluate the SDK and its compatibility boundaries | [Overview](/holoscan/sdk-user-guide/introduction/overview) and [API stability](/holoscan/sdk-user-guide/introduction/api-stability) |
+| Check a C++ installation | [Hello World](/holoscan/sdk-user-guide/examples/hello-world), the headers-and-library smoke test |
+| Run a complete graph in C++ or Python | [Start with the minimal application](#start-with-the-minimal-application) below |
+| Learn the programming model step by step | [The chapter sequence](#the-chapter-sequence) below |
+| Port an existing 4.x application | [Shared migration map](/holoscan/sdk-user-guide/introduction/migrating-from-4x) or [Python migration](/holoscan/sdk-user-guide/introduction/migrating-python-from-4x) |
 
 <svg viewBox="0 0 760 300" role="img" aria-labelledby="gs-fusion-topology-title" style={{width: "100%", maxWidth: "760px", height: "auto", display: "block", margin: "1.5rem auto"}}>
   <title id="gs-fusion-topology-title">Running example: camera and IMU sources fused into a control output, driven by one clock</title>
@@ -61,7 +71,13 @@ The full track introduces checked errors and time before the sensor-fusion
 example. C++ `compute()` returns `holoscan::expected<T, Error>`; composition
 mistakes may throw and compilation returns an inspectable plan. Operator timing
 comes from temporal contracts, including the supported input-driven default
-when `contract()` is omitted.
+when `contract()` is omitted. For a shorter route, start with the complete
+pipeline below and return to those deeper chapters as needed.
+
+The first pipeline prints its resolved defaults before execution. For typed
+inspection, see [Resolved defaults](/holoscan/sdk-user-guide/advanced/plan-tooling#resolved-defaults-before-execution):
+triggers, clocks, completion limits, queue depth authority, and bounded Tensor
+capacity are available without starting a session.
 
 ## Prerequisites
 
@@ -69,8 +85,9 @@ when `contract()` is omitted.
   <Tab title="C++">
     - **Linux** (x86_64 or aarch64).
     - A **C++20 toolchain** and CMake 4.0 or newer.
-    - A **CUDA-capable NVIDIA GPU** — optional until the final chapter
-      (Tensors 101); everything before it runs on the CPU.
+    - A **CUDA-capable NVIDIA GPU** when using GPU-backed operators or
+      tensors. The shipped `first_pipeline` and `tensors_101` examples run
+      on the CPU.
     - The SDK installed — follow
       [SDK installation](/holoscan/sdk-user-guide/setup/sdk-installation) first
       if you have not.
@@ -83,6 +100,68 @@ when `contract()` is omitted.
       operators or tensors; the minimal graph-authoring example runs on the CPU.
   </Tab>
 </Tabs>
+
+## Start with the minimal application
+
+The shipped `first_pipeline` example composes, compiles, and runs a CPU-only
+counter → doubler → printer graph, then completes naturally after ten results.
+Choose the language you installed in [Prerequisites](#prerequisites).
+
+Choose the example sources for your installation:
+
+- **NGC development container:** Follow the
+  [container launch instructions](/holoscan/sdk-user-guide/setup/sdk-installation#ngc-container).
+  The container includes the example sources for its installed SDK. Run the
+  commands below inside that container, starting in `/usr/lib/holoscan`, where
+  `examples/` is located.
+- **Package or source installation:** Use an
+  [SDK checkout](https://github.com/nvidia-holoscan/holoscan-sdk) matching your
+  installed release. Start in that checkout's root, the directory containing
+  `examples/`, in the environment where you installed the SDK.
+
+<Tabs>
+  <Tab title="C++">
+    Build the standalone C++ example against your installed SDK:
+
+    ```bash
+    cd examples/first_pipeline/cpp
+    cmake -B build -S .
+    cmake --build build
+    ./build/first_pipeline
+    ```
+
+    If CMake cannot find `holoscan-config.cmake`, follow
+    [SDK installation](/holoscan/sdk-user-guide/setup/sdk-installation) and
+    configure with `-DCMAKE_PREFIX_PATH=/path/to/your/install`.
+  </Tab>
+  <Tab title="Python">
+    Run the Python example with the Python 3.12-or-newer interpreter where
+    `holoscan` is installed:
+
+    ```bash
+    python3 examples/first_pipeline/python/first_pipeline.py
+    ```
+
+    This example defines its own Python operators. For package or build-tree
+    import setup, see [Python installation](/holoscan/sdk-user-guide/python/installation).
+  </Tab>
+</Tabs>
+
+Both variants print the doubled values and finish with this summary and exit
+status `0`:
+
+```text
+termination=completed
+```
+
+This checks graph composition, plan admission, scalar communication, source EOS,
+and downstream drain. Continue with
+[Your first pipeline](/holoscan/sdk-user-guide/getting-started/first-pipeline)
+for complete C++ and Python programs, checked source excerpts, and the
+defaults/override table. No advanced clock-conversion, temporal-window, partition,
+or pool chapter is required first. Return to the chapter sequence for the
+camera/IMU running example and deeper timing guarantees; use the later sensor
+and GPU examples to exercise those hardware paths.
 
 ## The chapter sequence
 
@@ -109,14 +188,15 @@ Work through the chapters in order; each assumes the ones before it.
 8. [Running and stopping](/holoscan/sdk-user-guide/getting-started/running-and-stopping) —
    starting the plan, observing it, and shutting down cleanly.
 9. [Your first pipeline](/holoscan/sdk-user-guide/getting-started/first-pipeline) —
-   assembling the camera + IMU fusion pipeline end to end, with its
-   multi-rate temporal contract.
+   assembling the counter → doubler → printer pipeline end to end, then
+   completing it naturally after EOS.
 10. [Tensors 101](/holoscan/sdk-user-guide/getting-started/tensors-101) —
-    GPU payloads: borrowing tensors from preallocated pools with
-    `allocate_tensor()`, and why you never synchronize on the hot path.
+    borrowing tensors from preallocated pools with `allocate_tensor()`,
+    GPU stream ordering, and explicit host access. The shipped example
+    demonstrates the loan lifecycle with host-memory tensors.
 
 <Note>
-  **Why errors and time come first.** In Holoscan 5.0, failure handling and
+  **Why errors and time come first.** In Holoscan SDK, failure handling and
   temporal behavior are not advanced topics — they are the calling convention.
   APIs return `expected` values you must branch on, and `compute()` never
   reasons about time because `contract()` already did. Chapters 2 and 3 give
@@ -125,29 +205,12 @@ Work through the chapters in order; each assumes the ones before it.
 
 ## Where to go afterward
 
-When the track is complete, the fusion pipeline you built continues as the
-running example in
+After the minimal pipeline, explore sensor fusion in
 [Building operators](/holoscan/sdk-user-guide/building-operators/operator-anatomy)
-and the full worked applications in
+and the worked applications in
 [Holoscan by example](/holoscan/sdk-user-guide/examples/holoscan-by-example),
 including the `camera_imu_control` and `slow_fast_fusion` example
 apps that ship with the SDK.
-
-## Start with the minimal application
-
-The shipped [`first_pipeline` C++ example](https://github.com/nvidia-holoscan/holoscan-sdk/tree/main/examples/first_pipeline/cpp)
-demonstrates the complete lifecycle. Build and run it from its `cpp/` directory:
-
-```bash
-cmake -B build -S .
-cmake --build build
-./build/first_pipeline
-```
-
-For the corresponding Python authoring shape, start with the
-[Python overview](/holoscan/sdk-user-guide/python). Its snippets use an
-explicitly installed Operator provider; this source tree does not yet ship a
-standalone Python sibling for `first_pipeline`.
 
 ## Recap
 

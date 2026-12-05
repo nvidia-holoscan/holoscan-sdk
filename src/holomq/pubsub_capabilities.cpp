@@ -10,6 +10,10 @@ namespace holomq {
 PubSubCapabilities default_pubsub_capabilities() noexcept {
   PubSubCapabilities capabilities{};
 
+#if defined(_WIN32)
+  capabilities.buffer_handle_resolution = false;
+#endif
+
 #if defined(HOLOMQ_TRANSPORT_IOX2)
   capabilities.waitset = true;
   capabilities.kernel_wait = true;

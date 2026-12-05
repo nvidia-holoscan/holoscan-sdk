@@ -39,8 +39,8 @@ class VmmExportedPool {
   [[nodiscard]] void* ptr() const noexcept;
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] std::shared_ptr<void> backing_owner() const noexcept { return backing_; }
-  /// Opaque per-pool id for fd-pass and subscriber import-cache keys
-  /// (\c buffer_pool/splitmix64_id.hpp).
+  /// Opaque CSPRNG-generated per-pool id for fd-pass and subscriber import-cache keys
+  /// (\c buffer_pool/csprng_id.hpp).
   [[nodiscard]] std::uint64_t cookie() const noexcept;
 
   /// Registers \ref cookie with \p session's export registry for FD-pass dup on import.

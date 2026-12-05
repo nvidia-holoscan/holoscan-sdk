@@ -40,6 +40,147 @@ RuntimeControlMode = enum.IntEnum("RuntimeControlMode", {"automatic": 0, "manual
 
 
 # REQ: PY-API-020
+def test_numeric_parameter_reads_preserve_width_value_type_and_generation():
+    """Preserve exact Python numeric values and generation metadata across native field widths."""
+    # Key setup: Run the mutable native NumericReadProbe with every supported numeric field
+    # width.
+    #
+    #   (1 ms clock) --> probe[C++, NumericReadProbe]
+    initial = {
+        "enabled": False,
+        "i8": -7,
+        "i16": -1000,
+        "i64": -9007199254740993,
+        "u8": 200,
+        "u16": 60000,
+        "u32": 4000000000,
+        "u64": 2**64 - 1,
+        "f32": 1.25,
+        "f64": -2.5,
+    }
+    changed = {
+        "enabled": True,
+        "i8": -128,
+        "i16": -32768,
+        "i64": -(2**63),
+        "u8": 255,
+        "u16": 65535,
+        "u32": 2**32 - 1,
+        "u64": 2**63 + 1,
+        "f32": 2.5,
+        "f64": 0.125,
+    }
+    graph = hs.Graph("numeric-parameter-read", default_clock=hs.RealtimeClock)
+    graph.op("holoscan.test.NumericReadProbe", "probe")
+    plan = hs.compile(graph, _control_compile_options())
+    plan.require_no_errors()
+    with hs.run_async(plan) as session:
+        control = session.parameter_control(
+            hs.params.ParamAccessPolicy(
+                permissions=(
+                    hs.params.ParamPermission.READ
+                    | hs.params.ParamPermission.UPDATE
+                    | hs.params.ParamPermission.AWAIT
+                )
+            )
+        )
+        for name, expected in initial.items():
+            actual = control.read(f"probe/{name}")
+            assert actual.value == expected
+            assert type(actual.value) is type(expected)
+            assert actual.generation == 0
+        patches = [
+            hs.params.ParamPatch(f"probe/{name}", value, expected_generation=0)
+            for name, value in changed.items()
+        ]
+        assert [patch.path for patch in patches] == [f"probe/{name}" for name in changed]
+        assert [patch.value for patch in patches] == list(changed.values())
+        assert all(patch.expected_generation == 0 for patch in patches)
+        update = control.submit(patches)
+        assert update.committed, update.status
+        control.await_applied(update.update_sequence, timeout=5.0)
+        for name, expected in changed.items():
+            actual = control.read(f"probe/{name}")
+            assert actual.value == expected
+            assert type(actual.value) is type(expected)
+            assert actual.generation == 1
+            assert actual.update_sequence == update.update_sequence
+            # Key assertion: Reads preserve values and Python types, then report the committed
+            # generation and sequence.
+            assert actual.state in (
+                hs.params.ParamUpdateState.PUBLISHED,
+                hs.params.ParamUpdateState.OBSERVED,
+            )
+    assert session.diagnostics == []
+
+
+# REQ: PY-API-036
+# REQ: PY-API-020
+@pytest.mark.parametrize(
+    ("field", "invalid", "valid"),
+    [
+        ("u8", 256, 255),
+        ("u16", 65536, 65535),
+        ("u32", 2**32, 2**32 - 1),
+        ("i8", -129, -128),
+        ("i16", 32768, 32767),
+        ("i64", 2**63, 2**63 - 1),
+        ("u64", -1, 2**64 - 2),
+        ("f32", 1e300, 2.5),
+        ("f32", -1e300, -2.5),
+        ("enabled", 1, True),
+        ("i16", 1.5, -7),
+    ],
+)
+def test_numeric_parameter_rejection_preserves_both_views_and_allows_recovery(
+    field, invalid, valid
+):
+    """Reject lossy language-numeric coercion without changing live parameter state."""
+    # Key setup: Python's width-free numeric patch reaches a native, precisely typed field.
+    #
+    #   (1 ms clock) --> probe[C++, NumericReadProbe]
+    graph = hs.Graph("numeric-parameter-rejection", default_clock=hs.RealtimeClock)
+    graph.op("holoscan.test.NumericReadProbe", "probe")
+    plan = hs.compile(graph, _control_compile_options())
+    plan.require_no_errors()
+    path = f"probe/{field}"
+    views = (hs.params.ParamReadView.PUBLISHED, hs.params.ParamReadView.LATEST_ACCEPTED)
+    with hs.run_async(plan) as session:
+        control = session.parameter_control(
+            hs.params.ParamAccessPolicy(
+                permissions=(
+                    hs.params.ParamPermission.READ
+                    | hs.params.ParamPermission.UPDATE
+                    | hs.params.ParamPermission.AWAIT
+                )
+            )
+        )
+        initial = [control.read(path, view=view) for view in views]
+        rejected = control.submit(hs.params.ParamPatch(path, invalid, expected_generation=0))
+        # Key assertion: rejection neither truncates the value nor consumes its generation;
+        # published and accepted views retain their original state, then a valid patch succeeds.
+        assert not rejected.committed
+        assert rejected.status is hs.params.ParamUpdateStatus.TYPE_MISMATCH
+        assert rejected.failed_patch == 0
+        for view, before in zip(views, initial, strict=True):
+            unchanged = control.read(path, view=view)
+            assert unchanged.value == before.value
+            assert type(unchanged.value) is type(before.value)
+            assert unchanged.generation == before.generation == 0
+            assert unchanged.update_sequence == before.update_sequence
+        accepted = control.submit(hs.params.ParamPatch(path, valid, expected_generation=0))
+        assert accepted.committed, accepted.status
+        control.await_applied(accepted.update_sequence, timeout=5.0)
+        for view in views:
+            after = control.read(path, view=view)
+            assert after.value == valid
+            assert type(after.value) is type(valid)
+            assert after.generation == 1
+            assert after.update_sequence == accepted.update_sequence
+    assert session.diagnostics == []
+
+
+# REQ: PY-API-020
 def test_live_parameter_and_lifecycle_control_of_registered_cpp_operator():
     # Key setup: Run a clock-driven registered C++ operator with runtime updates and restart
     # authority enabled.
@@ -200,6 +341,85 @@ def test_live_parameter_and_lifecycle_control_of_registered_cpp_operator():
         session.request_stop()
         assert session.wait(timeout=5.0)
 
+    assert session.diagnostics == []
+
+
+# REQ: PY-API-020
+# REQ: PY-API-036
+@pytest.mark.parametrize(
+    ("case", "token"),
+    [
+        ("integer-overflow", "PYTHON_PARAM_PATCH_INTEGER_OUT_OF_RANGE"),
+        ("object-key", "PYTHON_PARAM_PATCH_OBJECT_KEY_INVALID"),
+        ("recursive-value", "PYTHON_PARAM_PATCH_NESTING_EXCEEDED"),
+        ("unsupported-value", "PYTHON_PARAM_PATCH_VALUE_UNSUPPORTED"),
+    ],
+)
+def test_python_patch_conversion_failure_is_atomic_and_control_recovers(case, token):
+    """Reject a malformed Python patch batch without accepting its otherwise valid members."""
+    # Key setup: Mix one valid patch with unsupported, recursive, malformed-key, or oversized
+    # Python values.
+    #
+    #   (1 ms clock) --> probe[C++, RuntimeControlProbe]
+    holoscan_test_support._register_runtime_control_probe_for_test()
+    holoscan_test_support._reset_runtime_control_observation()
+    graph = hs.Graph("runtime-control-conversion", default_clock=hs.RealtimeClock)
+    probe = graph.op("holoscan.test.RuntimeControlProbe", "probe")
+    graph.lifecycle().allow_external_restart(probe)
+    plan = hs.compile(graph, _control_compile_options())
+    plan.require_no_errors()
+    if case == "integer-overflow":
+        invalid = 1 << 80
+    elif case == "object-key":
+        invalid = {1: 7}
+    elif case == "recursive-value":
+        invalid = []
+        invalid.append(invalid)
+    else:
+        invalid = object()
+
+    with hs.run_async(plan) as session:
+        assert holoscan_test_support._wait_for_runtime_control_generation(0, 5.0)
+        control = session.parameter_control(
+            hs.params.ParamAccessPolicy(
+                permissions=(
+                    hs.params.ParamPermission.READ
+                    | hs.params.ParamPermission.UPDATE
+                    | hs.params.ParamPermission.AWAIT
+                    | hs.params.ParamPermission.OBSERVE
+                ),
+                max_event_cursors=1,
+            )
+        )
+        events = control.events()
+        initial = control.read("probe/scalar")
+        before = holoscan_test_support._runtime_control_observation()
+        with pytest.raises(hs.errors.InvalidArgumentError, match=token):
+            control.submit(
+                [
+                    hs.params.ParamPatch("probe/scalar", 9),
+                    hs.params.ParamPatch("probe/runtime_sensor", invalid),
+                ]
+            )
+        for view in (hs.params.ParamReadView.PUBLISHED, hs.params.ParamReadView.LATEST_ACCEPTED):
+            unchanged = control.read("probe/scalar", view=view)
+            assert unchanged.value == initial.value == 1
+            assert unchanged.generation == initial.generation == 0
+            assert unchanged.update_sequence == initial.update_sequence
+        after = holoscan_test_support._runtime_control_observation()
+        assert after["generation"] == before["generation"]
+        assert after["start_count"] == before["start_count"]
+        assert events.drain() == []
+
+        update = control.submit(hs.params.ParamPatch("probe/scalar", 7, expected_generation=0))
+        assert update.committed, update.status
+        control.await_applied(update.update_sequence, timeout=5.0)
+        assert holoscan_test_support._wait_for_runtime_control_generation(1, 5.0)
+        assert control.read("probe/scalar").value == 7
+        assert control.read("probe/scalar").generation == 1
+        # Key assertion: Both read views, generations, and events stay unchanged before a
+        # successful later patch.
+        assert any(event.update_sequence == update.update_sequence for event in events.drain())
     assert session.diagnostics == []
 
 

@@ -12,17 +12,20 @@
 #include <gtest/gtest.h>
 #include <nvcv/Config.h>
 
+#include <holoscan/vision/color_space_converter_op.hpp>
 #include <holoscan/vision/convert_to_op.hpp>
 #include <holoscan/vision/copy_make_border_op.hpp>
 #include <holoscan/vision/custom_crop_op.hpp>
 #include <holoscan/vision/non_maximum_suppression_op.hpp>
 #include <holoscan/vision/normalize_op.hpp>
+#include <holoscan/vision/pixel_format_converter_op.hpp>
 #include <holoscan/vision/reformat_op.hpp>
 #include <holoscan/vision/remap_op.hpp>
 #include <holoscan/vision/resize_op.hpp>
 
 #include "common/allocation_counter.hpp"
 #include "detail/cvcuda_tensor.hpp"
+#include "operator_test_fixture.hpp"
 
 namespace {
 constinit thread_local bool count_nvcv_malloc = false;
@@ -102,6 +105,10 @@ void check_started_wrapper_reuse() {
   constexpr std::size_t kHandles =
       std::is_same_v<Op, RemapOp> || std::is_same_v<Op, NonMaximumSuppressionOp> ? 3 : 2;
   Op operation;
+  if constexpr (std::is_same_v<Op, ColorSpaceConverterOp>) {
+    test::SyntheticOperatorFixture fixture{operation};
+    ASSERT_TRUE(fixture.bind_initial_params({.output_color_space = schema::ColorSpace_SRGB}));
+  }
   ASSERT_NO_THROW(operation.start());
   for (std::size_t iteration = 0; iteration != 64; ++iteration) {
     const auto [success, allocations] = count_wrapper_allocations(kHandles);
@@ -139,6 +146,8 @@ TEST(VisionNvcvWarmupDeathTest, EveryOperatorPreparesFirstAndRepeatedWrapperUse)
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   check_cold_start<ResizeOp>();
   check_cold_start<ConvertToOp>();
+  check_cold_start<PixelFormatConverterOp>();
+  check_cold_start<ColorSpaceConverterOp>();
   check_cold_start<CopyMakeBorderOp>();
   check_cold_start<CustomCropOp>();
   check_cold_start<NormalizeOp>();

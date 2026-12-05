@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <ranges>
 #include <thread>
 #include <utility>
@@ -19,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <holoscan/core/diagnostic.hpp>
+#include <holoscan/essential/callback_readiness.hpp>
 #include <holoscan/time/synthetic_clock.hpp>
 
 #include "common/allocation_counter.hpp"
@@ -63,6 +66,7 @@ TEST(RunSessionTime, BoundsFullRangeSourceWaitWithoutSignedOverflow) {
 // The producer can signal after the controller's last drain but before it begins waiting. The
 // durable token must make the subsequent timed wait return without relying on a fallback poll.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeWakeState, RetainsSignalAcrossTheReadinessScanToWaitBoundary) {
   detail::RuntimeWakeState wake;
 
@@ -77,6 +81,7 @@ TEST(RuntimeWakeState, RetainsSignalAcrossTheReadinessScanToWaitBoundary) {
 // A controller discards old wake hints before scanning because exact witness cardinality lives in
 // the bounded physical source, not in this coalescing mechanism.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeWakeState, DrainsEveryCoalescedSignalBeforeTheNextReadinessScan) {
   detail::RuntimeWakeState wake;
 
@@ -256,6 +261,7 @@ TEST(RuntimePartitionWakeRouter, TargetsExactlyOneCompilerFrozenOwnerWithoutBroa
 // The controller drains before every readiness scan, including the common case where no producer
 // posted a wake. Empty drains must stay on the atomic fast path rather than probing the semaphore.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeWakeState, RepeatedEmptyDrainsRemainEmptyWithoutInventingWakeTokens) {
   detail::RuntimeWakeState wake;
 
@@ -270,6 +276,7 @@ TEST(RuntimeWakeState, RepeatedEmptyDrainsRemainEmptyWithoutInventingWakeTokens)
 // Signaling is valid whether the controller has already entered the kernel wait or is still
 // between announcing that wait and blocking; both interleavings consume the same durable token.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeWakeState, ReleasesAWaitingController) {
   detail::RuntimeWakeState wake;
   std::atomic_bool waiter_started{};
@@ -292,6 +299,7 @@ TEST(RuntimeWakeState, ReleasesAWaitingController) {
 
 // Clock-driven sources still require bounded timed waits when no physical source signals.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeWakeState, TimesOutWithoutAReadinessSignal) {
   detail::RuntimeWakeState wake;
 
@@ -301,6 +309,7 @@ TEST(RuntimeWakeState, TimesOutWithoutAReadinessSignal) {
 
 // A signal or hint to an owner that is not parked never enters the kernel.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeWakeState, SignalsWithoutAParkedOwnerNeedNoKernelWake) {
   detail::RuntimeWakeState wake;
   EXPECT_FALSE(wake.signal_observed());
@@ -318,6 +327,7 @@ TEST(RuntimeWakeState, SignalsWithoutAParkedOwnerNeedNoKernelWake) {
 // A parked owner is woken by one signal, which reports that it had to wake it; the owner takes
 // exactly that token.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeWakeState, ParkedOwnerWakesOnOneSignalThatReportsTheKernelWake) {
   detail::RuntimeWakeState wake;
   std::atomic<bool> woke{false};
@@ -356,6 +366,7 @@ TEST(RuntimeWakeState, ParkedOwnerWakesOnOneSignalThatReportsTheKernelWake) {
 
 // An absolute deadline is not moved by retries: the wait returns at, never before, the deadline.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeWakeState, WaitUntilReturnsAtItsAbsoluteDeadline) {
   detail::RuntimeWakeState wake;
   const auto deadline = std::chrono::steady_clock::now() + 3ms;
@@ -448,6 +459,226 @@ TEST(RunSessionTest, PartitionAccountingAttributesParksAndSignalsToEachOwner) {
   EXPECT_GE(signaled_partitions, 2U);
 }
 
+struct NotificationOwnerProbe {
+  std::mutex mutex;
+  NotificationSender sender;
+  std::optional<essential::CallbackEmitter> emitter;
+  std::atomic<unsigned> computes{};
+  std::shared_ptr<detail::RuntimePhaseCounters> counters;
+  std::atomic<std::uint64_t> self_hint_delta{};
+  std::atomic<std::uint64_t> first_wake_returns{};
+  std::atomic<std::uint64_t> first_timeout_returns{};
+  std::atomic<unsigned> disconnected{};
+  std::atomic<unsigned> drained{};
+  bool managed{};
+  bool observe_first_compute_waits{};
+
+  expected<void, Error> post() {
+    const std::lock_guard lock{mutex};
+    return managed ? (emitter ? emitter->post() : make_unexpected(Error{ErrorCode::kNotReady}))
+                   : sender.post();
+  }
+};
+
+struct NotificationOwnerSubscription {
+  std::shared_ptr<NotificationOwnerProbe> probe;
+  void disconnect() noexcept { ++probe->disconnected; }
+  void drain() noexcept { ++probe->drained; }
+};
+
+class NotificationOwnerOperator final : public Operator<> {
+ public:
+  explicit NotificationOwnerOperator(std::shared_ptr<NotificationOwnerProbe> probe)
+      : probe_(std::move(probe)) {}
+  void setup(OperatorSpec& spec) override {
+    spec.notification_source(ready_, "ready").capacity(8U).sender_reference_capacity(2U);
+    if (probe_->managed)
+      binding_.declare(spec, ready_);
+    spec.lifecycle().stage(LifecycleStage::kArm, &NotificationOwnerOperator::arm);
+  }
+  Contract contract() const override { return Contract{}.trigger(OnNotified{ready_}); }
+  expected<void, Error> compute(ExecutionContext&) override {
+    if (probe_->computes.load(std::memory_order_relaxed) == 0U) {
+      if (probe_->observe_first_compute_waits) {
+        const auto snapshot = probe_->counters->snapshot();
+        probe_->first_wake_returns.store(snapshot[detail::RuntimePhaseCounters::index(
+                                             detail::RuntimePhaseCounter::kWakeReturns)],
+                                         std::memory_order_relaxed);
+        probe_->first_timeout_returns.store(snapshot[detail::RuntimePhaseCounters::index(
+                                                detail::RuntimePhaseCounter::kTimeoutReturns)],
+                                            std::memory_order_relaxed);
+      }
+      const auto count = [&] {
+        return probe_->counters->snapshot()[detail::RuntimePhaseCounters::index(
+            detail::RuntimePhaseCounter::kPartitionRunnerWakeSignals)];
+      };
+      const auto before = count();
+      const auto posted = probe_->post();
+      probe_->self_hint_delta.store(count() - before, std::memory_order_relaxed);
+      if (!posted)
+        return make_unexpected(posted.error());
+    }
+    probe_->computes.fetch_add(1U, std::memory_order_release);
+    return {};
+  }
+
+ private:
+  LifecycleStatus arm(LifecycleContext& context) noexcept {
+    if (probe_->managed) {
+      return binding_.bind(context,
+                           [probe = probe_](essential::CallbackEmitter emitter)
+                               -> expected<essential::CallbackRegistration, Error> {
+                             const std::lock_guard lock{probe->mutex};
+                             probe->emitter = std::move(emitter);
+                             return essential::CallbackRegistration::own(
+                                 std::make_shared<NotificationOwnerSubscription>(probe));
+                           });
+    }
+    auto sender = context.notification_sender(ready_);
+    if (!sender)
+      return LifecycleStatus::kFatalFailure;
+    const std::lock_guard lock{probe_->mutex};
+    probe_->sender = std::move(*sender);
+    return LifecycleStatus::kOk;
+  }
+  std::shared_ptr<NotificationOwnerProbe> probe_;
+  NotificationSource ready_;
+  essential::CallbackNotificationBinding binding_;
+};
+
+template <typename Predicate>
+bool await_notification_owner(const Predicate& predicate) {
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!predicate() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  return predicate();
+}
+
+// REQ: RUNTIME-025
+// REQ: OPERATOR-081
+// REQ: RUNTIME-105
+TEST(RunSessionTest, NotificationPostsWakeOnlyTheirOwnerAndSelfPostsRescan) {
+  using Counter = detail::RuntimePartitionCounter;
+  for (const bool managed : {false, true}) {
+    SCOPED_TRACE(managed);
+    const auto recipient = std::make_shared<NotificationOwnerProbe>();
+    const auto unrelated = std::make_shared<NotificationOwnerProbe>();
+    recipient->managed = unrelated->managed = managed;
+    Graph graph{"notification-owner-routing"};
+    const auto first = graph.op<NotificationOwnerOperator>("recipient", recipient);
+    const auto second = graph.op<NotificationOwnerOperator>("unrelated", unrelated);
+    graph.partition("recipient-owner").add(first);
+    graph.partition("unrelated-owner").add(second);
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+    recipient->counters = unrelated->counters = counters;
+    auto plan = detail::RuntimeTestPlanAccess::with_phase_counters(compile(graph), counters);
+    plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(plan, 1ms);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    const auto state = detail::ExecutionPlanAccess::retain(plan);
+    std::vector<const detail::PartitionRunnerPlanRecord*> runners;
+    for (const auto& runner : state->partition_runners)
+      runners.push_back(&runner);
+    std::ranges::sort(runners, {}, &detail::PartitionRunnerPlanRecord::ordinal);
+    ASSERT_EQ(runners.size(), 2U);
+    const auto source = std::ranges::find_if(
+        state->readiness, [](const auto& row) { return row.owner_path.ends_with("/recipient"); });
+    ASSERT_NE(source, state->readiness.end());
+    const auto vertex = source->owner;
+    const auto found = std::ranges::find_if(runners, [vertex](const auto* runner) {
+      return std::ranges::any_of(runner->operators,
+                                 [vertex](const auto& op) { return op.vertex == vertex; });
+    });
+    ASSERT_NE(found, runners.end());
+    const auto destination = static_cast<std::size_t>(found - runners.begin());
+    const auto other = 1U - destination;
+    const auto value = [&](std::size_t partition, Counter counter) {
+      return counters
+          ->partition_snapshot()[partition][detail::RuntimePhaseCounters::index(counter)];
+    };
+    RunSession session = run_async(plan);
+    const bool parked = await_notification_owner([&] {
+      return value(destination, Counter::kCapReturns) >= 2U &&
+             value(other, Counter::kCapReturns) >= 2U;
+    });
+    EXPECT_TRUE(parked);
+    const auto unrelated_tokens = value(other, Counter::kTokenReturns);
+    const auto before = value(destination, Counter::kSignals);
+    for (unsigned index = 0U; parked && index < 3U; ++index)
+      EXPECT_TRUE(recipient->post());
+    const bool complete = parked && await_notification_owner([&] {
+                            return recipient->computes.load(std::memory_order_acquire) == 4U;
+                          });
+    const auto destination_caps = value(destination, Counter::kCapReturns);
+    const bool drained = complete && await_notification_owner([&] {
+                           return value(destination, Counter::kCapReturns) >= destination_caps + 2U;
+                         });
+    EXPECT_TRUE(complete);
+    EXPECT_TRUE(drained);
+    EXPECT_EQ(value(destination, Counter::kSignals) - before, 4U);
+    EXPECT_EQ(value(destination, Counter::kSelfSignals), 1U);
+    EXPECT_EQ(value(destination, Counter::kForeignSignals), 3U);
+    EXPECT_EQ(value(other, Counter::kSignals), 0U);
+    EXPECT_EQ(value(other, Counter::kTokenReturns), unrelated_tokens);
+    EXPECT_EQ(unrelated->computes.load(), 0U);
+    session.request_stop();
+    session.wait();
+    EXPECT_EQ(session.termination(), RunTermination::kStopped);
+    EXPECT_TRUE(session.diagnostics().empty());
+    const auto closed = recipient->post();
+    ASSERT_FALSE(closed);
+    EXPECT_EQ(closed.error().code, ErrorCode::kClosed);
+    if (managed) {
+      EXPECT_EQ(recipient->disconnected.load(), 1U);
+      EXPECT_EQ(recipient->drained.load(), 1U);
+    }
+  }
+}
+
+// REQ: RUNTIME-025
+// REQ: RUNTIME-105
+TEST(RunSessionTest, SoleNotificationOwnerRetainsDurableSelfPostHint) {
+  for (const bool managed : {false, true}) {
+    SCOPED_TRACE(managed);
+    const auto probe = std::make_shared<NotificationOwnerProbe>();
+    probe->managed = managed;
+    probe->observe_first_compute_waits = true;
+    probe->counters = std::make_shared<detail::RuntimePhaseCounters>();
+    Graph graph{"sole-notification-owner"};
+    static_cast<void>(graph.op<NotificationOwnerOperator>("recipient", probe));
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    auto plan = detail::RuntimeTestPlanAccess::with_phase_counters(compile(graph), probe->counters);
+    plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(plan, 1ms);
+    const auto late_drain = std::make_shared<detail::RuntimeLateReadinessDrainTestControl>();
+    late_drain->arm();
+    plan = detail::RuntimeTestPlanAccess::with_late_readiness_drain_test_control(plan, late_drain);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    RunSession session = run_async(plan);
+    // The first empty scan pauses before its elided drain. Complete the seed publication here
+    // so the subsequent wait consumes its token before the scan that enters compute.
+    const bool paused = late_drain->wait_until_paused();
+    const bool posted = paused && static_cast<bool>(probe->post());
+    late_drain->release();
+    EXPECT_TRUE(paused);
+    EXPECT_TRUE(posted);
+    const bool computed = posted && await_notification_owner([&] {
+                            return probe->computes.load(std::memory_order_acquire) == 2U;
+                          });
+    session.request_stop();
+    session.wait();
+    EXPECT_TRUE(computed);
+    EXPECT_EQ(probe->first_wake_returns.load(), 1U);
+    EXPECT_EQ(probe->first_timeout_returns.load(), 0U);
+    // The sole owner has no owner-loop TLS rescan guarantee. Its compute must publish a token.
+    EXPECT_EQ(probe->self_hint_delta.load(), 1U);
+    EXPECT_EQ(session.termination(), RunTermination::kStopped);
+    EXPECT_TRUE(session.diagnostics().empty());
+    const auto closed = probe->post();
+    ASSERT_FALSE(closed);
+    EXPECT_EQ(closed.error().code, ErrorCode::kClosed);
+  }
+}
+
 struct ChainAccounting {
   RunTermination termination{};
   bool diagnostics_empty{};
@@ -506,6 +737,7 @@ ChainAccounting run_accounted_chain(const std::uint64_t limit, const bool coloca
 // A partition owner that delivers to its own partition sets a rescan flag instead of posting a
 // wake: it rescans before it parks, so the delivery needs no token and no system call.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RunSessionTest, DeliveriesWithinTheOwnersPartitionPostNoWake) {
   using Counter = detail::RuntimePartitionCounter;
   constexpr std::uint64_t kLimit = 32U;
@@ -532,6 +764,7 @@ TEST(RunSessionTest, DeliveriesWithinTheOwnersPartitionPostNoWake) {
 // that capacity: always on a blocking edge, and on a drop-oldest edge only once the producer is
 // closing its outputs. A source partition, which has no inputs, is then never woken mid-stream.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RunSessionTest, RetirementWakesProducersOnlyWhenTheyCanWaitForCapacity) {
   using Counter = detail::RuntimePartitionCounter;
   constexpr std::uint64_t kLimit = 32U;
@@ -657,7 +890,7 @@ TEST(RunSessionTest, BusyPollSoleChannelOwnerNeverParksOnAWithheldImport) {
   for (const WakeMode wake_mode : {WakeMode::kBusyPoll, WakeMode::kSleepingWaitset}) {
     const bool busy_poll = wake_mode == WakeMode::kBusyPoll;
     SCOPED_TRACE(::testing::Message() << "busy_poll=" << busy_poll);
-    test::RuntimeComputeCallChannelProbeState::reset();
+    test::RuntimeComputeCallChannelProbeState::reset(busy_poll);
     const ExecutionPlan plan = test::make_runtime_idle_recipient_plan(
         kLimit, test::RuntimeComputeCallAction::kNone, wake_mode, true);
     ASSERT_TRUE(plan.ok()) << plan.json();
@@ -681,10 +914,24 @@ TEST(RunSessionTest, BusyPollSoleChannelOwnerNeverParksOnAWithheldImport) {
         phase_count(*counters, detail::RuntimePhaseCounter::kWaitCalls);
     bool received = false;
     if (busy_poll) {
+      // Key setup: Hold the first compute until the consumer has discovered the new publisher.
       RunSession producer = detail::run_async_worker(plan, service.source_process_group);
-      received = test::RuntimeComputeCallChannelProbeState::wait_until_sink_count(2U);
+      const bool held = test::RuntimeComputeCallChannelProbeState::wait_until_source_compute();
+      const auto scans =
+          phase_count(*counters, detail::RuntimePhaseCounter::kChannelScanLockAcquisitionsPump);
+      // The counter advances before each scan. Two new acquisitions prove a full subscriber
+      // probe completed after publisher creation, attaching the zero-copy receiver connection.
+      // Registry presence alone cannot guarantee that the first publication has a recipient.
+      const bool connected =
+          held &&
+          wait_for_phase_count(
+              *counters, detail::RuntimePhaseCounter::kChannelScanLockAcquisitionsPump, scans + 2U);
+      test::RuntimeComputeCallChannelProbeState::release_source_compute();
+      received = connected && test::RuntimeComputeCallChannelProbeState::wait_until_sink_count(2U);
       producer.request_stop();
       producer.wait();
+      EXPECT_TRUE(held);
+      EXPECT_TRUE(connected);
       EXPECT_EQ(producer.termination(), RunTermination::kStopped);
       EXPECT_TRUE(producer.diagnostics().empty())
           << (producer.diagnostics().empty() ? "" : producer.diagnostics().front().token);
@@ -969,6 +1216,7 @@ class OwnerPollContentionSink final : public Operator<> {
 // convert the published revision within the holder's bounded critical section instead.
 // REQ: RUNTIME-025
 // REQ: RUNTIME-026
+// REQ: RUNTIME-105
 TEST(RunSessionTest, ContendedReadinessPollRetriesInsteadOfParkingForTheFallbackWait) {
   OwnerPollContentionSource::reset();
   OwnerPollContentionSink::reset();
@@ -1040,6 +1288,7 @@ TEST(RunSessionTest, ContendedReadinessPollRetriesInsteadOfParkingForTheFallback
 struct PumpHeldSlotsProbe {
   static constexpr std::uint32_t kPublications = 4U;
   std::atomic<std::uint32_t> requested{};
+  std::atomic<std::uint32_t> published{};
   std::atomic<std::uint32_t> received{};
   std::atomic_bool release_sinks{};
 };
@@ -1060,6 +1309,8 @@ class PumpHeldSlotsSource final : public Operator<> {
     return result;
   }
 
+  /// Publish one requested value and acknowledge it only after a successful emit.
+  /// Hold the final callback until sink release so EOS cannot add notifications during the hold.
   [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override {
     while (published_ >= probe_->requested.load(std::memory_order_acquire) &&
            !probe_->release_sinks.load(std::memory_order_acquire)) {
@@ -1069,6 +1320,7 @@ class PumpHeldSlotsSource final : public Operator<> {
     if (!emitted) {
       return make_unexpected(std::move(emitted).error());
     }
+    probe_->published.store(published_, std::memory_order_release);
     while (published_ == PumpHeldSlotsProbe::kPublications &&
            !probe_->release_sinks.load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(100us);
@@ -1189,9 +1441,20 @@ TEST(RunSessionTest, PumpReadyWakesStayBoundedWhileSinksHoldTheirSlots) {
 TEST(RunSessionTest, CrossProcessPumpSleepsWhileTheSinkHoldsItsSlot) {
   constexpr std::uint64_t kLimit = 30U;
   test::RuntimeComputeCallChannelProbeState::reset();
+  auto restore_sink_stall = detail::runtime_channel_binding_test::ScopeExit{
+      []() noexcept { test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(0U); }};
   test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(2'000U);
-  const ExecutionPlan plan = test::make_runtime_idle_recipient_plan(
-      kLimit, test::RuntimeComputeCallAction::kNone, WakeMode::kSleepingWaitset, true);
+  // This whole-run count guard excludes the default elapsed-time spin. The cross-process
+  // Channel companions separately prove default-spin masking, held waits and exact release.
+  const auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
+  control->blocked_head_spin = 0ns;
+  const ExecutionPlan plan = detail::RuntimeTestPlanAccess::with_fanout_test_control(
+      test::make_runtime_idle_recipient_plan(
+          kLimit,
+          test::RuntimeComputeCallAction::kRetryRejectedPublication,
+          WakeMode::kSleepingWaitset,
+          true),
+      control);
   ASSERT_TRUE(plan.ok()) << plan.json();
   const auto* state = detail::ExecutionPlanAccess::state(plan);
   ASSERT_NE(state, nullptr);
@@ -1199,18 +1462,13 @@ TEST(RunSessionTest, CrossProcessPumpSleepsWhileTheSinkHoldsItsSlot) {
   const auto& service = state->cross_process_channel_services.front();
   const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
   // Scan on a 1 ms fallback, so the idle consumer's empty scans show that it is running.
-  ExecutionPlan consumer_plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(
+  const ExecutionPlan consumer_plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(
       detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters), 1ms);
-  // Isolate masking/release behavior from the production spin's CPU-dependent iteration count.
-  // PumpSleepsThroughAConsumerHoldAndWakesOnItsRelease covers the default timed spin.
-  auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
-  control->blocked_head_spin = 0ns;
-  consumer_plan =
-      detail::RuntimeTestPlanAccess::with_fanout_test_control(consumer_plan, std::move(control));
   ASSERT_TRUE(consumer_plan.ok()) << consumer_plan.json();
 
-  // Start the producer only once the consumer is running, so its first publication finds the
-  // cross-process subscriber.
+  // Preserve all thirty samples by retrying only unobserved publication attempts.
+  // An idle consumer reduces the startup gap; the bounded source retry handles any remaining
+  // delay before its transport receiver attaches.
   RunSession consumer = detail::run_async_worker(consumer_plan, service.target_process_group);
   const bool idle = wait_for_phase_count(
       *counters, detail::RuntimePhaseCounter::kNoProgressScans, kIdleRecipientScans);
@@ -1229,15 +1487,174 @@ TEST(RunSessionTest, CrossProcessPumpSleepsWhileTheSinkHoldsItsSlot) {
   test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(0U);
   EXPECT_TRUE(idle);
   EXPECT_TRUE(received);
+  EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(), kLimit);
   EXPECT_TRUE(producer.diagnostics().empty())
       << (producer.diagnostics().empty() ? "" : producer.diagnostics().front().token);
   EXPECT_TRUE(consumer.diagnostics().empty())
       << (consumer.diagnostics().empty() ? "" : consumer.diagnostics().front().token);
   EXPECT_GT(phase_count(*counters, detail::RuntimePhaseCounter::kChannelBlockedHeadsMasked), 0U);
-  // With the timed spin disabled, publications and releases cause only bounded ready wakes;
-  // repeatedly reporting samples behind a blocked head still fails this count guard.
+  EXPECT_GT(phase_count(*counters, detail::RuntimePhaseCounter::kChannelPumpWakesSignaled), 0U);
+  // Key assertion: with the private zero-spin control, held unread backlog cannot keep returning
+  // ready. This conservative protocol guard is not a default-spin throughput measurement.
   EXPECT_LE(phase_count(*counters, detail::RuntimePhaseCounter::kChannelPumpWaitsReady),
             64U * kLimit);
+}
+
+/// Publish a retained Runtime mask from cold-session binding to the test's observation thread.
+class BlockedHeadMaskObservation final : public detail::RuntimeChannelSessionBindTestControl {
+ public:
+  /// Select the imported input whose actual mask must precede the ready-counter baseline.
+  explicit BlockedHeadMaskObservation(const PortId input) noexcept : input_(input) {}
+
+  /// Retain the cold session's mask and release-publish ownership before the pump starts.
+  /// Propagate lookup errors and reject an input without mask support; bind this control once.
+  expected<void, Error> bind(detail::RuntimeChannelSession& session) noexcept override {
+    auto mask =
+        detail::RuntimeChannelSessionTestAccess::blocked_head_readiness_mask(session, input_);
+    if (!mask) {
+      return make_unexpected(std::move(mask).error());
+    }
+    if (*mask == nullptr) {
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    }
+    mask_ = std::move(*mask);
+    bound_.store(true, std::memory_order_release);
+    return {};
+  }
+
+  /// Acquire both the published pointer and Runtime's mask transition before reading counters.
+  /// Return false before binding or while unmasked; the diagnostic counter alone is no barrier.
+  bool masked() const noexcept {
+    return bound_.load(std::memory_order_acquire) && mask_->load(std::memory_order_acquire);
+  }
+
+ private:
+  PortId input_;
+  std::shared_ptr<const std::atomic<bool>> mask_;
+  std::atomic<bool> bound_{};
+};
+
+/// Bound ready wakes only after acquiring the actual mask, without a spin iteration assumption.
+/// Exercise imported channels with process-group workers in one OS process, then verify delivery
+/// after release. The bound allows residual publication notifications and does not scale with time.
+// REQ: RUNTIME-090
+TEST(RunSessionTest, CrossProcessPumpReadyWakesStayBoundedAfterMasking) {
+  const auto probe = std::make_shared<PumpHeldSlotsProbe>();
+  Graph graph{test::make_host_unique_test_name("runtime-cross-process-masked-hold")};
+  const auto source = graph.op<PumpHeldSlotsSource>("source", probe);
+  const auto sink = graph.op<PumpHeldSlotsSink>("sink", probe);
+  graph.add_flow(source->output, sink->input, ConnectionOptions{.queue_depth = 2U});
+  graph.partition("masked-source").add(source);
+  graph.partition("masked-sink").add(sink);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("masked-clock"));
+  CompileOptions options;
+  const ThreadPlacement placement{.wake_mode = WakeMode::kSleepingWaitset};
+  options.deployment.bind_thread_placement("masked-source", placement)
+      .bind_thread_placement("masked-sink", placement);
+  constexpr std::array source_selector{detail::GraphObjectSelector{.graph_path = "source"}};
+  constexpr std::array sink_selector{detail::GraphObjectSelector{.graph_path = "sink"}};
+  detail::ProcessPlacementBinding processes;
+  processes
+      .bind_process_role(
+          "producer",
+          detail::ProcessPlacement{.members = source_selector, .launch_group = "producer-process"})
+      .bind_process_role(
+          "consumer",
+          detail::ProcessPlacement{.members = sink_selector, .launch_group = "consumer-process"});
+  const ExecutionPlan plan =
+      detail::compile_with_process_placement(graph, std::move(options), std::move(processes));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto* state = detail::ExecutionPlanAccess::state(plan);
+  ASSERT_NE(state, nullptr);
+  ASSERT_EQ(state->cross_process_channel_services.size(), 1U);
+  const auto& service = state->cross_process_channel_services.front();
+  const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  const auto mask = std::make_shared<BlockedHeadMaskObservation>(service.target);
+  const ExecutionPlan consumer_plan =
+      detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(
+          detail::RuntimeTestPlanAccess::with_owner_park_cap(
+              detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters), 1ms),
+          mask);
+  ASSERT_TRUE(consumer_plan.ok()) << consumer_plan.json();
+  const auto phase = [&](const detail::RuntimePhaseCounter counter) {
+    return phase_count(*counters, counter);
+  };
+  const auto wait_for_probe = [](const std::atomic<std::uint32_t>& value,
+                                 const std::uint32_t target) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (value.load(std::memory_order_acquire) != target &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(100us);
+    }
+    return value.load(std::memory_order_acquire) == target;
+  };
+
+  RunSession consumer = detail::run_async_worker(consumer_plan, service.target_process_group);
+  const auto stop_consumer = detail::runtime_channel_binding_test::ScopeExit([&] {
+    probe->release_sinks.store(true, std::memory_order_release);
+    consumer.request_stop();
+    consumer.wait();
+  });
+  ASSERT_TRUE(wait_for_phase_count(
+      *counters, detail::RuntimePhaseCounter::kNoProgressScans, kIdleRecipientScans));
+  RunSession producer = detail::run_async_worker(plan, service.source_process_group);
+  const auto stop_producer = detail::runtime_channel_binding_test::ScopeExit([&] {
+    probe->release_sinks.store(true, std::memory_order_release);
+    producer.request_stop();
+    producer.wait();
+  });
+  probe->requested.store(2U, std::memory_order_release);
+  ASSERT_TRUE(
+      wait_for_phase_count(*counters, detail::RuntimePhaseCounter::kChannelSamplesReceived, 2U));
+  ASSERT_TRUE(wait_for_probe(probe->received, 1U));
+  probe->requested.store(PumpHeldSlotsProbe::kPublications, std::memory_order_release);
+  ASSERT_TRUE(wait_for_probe(probe->published, PumpHeldSlotsProbe::kPublications));
+  const auto mask_deadline = std::chrono::steady_clock::now() + 5s;
+  while (!mask->masked() && std::chrono::steady_clock::now() < mask_deadline) {
+    std::this_thread::sleep_for(100us);
+  }
+  ASSERT_TRUE(mask->masked());
+
+  // Acquiring the real mask synchronizes all prior pump-ready increments. The relaxed diagnostic
+  // mask counter alone would not prevent an older ready baseline on a weakly ordered machine.
+  const auto before = phase(detail::RuntimePhaseCounter::kChannelPumpWaitsReady);
+  const auto timeouts_before = phase(detail::RuntimePhaseCounter::kChannelPumpWaitTimeouts);
+  // Four completed publications can each leave a notification; at most one ready result was
+  // already in flight when masking was observed. This aggregate allowance never scales with time.
+  constexpr std::uint64_t kReadyAllowance = PumpHeldSlotsProbe::kPublications + 1U;
+  for (const auto hold : {20ms, 40ms}) {
+    std::this_thread::sleep_for(hold);
+    const auto ready = phase(detail::RuntimePhaseCounter::kChannelPumpWaitsReady);
+    const auto timeouts = phase(detail::RuntimePhaseCounter::kChannelPumpWaitTimeouts);
+    EXPECT_LE(ready - before, kReadyAllowance)
+        << "hold_ms=" << hold.count() << " timeout_delta=" << timeouts - timeouts_before;
+    EXPECT_EQ(probe->published.load(std::memory_order_acquire), PumpHeldSlotsProbe::kPublications);
+    EXPECT_EQ(probe->received.load(std::memory_order_acquire), 1U);
+    EXPECT_EQ(phase(detail::RuntimePhaseCounter::kChannelSamplesReceived), 2U);
+    EXPECT_EQ(phase(detail::RuntimePhaseCounter::kChannelPumpWakesSignaled), 0U);
+    EXPECT_TRUE(mask->masked());
+  }
+
+  probe->release_sinks.store(true, std::memory_order_release);
+  EXPECT_TRUE(wait_for_probe(probe->received, PumpHeldSlotsProbe::kPublications));
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (producer.is_running() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_FALSE(producer.is_running());
+  if (producer.is_running()) {
+    producer.request_stop();
+  }
+  producer.wait();
+  consumer.request_stop();
+  consumer.wait();
+  EXPECT_EQ(producer.termination(), RunTermination::kCompleted);
+  // The sink checks each payload against its exact expected sequence before counting it.
+  EXPECT_EQ(probe->received.load(std::memory_order_acquire), PumpHeldSlotsProbe::kPublications);
+  EXPECT_TRUE(producer.diagnostics().empty())
+      << (producer.diagnostics().empty() ? "" : producer.diagnostics().front().token);
+  EXPECT_TRUE(consumer.diagnostics().empty())
+      << (consumer.diagnostics().empty() ? "" : consumer.diagnostics().front().token);
 }
 
 }  // namespace

@@ -24,7 +24,10 @@ static_assert(static_cast<int>(LogLevel::Trace) == static_cast<int>(holoscan::Lo
 static_assert(static_cast<int>(LogLevel::Debug) == static_cast<int>(holoscan::LogLevel::DEBUG));
 static_assert(static_cast<int>(LogLevel::Info) == static_cast<int>(holoscan::LogLevel::INFO));
 static_assert(static_cast<int>(LogLevel::Warn) == static_cast<int>(holoscan::LogLevel::WARN));
+#pragma push_macro("ERROR")
+#undef ERROR
 static_assert(static_cast<int>(LogLevel::Error) == static_cast<int>(holoscan::LogLevel::ERROR));
+#pragma pop_macro("ERROR")
 static_assert(static_cast<int>(LogLevel::Critical) ==
               static_cast<int>(holoscan::LogLevel::CRITICAL));
 static_assert(static_cast<int>(LogLevel::Off) == static_cast<int>(holoscan::LogLevel::OFF));

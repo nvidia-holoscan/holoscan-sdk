@@ -2,15 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # fmt: off
 
-"""Graph lifecycle authoring values."""
+"""Graph lifecycle authoring, restart admission, and run-scoped control values."""
 
+import holoscan
 from holoscan import errors
 from holoscan.clocks import ClockKey as _clocks_ClockKey
 from holoscan.clocks import ClockRef as _clocks_ClockRef
 from holoscan.operators import OperatorHandle as _operators_OperatorHandle
+from holoscan.tensor import TensorBounds as _tensor_TensorBounds
+from holoscan.tensor import TensorRepresentation as _tensor_TensorRepresentation
 
 from collections.abc import Iterable
 import enum
+import holoscan
+from typing import TypeVar
+
+_ResourceT = TypeVar("_ResourceT")
 
 
 
@@ -33,9 +40,24 @@ class LifecycleAccessPolicy:
 class LifecycleControlHandle:
     """Submit and observe restart transactions within an immutable access policy."""
 
+    def __copy__(self) -> LifecycleControlHandle: ...
+
+    def restrict(self, policy: LifecycleAccessPolicy) -> LifecycleControlHandle:
+        """Mint a restricted handle with fresh withdrawal authority."""
+
     def request_restart(self, target: _operators_OperatorHandle | LifecycleOperatorRef, options: LifecycleRestartOptions = ...) -> LifecycleRestartReceipt: ...
 
     def inspect(self, receipt: LifecycleRestartReceipt) -> LifecycleRestartReceiptView: ...
+
+    def request_restart_with_admission(self, target: _operators_OperatorHandle | LifecycleOperatorRef, options: LifecycleRestartAdmissionOptions) -> LifecycleRestartReceipt: ...
+
+    def inspect_restart(self, receipt: LifecycleRestartReceipt) -> LifecycleRestartAdmissionView: ...
+
+    def withdraw_restart(self, receipt: LifecycleRestartReceipt) -> None:
+        """Withdraw this handle authority's contribution before restart entry.
+
+        Copies share authority; independently minted or restricted handles do not.
+        """
 
     def await_terminal(self, receipt: LifecycleRestartReceipt, timeout: float | None = None) -> LifecycleRestartReceiptView: ...
 
@@ -45,6 +67,8 @@ class LifecycleContext:
     ``params`` returns a fresh dictionary containing hosted bool, int, float, and bounded integral
     sequence snapshot fields. Other Python ``Param`` kinds are not represented in that snapshot.
     """
+
+    def resource(self, slot: holoscan.ResourceSlot[_ResourceT]) -> _ResourceT | None: ...
 
     @property
     def params(self) -> dict[str, object]: ...
@@ -64,10 +88,30 @@ class LifecycleContext:
         The first report wins. A successful callback discards reported detail.
         """
 
+    def binding_origin(self, source: holoscan.ReadableSource | holoscan.NotificationSource | holoscan.DoorbellSource) -> holoscan.BindingOrigin: ...
+
+    def notification_sender(self, source: holoscan.NotificationSource) -> holoscan.NotificationSender:
+        """Acquire native authority from this operator's live forward Arm callback."""
+
     def restart_target(self, operator_path: str) -> LifecycleOperatorRef: ...
 
+    def bind_tensor_facts(self, port: holoscan.OperatorPort, representation: _tensor_TensorRepresentation, bounds: _tensor_TensorBounds | None = None) -> None:
+        """
+        Bind the Tensor facts `port` declared with lifecycle_tensor_facts() for this stage. Supply exactly the declared facts, and bounds exactly when TensorFact.BOUNDS is declared; a restart must bind the facts bound at startup.
+        """
+
+    def bind_tensor_requirement(self, port: holoscan.OperatorPort, representation: _tensor_TensorRepresentation, bounds: _tensor_TensorBounds | None = None) -> None:
+        """
+        Bind the Tensor requirement `port` declared with lifecycle_tensor_requirement() for this stage.
+        """
+
     def resolve_clock(self, clock: _clocks_ClockKey | None = None) -> _clocks_ClockRef:
-        """Resolve the default or named clock in this callback Operator's owning Graph."""
+        """Resolve the default or named clock in this callback Operator's owning Graph.
+
+        Call from CONFIGURE through ARM and keep the returned ClockRef. Raises
+        LifecycleInvalidCallingContextError when called from RELEASE, and
+        NotFoundError when the owning Graph declares no such clock.
+        """
 
 class LifecycleOperatorRef:
     """Generation-stamped operator reference resolved by a lifecycle callback."""
@@ -127,6 +171,12 @@ class LifecycleTransactionState(enum.Enum):
     ROLLED_BACK = 8
 
     FAILED_STOPPED = 9
+
+    WAITING_FOR_DRAIN = 10
+
+    WITHDRAWN = 11
+
+    DRAIN_EXPIRED = 12
 
 class LifecycleTransitionPhase(enum.Enum):
     """
@@ -221,6 +271,35 @@ class LifecycleRestartOptions:
     @reason_id.setter
     def reason_id(self, arg: int, /) -> None: ...
 
+class LifecycleRestartAdmission(enum.Enum):
+    REJECT_IF_BUSY = 0
+
+    DRAIN_THEN_RESTART = 1
+
+class LifecycleRestartAdmissionOptions:
+    """Select restart admission and a finite drain_timeout in seconds."""
+
+    def __init__(self, *, restart: LifecycleRestartOptions = ..., admission: LifecycleRestartAdmission = LifecycleRestartAdmission.REJECT_IF_BUSY, drain_timeout: float = 0.0) -> None: ...
+
+    @property
+    def restart(self) -> LifecycleRestartOptions: ...
+
+    @restart.setter
+    def restart(self, arg: LifecycleRestartOptions, /) -> None: ...
+
+    @property
+    def admission(self) -> LifecycleRestartAdmission: ...
+
+    @admission.setter
+    def admission(self, arg: LifecycleRestartAdmission, /) -> None: ...
+
+    @property
+    def drain_timeout(self) -> float:
+        """Drain duration in seconds; DRAIN_THEN_RESTART requires a positive duration."""
+
+    @drain_timeout.setter
+    def drain_timeout(self, arg: float, /) -> None: ...
+
 class LifecycleRestartReceipt:
     @property
     def receipt_id(self) -> int: ...
@@ -259,6 +338,17 @@ class LifecycleRestartReceiptView:
     @property
     def candidate_generation(self) -> int: ...
 
+class LifecycleRestartAdmissionView:
+    @property
+    def receipt_view(self) -> LifecycleRestartReceiptView: ...
+
+    @property
+    def effective_deadline_ns(self) -> int | None:
+        """Opaque same-process steady-clock coordinate in nanoseconds, or None.
+
+        Not a wall-clock timestamp; no Python clock epoch is implied.
+        """
+
 class OperatorLifecycleBuilder:
     """Register hosted Python lifecycle callbacks by method name.
 
@@ -271,4 +361,4 @@ class OperatorLifecycleBuilder:
 
     def optional(self, stage: LifecycleStage, method: str) -> OperatorLifecycleBuilder: ...
 
-__all__: list[str] = ['GraphLifecycleBuilder', 'LifecycleAccessPolicy', 'LifecycleControlHandle', 'LifecycleContext', 'LifecycleOperatorRef', 'LifecycleStage', 'LifecycleStatus', 'LifecycleTransactionState', 'LifecycleTransitionPhase', 'LifecycleTransactionOptions', 'LifecycleRestartOptions', 'LifecycleRestartReceipt', 'LifecycleRestartReceiptView', 'OperatorLifecycleBuilder']
+__all__: list[str] = ['GraphLifecycleBuilder', 'LifecycleAccessPolicy', 'LifecycleControlHandle', 'LifecycleContext', 'LifecycleOperatorRef', 'LifecycleStage', 'LifecycleStatus', 'LifecycleTransactionState', 'LifecycleTransitionPhase', 'LifecycleTransactionOptions', 'LifecycleRestartAdmission', 'LifecycleRestartAdmissionOptions', 'LifecycleRestartAdmissionView', 'LifecycleRestartOptions', 'LifecycleRestartReceipt', 'LifecycleRestartReceiptView', 'OperatorLifecycleBuilder']

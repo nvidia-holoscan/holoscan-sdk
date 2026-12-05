@@ -184,7 +184,7 @@ test asserts on are written by exactly one thread.
 
 ## HSDK 4.x comparison
 
-| Concern | HSDK 4.x | HSDK 5.0 |
+| Concern | HSDK 4.x | HSDK 5.x |
 |---|---|---|
 | Data-dependent activation | `BooleanCondition` toggled imperatively from operator code, or a custom `Condition` subclass | `OnPredicate` trigger with a typed evaluator declared in `contract()` |
 | When the condition is checked | Scheduler polls condition state; no declared evaluation source | Explicit `evaluate_on`: `OnInputUpdate{driver}`, or `OnClock{.period}` with optional selector-governed typed inputs |
@@ -193,7 +193,7 @@ test asserts on are written by exactly one thread.
 
 Rationale: a 4.x `BooleanCondition` was mutable shared state — the decision
 logic lived outside the graph description, could not be inspected in a
-compiled plan, and mixed "what is true" with "when to fire". The 5.0 trigger
+compiled plan, and mixed "what is true" with "when to fire". The 5.x trigger
 makes all three parts (evaluation source, predicate, firing rule) declarative
 plan records, so the same gating logic is inspectable, replayable, and
 admissible under constrained deployment profiles.

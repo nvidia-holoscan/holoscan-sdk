@@ -36,6 +36,7 @@ struct ReadinessSourceAccess {
   [[nodiscard]] static DoorbellSourceRef ref(const DoorbellSource& source) noexcept {
     return source.ref_;
   }
+
   [[nodiscard]] static SpinSourceRef ref(const SpinSource& source) noexcept { return source.ref_; }
 
   [[nodiscard]] static NotificationSender make_sender(

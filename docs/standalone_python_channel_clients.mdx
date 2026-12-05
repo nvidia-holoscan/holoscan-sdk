@@ -320,6 +320,19 @@ Tensor endpoints even when their backing memory is host-resident.
 | `ResourceExhaustedError` | A finite pool or bounded resource is exhausted | Release held resources before retrying. |
 | `IncompatibleError` | Payload, schema, Tensor, or catalog identity does not match | Rebuild from matching artifacts; retry cannot repair it. |
 
+## Combine Channel output with an owning run
+
+`examples/external_readiness/async_readiness.py` connects a native FD-driven Python operator to
+`hs.channel.aio.Subscriber` through an exact endpoint catalog. The endpoint declares queue depth
+eight and one borrowed sample; the coroutine releases each sample before receiving the next.
+Native FD readiness makes the operator eligible; Channel asyncio readiness makes its output
+available to the application. These are separate stages with separate finite bounds.
+
+Own the graph session with `async with hs.run_async(...)`; await `wait_async` for joined cleanup.
+Cancelling a passive session waiter does not stop the graph. See
+[Python running and signals](/holoscan/sdk-user-guide/python/running-and-signals#asyncio-ownership-and-passive-waits)
+for cancellation and terminal-versus-joined behavior.
+
 ## Recap
 
 - Create `hs.channel.Runtime` only in a process outside a graph and keep it

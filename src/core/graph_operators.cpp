@@ -12,6 +12,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cstdint>
@@ -41,7 +42,9 @@
 #include "parameter_input_internal.hpp"
 #include "plan_record_contracts.hpp"
 #include "port_configuration_internal.hpp"
+#include "tensor_fact_names.hpp"
 #include "tensor_field_configuration_internal.hpp"
+#include "tensor_preservation_default.hpp"
 
 namespace holoscan::detail {
 namespace {
@@ -195,6 +198,14 @@ namespace {
     return make_unexpected(tensor_field_graph_error(
         ErrorCode::kInvalidArgument, "GRAPH_TENSOR_MEMORY_KIND_DERIVATION_INVALID", field));
   }
+  // An element type is a logical fact, so unlike a memory kind it needs no Runtime pool.
+  if (field.tensor_dtype_expression &&
+      (metadata.direction != PortDirection::kOutput || !field.tensor_contract ||
+       field.tensor_contract->representation.dtype ||
+       (field.tensor_layout && field.tensor_layout->dtype))) {
+    return make_unexpected(tensor_field_graph_error(
+        ErrorCode::kInvalidArgument, "GRAPH_TENSOR_DTYPE_DERIVATION_INVALID", field));
+  }
   return {};
 }
 
@@ -210,14 +221,14 @@ namespace {
   if (metadata.descriptor_tensor_field_count > 1U &&
       (metadata.tensor_layout || metadata.memory_conversion || metadata.tensor_allocation ||
        metadata.payload_options || metadata.tensor_byte_span_expression ||
-       metadata.tensor_memory_kind_expression)) {
+       metadata.tensor_memory_kind_expression || metadata.tensor_dtype_expression)) {
     return make_unexpected(
         graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_FIELD_SCOPE_REQUIRED"));
   }
   if (metadata.descriptor_tensor_field_count == 1U && !metadata.tensor_fields.empty() &&
       (metadata.tensor_layout || metadata.memory_conversion || metadata.tensor_allocation ||
        metadata.payload_options || metadata.tensor_byte_span_expression ||
-       metadata.tensor_memory_kind_expression)) {
+       metadata.tensor_memory_kind_expression || metadata.tensor_dtype_expression)) {
     return make_unexpected(
         graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_FIELD_SCOPE_CONFLICT"));
   }
@@ -321,6 +332,198 @@ namespace {
   return make_unexpected(graph_error(ErrorCode::kInvalidArgument, "PORT_RATE_REFERENCE_INVALID"));
 }
 
+// Enum field constraints belong to the port's own schema, name each field once, and list only
+// named values. Explicit preservation supplies the field alone; conditional preservation may
+// supply a nullable projection's unstated case. Both name a same-Operator input.
+[[nodiscard]] expected<void, Error> validate_field_constraints(
+    const OperatorSpecCompilerAccess::PortMetadata& metadata) {
+  if (metadata.field_constraint_error.code != ErrorCode::kSuccess)
+    return make_unexpected(metadata.field_constraint_error);
+  const auto field_error = [&](std::string_view token, std::uint16_t id, std::string_view field) {
+    auto error = graph_error(ErrorCode::kInvalidArgument, token);
+    error.message += " port=" + std::string{metadata.name} + " field=" + std::string{field};
+    const auto source = std::ranges::find_if(metadata.field_constraints, [&](const auto& item) {
+      return item.record.field_id == id && item.expression.has_value();
+    });
+    if (source != metadata.field_constraints.end()) {
+      const auto& dependency = source->expression->parameter;
+      error.message += " parameter=" + (dependency ? dependency.path() : "<invalid>");
+    }
+    error.message += "; choose one literal, preserved, or Parameter-derived source for this field";
+    return make_unexpected(std::move(error));
+  };
+  const auto parameter_source = [&](std::uint16_t id) {
+    return std::ranges::any_of(metadata.field_constraints, [&](const auto& item) {
+      return item.record.field_id == id && item.expression.has_value();
+    });
+  };
+  if (metadata.preserve_unstated_fields || !metadata.preserved_fields.empty()) {
+    if (metadata.direction != PortDirection::kOutput ||
+        metadata.preservation_requested_input.empty())
+      return make_unexpected(graph_error(
+          ErrorCode::kInvalidArgument,
+          fmt::format("GRAPH_FIELD_PRESERVATION_INVALID output={}; preserve fields from a "
+                      "declared input of the same Operator",
+                      metadata.name)));
+    const bool different_schema =
+        metadata.preserves_input_name.empty() ||
+        (metadata.preserve_unstated_fields &&
+         metadata.preserved_field_schema_type != metadata.local_type_token) ||
+        std::ranges::any_of(metadata.preserved_fields, [&](const auto& field) {
+          return field.schema_type_token != metadata.local_type_token;
+        });
+    if (different_schema)
+      return make_unexpected(graph_error(
+          ErrorCode::kInvalidArgument,
+          fmt::format("GRAPH_FIELD_PRESERVATION_INVALID output={} input={} output_schema={} "
+                      "input_schema={}; field preservation requires the same schema on both ports",
+                      metadata.name,
+                      metadata.preservation_requested_input,
+                      metadata.payload_identity.schema
+                          ? metadata.payload_identity.schema->canonical_name
+                          : std::string_view{"<non-schema>"},
+                      metadata.preservation_input_schema)));
+  }
+  if (metadata.field_constraints.empty() && metadata.preserved_fields.empty()) {
+    return {};
+  }
+  std::vector<std::uint16_t> field_ids;
+  for (const auto& authored : metadata.field_constraints) {
+    if (authored.schema_type_token != metadata.local_type_token || !authored.valid ||
+        std::ranges::find(field_ids, authored.record.field_id) != field_ids.end()) {
+      return field_error(parameter_source(authored.record.field_id)
+                             ? "GRAPH_FIELD_SOURCE_CONFLICT"
+                             : "GRAPH_FIELD_CONSTRAINT_INVALID",
+                         authored.record.field_id,
+                         authored.record.field_name);
+    }
+    field_ids.push_back(authored.record.field_id);
+  }
+  std::vector<std::uint16_t> preserved_ids;
+  for (const auto& authored : metadata.preserved_fields) {
+    if (authored.schema_type_token != metadata.local_type_token || !authored.valid ||
+        metadata.direction != PortDirection::kOutput || metadata.preserves_input_name.empty() ||
+        std::ranges::find(preserved_ids, authored.record.field_id) != preserved_ids.end() ||
+        (std::ranges::find(field_ids, authored.record.field_id) != field_ids.end() &&
+         !(authored.record.only_if_unstated && parameter_source(authored.record.field_id)))) {
+      return field_error(parameter_source(authored.record.field_id)
+                             ? "GRAPH_FIELD_SOURCE_CONFLICT"
+                             : "GRAPH_FIELD_PRESERVATION_INVALID",
+                         authored.record.field_id,
+                         authored.record.field_name);
+    }
+    field_ids.push_back(authored.record.field_id);
+    preserved_ids.push_back(authored.record.field_id);
+  }
+  return {};
+}
+
+// Lifecycle-bound facts bind at Discover, before storage is allocated or readiness is published,
+// on a port whose setup declaration is the envelope the binding refines; an input that declares
+// none starts from any Tensor. A fact cannot be both bound and preserved from an input.
+[[nodiscard]] expected<void, Error> validate_lifecycle_tensor_facts(
+    const OperatorSpecCompilerAccess::PortMetadata& metadata) {
+  const auto& authored = metadata.lifecycle_tensor;
+  if (authored.facts == 0U && !authored.stage) {
+    return {};
+  }
+  const bool tensor_port = metadata.tensor_contract.has_value() || metadata.tensor_layout;
+  // Facts bind only on bare Tensor ports, whose connections the compiler proves one Tensor at a
+  // time.
+  if (authored.conflicting || authored.stage != LifecycleStage::kDiscover ||
+      metadata.payload_identity.kind != PayloadIdentityKind::kTensor || authored.facts == 0U ||
+      (authored.facts & ~static_cast<std::uint32_t>(kLifecycleBindableTensorFacts)) != 0U ||
+      (authored.facts & metadata.preserved_tensor_facts) != 0U ||
+      (metadata.direction == PortDirection::kOutput && !tensor_port)) {
+    return make_unexpected(
+        graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_LIFECYCLE_BINDING_INVALID"));
+  }
+  return {};
+}
+
+// Fact names as the preservation APIs and diagnostics spell them.
+// A preserving output names a same-Operator input and leaves the preserved facts undeclared, so
+// the connected producer is their only source. A schema can preserve facts only on its one field.
+[[nodiscard]] expected<void, Error> validate_tensor_preservation(
+    const OperatorSpecCompilerAccess::PortMetadata& metadata) {
+  if (metadata.preserved_tensor_facts == 0U && !metadata.preserve_unstated_tensor_facts) {
+    return {};
+  }
+  if (metadata.preserves_input_name.empty() || metadata.direction != PortDirection::kOutput) {
+    return make_unexpected(
+        graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_PRESERVATION_INVALID"));
+  }
+  if (metadata.descriptor_tensor_field_count > 1U) {
+    return make_unexpected(
+        graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_PRESERVATION_UNSUPPORTED"));
+  }
+  const TensorContractRecord* contract =
+      metadata.tensor_contract ? &*metadata.tensor_contract
+      : metadata.tensor_fields.size() == 1U &&
+              metadata.tensor_fields.front().configuration.tensor_contract
+          ? &*metadata.tensor_fields.front().configuration.tensor_contract
+          : nullptr;
+  const auto facts = static_cast<TensorFact>(metadata.preserved_tensor_facts);
+  const auto authored = [](TensorContractValueOrigin origin) {
+    return origin == TensorContractValueOrigin::kAuthored;
+  };
+  // Name the output, the input and every fact in conflict, so the declaration to change is clear.
+  const auto conflict = [&](std::string_view detail, std::string_view remedy) {
+    return make_unexpected(graph_error(
+        ErrorCode::kInvalidArgument,
+        fmt::format("GRAPH_TENSOR_PRESERVATION_CONFLICT output={} input={} {} remedy={}",
+                    diagnostic_display_text(metadata.name),
+                    diagnostic_display_text(metadata.preserves_input_name),
+                    detail,
+                    remedy)));
+  };
+  const PortConfigurationRecord ownership{
+      .tensor_contract = contract ? std::optional{*contract} : std::nullopt,
+      .tensor_byte_span_expression = metadata.tensor_byte_span_expression,
+      .tensor_memory_kind_expression = metadata.tensor_memory_kind_expression,
+      .tensor_dtype_expression = metadata.tensor_dtype_expression,
+      .lifecycle_tensor_facts = metadata.lifecycle_tensor.facts,
+  };
+  const auto selected =
+      facts | (metadata.preserve_unstated_tensor_facts ? default_preserved_tensor_facts(ownership)
+                                                       : static_cast<TensorFact>(0U));
+  if (!metadata.preserved_axis_layouts.empty() &&
+      !contains_tensor_facts(selected, TensorFact::kAxisLayout)) {
+    return conflict("facts=axis_layout reason=the preservation selection excludes axis_layout",
+                    "select TensorFact::kAxisLayout explicitly or remove the preservation map");
+  }
+  if (contract == nullptr)
+    return {};
+  const auto& declared = contract->representation;
+  if (!contract->alternatives.empty() && metadata.preserved_tensor_facts != 0U) {
+    return conflict("reason=an output that declares a family of forms cannot also preserve facts",
+                    "declare one form on the output, or drop preserves() and declare the family");
+  }
+  const std::array checks{
+      std::pair{TensorFact::kMemoryKind, declared.memory_kind.has_value()},
+      std::pair{TensorFact::kDtype, declared.dtype.has_value()},
+      std::pair{TensorFact::kRank, declared.rank.has_value()},
+      std::pair{TensorFact::kStrides, declared.strides.has_value()},
+      std::pair{TensorFact::kBounds,
+                authored(contract->origins.max_rank) || authored(contract->origins.max_byte_span) ||
+                    !contract->axes.empty()},
+      std::pair{TensorFact::kAxisLayout, declared.axis_layout.has_value()},
+  };
+  std::string conflicting;
+  for (const auto& [fact, stated] : checks) {
+    if (stated && contains_tensor_facts(facts, fact)) {
+      conflicting += (conflicting.empty() ? "" : ",") + std::string{tensor_fact_name(fact)};
+    }
+  }
+  if (!conflicting.empty()) {
+    return conflict(
+        "facts=" + conflicting + " reason=the output both declares and preserves these facts",
+        "drop them from the output's own declaration or from preserves(); to state a preserved "
+        "fact for this application, use graph.configure(...).produces_tensor()");
+  }
+  return {};
+}
+
 // Port metadata validation is kept as one ordered fail-closed funnel so each declaration is
 // rejected before any Graph-owned state is committed.
 [[nodiscard]] expected<void, Error>
@@ -331,6 +534,14 @@ validate_port_metadata(  // NOLINT(readability-function-cognitive-complexity)
     return rate;
   }
   if (metadata.tensor_contract_error.code != ErrorCode::kSuccess) {
+    // An empty spec is rejected rather than read as "any Tensor"; omitting it says that.
+    if (metadata.tensor_contract_error.message == "GRAPH_TENSOR_CONTRACT_EMPTY") {
+      return make_unexpected(Error{
+          metadata.tensor_contract_error.code,
+          fmt::format("GRAPH_TENSOR_CONTRACT_EMPTY: port '{}' declares a Tensor contract with no "
+                      "facts; omit the declaration when the port accepts any Tensor",
+                      metadata.name)});
+    }
     return make_unexpected(metadata.tensor_contract_error);
   }
   auto tensor_fields = validate_tensor_field_metadata(metadata);
@@ -406,6 +617,14 @@ validate_port_metadata(  // NOLINT(readability-function-cognitive-complexity)
     return make_unexpected(
         graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_MEMORY_KIND_DERIVATION_INVALID"));
   }
+  if (metadata.tensor_dtype_expression &&
+      (metadata.direction != PortDirection::kOutput || !metadata.tensor ||
+       metadata.payload_identity.kind != PayloadIdentityKind::kTensor ||
+       !metadata.tensor_contract || metadata.tensor_contract->representation.dtype ||
+       (metadata.tensor_layout && metadata.tensor_layout->dtype))) {
+    return make_unexpected(
+        graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_DTYPE_DERIVATION_INVALID"));
+  }
   if (metadata.payload_options) {
     auto options = validate_payload_options(
         *metadata.payload_options, metadata.payload_identity, metadata.tensor_layout);
@@ -466,6 +685,7 @@ namespace {
                         candidate.runtime_type_ops->generic_loan_slot_size_bytes)
                   : 0U) &&
          existing.record.descriptor_tensor_field_count == candidate.descriptor_tensor_field_count &&
+         existing.record.descriptor_tensor_field_id == candidate.descriptor_tensor_field_id &&
          setup.queue_depth == candidate_setup.queue_depth &&
          setup.max_emits_per_compute == candidate_setup.max_emits_per_compute &&
          setup.late_joiner_history_depth == candidate_setup.late_joiner_history_depth &&
@@ -474,6 +694,15 @@ namespace {
          setup.declared_expected_rate == candidate_setup.declared_expected_rate &&
          setup.follows_input == candidate_setup.follows_input &&
          setup.follows_ratio == candidate_setup.follows_ratio &&
+         setup.preserves_input == candidate_setup.preserves_input &&
+         setup.preserved_tensor_facts == candidate_setup.preserved_tensor_facts &&
+         setup.preserve_unstated_tensor_facts == candidate_setup.preserve_unstated_tensor_facts &&
+         setup.preserved_axis_layouts == candidate_setup.preserved_axis_layouts &&
+         setup.field_constraints == candidate_setup.field_constraints &&
+         setup.lifecycle_tensor_stage == candidate_setup.lifecycle_tensor_stage &&
+         setup.lifecycle_tensor_facts == candidate_setup.lifecycle_tensor_facts &&
+         setup.preserved_fields == candidate_setup.preserved_fields &&
+         setup.preserve_unstated_fields == candidate_setup.preserve_unstated_fields &&
          setup.lifecycle_binding_stage == candidate_setup.lifecycle_binding_stage &&
          setup.declared_max_nominal_rate == candidate_setup.declared_max_nominal_rate &&
          setup.diagnostic_alias == candidate_setup.diagnostic_alias &&
@@ -489,6 +718,7 @@ namespace {
                candidate_setup.tensor_allocation->max_byte_span)) &&
          setup.tensor_byte_span_expression == candidate_setup.tensor_byte_span_expression &&
          setup.tensor_memory_kind_expression == candidate_setup.tensor_memory_kind_expression &&
+         setup.tensor_dtype_expression == candidate_setup.tensor_dtype_expression &&
          payload_options_equal(setup.payload_options, candidate_setup.payload_options) &&
          setup.accepts_projected_tensor == candidate_setup.accepts_projected_tensor &&
          tensor_field_configuration_equal(setup.tensor_fields, candidate_setup.tensor_fields);
@@ -500,8 +730,8 @@ namespace {
 
 [[nodiscard]] bool source_equal(const ReadinessSourceDeclarationRecord& existing,
                                 const OperatorSpecCompilerAccess::SourceMetadata& candidate) {
-  return existing.kind == candidate.kind && existing.name == candidate.name &&
-         existing.requested_capacity == candidate.capacity &&
+  return existing.binding == candidate.binding && existing.kind == candidate.kind &&
+         existing.name == candidate.name && existing.requested_capacity == candidate.capacity &&
          existing.requested_sender_reference_capacity == candidate.sender_reference_capacity &&
          clock_key_equal(existing.requested_clock, candidate.clock) &&
          existing.wake_requirement == (candidate.kind == ReadinessSourceKind::kSpin
@@ -616,8 +846,30 @@ graph_register_operator(  // NOLINT(readability-function-cognitive-complexity)
   for (std::size_t index = 0; index < OperatorSpecCompilerAccess::port_count(spec); ++index) {
     const auto metadata = OperatorSpecCompilerAccess::port(spec, index);
     auto valid = validate_port_metadata(metadata);
-    if (!valid)
+    if (!valid) {
+      if (valid.error().message.starts_with("GRAPH_FIELD_PRESERVATION_INVALID") ||
+          valid.error().message.starts_with("GRAPH_TENSOR_PRESERVATION_INVALID")) {
+        if (valid.error().message.find(" output=") == std::string::npos)
+          valid.error().message +=
+              fmt::format(" output={}", diagnostic_display_text(metadata.name));
+        valid.error().message += fmt::format(" operator={}", diagnostic_display_text(name));
+      }
       return make_unexpected(std::move(valid.error()));
+    }
+    auto preserved = validate_tensor_preservation(metadata);
+    if (!preserved) {
+      preserved.error().message += fmt::format(" operator={}", diagnostic_display_text(name));
+      return make_unexpected(std::move(preserved.error()));
+    }
+    auto fields = validate_field_constraints(metadata);
+    if (!fields) {
+      fields.error().message += fmt::format(" operator={}", diagnostic_display_text(name));
+      return make_unexpected(std::move(fields.error()));
+    }
+    auto lifecycle = validate_lifecycle_tensor_facts(metadata);
+    if (!lifecycle) {
+      return make_unexpected(std::move(lifecycle.error()));
+    }
     auto follows = validate_follows_reference(spec, metadata);
     if (!follows) {
       return make_unexpected(std::move(follows.error()));
@@ -716,6 +968,7 @@ graph_register_operator(  // NOLINT(readability-function-cognitive-complexity)
       .factory = std::move(factory),
       .prototype = std::shared_ptr<OperatorBase>(std::move(prototype)),
       .vertex = vertex,
+      .resource_bindings = OperatorSpecCompilerAccess::resource_bindings(spec),
   };
   storage.ports.reserve(OperatorSpecCompilerAccess::port_count(spec));
   std::vector<GraphPortId> port_ids;
@@ -732,6 +985,7 @@ graph_register_operator(  // NOLINT(readability-function-cognitive-complexity)
       .operator_host = host_metadata.kind,
       .serialization_domain = std::string(host_metadata.serialization_domain),
       .cuda_graph_capture_eligible = OperatorSpecCompilerAccess::cuda_graph_capture_eligible(spec),
+      .resources = OperatorSpecCompilerAccess::resource_facts(spec),
   });
   GraphMutationRollback::checkpoint(*state);
   state->vertex_names_.emplace(name);
@@ -761,6 +1015,7 @@ graph_register_operator(  // NOLINT(readability-function-cognitive-complexity)
                               metadata.runtime_type_ops->generic_loan_slot_size_bytes)
                         : 0U,
                 .descriptor_tensor_field_count = metadata.descriptor_tensor_field_count,
+                .descriptor_tensor_field_id = metadata.descriptor_tensor_field_id,
                 .setup = setup_port_configuration(metadata, follows_input),
             },
         .handle_identity = std::make_shared<std::byte>(),
@@ -806,6 +1061,7 @@ graph_register_operator(  // NOLINT(readability-function-cognitive-complexity)
                                 ? ReadinessWakeRequirement::kBusyPollRequired
                                 : ReadinessWakeRequirement::kDeploymentSelected,
         .referenced = false,
+        .binding = source.binding,
     });
     GraphMutationRollback::checkpoint(*state);
   }
@@ -1344,6 +1600,14 @@ graph_set_operator_params(  // NOLINT(readability-function-cognitive-complexity)
       return make_unexpected(graph_error(ErrorCode::kInvalidArgument, "GRAPH_PORT_ALREADY_OWNED"));
     }
     declarations.push_back(metadata.declaration);
+  }
+  const auto resource_vertex = std::ranges::find(state->vertices_, vertex, &VertexRecord::id);
+  if (resource_vertex == state->vertices_.end() ||
+      resource_vertex->resources != OperatorSpecCompilerAccess::resource_facts(spec) ||
+      !OperatorSpecCompilerAccess::resource_bindings_match(
+          state->operators_[index].resource_bindings, spec)) {
+    return make_unexpected(
+        graph_error(ErrorCode::kIncompatible, "GRAPH_PARAMETER_RESOURCE_CHANGED"));
   }
   std::vector<ReadinessSourceDeclarationRecord*> existing_sources;
   for (auto& source : state->readiness_sources_) {

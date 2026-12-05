@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import holoscan_visualization.operators as visualization_operators
@@ -21,8 +22,11 @@ import pytest
 from holoscan_visualization.operators import (
     ClockTrigger,
     ColorSpace,
+    CompositorOp,
     CudaSink,
+    DirectDisplayOp,
     ExclusiveDisplaySink,
+    FullscreenWindowDisplayOp,
     GeometryLayer,
     GeometryTopology,
     HolovizOp,
@@ -33,6 +37,7 @@ from holoscan_visualization.operators import (
     PresentMode,
     TextLayer,
     ViewTransform,
+    WindowDisplayOp,
     WindowSink,
     YuvModel,
     YuvRange,
@@ -61,6 +66,15 @@ _WIRE_ENUMS = (ImageFormat, PresentMode, ColorSpace, YuvModel, YuvRange, Geometr
 # Resolve the payload by its stable registry identity so this provider test does not depend on
 # whether an aggregate package has published the optional ``hs.schema.Image`` convenience facade.
 _IMAGE_PAYLOAD = hs.payload.resolve("holoscan.schema.Image")
+
+# Every operator the provider registers, as its facade name; adding an operator adds one entry.
+_OPERATOR_NAMES = (
+    "HolovizOp",
+    "DirectDisplayOp",
+    "WindowDisplayOp",
+    "FullscreenWindowDisplayOp",
+    "CompositorOp",
+)
 
 
 def image_layer(name: str = "video") -> dict[str, object]:
@@ -124,15 +138,16 @@ def image_boundary(*, bits: int, shape: tuple[int, ...]) -> hs.tensor.TensorBoun
 # REQ: PY-API-016
 def test_fresh_import_initializes_only_the_module_owned_catalog():
     # Key setup: Inspect the registry before and after importing the Visualization provider.
-    script = """
+    script = f"""
 import holoscan
 from holoscan._core import _registered_operator_names
 
 assert 'holoscan.visualization.HolovizOp' not in _registered_operator_names()
-from holoscan_visualization.operators import HolovizOp
-assert HolovizOp.name == 'holoscan.visualization.HolovizOp'
-assert 'holoscan.visualization.HolovizOp' in _registered_operator_names()
-assert set(_registered_operator_names()) == {'holoscan.visualization.HolovizOp'}
+import holoscan_visualization.operators as operators
+names = {_OPERATOR_NAMES!r}
+for name in names:
+    assert getattr(operators, name).name == f'holoscan.visualization.{{name}}'
+assert set(_registered_operator_names()) == {{f'holoscan.visualization.{{name}}' for name in names}}
 """
 
     # Key assertion: Core stays provider-neutral and the provider installs only its own row.
@@ -158,9 +173,9 @@ assert set(_registered_operator_names()) == {'holoscan.visualization.HolovizOp'}
         {
             "port_name": "segmentation",
             "kind": "lut",
-            "lut_size": 256,
             "max_width": 640,
             "max_height": 480,
+            "color_lut": [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0]],
         },
     ],
 )
@@ -571,35 +586,38 @@ def test_numeric_and_descriptor_invariants_fail_at_authoring():
         )
 
 
-# REQ: PY-API-018
-def test_runtime_and_committed_stub_call_signatures_match():
-    # Key setup: Read the facade's committed stub and locate its callable declaration.
-    stub_path = (
-        Path(__file__).resolve().parents[1]
-        / "holoscan_visualization"
-        / "operators"
-        / "__init__.pyi"
-    )
-    tree = ast.parse(stub_path.read_text(encoding="utf-8"))
+def _stub_call_signature(facade_name: str) -> tuple[list[str], set[str]]:
+    """Return the committed stub's __call__ parameter names and required keywords."""
+
+    tree = ast.parse(_STUB_PATH.read_text(encoding="utf-8"))
     facade = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "_HolovizOpType"
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == facade_name
     )
     call = next(
         node
         for node in facade.body
         if isinstance(node, ast.FunctionDef) and node.name == "__call__"
     )
-    stub_names = [argument.arg for argument in call.args.args[1:]] + [
+    names = [argument.arg for argument in call.args.args[1:]] + [
         argument.arg for argument in call.args.kwonlyargs
     ]
-    stub_required = {
+    required = {
         argument.arg
         for argument, default in zip(call.args.kwonlyargs, call.args.kw_defaults, strict=True)
         if default is None
     }
-    runtime = inspect.signature(HolovizOp)
+    return names, required
+
+
+# REQ: PY-API-018
+@pytest.mark.parametrize(
+    ("facade", "facade_name"),
+    [(getattr(visualization_operators, name), f"_{name}Type") for name in _OPERATOR_NAMES],
+)
+def test_runtime_and_committed_stub_call_signatures_match(facade, facade_name):
+    # Key setup: Read the facade's committed stub and locate its callable declaration.
+    stub_names, stub_required = _stub_call_signature(facade_name)
+    runtime = inspect.signature(facade)
 
     # Key assertion: Manual facade and manual stub expose the same names and required keywords.
     assert list(runtime.parameters) == stub_names
@@ -609,6 +627,162 @@ def test_runtime_and_committed_stub_call_signatures_match():
         if parameter.kind is inspect.Parameter.KEYWORD_ONLY
         and parameter.default is inspect.Parameter.empty
     } == stub_required
+
+
+# REQ: PY-API-003
+def test_direct_display_op_declares_one_input_and_defaults_every_parameter():
+    # Key setup: Author DirectDisplayOp with no arguments and with every argument.
+    graph = hs.Graph("visualization-direct-display")
+    default = DirectDisplayOp(graph, "display")
+    configured = DirectDisplayOp(
+        graph,
+        "configured",
+        display_name="DP-2",
+        width=1920,
+        height=1080,
+        refresh_hz=144,
+        present_mode="immediate",
+    )
+
+    # Key assertion: Both instances expose the single "input" port; nothing is required.
+    assert default.input.direction is hs.PortDirection.INPUT
+    assert configured.input.direction is hs.PortDirection.INPUT
+    assert DirectDisplayOp.required_parameters == frozenset()
+    assert set(DirectDisplayOp.parameters) == {
+        "display_name",
+        "width",
+        "height",
+        "refresh_hz",
+        "present_mode",
+    }
+    assert not hasattr(core_operators, "DirectDisplayOp")
+
+
+# REQ: PY-API-003
+def test_direct_display_op_rejects_unknown_present_modes_at_authoring():
+    graph = hs.Graph("visualization-direct-display-invalid")
+
+    # Key assertion: An unknown label fails authoring and leaves no operator behind.
+    with pytest.raises(Exception, match="present_mode"):
+        DirectDisplayOp(graph, "display", present_mode="vsync")
+    DirectDisplayOp(graph, "display")
+
+
+# REQ: PY-API-003
+def test_window_display_op_declares_one_input_and_defaults_every_parameter():
+    # Key setup: Author WindowDisplayOp with no arguments and with every argument.
+    graph = hs.Graph("visualization-window-display")
+    default = WindowDisplayOp(graph, "window")
+    configured = WindowDisplayOp(
+        graph,
+        "configured",
+        title="Camera",
+        width=640,
+        height=480,
+        resizable=True,
+        present_mode="immediate",
+    )
+
+    # Key assertion: Both instances expose the single "input" port; nothing is required.
+    assert default.input.direction is hs.PortDirection.INPUT
+    assert configured.input.direction is hs.PortDirection.INPUT
+    assert WindowDisplayOp.required_parameters == frozenset()
+    assert set(WindowDisplayOp.parameters) == {
+        "title",
+        "width",
+        "height",
+        "resizable",
+        "present_mode",
+    }
+    assert not hasattr(core_operators, "WindowDisplayOp")
+
+
+# REQ: PY-API-003
+def test_window_display_op_rejects_unknown_present_modes_at_authoring():
+    graph = hs.Graph("visualization-window-display-invalid")
+
+    # Key assertion: An unknown label fails authoring and leaves no operator behind.
+    with pytest.raises(Exception, match="present_mode"):
+        WindowDisplayOp(graph, "window", present_mode="vsync")
+    WindowDisplayOp(graph, "window")
+
+
+# REQ: PY-API-003
+def test_fullscreen_window_display_op_declares_one_input_and_defaults_every_parameter():
+    # Key setup: Author FullscreenWindowDisplayOp with no arguments and with every argument.
+    graph = hs.Graph("visualization-fullscreen-window-display")
+    default = FullscreenWindowDisplayOp(graph, "display")
+    configured = FullscreenWindowDisplayOp(
+        graph,
+        "configured",
+        display_name="DP-2",
+        width=2560,
+        height=1440,
+        refresh_hz=144,
+        present_mode="fifo",
+    )
+
+    # Key assertion: Both instances expose the single "input" port; nothing is required.
+    assert default.input.direction is hs.PortDirection.INPUT
+    assert configured.input.direction is hs.PortDirection.INPUT
+    assert FullscreenWindowDisplayOp.required_parameters == frozenset()
+    assert set(FullscreenWindowDisplayOp.parameters) == {
+        "display_name",
+        "width",
+        "height",
+        "refresh_hz",
+        "present_mode",
+    }
+    assert not hasattr(core_operators, "FullscreenWindowDisplayOp")
+
+
+# REQ: PY-API-003
+def test_fullscreen_window_display_op_rejects_unknown_present_modes_at_authoring():
+    graph = hs.Graph("visualization-fullscreen-window-display-invalid")
+
+    # Key assertion: An unknown label fails authoring and leaves no operator behind.
+    with pytest.raises(Exception, match="present_mode"):
+        FullscreenWindowDisplayOp(graph, "display", present_mode="vsync")
+    FullscreenWindowDisplayOp(graph, "display")
+
+
+# REQ: PY-API-003
+def test_compositor_op_declares_one_port_per_layer_and_defaults_every_parameter():
+    # Key setup: Author CompositorOp with no arguments and with every argument.
+    graph = hs.Graph("visualization-compositor")
+    default = CompositorOp(graph, "compositor")
+    configured = CompositorOp(
+        graph, "configured", input_count=5, max_input_age=timedelta(milliseconds=250)
+    )
+
+    # Key assertion: Ports input_0 .. input_<N-1> plus output exist; nothing is required.
+    assert default.input_0.direction is hs.PortDirection.INPUT
+    assert default.input_1.direction is hs.PortDirection.INPUT
+    assert default.output.direction is hs.PortDirection.OUTPUT
+    assert not hasattr(default, "input_2")
+    assert configured.input_4.direction is hs.PortDirection.INPUT
+    assert CompositorOp.required_parameters == frozenset()
+    assert set(CompositorOp.parameters) == {"input_count", "max_input_age"}
+    assert not hasattr(core_operators, "CompositorOp")
+
+
+# REQ: PY-API-003
+@pytest.mark.parametrize(
+    ("arguments", "field"),
+    [
+        ({"input_count": 0}, "input_count"),
+        ({"input_count": 33}, "input_count"),
+        ({"max_input_age": timedelta(0)}, "max_input_age"),
+        ({"max_input_age": timedelta(microseconds=-1)}, "max_input_age"),
+    ],
+)
+def test_compositor_op_rejects_out_of_range_arguments_at_authoring(arguments, field):
+    graph = hs.Graph("visualization-compositor-invalid")
+
+    # Key assertion: An out-of-range argument fails authoring and leaves no operator behind.
+    with pytest.raises(Exception, match=field):
+        CompositorOp(graph, "compositor", **arguments)
+    CompositorOp(graph, "compositor")
 
 
 def parity_plan(layer: object, sink: object, trigger: object) -> str:
@@ -759,7 +933,12 @@ def test_window_sink_fullscreen_fields_are_authorable():
             max_primitives=16,
         ),
         TextLayer(port_name="labels", max_glyphs=128, normalized_coordinates=True),
-        LutLayer(port_name="segmentation", lut_size=256, max_width=640, max_height=480),
+        LutLayer(
+            port_name="segmentation",
+            max_width=640,
+            max_height=480,
+            color_lut=[(0.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 1.0)],
+        ),
     ],
 )
 def test_every_typed_layer_kind_declares_its_instance_port(layer):
@@ -831,6 +1010,23 @@ def test_typed_triggers_match_dict_triggers():
             layers=[typed_image_layer()],
             sink=typed_window_sink(),
             trigger=LayerTrigger(layer=1),
+        )
+    # A trigger may name its layer by port name instead of by index.
+    named_layer = HolovizOp(
+        graph,
+        "named-layer",
+        layers=[typed_image_layer("named-primary"), typed_image_layer("named-overlay")],
+        sink=typed_window_sink(),
+        trigger=LayerTrigger(layer="named-overlay"),
+    )
+    assert named_layer.graph_valid
+    with pytest.raises(hs.errors.InvalidArgumentError, match=r"TRIGGER_LAYER_UNKNOWN.*'missing'"):
+        HolovizOp(
+            graph,
+            "layer-unknown-name",
+            layers=[typed_image_layer()],
+            sink=typed_window_sink(),
+            trigger=LayerTrigger(layer="missing"),
         )
     with pytest.raises(hs.errors.InvalidArgumentError, match=r"VALUE_INVALID.*period_ns"):
         HolovizOp(
@@ -1097,6 +1293,7 @@ def test_none_valued_optional_fields_are_omitted_and_defaults_match_cpp():
         "max_width": 640,
         "max_height": 480,
         "color_space": "pass_through",
+        "opacity": 1.0,
     }
     assert clock == {"kind": "clock"}
     assert LayerTrigger()._holoscan_parameters() == {"kind": "layer", "layer": 0}
@@ -1258,14 +1455,312 @@ def test_typed_declarations_are_frozen_keyword_only_value_objects():
 
 
 # REQ: PY-API-003
+def test_layer_color_and_opacity_are_authorable_and_lower_uniformly():
+    # Key setup: Declare color and opacity on every layer kind, typed and as tagged dictionaries.
+    geometry = GeometryLayer(
+        port_name="boxes",
+        topologies=["rectangle_list"],
+        max_primitives=8,
+        color=[0.0, 1.0, 0.0, 1.0],
+        opacity=0.5,
+    )
+    typed = [
+        ImageLayer(port_name="video", max_width=640, max_height=480, opacity=0.25),
+        geometry,
+        TextLayer(port_name="labels", max_glyphs=64, opacity=0.0),
+        LutLayer(
+            port_name="mask",
+            max_width=640,
+            max_height=480,
+            color_lut=[(0.0, 0.0, 0.0, 1.0)] * 4,
+            opacity=1,
+        ),
+    ]
+    tagged = [
+        {**image_layer(), "opacity": 0.25},
+        {
+            "kind": "geometry",
+            "port_name": "boxes",
+            "topologies": ["rectangle_list"],
+            "max_primitives": 8,
+            "color": (0, 1, 0, 1),
+            "opacity": 0.5,
+        },
+        {"kind": "text", "port_name": "labels", "max_glyphs": 64, "opacity": 0.0},
+        {
+            "kind": "lut",
+            "port_name": "mask",
+            "max_width": 640,
+            "max_height": 480,
+            "color_lut": [[0.0, 0.0, 0.0, 1.0]] * 4,
+            "opacity": 1,
+        },
+    ]
+
+    # Key assertion: Both forms are accepted, and the typed form lowers color as a list.
+    assert geometry.color == (0.0, 1.0, 0.0, 1.0)
+    assert geometry._holoscan_parameters()["color"] == [0.0, 1.0, 0.0, 1.0]
+    assert geometry._holoscan_parameters()["opacity"] == 0.5
+    graph = hs.Graph("visualization-color-opacity")
+    assert HolovizOp(graph, "typed", layers=typed, sink=window_sink()).graph_valid
+    assert HolovizOp(graph, "tagged", layers=tagged, sink=window_sink()).graph_valid
+
+
+# REQ: PY-API-003
+@pytest.mark.parametrize(
+    ("override", "pattern"),
+    [
+        ({"opacity": 2}, r"VALUE_INVALID.*layers\[0\]\.opacity.*accepted=\[0,1\]"),
+        ({"opacity": -0.5}, r"VALUE_INVALID.*layers\[0\]\.opacity"),
+        # Values that round onto the [0,1] endpoints as float32 are still out of range.
+        ({"opacity": 1.00000001}, r"VALUE_INVALID.*layers\[0\]\.opacity"),
+        ({"opacity": -1e-100}, r"VALUE_INVALID.*layers\[0\]\.opacity"),
+        ({"color": [1, 1.00000001, 0, 1]}, r"VALUE_INVALID.*layers\[0\]\.color\[1\]"),
+        ({"color": [0, 0, -1e-100, 1]}, r"VALUE_INVALID.*layers\[0\]\.color\[2\]"),
+        ({"opacity": "half"}, r"TYPE_MISMATCH.*layers\[0\]\.opacity"),
+        ({"color": [1.0, 0.0, 0.0]}, r"VALUE_INVALID.*layers\[0\]\.color.*length=3"),
+        ({"color": [1.0, "red", 0.0, 1.0]}, r"TYPE_MISMATCH.*layers\[0\]\.color\[1\]"),
+        ({"color": [1.0, 0.0, 1.5, 1.0]}, r"VALUE_INVALID.*layers\[0\]\.color\[2\]"),
+        ({"color": 1.0}, r"TYPE_MISMATCH.*layers\[0\]\.color"),
+    ],
+)
+def test_out_of_range_layer_color_and_opacity_fail_at_authoring(override, pattern):
+    # Key setup: Declare one geometry layer with an invalid color or opacity.
+    graph = hs.Graph("visualization-color-opacity-invalid")
+    layer = {
+        "kind": "geometry",
+        "port_name": "boxes",
+        "topologies": ["rectangle_list"],
+        "max_primitives": 8,
+        **override,
+    }
+
+    # Key assertion: The catalog rejects the value with the field path, and no operator is added.
+    with pytest.raises(hs.errors.InvalidArgumentError, match=pattern):
+        HolovizOp(graph, "visualizer", layers=[layer], sink=window_sink())
+    assert "operators=0" in repr(graph)
+
+
+# REQ: PY-API-003
+def test_lut_layer_palette_and_view_are_authorable_and_lower_uniformly():
+    # Key setup: Declare one LUT layer in typed form from caller-owned lists, and the same layer
+    # as a tagged dictionary.
+    palette = [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, 1.0]]
+    view = {"offset_x": 0.5, "scale_x": 0.5}
+    typed = LutLayer(
+        port_name="mask",
+        max_width=64,
+        max_height=32,
+        color_lut=palette,
+        view=view,
+    )
+    palette[1][0] = 0.25  # caller mutation after construction has no effect
+    tagged = {
+        "kind": "lut",
+        "port_name": "mask",
+        "max_width": 64,
+        "max_height": 32,
+        "color_lut": [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, 1.0]],
+        "view": {"offset_x": 0.5, "scale_x": 0.5},
+    }
+
+    # Key assertion: The typed form snapshots the palette as tuples and lowers it as lists that
+    # match the tagged form, and both forms are accepted by the catalog.
+    assert typed.color_lut == ((0.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.5), (0.0, 1.0, 0.0, 1.0))
+    lowered = typed._holoscan_parameters()
+    assert lowered["color_lut"] == tagged["color_lut"]
+    assert lowered["view"] == tagged["view"]
+    graph = hs.Graph("visualization-lut-palette")
+    assert HolovizOp(graph, "typed", layers=[typed], sink=window_sink()).graph_valid
+    assert HolovizOp(graph, "tagged", layers=[tagged], sink=window_sink()).graph_valid
+
+
+# REQ: PY-API-003
+def test_lut_layer_accepts_an_array_palette():
+    # Key setup: Declare the palette as a NumPy (K, 4) array, the form a colormap produces.
+    np = pytest.importorskip("numpy")
+    palette = np.array([[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.5]], dtype=np.float32)
+    typed = LutLayer(port_name="mask", max_width=64, max_height=32, color_lut=palette)
+    palette[1, 0] = 0.25  # caller mutation after construction has no effect
+
+    # Key assertion: The array is snapshotted as hashable tuples, lowers like the list form, and
+    # the catalog accepts it.
+    assert typed.color_lut == ((0.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.5))
+    assert hash(typed) == hash(
+        LutLayer(
+            port_name="mask",
+            max_width=64,
+            max_height=32,
+            color_lut=[[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.5]],
+        )
+    )
+    assert typed._holoscan_parameters()["color_lut"] == [
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.5],
+    ]
+    graph = hs.Graph("visualization-lut-array-palette")
+    assert HolovizOp(graph, "visualizer", layers=[typed], sink=window_sink()).graph_valid
+
+
+# REQ: PY-API-003
+def test_geometry_layer_accepts_an_array_color():
+    # Key setup: Declare the color as a NumPy RGBA vector.
+    np = pytest.importorskip("numpy")
+    color = np.array([1.0, 0.5, 0.0, 0.75], dtype=np.float32)
+    typed = GeometryLayer(
+        port_name="overlay", topologies=["line_list"], max_primitives=4, color=color
+    )
+    color[0] = 0.25  # caller mutation after construction has no effect
+
+    # Key assertion: The array is snapshotted as a tuple of Python floats and lowers as a list.
+    assert typed.color == (1.0, 0.5, 0.0, 0.75)
+    assert all(type(component) is float for component in typed.color)
+    assert typed._holoscan_parameters()["color"] == [1.0, 0.5, 0.0, 0.75]
+    graph = hs.Graph("visualization-geometry-array-color")
+    assert HolovizOp(graph, "visualizer", layers=[typed], sink=window_sink()).graph_valid
+
+
+# REQ: PY-API-003
+def test_typed_view_inside_dict_lut_layer_is_rejected_with_actionable_message():
+    # Key setup: Nest a typed view in a hand-authored LUT layer.
+    graph = hs.Graph("visualization-dict-lut-typed-view")
+    dict_layer = {
+        "kind": "lut",
+        "port_name": "mask",
+        "lut_size": 4,
+        "max_width": 64,
+        "max_height": 32,
+        "view": ViewTransform(scale_x=0.5),
+    }
+
+    # Key assertion: The facade names the typed LUT declaration as the correction and adds no
+    # operator.
+    with pytest.raises(TypeError) as info:
+        HolovizOp(graph, "visualizer", layers=[dict_layer], sink=window_sink())
+    message = str(info.value)
+    assert message.startswith("layers[0].view: ViewTransform is supported inside LutLayer")
+    assert "LutLayer(..., view=ViewTransform(...))" in message
+    assert "operators=0 flows=0" in repr(graph)
+
+
+# REQ: PY-API-003
+@pytest.mark.parametrize(
+    ("override", "pattern"),
+    [
+        # Without a table the layer needs a capacity.
+        ({"color_lut": None}, r"VALUE_INVALID.*layers\[0\]\.lut_size.*value=0"),
+        ({"color_lut": []}, r"VALUE_INVALID.*layers\[0\]\.lut_size.*value=0"),
+        (
+            {"color_lut": [[0, 0, 0, 1], [0, 0, 1.5, 1]]},
+            r"VALUE_INVALID.*layers\[0\]\.color_lut\[1\]\[2\]",
+        ),
+        ({"color_lut": [[0, 0, 0, 1], [0, 0, 1]]}, r"VALUE_INVALID.*color_lut\[1\].*length=3"),
+        ({"color_lut": 1.0}, r"TYPE_MISMATCH.*layers\[0\]\.color_lut"),
+        (
+            {"color_lut": [[0, 0, 0, 1]] * 65537},
+            r"VALUE_INVALID.*layers\[0\]\.color_lut.*length=65537 accepted=\[0,65536\]",
+        ),
+        # The declared table must fit the capacity, and the capacity has a maximum.
+        ({"lut_size": 1}, r"VALUE_INVALID.*layers\[0\]\.color_lut.*length=2 accepted=\[0,1\]"),
+        ({"lut_size": 65537}, r"VALUE_INVALID.*layers\[0\]\.lut_size.*value=65537"),
+        ({"color_lut_input": 1.5}, r"TYPE_MISMATCH.*layers\[0\]\.color_lut_input"),
+    ],
+)
+def test_invalid_lut_palette_fails_at_authoring(override, pattern):
+    # Key setup: Declare one LUT layer with an invalid palette or size.
+    graph = hs.Graph("visualization-lut-invalid")
+    layer = {
+        "kind": "lut",
+        "port_name": "mask",
+        "max_width": 64,
+        "max_height": 32,
+        "color_lut": [[0, 0, 0, 1], [1, 1, 1, 1]],
+        **override,
+    }
+    if layer["color_lut"] is None:
+        del layer["color_lut"]
+
+    # Key assertion: The catalog rejects the value with the field path, and no operator is added.
+    with pytest.raises(hs.errors.InvalidArgumentError, match=pattern):
+        HolovizOp(graph, "visualizer", layers=[layer], sink=window_sink())
+    assert "operators=0" in repr(graph)
+
+
+# REQ: PY-API-003
+def test_lut_layer_table_sources_are_authorable():
+    # Key setup: Declare LUT layers in the three ways a color table can be supplied: the HSDK 5.0
+    # form with only a capacity, a capacity with a table port, and a table port with a first table.
+    graph = hs.Graph("visualization-lut-sources")
+    legacy_typed = LutLayer(port_name="mask", lut_size=256, max_width=64, max_height=32)
+    legacy_tagged = {
+        "kind": "lut",
+        "port_name": "mask",
+        "lut_size": 256,
+        "max_width": 64,
+        "max_height": 32,
+    }
+    per_frame = LutLayer(
+        port_name="mask", lut_size=16, max_width=64, max_height=32, color_lut_input=True
+    )
+    seeded = LutLayer(
+        port_name="mask",
+        lut_size=16,
+        max_width=64,
+        max_height=32,
+        color_lut=[[0, 0, 0, 0], [1, 0, 0, 1]],
+        color_lut_input=True,
+    )
+
+    # Key assertion: The catalog accepts every form, and the typed forms lower their capacity and
+    # port flag.
+    assert legacy_typed._holoscan_parameters()["lut_size"] == 256
+    assert legacy_typed._holoscan_parameters()["color_lut"] == []
+    assert per_frame._holoscan_parameters()["color_lut_input"] is True
+    for name, layer in (
+        ("legacy_typed", legacy_typed),
+        ("legacy_tagged", legacy_tagged),
+        ("per_frame", per_frame),
+        ("seeded", seeded),
+    ):
+        assert HolovizOp(graph, name, layers=[layer], sink=window_sink()).graph_valid
+    # The table port is reachable by its derived name, like every other port.
+    wired = HolovizOp(graph, "wired", layers=[per_frame], sink=window_sink())
+    assert wired.mask_color_lut is not None
+
+
+# REQ: PY-API-003
+def test_lut_color_table_port_name_is_reserved():
+    # Key setup: Declare a LUT layer with a table port and a second layer that takes the port's
+    # name.
+    graph = hs.Graph("visualization-lut-reserved")
+    layers = [
+        LutLayer(port_name="mask", lut_size=4, max_width=64, max_height=32, color_lut_input=True),
+        TextLayer(port_name="mask_color_lut", max_glyphs=8),
+    ]
+
+    # Key assertion: The catalog rejects the second layer's name.
+    with pytest.raises(
+        hs.errors.InvalidArgumentError,
+        match=r"PORT_NAME_RESERVED.*layers\[1\]\.port_name.*mask_color_lut",
+    ):
+        HolovizOp(graph, "visualizer", layers=layers, sink=window_sink())
+    assert "operators=0" in repr(graph)
+
+
+# REQ: PY-API-003
 def test_typed_declarations_snapshot_caller_owned_containers():
     # Key setup: Construct layers from caller-owned list, tuple, generic-sequence, and dict values.
     topologies = [GeometryTopology.LINE_LIST]
     geometry = GeometryLayer(port_name="shape", topologies=topologies, max_primitives=1)
     view = {"scale_x": 0.5}
     image = ImageLayer(port_name="video", max_width=640, max_height=480, view=view)
+    color = [1.0, 0.0, 0.0, 1.0]
+    colored = GeometryLayer(
+        port_name="shape", topologies=["line_list"], max_primitives=1, color=color
+    )
     topologies.append(GeometryTopology.OVAL_LIST)
     view["scale_y"] = 2.0
+    color[1] = 1.0
 
     # Key assertion: Later caller mutation reaches neither the stored value nor the lowering.
     assert geometry.topologies == (GeometryTopology.LINE_LIST,)
@@ -1273,6 +1768,8 @@ def test_typed_declarations_snapshot_caller_owned_containers():
     assert image.view == {"scale_x": 0.5}
     assert image._holoscan_parameters()["view"] == {"scale_x": 0.5}
     assert type(image._holoscan_parameters()["view"]) is dict
+    assert colored.color == (1.0, 0.0, 0.0, 1.0)
+    assert colored._holoscan_parameters()["color"] == [1.0, 0.0, 0.0, 1.0]
     assert GeometryLayer(
         port_name="shape", topologies=("line_list",), max_primitives=1
     ).topologies == ("line_list",)

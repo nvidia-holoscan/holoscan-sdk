@@ -211,7 +211,13 @@ template <typename Class, typename Field>
       object_bytes[byte_offset + element * marker_bytes.size() + index] = marker_bytes[index];
     }
   }
+#if defined(_MSC_VER) && !defined(__clang__)
+  // MSVC's constexpr wrapper rejects nonliteral return types. Its underlying intrinsic keeps
+  // the same marker/member proof without requiring a literal or default-constructible payload.
+  const Class object = __builtin_bit_cast(Class, object_bytes);
+#else
   const Class object = std::bit_cast<Class>(object_bytes);
+#endif
   if constexpr (Traits::is_array) {
     for (std::size_t index = 0U; index < Traits::count; ++index) {
       if ((object.*member)[index] != marker) {
@@ -377,8 +383,8 @@ template <typename T>
                               std::uint32_t>) {
     return ChannelPodContractIssue::kIdentityMemberType;
   }
-  if constexpr (sizeof(T) > std::numeric_limits<std::uint32_t>::max() ||
-                alignof(T) > std::numeric_limits<std::uint32_t>::max()) {
+  if constexpr (sizeof(T) > (std::numeric_limits<std::uint32_t>::max)() ||
+                alignof(T) > (std::numeric_limits<std::uint32_t>::max)()) {
     return ChannelPodContractIssue::kObjectGeometry;
   }
   if (!pod_type_name_valid(std::string_view{ChannelTypeIdentity<T>::name})) {

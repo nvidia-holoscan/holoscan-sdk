@@ -9,12 +9,15 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <new>
 #include <utility>
 #include <vector>
 
+#include "../compiler/execution_plan_lookup.hpp"
+#include "../core/diagnostic_text.hpp"
 #include "../core/lifecycle_capacity_derivation.hpp"
 #include "runtime_callback_context.hpp"
 #include "runtime_worker.hpp"
@@ -31,11 +34,14 @@ namespace {
     case LifecycleTransactionState::kCanceled:
     case LifecycleTransactionState::kRolledBack:
     case LifecycleTransactionState::kFailedStopped:
+    case LifecycleTransactionState::kWithdrawn:
+    case LifecycleTransactionState::kDrainExpired:
       return true;
     case LifecycleTransactionState::kRejected:
     case LifecycleTransactionState::kQueued:
     case LifecycleTransactionState::kQuiescing:
     case LifecycleTransactionState::kRestarting:
+    case LifecycleTransactionState::kWaitingForDrain:
       return false;
   }
   return false;
@@ -179,11 +185,26 @@ LifecycleControlState::LifecycleControlState(const std::shared_ptr<const Executi
         .allowed_from_stage_mask = target.allowed_from_stage_mask,
         .disposition = target.disposition,
     });
+    // Own a bounded canonical path at construction; error formatting never borrows the plan.
+    const auto parameter = std::find_if(
+        plan->operator_parameters.begin(), plan->operator_parameters.end(), [&](const auto& item) {
+          return item.owner.id == target.target.id;
+        });
+    if (parameter != plan->operator_parameters.end()) {
+      const auto& path = parameter->operator_path;
+      const auto bounded =
+          bounded_diagnostic_text(path, restart_targets_.back().diagnostic_path.size() - 1U);
+      std::copy(bounded.begin(), bounded.end(), restart_targets_.back().diagnostic_path.begin());
+      restart_targets_.back().diagnostic_path_truncated = bounded.size() < path.size();
+    }
     if (std::none_of(target_epochs_.begin(), target_epochs_.end(), [&](const TargetEpoch& epoch) {
           return epoch.target == target.target.id;
         })) {
       target_epochs_.push_back({.target = target.target.id, .current = 1U});
     }
+  }
+  if (!plan->operator_continuations.empty()) {
+    initialize_work_admission(*plan, process_group);
   }
   restart_closures_.reserve(plan->lifecycle_restart_closures.size());
   for (const auto& closure : plan->lifecycle_restart_closures) {
@@ -201,6 +222,7 @@ LifecycleControlState::LifecycleControlState(const std::shared_ptr<const Executi
       copied.closure.push_back(ref.id);
     }
   }
+  initialize_restart_admission_topology(*plan, configured);
   restart_permissions_.reserve(plan->lifecycle_restart_permissions.size());
   for (const auto& permission : plan->lifecycle_restart_permissions) {
     const bool requester_local =
@@ -219,6 +241,363 @@ LifecycleControlState::LifecycleControlState(const std::shared_ptr<const Executi
         .target = permission.target.id,
     });
   }
+}
+
+void LifecycleControlState::initialize_work_admission(const ExecutionPlanState& plan,
+                                                      ProcessGroupId process_group) {
+  work_admission_.reserve(plan.executable_factories.operators.size());
+  for (const auto& factory : plan.executable_factories.operators) {
+    if (!process_group || worker_owns_vertex(plan, process_group, factory.vertex)) {
+      work_admission_.push_back({.owner = factory.vertex, .operator_id = factory.operator_id});
+    }
+  }
+}
+
+void LifecycleControlState::initialize_continuation_closure(const ExecutionPlanState& plan,
+                                                            RestartClosure& closure) {
+  closure.affected = closure.closure;
+  for (const auto& subscriber : plan.process_local_channel_subscribers) {
+    const auto* output =
+        find_port_by_id_and_direction(plan, subscriber.source, PortDirection::kOutput);
+    const auto* input =
+        find_port_by_id_and_direction(plan, subscriber.target, PortDirection::kInput);
+    if (output == nullptr || input == nullptr)
+      continue;
+    const auto source = std::find_if(work_admission_.begin(),
+                                     work_admission_.end(),
+                                     [&](const auto& item) { return item.owner == output->owner; });
+    const auto sink = std::find_if(work_admission_.begin(),
+                                   work_admission_.end(),
+                                   [&](const auto& item) { return item.owner == input->owner; });
+    if (source != work_admission_.end() && sink != work_admission_.end() &&
+        std::find(closure.closure.begin(), closure.closure.end(), source->operator_id) !=
+            closure.closure.end()) {
+      closure.affected.push_back(sink->operator_id);
+    }
+  }
+  std::sort(closure.affected.begin(), closure.affected.end());
+  closure.affected.erase(std::unique(closure.affected.begin(), closure.affected.end()),
+                         closure.affected.end());
+  closure.continuation_affected = std::any_of(
+      plan.operator_continuations.begin(),
+      plan.operator_continuations.end(),
+      [&](const auto& policy) {
+        const auto owner =
+            std::find_if(work_admission_.begin(), work_admission_.end(), [&](const auto& item) {
+              return item.operator_id == policy.owner.id;
+            });
+        return owner != work_admission_.end() &&
+               std::binary_search(
+                   closure.affected.begin(), closure.affected.end(), owner->operator_id);
+      });
+}
+
+OperatorInstanceId LifecycleControlState::operator_id_for_vertex(VertexId vertex) const noexcept {
+  const auto it = std::find_if(work_admission_.begin(),
+                               work_admission_.end(),
+                               [&](const auto& item) { return item.owner == vertex; });
+  return it == work_admission_.end() ? OperatorInstanceId{} : it->operator_id;
+}
+
+void LifecycleControlState::append_drain_input(const ExecutionPlanState& plan,
+                                               RestartClosure& closure, PortId input) {
+  const auto sub = std::find_if(plan.process_local_channel_subscribers.begin(),
+                                plan.process_local_channel_subscribers.end(),
+                                [&](const auto& row) { return row.target == input; });
+  if (sub == plan.process_local_channel_subscribers.end()) {
+    closure.reject_drain(RestartClosure::DrainFailure::kMissingSubscriber);
+    return;
+  }
+  const auto* output = find_port_by_id_and_direction(plan, sub->source, PortDirection::kOutput);
+  const auto source =
+      output == nullptr ? OperatorInstanceId{} : operator_id_for_vertex(output->owner);
+  if (source == 0U) {
+    closure.reject_drain(RestartClosure::DrainFailure::kMissingSource);
+    return;
+  }
+  if (!std::binary_search(closure.affected.begin(), closure.affected.end(), source)) {
+    // Park new zero-input upstream jobs, while an already admitted ordinary or
+    // continuation callback remains free to publish the accepted finite prefix.
+    if (std::any_of(plan.ports.begin(), plan.ports.end(), [&](const auto& candidate) {
+          return candidate.owner == output->owner && candidate.direction == PortDirection::kInput;
+        }))
+      closure.reject_drain(RestartClosure::DrainFailure::kInputfulUpstream);
+    closure.upstream.push_back(source);
+  }
+  const auto service =
+      std::find_if(plan.process_local_channel_services.begin(),
+                   plan.process_local_channel_services.end(),
+                   [&](const auto& row) { return row.service_id == sub->service_id; });
+  if (service == plan.process_local_channel_services.end())
+    closure.reject_drain(RestartClosure::DrainFailure::kMissingService);
+  else if (service->delivery_kind != ProcessLocalChannelDeliveryKind::kDirectRetained)
+    closure.reject_drain(RestartClosure::DrainFailure::kNonDirectDelivery);
+  else if (service->queue_policy != QueuePolicy::kBlocking)
+    closure.reject_drain(RestartClosure::DrainFailure::kNonBlockingQueue);
+  else if (!service->tensor_fields.empty())
+    closure.reject_drain(RestartClosure::DrainFailure::kTensorFields);
+}
+
+void LifecycleControlState::initialize_drain_closure(const ExecutionPlanState& plan,
+                                                     RestartClosure& closure, std::size_t index) {
+  closure.drain_failure =
+      !closure.continuation_affected
+          ? RestartClosure::DrainFailure::kNoContinuation
+          : (closure.closure.size() == 1U ? RestartClosure::DrainFailure::kNone
+                                          : RestartClosure::DrainFailure::kMultipleRestartMembers);
+  closure.overlap_domain = index + 1U;
+  for (const auto& member : work_admission_) {
+    if (std::binary_search(closure.affected.begin(), closure.affected.end(), member.operator_id))
+      closure.affected_vertices.push_back(member.owner);
+  }
+  for (const auto& port : plan.ports) {
+    const auto id = operator_id_for_vertex(port.owner);
+    if (!std::binary_search(closure.affected.begin(), closure.affected.end(), id))
+      continue;
+    if (port.direction == PortDirection::kOutput) {
+      // Only the restarted producer may have outputs; its immediate recipients are terminal.
+      if (id != closure.target.id)
+        closure.reject_drain(RestartClosure::DrainFailure::kNonterminalRecipient);
+      const auto count = std::count_if(plan.process_local_channel_subscribers.begin(),
+                                       plan.process_local_channel_subscribers.end(),
+                                       [&](const auto& sub) { return sub.source == port.id; });
+      if (count != 1)
+        closure.reject_drain(RestartClosure::DrainFailure::kRecipientCount);
+    } else {
+      append_drain_input(plan, closure, port.id);
+    }
+  }
+  std::sort(closure.upstream.begin(), closure.upstream.end());
+  closure.upstream.erase(std::unique(closure.upstream.begin(), closure.upstream.end()),
+                         closure.upstream.end());
+  closure.domain = closure.affected;
+  closure.domain.insert(closure.domain.end(), closure.upstream.begin(), closure.upstream.end());
+  std::sort(closure.domain.begin(), closure.domain.end());
+  closure.domain.erase(std::unique(closure.domain.begin(), closure.domain.end()),
+                       closure.domain.end());
+  // A retained unpublished pool loan can outlive compute. Empty Channel queues and retired
+  // callbacks do not settle that authority, and the pool has no admission-wake contract.
+  // Reject only the queued domain that owns such backing, never unrelated pool owners or
+  // pass-through owning Tensor values whose independent backing survives restart.
+  const auto owns_pool = [&](const auto& allocation) {
+    const auto* port =
+        find_port_by_id_and_direction(plan, allocation.output, PortDirection::kOutput);
+    return port != nullptr &&
+           std::binary_search(
+               closure.domain.begin(), closure.domain.end(), operator_id_for_vertex(port->owner));
+  };
+  closure.drain_tensor_pool =
+      std::any_of(plan.tensor_allocations.begin(), plan.tensor_allocations.end(), owns_pool) ||
+      std::any_of(
+          plan.tensor_field_allocations.begin(), plan.tensor_field_allocations.end(), owns_pool);
+}
+
+void LifecycleControlState::initialize_drain_overlap_domains() {
+  // Connected overlap components are cold compiled identities; exact keys remain per target.
+  for (std::size_t pass = 0; pass < restart_closures_.size(); ++pass) {
+    for (auto& lhs : restart_closures_)
+      for (auto& rhs : restart_closures_) {
+        if (std::any_of(lhs.domain.begin(), lhs.domain.end(), [&](auto member) {
+              return std::binary_search(rhs.domain.begin(), rhs.domain.end(), member);
+            })) {
+          const auto domain = std::min(lhs.overlap_domain, rhs.overlap_domain);
+          lhs.overlap_domain = domain;
+          rhs.overlap_domain = domain;
+        }
+      }
+  }
+}
+
+void LifecycleControlState::initialize_restart_admission_topology(
+    const ExecutionPlanState& plan, const LifecycleTransactionCapacityValues& configured) {
+  for (auto& closure : restart_closures_) {
+    initialize_continuation_closure(plan, closure);
+  }
+  if (!work_admission_.empty()) {
+    drain_intents_ = std::make_unique<LifecycleRestartIntents>(
+        run_generation_, configured.max_pending_transactions, configured.max_receipts);
+    drains_.resize(configured.max_pending_transactions);
+    cut_release_scratch_.resize(configured.max_pending_transactions);
+    for (std::size_t index = 0; index < restart_closures_.size(); ++index) {
+      initialize_drain_closure(plan, restart_closures_[index], index);
+    }
+    initialize_drain_overlap_domains();
+    initialize_work_admission_relevance();
+  }
+}
+
+void LifecycleControlState::initialize_work_admission_relevance() {
+  // Keep the complete inventory: closure construction and completion evidence need ordinary
+  // upstream/downstream owners too. Only admitted, continuation-affected domains consult active
+  // claims; a non-admitted self-closure must not make an unrelated partition take the mutex.
+  for (const auto& closure : restart_closures_) {
+    const auto* target = target_record(closure.target.id);
+    if (target == nullptr || target->disposition != LifecycleRestartTargetDisposition::kAdmitted ||
+        !closure.continuation_affected)
+      continue;
+    for (auto& member : work_admission_) {
+      if (std::binary_search(closure.domain.begin(), closure.domain.end(), member.operator_id))
+        member.relevant = true;
+    }
+  }
+}
+
+bool LifecycleControlState::requires_work_admission(VertexId owner) const noexcept {
+  const auto member = std::find_if(work_admission_.begin(),
+                                   work_admission_.end(),
+                                   [&](const auto& item) { return item.owner == owner; });
+  return member != work_admission_.end() && member->relevant;
+}
+
+bool LifecycleControlState::work_blocked_locked(VertexId owner) const noexcept {
+  const auto member = std::find_if(work_admission_.begin(),
+                                   work_admission_.end(),
+                                   [&](const auto& item) { return item.owner == owner; });
+  if (member == work_admission_.end())
+    return false;
+  for (const auto& drain : drains_) {
+    if (!drain.occupied)
+      continue;
+    const auto& closure = restart_closures_[drain.closure_index];
+    const auto& blocked = drain.entered ? closure.domain : closure.upstream;
+    if (std::binary_search(blocked.begin(), blocked.end(), member->operator_id))
+      return true;
+  }
+  for (const auto& work : accepted_) {
+    if (work.deferred)
+      continue;
+    if (work.processed || work.transaction == 0U)
+      continue;
+    const auto* closure = closure_record(work.receipt.target.id);
+    if (closure != nullptr && closure->continuation_affected &&
+        std::binary_search(
+            closure->affected.begin(), closure->affected.end(), member->operator_id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool LifecycleControlState::claim_work_locked(VertexId owner) noexcept {
+  if (!work_admission_enabled())
+    return true;
+  auto member = std::find_if(work_admission_.begin(), work_admission_.end(), [&](const auto& item) {
+    return item.owner == owner;
+  });
+  if (member == work_admission_.end())
+    return false;
+  if (!member->relevant)
+    return true;
+  if (member->active || work_blocked_locked(owner))
+    return false;
+  member->active = true;
+  return true;
+}
+
+void LifecycleControlState::release_admitted_work(VertexId owner) noexcept {
+  const std::lock_guard lock(mutex_);
+  auto member = std::find_if(work_admission_.begin(), work_admission_.end(), [&](const auto& item) {
+    return item.owner == owner;
+  });
+  if (member != work_admission_.end())
+    member->active = false;
+  if (draining_.load(std::memory_order_relaxed) && wake_ != nullptr)
+    wake_(wake_state_);
+}
+
+void LifecycleControlState::mark_source_ended(VertexId owner) noexcept {
+  if (!work_admission_enabled())
+    return;
+  const std::lock_guard lock(mutex_);
+  auto member = std::find_if(work_admission_.begin(), work_admission_.end(), [&](const auto& item) {
+    return item.owner == owner;
+  });
+  if (member != work_admission_.end())
+    member->source_ended = true;
+}
+
+void LifecycleControlState::mark_compute_calls_complete(VertexId owner) noexcept {
+  if (!work_admission_enabled())
+    return;
+  const std::lock_guard lock(mutex_);
+  auto member = std::find_if(work_admission_.begin(), work_admission_.end(), [&](const auto& item) {
+    return item.owner == owner;
+  });
+  if (member != work_admission_.end())
+    member->compute_calls_complete = true;
+}
+
+Error LifecycleControlState::work_admission_error(ErrorCode code, const char* token,
+                                                  OperatorRef target, const char* remedy,
+                                                  OperatorInstanceId blocking_owner,
+                                                  const char* blocking_role,
+                                                  const char* cause) const noexcept {
+  Error error{code};
+  const auto* record = target_record(target.id);
+  const auto* blocker = target_record(blocking_owner);
+  const auto path = [](const RestartTarget* entry) noexcept {
+    return entry != nullptr && entry->diagnostic_path[0] != '\0' ? entry->diagnostic_path.data()
+                                                                 : "<unavailable>";
+  };
+  // The canonical target catalog includes ordinary unrequested operators too. Both paths are
+  // owned by this control state and remain valid after the plan and originating run are gone.
+  std::array<char, 1024> buffer{};
+  const int written =
+      std::snprintf(buffer.data(),
+                    buffer.size(),
+                    "%s target_operator=%s target_operator_path_truncated=%s target_operator_id=%u "
+                    "blocking_role=%s blocking_operator=%s blocking_operator_path_truncated=%s "
+                    "blocking_operator_id=%u cause=%s remedy=%s",
+                    token,
+                    path(record),
+                    record != nullptr && record->diagnostic_path_truncated ? "true" : "false",
+                    target.id,
+                    blocking_owner == 0U ? "none" : blocking_role,
+                    path(blocker),
+                    blocker != nullptr && blocker->diagnostic_path_truncated ? "true" : "false",
+                    blocking_owner,
+                    cause,
+                    remedy);
+  if (written > 0) {
+    try {
+      error.message.assign(buffer.data(),
+                           std::min(static_cast<std::size_t>(written), buffer.size() - 1U));
+    } catch (...) {
+      // The typed failure remains valid even when diagnostic allocation is exhausted.
+    }
+  }
+  return error;
+}
+
+expected<void, Error> LifecycleControlState::check_default_work_admission_locked(
+    const RestartClosure& closure) const noexcept {
+  if (drain_overlap_locked(closure))
+    return make_unexpected(
+        work_admission_error(ErrorCode::kLifecycleRunState,
+                             "LIFECYCLE_RESTART_DRAIN_OVERLAP",
+                             closure.target,
+                             "wait for the overlapping drain to finish or withdraw it"));
+  if (!closure.continuation_affected)
+    return {};
+  for (const auto& member : work_admission_) {
+    if (!std::binary_search(closure.affected.begin(), closure.affected.end(), member.operator_id))
+      continue;
+    if (member.source_ended)
+      return make_unexpected(
+          work_admission_error(ErrorCode::kClosed,
+                               "LIFECYCLE_RESTART_SOURCE_ENDED",
+                               closure.target,
+                               "start a new run; source EOS cannot be reopened by restart",
+                               member.operator_id));
+    if (member.active)
+      return make_unexpected(
+          work_admission_error(ErrorCode::kLifecycleRunState,
+                               "LIFECYCLE_RESTART_WORK_BUSY",
+                               closure.target,
+                               "finish live work or use DRAIN_THEN_RESTART and return from compute",
+                               member.operator_id));
+  }
+  return {};
 }
 
 RuntimeLifecycleRequestOrigin LifecycleControlState::diagnostic_origin(
@@ -432,7 +811,7 @@ const LifecycleControlState::RestartClosure* LifecycleControlState::closure_reco
 
 expected<std::shared_ptr<const LifecycleControlState::NormalizedPolicy>, Error>
 LifecycleControlState::normalize_policy(const LifecycleAccessPolicy& policy,
-                                        const NormalizedPolicy* parent) const noexcept {
+                                        const NormalizedPolicy* parent) noexcept {
   constexpr std::size_t kForwardStageCount = 6U;
   const std::size_t target_limit =
       parent == nullptr ? restart_targets_.size() : parent->targets.size();
@@ -445,7 +824,10 @@ LifecycleControlState::normalize_policy(const LifecycleAccessPolicy& policy,
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   try {
 #endif
+    if (next_authority_ == std::numeric_limits<std::uint64_t>::max())
+      return make_unexpected(Error{ErrorCode::kResourceExhausted});
     auto normalized = std::make_shared<NormalizedPolicy>();
+    normalized->authority = next_authority_++;
     if (auto result = normalize_policy_targets(policy, parent, *normalized); !result) {
       return make_unexpected(std::move(result.error()));
     }
@@ -669,6 +1051,10 @@ expected<ParameterLifecycleSubmitOutcome, Error> LifecycleControlState::submit_p
     return make_unexpected(Error{ErrorCode::kFailure});
   }
 
+  auto work_admitted = check_default_work_admission_locked(*closure_plan);
+  if (!work_admitted)
+    return make_unexpected(std::move(work_admitted.error()));
+
   LifecycleTransactionId prior_parameter_transaction{};
   for (auto candidate = accepted_.rbegin(); candidate != accepted_.rend(); ++candidate) {
     if (candidate->parameter_generation == 0U || candidate->receipt.target.id != request.owner.id ||
@@ -830,6 +1216,10 @@ expected<LifecycleRestartReceipt, Error> LifecycleControlState::submit_locked(
     return make_unexpected(Error{ErrorCode::kFailure});
   }
 
+  auto work_admitted = check_default_work_admission_locked(*closure_plan);
+  if (!work_admitted)
+    return make_unexpected(std::move(work_admitted.error()));
+
   const auto kernel_origin = origin == LifecycleRuntimeRequestOrigin::kExternal
                                  ? LifecycleTransactionRequestOrigin::kExternalControl
                              : origin == LifecycleRuntimeRequestOrigin::kComputeSelf
@@ -894,6 +1284,583 @@ expected<LifecycleRestartReceipt, Error> LifecycleControlState::submit_locked(
   }
   changed_.notify_all();
   return accepted.value();
+}
+
+namespace {
+std::int64_t drain_now_ns() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}  // namespace
+
+bool LifecycleControlState::drain_overlap_locked(const RestartClosure& closure) const noexcept {
+  return std::any_of(drains_.begin(), drains_.end(), [&](const auto& drain) {
+    if (!drain.occupied)
+      return false;
+    const auto& domain = restart_closures_[drain.closure_index].domain;
+    return std::any_of(closure.affected.begin(), closure.affected.end(), [&](auto member) {
+      return std::binary_search(domain.begin(), domain.end(), member);
+    });
+  });
+}
+
+LifecycleRestartAuthority LifecycleControlState::restart_authority_locked(
+    LifecycleRuntimeRequestOrigin origin, OperatorRef requester,
+    const NormalizedPolicy* policy) const noexcept {
+  if (origin == LifecycleRuntimeRequestOrigin::kExternal)
+    return {.kind = LifecycleRestartAuthorityKind::kExternal,
+            .external_domain = policy == nullptr ? 0U : policy->authority};
+  const auto* epoch = target_epoch(requester.id);
+  return {.kind = LifecycleRestartAuthorityKind::kCompute,
+          .requester = requester,
+          .requester_epoch = epoch == nullptr ? 0U : epoch->current};
+}
+
+void LifecycleControlState::bind_drain_resources(LifecycleDrainBinding binding) noexcept {
+  const std::lock_guard lock(mutex_);
+  drain_binding_ = binding;
+}
+
+void LifecycleControlState::synchronize_drain_receipts_locked() noexcept {
+  for (auto& work : accepted_) {
+    if (!work.deferred || work.processed)
+      continue;
+    const auto intent = drain_intents_->inspect(work.receipt);
+    const auto native = kernel_->inspect(work.receipt);
+    if (!intent || !native || native->state != LifecycleTransactionState::kWaitingForDrain)
+      continue;
+    LifecycleTransactionState state{};
+    switch (intent->state) {
+      case LifecycleRestartIntentState::kWithdrawn:
+        state = LifecycleTransactionState::kWithdrawn;
+        break;
+      case LifecycleRestartIntentState::kExpired:
+        state = LifecycleTransactionState::kDrainExpired;
+        break;
+      case LifecycleRestartIntentState::kCancelled:
+        state = LifecycleTransactionState::kCanceled;
+        break;
+      default:
+        continue;
+    }
+    const auto terminal = kernel_->terminalize_deferred_receipt(work.receipt, state);
+    assert(terminal);
+    static_cast<void>(terminal);
+    work.processed = true;
+    const auto view = kernel_->inspect(work.receipt);
+    if (view)
+      refresh_receipt_diagnostic(*view);
+  }
+}
+
+void LifecycleControlState::synchronize_drains_locked() noexcept {
+  if (drain_intents_ == nullptr)
+    return;
+  synchronize_drain_receipts_locked();
+  const auto count = drain_intents_->pending_cut_releases(cut_release_scratch_);
+  for (std::size_t index = 0; index < count; ++index) {
+    const auto release = cut_release_scratch_[index];
+    const auto item = std::find_if(drains_.begin(), drains_.end(), [&](const auto& drain) {
+      return drain.occupied && drain.transaction == release.transaction_id;
+    });
+    if (item == drains_.end())
+      continue;
+    if (drain_binding_.release != nullptr)
+      drain_binding_.release(drain_binding_.state,
+                             restart_closures_[item->closure_index].affected_vertices,
+                             release.cut_id);
+    if (!item->entered) {
+      const auto released = kernel_->release_deferred(item->transaction);
+      assert(released);
+      static_cast<void>(released);
+    }
+    const auto acknowledged = drain_intents_->acknowledge_cut_release(item->transaction);
+    assert(acknowledged);
+    *item = {};
+    if (wake_ != nullptr)
+      wake_(wake_state_);
+  }
+  std::int64_t earliest{};
+  for (const auto& work : accepted_) {
+    if (!work.deferred || work.processed)
+      continue;
+    const auto view = drain_intents_->inspect(work.receipt);
+    if (view && view->state == LifecycleRestartIntentState::kWaitingForDrain)
+      earliest = earliest == 0 ? view->deadline_ns : std::min(earliest, view->deadline_ns);
+  }
+  drain_deadline_ns_.store(earliest, std::memory_order_release);
+  draining_.store(earliest != 0, std::memory_order_release);
+  changed_.notify_all();
+}
+
+void LifecycleControlState::clear_drain_resources() noexcept {
+  const std::lock_guard lock(mutex_);
+  if (drain_intents_ != nullptr) {
+    for (const auto& drain : drains_)
+      if (drain.occupied)
+        static_cast<void>(
+            drain_intents_->finish(drain.transaction, LifecycleRestartIntentState::kCancelled));
+    synchronize_drains_locked();
+  }
+  drain_binding_ = {};
+}
+
+std::optional<std::chrono::steady_clock::time_point> LifecycleControlState::next_drain_deadline()
+    const noexcept {
+  const auto deadline = drain_deadline_ns_.load(std::memory_order_acquire);
+  if (deadline == 0)
+    return std::nullopt;
+  return std::chrono::steady_clock::time_point{std::chrono::nanoseconds{deadline}};
+}
+
+void LifecycleControlState::progress_active_drains() noexcept {
+  const std::lock_guard lock(mutex_);
+  if (drain_intents_ == nullptr)
+    return;
+  const auto now = drain_now_ns();
+  static_cast<void>(drain_intents_->expire(now));
+  synchronize_drains_locked();
+  for (auto& drain : drains_) {
+    if (!drain.occupied || drain.entered)
+      continue;
+    const auto& closure = restart_closures_[drain.closure_index];
+    const bool closed = ingress_phase_.load(std::memory_order_acquire) != IngressPhase::kOpen;
+    const bool ended =
+        std::any_of(work_admission_.begin(), work_admission_.end(), [&](const auto& member) {
+          return (member.source_ended || member.compute_calls_complete) &&
+                 std::binary_search(
+                     closure.domain.begin(), closure.domain.end(), member.operator_id);
+        });
+    if (closed || ended) {
+      static_cast<void>(
+          drain_intents_->finish(drain.transaction, LifecycleRestartIntentState::kCancelled));
+      continue;
+    }
+    const bool busy =
+        std::any_of(work_admission_.begin(), work_admission_.end(), [&](const auto& member) {
+          return member.active &&
+                 std::binary_search(
+                     closure.domain.begin(), closure.domain.end(), member.operator_id);
+        });
+    if (busy || drain_binding_.drained == nullptr)
+      continue;
+    const auto drained =
+        drain_binding_.drained(drain_binding_.state, closure.affected_vertices, drain.cut);
+    if (!drained) {
+      static_cast<void>(
+          drain_intents_->finish(drain.transaction, LifecycleRestartIntentState::kCancelled));
+      continue;
+    }
+    if (!*drained || !kernel_->preflight_promote_deferred(drain.transaction))
+      continue;
+    const auto entered = drain_intents_->try_enter(drain.transaction, drain_now_ns(), true);
+    if (!entered || !*entered)
+      continue;
+    const auto promoted = kernel_->promote_deferred(drain.transaction);
+    assert(promoted);  // The same mutex protects the successful preflight through promotion.
+    static_cast<void>(promoted);
+    drain.entered = true;
+    pending_.store(true, std::memory_order_release);
+    refresh_transaction_diagnostics(drain.transaction,
+                                    RuntimeLifecycleRecoveryDisposition::kPending);
+    if (wake_ != nullptr)
+      wake_(wake_state_);
+  }
+  synchronize_drains_locked();
+}
+
+expected<LifecycleRestartAdmissionView, Error> LifecycleControlState::inspect_admission(
+    LifecycleRestartReceipt receipt) const noexcept {
+  const std::lock_guard lock(mutex_);
+  const auto view = project_receipt_locked(receipt);
+  if (!view)
+    return make_unexpected(view.error());
+  LifecycleRestartAdmissionView result{.receipt_view = *view};
+  if (drain_intents_ != nullptr) {
+    const auto intent = drain_intents_->inspect(receipt);
+    if (intent)
+      result.effective_deadline =
+          std::chrono::steady_clock::time_point{std::chrono::nanoseconds{intent->deadline_ns}};
+  }
+  return result;
+}
+
+expected<void, Error> LifecycleControlState::validate_withdrawal_receipt_locked(
+    LifecycleRestartReceipt receipt) const noexcept {
+  if (receipt.target.plan_generation != plan_generation_ ||
+      receipt.target.run_generation != run_generation_)
+    return make_unexpected(Error{ErrorCode::kCrossSessionOperatorRef});
+  if (drain_intents_->inspect(receipt))
+    return {};
+  // Kernel inspection checks every receipt field. A matching ID alone grants no identity or
+  // withdrawal authority, and the existing inspect/await error contract remains unchanged.
+  const bool ordinary = kernel_ != nullptr && kernel_->inspect(receipt).has_value();
+  return make_unexpected(work_admission_error(
+      ordinary ? ErrorCode::kInvalidArgument : ErrorCode::kNotFound,
+      "LIFECYCLE_RESTART_WITHDRAWAL_REJECTED",
+      receipt.target,
+      "withdraw only an exact queued-drain receipt using its accepting authority",
+      0U,
+      "none",
+      ordinary ? "ordinary_restart_receipt" : "unknown_receipt"));
+}
+
+expected<void, Error> LifecycleControlState::withdraw_compute(LifecycleRestartReceipt receipt,
+                                                              OperatorRef requester) noexcept {
+  const std::lock_guard lock(mutex_);
+  if (drain_intents_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  auto identity = validate_withdrawal_receipt_locked(receipt);
+  if (!identity)
+    return make_unexpected(std::move(identity).error());
+  const auto authority =
+      restart_authority_locked(LifecycleRuntimeRequestOrigin::kComputeSelf, requester, nullptr);
+  auto withdrawn = drain_intents_->withdraw(receipt, authority, drain_now_ns());
+  if (!withdrawn)
+    return make_unexpected(std::move(withdrawn).error());
+  synchronize_drains_locked();
+  return {};
+}
+
+expected<void, Error> LifecycleControlState::withdraw(
+    LifecycleRestartReceipt receipt, LifecycleRestartAuthority authority) noexcept {
+  const std::lock_guard lock(mutex_);
+  if (drain_intents_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  auto identity = validate_withdrawal_receipt_locked(receipt);
+  if (!identity)
+    return make_unexpected(std::move(identity).error());
+  auto withdrawn = drain_intents_->withdraw(receipt, authority, drain_now_ns());
+  if (!withdrawn)
+    return make_unexpected(std::move(withdrawn).error());
+  synchronize_drains_locked();
+  return {};
+}
+
+expected<LifecycleRestartReceipt, Error> LifecycleControlState::submit_admission(
+    LifecycleRuntimeRequestOrigin origin, OperatorRef requester, OperatorRef target,
+    LifecycleRestartAdmissionOptions options, const void* policy) noexcept {
+  if (options.admission == LifecycleRestartAdmission::kRejectIfBusy) {
+    if (options.drain_timeout != std::chrono::nanoseconds::zero())
+      return make_unexpected(work_admission_error(ErrorCode::kInvalidArgument,
+                                                  "LIFECYCLE_RESTART_ADMISSION_TIMEOUT",
+                                                  target,
+                                                  "REJECT_IF_BUSY requires zero drain_timeout"));
+    return submit(origin, requester, target, options.restart, policy);
+  }
+  if (options.admission != LifecycleRestartAdmission::kDrainThenRestart ||
+      options.drain_timeout.count() <= 0)
+    return make_unexpected(work_admission_error(
+        ErrorCode::kInvalidArgument,
+        "LIFECYCLE_RESTART_ADMISSION_TIMEOUT",
+        target,
+        "select a valid admission policy; DRAIN_THEN_RESTART requires positive drain_timeout"));
+  const std::lock_guard lock(mutex_);
+  auto accepted = submit_drain_locked(
+      origin, requester, target, options, static_cast<const NormalizedPolicy*>(policy));
+  if (accepted && wake_ != nullptr)
+    wake_(wake_state_);
+  return accepted;
+}
+expected<LifecycleControlState::DrainRequest, Error>
+LifecycleControlState::validate_drain_request_locked(
+    LifecycleRuntimeRequestOrigin origin, OperatorRef requester, OperatorRef target,
+    LifecycleRestartOptions options, const NormalizedPolicy* policy) const noexcept {
+  if (!enabled_) {
+    return make_unexpected(Error{ErrorCode::kLifecycleTransactionsDisabled});
+  }
+  const IngressPhase phase = ingress_phase_.load(std::memory_order_acquire);
+  if (phase == IngressPhase::kStarting) {
+    return make_unexpected(Error{ErrorCode::kLifecycleRunState});
+  }
+  if (phase != IngressPhase::kOpen) {
+    return make_unexpected(Error{ErrorCode::kClosed});
+  }
+  if (!is_lifecycle_forward_stage(options.from_stage)) {
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidRestartStage});
+  }
+  if (!target.run_bound() || target.plan_generation != plan_generation_) {
+    return make_unexpected(Error{ErrorCode::kStaleOperatorRef});
+  }
+  if (origin != LifecycleRuntimeRequestOrigin::kExternal &&
+      (!requester.run_bound() || requester.plan_generation != plan_generation_)) {
+    return make_unexpected(Error{ErrorCode::kStaleOperatorRef});
+  }
+  if (target.run_generation != run_generation_ ||
+      (requester.valid() && requester.run_generation != run_generation_)) {
+    return make_unexpected(Error{ErrorCode::kCrossSessionOperatorRef});
+  }
+  const auto* target_plan = target_record(target.id);
+  const auto* closure_plan = closure_record(target.id);
+  if (target_plan == nullptr || closure_plan == nullptr ||
+      target_plan->disposition != LifecycleRestartTargetDisposition::kAdmitted ||
+      !origin_authorized(origin, requester, *target_plan, policy)) {
+    return make_unexpected(Error{ErrorCode::kLifecycleRestartUnauthorized});
+  }
+  const std::uint8_t bit = stage_bit(options.from_stage);
+  const std::size_t stage_index = static_cast<std::uint8_t>(options.from_stage);
+  if ((target_plan->allowed_from_stage_mask & bit) == 0 ||
+      (closure_plan->valid_requested_stage_mask & bit) == 0 || stage_index >= 6U ||
+      (policy != nullptr &&
+       std::find(policy->stages.begin(), policy->stages.end(), options.from_stage) ==
+           policy->stages.end())) {
+    return make_unexpected(Error{ErrorCode::kLifecycleRestartUnauthorized});
+  }
+  const auto& resolution = closure_plan->stage_resolutions[stage_index];
+  if ((target_plan->allowed_from_stage_mask & stage_bit(resolution.effective_stage)) == 0 ||
+      (policy != nullptr &&
+       std::find(policy->stages.begin(), policy->stages.end(), resolution.effective_stage) ==
+           policy->stages.end())) {
+    return make_unexpected(Error{ErrorCode::kLifecycleRestartUnauthorized});
+  }
+  return DrainRequest{.target = target_plan, .closure = closure_plan};
+}
+
+expected<void, Error> LifecycleControlState::check_drain_work_locked(
+    const RestartClosure& closure) const noexcept {
+  for (const auto& member : work_admission_) {
+    if ((member.source_ended || member.compute_calls_complete) &&
+        std::binary_search(closure.domain.begin(), closure.domain.end(), member.operator_id))
+      return make_unexpected(work_admission_error(
+          ErrorCode::kLifecycleRunState,
+          "LIFECYCLE_RESTART_WORK_ENDED",
+          closure.target,
+          "start a new run; EOS or completed compute budget cannot be reopened",
+          member.operator_id));
+  }
+  for (const auto& work : accepted_) {
+    if (work.processed || work.deferred)
+      continue;
+    const auto* other = closure_record(work.receipt.target.id);
+    if (other != nullptr &&
+        std::any_of(other->affected.begin(), other->affected.end(), [&](auto id) {
+          return std::binary_search(closure.domain.begin(), closure.domain.end(), id);
+        }))
+      return make_unexpected(
+          work_admission_error(ErrorCode::kLifecycleRunState,
+                               "LIFECYCLE_RESTART_ACCEPTED_OVERLAP",
+                               closure.target,
+                               "wait for the overlapping accepted restart to finish",
+                               work.receipt.target.id,
+                               "conflicting_restart_target"));
+  }
+  return {};
+}
+
+expected<LifecycleControlState::DrainTransaction*, Error>
+LifecycleControlState::select_drain_locked(const LifecycleRestartIntentKey& key) noexcept {
+  auto drain = std::find_if(drains_.begin(), drains_.end(), [&](const auto& value) {
+    return value.occupied && value.key.overlap_domain == key.overlap_domain;
+  });
+  const bool join = drain != drains_.end();
+  if (join && (drain->entered || drain->key != key))
+    return make_unexpected(work_admission_error(
+        ErrorCode::kLifecycleRunState,
+        "LIFECYCLE_RESTART_DRAIN_CONFLICT",
+        key.target,
+        "join only an identical pending drain or wait for the existing drain to finish"));
+  if (!join)
+    drain = std::find_if(
+        drains_.begin(), drains_.end(), [](const auto& value) { return !value.occupied; });
+  if (drain == drains_.end())
+    return make_unexpected(work_admission_error(
+        ErrorCode::kLifecycleRestartQueueFull,
+        "LIFECYCLE_RESTART_DRAIN_CAPACITY",
+        key.target,
+        "wait for a pending drain receipt to retire or configure sufficient lifecycle capacity"));
+  return &*drain;
+}
+
+const char* LifecycleControlState::RestartClosure::drain_failure_cause() const noexcept {
+  switch (drain_failure) {
+    case DrainFailure::kNone:
+      return "none";
+    case DrainFailure::kNoContinuation:
+      return "no_affected_continuation";
+    case DrainFailure::kMultipleRestartMembers:
+      return "multiple_restart_members";
+    case DrainFailure::kMissingSubscriber:
+      return "missing_local_subscriber";
+    case DrainFailure::kMissingSource:
+      return "missing_source_operator";
+    case DrainFailure::kInputfulUpstream:
+      return "inputful_upstream_source";
+    case DrainFailure::kMissingService:
+      return "missing_local_channel_service";
+    case DrainFailure::kNonDirectDelivery:
+      return "channel_delivery_not_direct_retained";
+    case DrainFailure::kNonBlockingQueue:
+      return "channel_queue_not_blocking";
+    case DrainFailure::kTensorFields:
+      return "tensor_schema_channel";
+    case DrainFailure::kNonterminalRecipient:
+      return "recipient_has_outputs";
+    case DrainFailure::kRecipientCount:
+      return "output_recipient_count_not_one";
+  }
+  return "unavailable";
+}
+
+expected<void, Error> LifecycleControlState::check_drain_support_locked(
+    const RestartClosure& closure, std::chrono::nanoseconds timeout,
+    std::int64_t now) const noexcept {
+  if (now < 0 || timeout.count() > std::numeric_limits<std::int64_t>::max() - now)
+    return make_unexpected(work_admission_error(
+        ErrorCode::kInvalidArgument,
+        "LIFECYCLE_RESTART_ADMISSION_TIMEOUT",
+        closure.target,
+        "use a positive timeout representable with the current monotonic clock"));
+  if (closure.drain_tensor_pool)
+    return make_unexpected(work_admission_error(
+        ErrorCode::kNotSupported,
+        "RUNTIME_QUEUED_RESTART_TENSOR_POOL_UNSUPPORTED",
+        closure.target,
+        "use REJECT_IF_BUSY; queued drain does not support this tensor pool route"));
+  const char* cause = nullptr;
+  if (drain_intents_ == nullptr)
+    cause = "drain_storage_unavailable";
+  else if (closure.drain_failure != RestartClosure::DrainFailure::kNone)
+    cause = closure.drain_failure_cause();
+  else if (drain_binding_.cut == nullptr || drain_binding_.drained == nullptr ||
+           drain_binding_.release == nullptr)
+    cause = "drain_resource_binding_unavailable";
+  if (cause != nullptr)
+    return make_unexpected(
+        work_admission_error(ErrorCode::kNotSupported,
+                             "LIFECYCLE_RESTART_DRAIN_UNSUPPORTED",
+                             closure.target,
+                             "use REJECT_IF_BUSY or a finite compiler-supported drain route",
+                             0U,
+                             "none",
+                             cause));
+  return {};
+}
+
+expected<LifecycleRestartReceipt, Error> LifecycleControlState::submit_drain_locked(
+    LifecycleRuntimeRequestOrigin origin, OperatorRef requester, OperatorRef target,
+    LifecycleRestartAdmissionOptions admission_options, const NormalizedPolicy* policy) noexcept {
+  const auto options = admission_options.restart;
+  auto request = validate_drain_request_locked(origin, requester, target, options, policy);
+  if (!request) {
+    return make_unexpected(std::move(request.error()));
+  }
+  const auto* target_plan = request->target;
+  const auto* closure_plan = request->closure;
+  const auto& resolution =
+      closure_plan->stage_resolutions[static_cast<std::uint8_t>(options.from_stage)];
+  const std::size_t closure_index =
+      static_cast<std::size_t>(closure_plan - restart_closures_.data());
+  if (closure_index >= restart_closures_.size()) {
+    return make_unexpected(Error{ErrorCode::kFailure});
+  }
+
+  const auto now = drain_now_ns();
+  auto support = check_drain_support_locked(*closure_plan, admission_options.drain_timeout, now);
+  if (!support) {
+    return make_unexpected(std::move(support.error()));
+  }
+  static_cast<void>(drain_intents_->expire(now));
+  synchronize_drains_locked();
+  auto available_work = check_drain_work_locked(*closure_plan);
+  if (!available_work) {
+    return make_unexpected(std::move(available_work.error()));
+  }
+  const auto* epoch = target_epoch(target.id);
+  if (epoch == nullptr)
+    return make_unexpected(Error{ErrorCode::kStaleOperatorRef});
+  // Execution compatibility is lifecycle-stable, not a request-time Parameters snapshot.
+  // NextCompute updates may publish while draining; lifecycle entry pins current Parameters.
+  const LifecycleRestartIntentKey key{.target = target,
+                                      .target_epoch = epoch->current,
+                                      .requested_stage = options.from_stage,
+                                      .effective_stage = resolution.effective_stage,
+                                      .overlap_domain = closure_plan->overlap_domain,
+                                      .scope_identity = closure_index + 1U,
+                                      .configuration_identity = epoch->current,
+                                      .drain_timeout = admission_options.drain_timeout};
+  auto selected_drain = select_drain_locked(key);
+  if (!selected_drain) {
+    return make_unexpected(std::move(selected_drain.error()));
+  }
+  auto* const drain = *selected_drain;
+  const bool join = drain->occupied;
+  const auto kernel_origin = origin == LifecycleRuntimeRequestOrigin::kExternal
+                                 ? LifecycleTransactionRequestOrigin::kExternalControl
+                             : origin == LifecycleRuntimeRequestOrigin::kComputeSelf
+                                 ? LifecycleTransactionRequestOrigin::kComputeSelf
+                                 : LifecycleTransactionRequestOrigin::kComputeCrossTarget;
+  const auto gate = origin == LifecycleRuntimeRequestOrigin::kExternal
+                        ? LifecycleTransactionGate::kControlSafePoint
+                        : LifecycleTransactionGate::kActivationRetired;
+  const auto native = kernel_->reserve_deferred(
+      {
+          .origin = kernel_origin,
+          .target = target,
+          .requested_stage = options.from_stage,
+          .effective_stage = resolution.effective_stage,
+          .compatibility = shared_compatibility_key(target_plan->effective_profile),
+          .closure = closure_plan->closure,
+          .target_state = origin == LifecycleRuntimeRequestOrigin::kExternal
+                              ? LifecycleTransactionTargetState::kIdle
+                              : LifecycleTransactionTargetState::kRunning,
+          .structural_event_delta = resolution.required_structural_event_records,
+      },
+      join ? drain->transaction : 0U);
+  if (!native)
+    return make_unexpected(map_error(native.error()));
+  auto reservation = drain_intents_->reserve(key,
+                                             restart_authority_locked(origin, requester, policy),
+                                             native->receipt,
+                                             native->transaction_id,
+                                             now);
+  if (!reservation) {
+    static_cast<void>(kernel_->abort_deferred(*native));
+    return make_unexpected(std::move(reservation.error()));
+  }
+  const auto unwind = [&] {
+    static_cast<void>(drain_intents_->abort(*reservation));
+    static_cast<void>(kernel_->abort_deferred(*native));
+  };
+  if (!kernel_->preflight_commit_deferred(*native)) {
+    unwind();
+    return make_unexpected(Error{ErrorCode::kLifecycleRunState});
+  }
+  if (!join) {
+    auto cut =
+        drain_binding_.cut(drain_binding_.state, closure_plan->affected_vertices, native->fence_id);
+    if (!cut) {
+      unwind();
+      return make_unexpected(std::move(cut.error()));
+    }
+  }
+  // No receipt escapes until both bounded registries are committed under this mutex.
+  auto accepted = drain_intents_->commit_after_cut(*reservation, native->fence_id, drain_now_ns());
+  if (!accepted) {
+    if (!join)
+      drain_binding_.release(
+          drain_binding_.state, closure_plan->affected_vertices, native->fence_id);
+    unwind();
+    return make_unexpected(std::move(accepted.error()));
+  }
+  const auto committed = kernel_->commit_deferred(*native);
+  assert(committed);
+  static_cast<void>(committed);
+  if (!join)
+    *drain = {.key = key,
+              .transaction = native->transaction_id,
+              .cut = native->fence_id,
+              .closure_index = closure_index,
+              .occupied = true};
+  accepted_.push_back({.receipt = native->receipt,
+                       .transaction = native->transaction_id,
+                       .gate = gate,
+                       .deferred = true});
+  const auto view = kernel_->inspect(native->receipt);
+  assert(view);
+  append_diagnostic_record(origin, requester, options, *view);
+  synchronize_drains_locked();
+  return native->receipt;
 }
 
 LifecycleRestartReceiptView LifecycleControlState::public_receipt_view(
@@ -1024,8 +1991,13 @@ bool LifecycleControlState::process_pending(LifecycleRestartExecutor executor, v
           stop_requested.load(std::memory_order_acquire)) {
         return true;
       }
-      auto work = std::find_if(accepted_.begin(), accepted_.end(), [](const auto& item) {
-        return !item.processed && item.transaction != 0U;
+      auto work = std::find_if(accepted_.begin(), accepted_.end(), [&](const auto& item) {
+        if (item.processed || item.transaction == 0U)
+          return false;
+        if (!item.deferred)
+          return true;
+        auto view = kernel_->inspect(item.receipt);
+        return view && view->state == LifecycleTransactionState::kQueued;
       });
       if (work == accepted_.end()) {
         pending_.store(false, std::memory_order_release);
@@ -1132,9 +2104,34 @@ bool LifecycleControlState::process_pending(LifecycleRestartExecutor executor, v
         return RuntimeLifecycleRecoveryDisposition::kFailedStopped;
       }();
       refresh_transaction_diagnostics(transaction, recovery, &restarted);
+      if (restarted.disposition == LifecycleRestartExecutionDisposition::kPublished) {
+        // Ordinary restart retains its existing ComputeCalls reset semantics. Only explicit
+        // continuation source EOS is irreversible across lifecycle generations.
+        const auto* closure = closure_record(target.id);
+        if (closure != nullptr) {
+          for (auto& member : work_admission_) {
+            if (std::binary_search(
+                    closure->affected.begin(), closure->affected.end(), member.operator_id))
+              member.compute_calls_complete = false;
+          }
+        }
+      }
       for (auto& candidate : accepted_) {
         if (candidate.transaction == transaction) {
           candidate.processed = true;
+        }
+      }
+      if (drain_intents_ != nullptr) {
+        const auto drain = std::find_if(drains_.begin(), drains_.end(), [&](const auto& item) {
+          return item.occupied && item.transaction == transaction;
+        });
+        if (drain != drains_.end()) {
+          static_cast<void>(drain_intents_->finish(
+              transaction,
+              restarted.disposition == LifecycleRestartExecutionDisposition::kPublished
+                  ? LifecycleRestartIntentState::kSucceeded
+                  : LifecycleRestartIntentState::kFailed));
+          synchronize_drains_locked();
         }
       }
       changed_.notify_all();
@@ -1294,6 +2291,36 @@ expected<LifecycleRestartReceiptView, Error> LifecycleControlHandle::await(
              ? state_->control_->await(receipt, timeout)
              : expected<LifecycleRestartReceiptView, Error>{
                    make_unexpected(Error{ErrorCode::kClosed})};
+}
+
+expected<LifecycleRestartReceipt, Error> LifecycleControlHandle::request_restart_with_admission(
+    OperatorRef target, LifecycleRestartAdmissionOptions options) const noexcept {
+  if (detail::runtime_callback_context_restricted())
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  if (state_ == nullptr || state_->control_ == nullptr || state_->policy_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kClosed});
+  return state_->control_->submit_admission(
+      detail::LifecycleRuntimeRequestOrigin::kExternal, {}, target, options, state_->policy_.get());
+}
+
+expected<LifecycleRestartAdmissionView, Error> LifecycleControlHandle::inspect_restart(
+    LifecycleRestartReceipt receipt) const noexcept {
+  if (state_ == nullptr || state_->control_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kClosed});
+  return state_->control_->inspect_admission(receipt);
+}
+
+expected<void, Error> LifecycleControlHandle::withdraw_restart(
+    LifecycleRestartReceipt receipt) const noexcept {
+  if (detail::runtime_callback_context_restricted())
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  if (state_ == nullptr || state_->control_ == nullptr || state_->policy_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kClosed});
+  const auto* policy =
+      static_cast<const detail::LifecycleControlState::NormalizedPolicy*>(state_->policy_.get());
+  return state_->control_->withdraw(receipt,
+                                    {.kind = detail::LifecycleRestartAuthorityKind::kExternal,
+                                     .external_domain = policy->authority});
 }
 
 }  // namespace holoscan

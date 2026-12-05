@@ -33,8 +33,10 @@
 #include <type_traits>
 #include <utility>
 
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 using namespace holoscan::channel_test;  // NOLINT(build/namespaces)
 
@@ -140,9 +142,11 @@ static_assert(sizeof(holoscan::WideInlinePayload) == 16U);
 static_assert(!holoscan::PublishedPayload<ControlPayload>);
 static_assert(std::is_standard_layout_v<DeletedDefaultPayload>);
 static_assert(std::is_trivially_copyable_v<DeletedDefaultPayload>);
+// REQ: CHAN-019
 static_assert(!holoscan::ChannelInlinePayload<DeletedDefaultPayload>);
 static_assert(std::is_standard_layout_v<ThrowingDefaultPayload>);
 static_assert(std::is_trivially_copyable_v<ThrowingDefaultPayload>);
+// REQ: CHAN-019
 static_assert(!holoscan::ChannelInlinePayload<ThrowingDefaultPayload>);
 
 // The adapter owns an explicit fail-closed mapping. Numeric coincidence between the two enums is
@@ -279,6 +283,10 @@ TEST(ChannelErrorMappingTest, PublicationResultRequiresExactPositiveFanout) {
         holomq::make_unexpected(holomq::Error{code, "injected post-submit failure"}), 1U);
     ASSERT_FALSE(mapped);
     EXPECT_EQ(mapped.error().code, holoscan::ErrorCode::kPublicationIndeterminate);
+    // Only an interrupted send records a cancellation; take it so later tests on this thread
+    // start without one.
+    EXPECT_EQ(holoscan::channel_internal::take_publication_cancelled(),
+              code == holomq::ErrorCode::kInterrupted);
     if (code == holomq::ErrorCode::kSuccess) {
       EXPECT_NE(mapped.error().message.find("HOLOMQ_ERROR_SUCCESS_IN_FAILURE"), std::string::npos);
     }
@@ -785,6 +793,7 @@ TEST(ChannelRuntimeTest, RejectsTensorFanoutBeyondMemoryBufferCapacity) {
 // Verifies the legacy descriptor adapter still round-trips same-process local descriptors.
 // Topology (blocking, default depth):
 //   publisher --[ChannelSampleDescriptor]--> subscriber
+// REQ: CHAN-004
 TEST(ChannelRuntimeTest, BlockingPublishesAndReceivesDescriptor) {
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -803,7 +812,8 @@ TEST(ChannelRuntimeTest, BlockingPublishesAndReceivesDescriptor) {
   auto received = subscriber->receive();
   ASSERT_TRUE(received) << holoscan::runtime_error_message(received.error());
   EXPECT_EQ(received->payload_kind, holoscan::ChannelPayloadKind::kLocalBufferDescriptor);
-  EXPECT_EQ(received->process_id, static_cast<std::uint64_t>(::getpid()));
+  EXPECT_EQ(received->process_id,
+            static_cast<std::uint64_t>(holoscan::test::subprocess::process_id()));
   EXPECT_EQ(received->expected_recipient_count, 1U);
   EXPECT_EQ(received->sidecar_token, 0x102AU);
   EXPECT_EQ(received->generation, 0x202AU);
@@ -873,6 +883,7 @@ TEST(ChannelRuntimeTest, DropOldestKeepsNewestQueuedDescriptors) {
 // Verifies inline POD payload channels use typed transport; empty receive returns kNotReady.
 // Topology (blocking, default depth):
 //   publisher --[ControlPayload]--> subscriber
+// REQ: CHAN-019
 TEST(ChannelInlinePayloadTest, BlockingPublishesAndReceivesControlPayload) {
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -1889,8 +1900,9 @@ TEST(ChannelInlinePayloadTest, PrivateWaitSetReportsEventEnabledSubscriberReadin
 // Verifies a non-schema inline POD payload can cross a real process boundary through the typed
 // Channel API without using FlatBuffers or Tensor sidecars.
 // Topology (blocking, depth=8, cross-process):
-//   parent[publisher] --[ControlPayload over IPC]--> fork[subscriber child process]
+//   parent[publisher] --[ControlPayload over IPC]--> spawned[subscriber child process]
 // Key setup: parent and child synchronize via pipes; publisher starts before child subscribes.
+// REQ: CHAN-019
 TEST(ChannelInlinePayloadTest, BlockingPublishesControlPayloadToChildProcess) {
   const char* const child_exe = HOLOSCAN_CHANNEL_INTERPROCESS_CHILD_EXE;
   ASSERT_NE(child_exe[0], '\0') << "HOLOSCAN_CHANNEL_INTERPROCESS_CHILD_EXE not configured";
@@ -1901,26 +1913,12 @@ TEST(ChannelInlinePayloadTest, BlockingPublishesControlPayloadToChildProcess) {
   options.expected_recipient_count = 1U;
   const std::string channel_name = make_unique_channel_name();
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_NAME", channel_name.c_str(), 1));
-    ::execl(child_exe, "channel_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup = ChildProcessCleanup::spawn(child_exe,
+                                                  {{"HOLOSCAN_CHANNEL_NAME", channel_name}},
+                                                  "HOLOSCAN_CHANNEL_RESULT_FD",
+                                                  "HOLOSCAN_CHANNEL_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -1935,17 +1933,17 @@ TEST(ChannelInlinePayloadTest, BlockingPublishesControlPayloadToChildProcess) {
   std::uint8_t ready_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ready_code, sizeof(ready_code)));
   if (ready_code != 1U) {
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    FAIL() << "child failed before subscriber-ready handshake; exit=" << WEXITSTATUS(status)
+    ASSERT_TRUE(status.exited);
+    FAIL() << "child failed before subscriber-ready handshake; exit=" << status.exit_code
            << " validation code " << static_cast<unsigned>(ready_code);
   }
 
   const ControlPayload expected{.sequence = 301U, .value = -33, .timestamp = 99.25};
   std::string last_emit_error;
   bool child_exited_early = false;
-  int child_status = 0;
+  holoscan::channel_test::ProcessStatus child_status{};
   std::uint8_t early_child_code = 0xffU;
   const bool delivered = wait_until(
       [&publisher,
@@ -1964,7 +1962,7 @@ TEST(ChannelInlinePayloadTest, BlockingPublishesControlPayloadToChildProcess) {
         if (!published && published.error().code != holoscan::ErrorCode::kNotReady) {
           last_emit_error = holoscan::runtime_error_message(published.error());
         }
-        const pid_t waited = ::waitpid(child, &child_status, WNOHANG);
+        const auto waited = child_cleanup.poll(&child_status);
         if (waited == child) {
           child_exited_early = true;
           static_cast<void>(
@@ -1976,8 +1974,8 @@ TEST(ChannelInlinePayloadTest, BlockingPublishesControlPayloadToChildProcess) {
       std::chrono::seconds(5));
   if (child_exited_early) {
     child_cleanup.close_result();
-    ASSERT_TRUE(WIFEXITED(child_status));
-    FAIL() << "child exited before parent published; exit=" << WEXITSTATUS(child_status)
+    ASSERT_TRUE(child_status.exited);
+    FAIL() << "child exited before parent published; exit=" << child_status.exit_code
            << " validation code " << static_cast<unsigned>(early_child_code);
   }
   ASSERT_TRUE(delivered) << "failed to publish POD payload to child: " << last_emit_error;
@@ -1986,11 +1984,11 @@ TEST(ChannelInlinePayloadTest, BlockingPublishesControlPayloadToChildProcess) {
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_TRUE(status.exited);
   // Key assertion: child reports code 0 (success) via pipe after validating the payload.
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 }

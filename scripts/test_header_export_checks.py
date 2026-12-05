@@ -43,6 +43,27 @@ class HeaderGuardCheckTest(unittest.TestCase):
 
 
 class ExportMacroCheckTest(unittest.TestCase):
+    def test_essential_requires_its_generated_export_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            header = Path(tmp_dir) / "include/holoscan/essential/scratch.hpp"
+            header.parent.mkdir(parents=True)
+            header.write_text("HOLOSCAN_ESSENTIAL_EXPORT void attach();\n", encoding="utf-8")
+            assert any(
+                "holoscan_essential_export.h" in error
+                for error in check_export_macros.check_file(header)
+            )
+            header.write_text(
+                "#include <holoscan/holoscan_essential_export.h>\n"
+                "HOLOSCAN_ESSENTIAL_EXPORT void attach();\n",
+                encoding="utf-8",
+            )
+            assert check_export_macros.check_file(header) == []
+            header.write_text(
+                '#define HOLOSCAN_ESSENTIAL_EXPORT __attribute__((visibility("default")))\n',
+                encoding="utf-8",
+            )
+            assert any("hand-written" in error for error in check_export_macros.check_file(header))
+
     def test_rejects_old_holomq_export_include(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             header = Path(tmp_dir) / "include" / "holomq" / "holomq.hpp"
@@ -97,6 +118,58 @@ class ExportMacroCheckTest(unittest.TestCase):
 
 
 class ExportMacroSemanticCheckTest(unittest.TestCase):
+    def test_rdma_uses_its_separate_export_boundary(self) -> None:
+        for prefix in ("public/include", "include"):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                header = root / prefix / "holoscan/essential/rdma_readiness.hpp"
+                header.parent.mkdir(parents=True)
+                header.write_text(
+                    "HOLOSCAN_RDMA_READINESS_EXPORT Result attach();\n", encoding="utf-8"
+                )
+                headers = check_export_macro_semantics.public_headers(root)
+                assert headers == [(header, "HOLOSCAN_RDMA_READINESS_EXPORT")]
+                assert check_export_macro_semantics.check_header(*headers[0]) == []
+                header.write_text("HOLOSCAN_ESSENTIAL_EXPORT Result attach();\n", encoding="utf-8")
+                assert check_export_macro_semantics.check_header(*headers[0])
+
+    def test_essential_uses_its_own_export_boundary(self) -> None:
+        for prefix in ("public/include", "include"):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                header = root / prefix / "holoscan/essential/scratch.hpp"
+                header.parent.mkdir(parents=True)
+                header.write_text("HOLOSCAN_ESSENTIAL_EXPORT Result attach();\n", encoding="utf-8")
+                headers = check_export_macro_semantics.public_headers(root)
+                assert headers == [(header, "HOLOSCAN_ESSENTIAL_EXPORT")]
+                assert check_export_macro_semantics.check_header(*headers[0]) == []
+                header.write_text("HOLOSCAN_CORE_EXPORT Result attach();\n", encoding="utf-8")
+                assert check_export_macro_semantics.check_header(*headers[0])
+
+    def test_tensor_preprocessor_requires_its_own_export_boundary(self) -> None:
+        for prefix in ("public/include", "include"):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                header = (
+                    root / prefix / "holoscan/operators/tensor_preprocessor/tensor_preprocessor.hpp"
+                )
+                header.parent.mkdir(parents=True)
+                declaration = (
+                    "class HOLOSCAN_OP_TENSOR_PREPROCESSOR_EXPORT Scratch {\n"
+                    " public:\n  void reset();\n};\n"
+                )
+                header.write_text(declaration, encoding="utf-8")
+                headers = check_export_macro_semantics.public_headers(root)
+                assert headers == [(header, "HOLOSCAN_OP_TENSOR_PREPROCESSOR_EXPORT")]
+                assert check_export_macro_semantics.check_header(*headers[0]) == []
+                header.write_text(
+                    declaration.replace(
+                        "HOLOSCAN_OP_TENSOR_PREPROCESSOR_EXPORT", "HOLOSCAN_CORE_EXPORT"
+                    ),
+                    encoding="utf-8",
+                )
+                assert check_export_macro_semantics.check_header(*headers[0])
+
     def test_inference_uses_its_own_export_boundary(self) -> None:
         for prefix, core_prefix in (
             ("public/modules/inference/operators/include", "public/include"),

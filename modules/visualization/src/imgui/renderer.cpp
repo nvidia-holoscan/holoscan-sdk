@@ -30,6 +30,7 @@
 #include "detail/device_impl.hpp"
 #include "detail/handle_errors.hpp"
 #include "detail/window_impl.hpp"
+#include "imgui/context_lock_probe.hpp"
 #include "imgui/detail/context_guard.hpp"
 #include "imgui/detail/glfw_keymap.hpp"
 #include "imgui/renderer_impl.hpp"
@@ -80,6 +81,15 @@ void set_input_install_hook(InputInstallHook hook) {
   input_install_hook().store(hook);
 }
 
+bool context_lock_available_for_test() {
+  std::recursive_mutex& mutex = glfw::window_system_mutex();
+  if (!mutex.try_lock()) {
+    return false;
+  }
+  mutex.unlock();
+  return true;
+}
+
 expected<std::unique_ptr<RendererImpl>> RendererImpl::create(Device& device,
                                                              const RendererDesc& desc) {
   if (desc.frames_in_flight == 0) {
@@ -107,6 +117,8 @@ expected<std::unique_ptr<RendererImpl>> RendererImpl::create(Device& device,
   impl->device_ = &device;
   impl->stream_ = desc.stream;
 
+  // Held through setup: the new context stays current until the guard restores the caller's.
+  const ContextLock context_lock;
   const ContextGuard context_guard;
   impl->context_ = ImGui::CreateContext(desc.font_atlas);
   if (impl->context_ == nullptr) {
@@ -356,6 +368,8 @@ expected<void> RendererImpl::destroy(std::chrono::nanoseconds timeout) {
     accumulate(semaphore_.destroy(timeout));
   }
   if (context_ != nullptr) {
+    // Serialized with input delivery: a callback checks context_ under the same lock.
+    const ContextLock context_lock;
     // No ContextGuard here: if the caller left OUR context current, restoring it
     // after DestroyContext would leave a dangling current pointer — null it instead.
     if (ImGui::GetCurrentContext() == context_) {
@@ -854,7 +868,7 @@ expected<void> RendererImpl::record_draws(CommandList& command_list, Extent2D fr
 // Deliberately NOT context-guarded: this is the internal "make our context current"
 // primitive — render_ui()'s build() callback and TextRenderer::add_text() rely on the
 // context staying current after it returns. Every public entry point that reaches this
-// (render_ui, TextRenderer::begin_frame) holds an ContextGuard at its own level.
+// (render_ui, TextRenderer::begin_frame) holds a ContextLock and a ContextGuard at its own level.
 expected<void> RendererImpl::new_frame(Extent2D framebuffer_extent) {
   if (context_ == nullptr) {
     return make_unexpected(Error{
@@ -885,16 +899,25 @@ expected<FrameSync> RendererImpl::render_ui(Extent2D framebuffer_extent,
         .message = "[holoviz] Renderer::render_ui: build callback is empty",
     });
   }
-  const ContextGuard context_guard;
-  VIZ_FORWARD_ERROR(new_frame(framebuffer_extent));
-  try {
-    build();
-  } catch (...) {
-    ImGui::EndFrame();  // keep the context balanced before propagating
-    throw;
+  // build() runs under the process-wide ImGui boundary: no other thread can switch the current
+  // context or deliver input into this one until the frame's draw data is final. The upload
+  // only reads that draw data, which input delivery does not touch, so it runs unlocked and
+  // never holds window-event dispatch behind a CUDA staging wait.
+  const ImDrawData* draw_data = nullptr;
+  {
+    const ContextLock context_lock;
+    const ContextGuard context_guard;
+    VIZ_FORWARD_ERROR(new_frame(framebuffer_extent));
+    try {
+      build();
+    } catch (...) {
+      ImGui::EndFrame();  // keep the context balanced before propagating
+      throw;
+    }
+    ImGui::Render();
+    draw_data = ImGui::GetDrawData();
   }
-  ImGui::Render();
-  return upload_draw_data(ImGui::GetDrawData());
+  return upload_draw_data(draw_data);
 }
 
 expected<void> RendererImpl::forward_input(const Window& window) {
@@ -939,6 +962,7 @@ expected<void> RendererImpl::forward_input(const Window& window) {
     }
   }
 
+  const ContextLock context_lock;
   const ContextGuard context_guard;
   ImGui::SetCurrentContext(context_);
   ImGuiIO& io = ImGui::GetIO();
@@ -1007,6 +1031,7 @@ void RendererImpl::on_cursor_pos(void* user, double x, double y) {
   if (self->context_ == nullptr) {
     return;
   }
+  const ContextLock context_lock;  // already held by poll_window_events(); recursive
   const ContextGuard context_guard;
   ImGui::SetCurrentContext(self->context_);
   // Cursor position arrives in window coordinates; ImGui runs in framebuffer pixels.
@@ -1036,6 +1061,7 @@ void RendererImpl::on_mouse_button(void* user, int button, int action, int mods)
   if (self->context_ == nullptr) {
     return;
   }
+  const ContextLock context_lock;  // already held by poll_window_events(); recursive
   const ContextGuard context_guard;
   ImGui::SetCurrentContext(self->context_);
   ImGuiIO& io = ImGui::GetIO();
@@ -1053,6 +1079,7 @@ void RendererImpl::on_scroll(void* user, double dx, double dy) {
   if (self->context_ == nullptr) {
     return;
   }
+  const ContextLock context_lock;  // already held by poll_window_events(); recursive
   const ContextGuard context_guard;
   ImGui::SetCurrentContext(self->context_);
   ImGui::GetIO().AddMouseWheelEvent(static_cast<float>(dx), static_cast<float>(dy));
@@ -1066,6 +1093,7 @@ void RendererImpl::on_key(void* user, int key, int /*scancode*/, int action, int
   if (self->context_ == nullptr) {
     return;
   }
+  const ContextLock context_lock;  // already held by poll_window_events(); recursive
   const ContextGuard context_guard;
   ImGui::SetCurrentContext(self->context_);
   ImGuiIO& io = ImGui::GetIO();
@@ -1086,6 +1114,7 @@ void RendererImpl::on_char(void* user, unsigned int codepoint) {
   if (self->context_ == nullptr) {
     return;
   }
+  const ContextLock context_lock;  // already held by poll_window_events(); recursive
   const ContextGuard context_guard;
   ImGui::SetCurrentContext(self->context_);
   ImGui::GetIO().AddInputCharacter(codepoint);
@@ -1096,6 +1125,7 @@ void RendererImpl::on_focus(void* user, int focused) {
   if (self->context_ == nullptr) {
     return;
   }
+  const ContextLock context_lock;  // already held by poll_window_events(); recursive
   const ContextGuard context_guard;
   ImGui::SetCurrentContext(self->context_);
   ImGui::GetIO().AddFocusEvent(focused != 0);

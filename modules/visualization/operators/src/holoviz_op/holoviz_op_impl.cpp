@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@
 
 #include <holoscan/core/errors.hpp>
 #include <holoscan/logger/logger.hpp>
+#include <holoscan/memory/tensor_storage.hpp>
 #include <holoscan/sensor_io/image_metadata.hpp>
 
 #include "common/holoviz_conversions.hpp"
@@ -37,10 +39,12 @@
 #include "holoviz_op/backends/holoviz_render_backend.hpp"
 #include "holoviz_op/backends/image_layout.hpp"
 #include "holoviz_op/backends/window_surface.hpp"
+#include "holoviz_op/desc_check.hpp"
 #include "holoviz_op/error_translation.hpp"
 #include "holoviz_op/exclusive_display.hpp"
 #include "holoviz_op/holoviz_op_window_desc.hpp"
 #include "holoviz_op/image_input.hpp"
+#include "holoviz_op/lut_input.hpp"
 #include "holoviz_op/text_input.hpp"
 
 namespace holoscan::visualization {
@@ -150,9 +154,8 @@ std::optional<YUVModelConversion> yuv_model_for_color_space(schema::ColorSpace s
 ///
 /// Encoding: must map to the declared format. ImageEncoding_CUSTOM is exempt -- the schema defines
 /// it as "states no organization", for producers that do not classify their pixel layout, so it
-/// defers to the tensor dtype/shape check -- but a CUSTOM frame that declares plane records is
-/// asserting a multi-plane organization the single-plane path never consults and is rejected
-/// rather than read as the wrong plane.
+/// defers to the tensor dtype/shape check. A single interleaved plane must match that upload
+/// view exactly; contradictory records and multiple-plane CUSTOM storage are rejected.
 ///
 /// Color space: UNSPECIFIED is the absence of a claim, not a wrong one, and is accepted into any
 /// layer -- the declared color_space is the authority, and producers that never stamp a color
@@ -166,7 +169,8 @@ std::optional<YUVModelConversion> yuv_model_for_color_space(schema::ColorSpace s
 ImageRejectReason check_image_semantics(const schema::ImageT& image,
                                         const ImageLayerDesc& desc) noexcept {
   if (image.encoding == schema::ImageEncoding_CUSTOM) {
-    if (!image.plane_layouts.empty()) {
+    if (!image.plane_layouts.empty() &&
+        (image.plane_layouts.size() != 1U || desc.format == ImageFormat::kNV12)) {
       return ImageRejectReason::kPlaneLayoutsOnCustom;
     }
   } else {
@@ -194,45 +198,6 @@ ImageRejectReason check_image_semantics(const schema::ImageT& image,
       return ImageRejectReason::kAccepted;
     }
   }
-}
-
-/// Bytes the Tensor can address from its first logical element, honoring byte strides: a padded
-/// backing is bounded by what it can address, not by the product of its extents.
-std::size_t tensor_byte_span(const holoscan::Tensor& tensor) noexcept {
-  // Span accessors, not shape()/strides(): those materialize vectors on every admitted frame.
-  const std::span<const std::int64_t> shape = tensor.shape_span();
-  const std::span<const std::int64_t> strides = tensor.dlpack_strides_span();  // in elements
-  if (shape.empty()) {
-    return 0;
-  }
-  if (strides.size() != shape.size()) {
-    return static_cast<std::size_t>(std::max<std::int64_t>(tensor.nbytes(), 0));
-  }
-  constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
-  const std::size_t item = static_cast<std::size_t>(tensor.itemsize());
-  std::size_t span = item;
-  for (std::size_t axis = 0; axis < shape.size(); ++axis) {
-    if (shape[axis] <= 0) {
-      return 0;
-    }
-    const auto steps = static_cast<std::size_t>(shape[axis] - 1);
-    const auto stride = static_cast<std::size_t>(std::max<std::int64_t>(strides[axis], 0));
-    // Overflow means the Tensor cannot describe a real extent; 0 makes every plane fail
-    // containment instead of letting a wrapped value pass it.
-    if (stride != 0 && steps > kMax / stride) {
-      return 0;
-    }
-    const std::size_t reach = steps * stride;
-    if (item != 0 && reach > kMax / item) {
-      return 0;
-    }
-    const std::size_t bytes = reach * item;
-    if (bytes > kMax - span) {
-      return 0;
-    }
-    span += bytes;
-  }
-  return span;
 }
 
 /// Where one source plane starts in the backing Tensor and how far apart its rows are.
@@ -286,6 +251,16 @@ std::optional<ImageRejection> resolve_image_source(const schema::ImageT& image,
                                         image.height,
                                         input->width,
                                         input->height)};
+    }
+    if (image.encoding == schema::ImageEncoding_CUSTOM && !image.plane_layouts.empty()) {
+      const auto& plane = image.plane_layouts.front();
+      const auto span = backends::image_plane_span(
+          input->layout.row_bytes[0], input->layout.rows[0], input->pitch);
+      if (!span || plane.offset_bytes() != 0U || plane.row_stride_bytes() != input->pitch ||
+          plane.size_bytes() != *span || *span > tensor_byte_span(tensor)) {
+        return ImageRejection{ImageRejectReason::kPlaneLayoutsInvalid,
+                              "CUSTOM plane does not match the interleaved Tensor upload view"};
+      }
     }
     out.layout = input->layout;
     out.planes[0] = SourcePlane{0U, input->pitch};
@@ -359,17 +334,287 @@ std::optional<ImageRejection> resolve_image_source(const schema::ImageT& image,
 // ---- RenderList construction -------------------------------------------------
 
 void HolovizOp::Impl::register_stream_ordered_image_release(FrameDataStorage& storage,
-                                                            CUstream stream) {
-  if (stream == nullptr) {
+                                                            CUstream activation_stream) {
+  if (activation_stream == nullptr || image_upload_stream_ == nullptr ||
+      image_upload_done_event_ == nullptr) {
+    return;
+  }
+  if (std::none_of(storage.asynchronous_image_tensors.begin(),
+                   storage.asynchronous_image_tensors.end(),
+                   [](const holoscan::Tensor& tensor) { return tensor.data() != nullptr; })) {
+    return;  // no direct CUDA image this frame: do not order the activation stream on uploads
+  }
+  // record() has queued every direct image read on image_upload_stream_. Make the activation
+  // stream wait for them, so completion of the activation stream implies completion of the reads.
+  // The event belongs to the HoloViz CUDA context (possibly a CIG context); CUDA allows a stream
+  // to wait on an event from another context of the same device. A failure here leaves every
+  // Tensor in the frame-slot retention fallback, which is always safe.
+  if (const CUresult r = cuEventRecord(image_upload_done_event_, image_upload_stream_);
+      r != CUDA_SUCCESS) {
+    HOLOSCAN_LOG_ERROR(translate_cuda_error(r, "compute: cuEventRecord(upload done)").message);
+    return;
+  }
+  if (const CUresult r = cuStreamWaitEvent(activation_stream, image_upload_done_event_, 0);
+      r != CUDA_SUCCESS) {
+    HOLOSCAN_LOG_ERROR(translate_cuda_error(r, "compute: cuStreamWaitEvent(upload done)").message);
     return;
   }
   for (holoscan::Tensor& tensor : storage.asynchronous_image_tensors) {
-    if (tensor.data() != nullptr && tensor.set_deallocation_stream(stream)) {
-      // record() has already queued the final source read on stream. Dropping this handle lets
-      // capable allocators recycle the backing as soon as that work completes.
+    // The runtime's callback scope pairs the activation stream with its StreamLifetime, so a
+    // backing that retires after this operator's stop() sees a retired stream rather than a
+    // destroyed handle. Dropping this handle lets capable allocators recycle the backing as soon
+    // as the activation stream passes the upload.
+    if (tensor.data() != nullptr && tensor.set_deallocation_stream(activation_stream)) {
       tensor = holoscan::Tensor{};
     }
   }
+}
+
+void HolovizOp::Impl::receive_color_lut(std::size_t layer, const LUTLayerDesc& desc) {
+  if (!desc.color_lut_input) {
+    return;
+  }
+  auto batch = color_lut_inputs_[layer].selected_batch();
+  if (!batch || batch->empty()) {
+    return;
+  }
+  const auto reject = [this, layer](const LutRejection& rejection) {
+    if (last_color_lut_reject_[layer] != rejection.reason) {
+      last_color_lut_reject_[layer] = rejection.reason;
+      HOLOSCAN_LOG_WARN(
+          "HolovizOp: LUT layer '{}' ignores color tables ({}); logged once per {} problem.",
+          op.layer_stack_.layers()[layer].port_name,
+          rejection.detail,
+          lut_reject_reason_name(rejection.reason));
+    }
+  };
+  // Every table in the batch is kept: each pairs with the mask captured with it, and a mask may
+  // not have arrived yet.
+  const std::size_t capacity = desc.lut_size != 0U ? desc.lut_size : desc.color_lut.size();
+  for (const auto& sample : *batch) {
+    const holoscan::Tensor& tensor = sample.data;
+    if (auto synchronized = tensor.synchronize_for_host(); !synchronized) {
+      reject(LutRejection{LutRejectReason::kSynchronize, synchronized.error().message});
+      continue;
+    }
+    // A rejected table is skipped; the tables before it stay in use.
+    const auto table = lut_color_table(tensor, capacity);
+    if (!table) {
+      reject(table.error());
+      continue;
+    }
+    last_color_lut_reject_[layer].reset();
+    auto& pending = pending_color_luts_[layer];
+    if (pending.size() == kMaxPendingColorTables) {
+      pending.pop_front();
+      if (!color_lut_dropped_[layer]) {
+        color_lut_dropped_[layer] = true;
+        HOLOSCAN_LOG_WARN(
+            "HolovizOp: LUT layer '{}' dropped its oldest pending color table: at most {} tables "
+            "wait for their masks. Logged once until the layer applies a table.",
+            op.layer_stack_.layers()[layer].port_name,
+            kMaxPendingColorTables);
+      }
+    }
+    pending.push_back(PendingColorTable{
+        .stamp = {sample.metadata.source_clock_id, sample.metadata.capture_timestamp_ns},
+        .values = {table->begin(), table->end()},
+    });
+  }
+}
+
+std::optional<HolovizOp::Impl::TensorLayerSample> HolovizOp::Impl::tensor_layer_sample(
+    std::size_t layer, std::size_t slot, bool missing, holoscan::TimePoint reference_time,
+    CUstream cuda_stream) {
+  auto& held = held_tensor_samples_[layer];
+  if (!missing) {
+    held.reset();
+    auto received = tensor_layer_input(slot).receive();
+    if (!received) {
+      return std::nullopt;  // receive error on a non-missing port is unexpected but non-fatal
+    }
+    // The read claim stays in `received` and retires on return; the caller borrows the Tensor for
+    // this activation only and holds a copy once it has admitted the sample.
+    return TensorLayerSample{
+        .sample = holoscan::Sample<holoscan::Tensor>{std::move(received->data), received->metadata},
+        .fresh = true,
+    };
+  }
+  if (held) {
+    const holoscan::SampleMetadata& metadata = held->metadata;
+    const bool comparable = reference_time.valid() &&
+                            metadata.source_clock_id == reference_time.clock_id &&
+                            metadata.capture_timestamp_ns <= reference_time.timestamp_ns;
+    if (comparable &&
+        reference_time.timestamp_ns - metadata.capture_timestamp_ns <= op.max_input_age_.count()) {
+      // A CUDA copy was queued on an earlier activation's stream; order this one after it.
+      const DLDeviceType device = held->data.device().device_type;
+      if (device == kDLCUDA || device == kDLCUDAManaged) {
+        if (auto ready = held->data.synchronize_for_consumer_stream(cuda_stream); !ready) {
+          HOLOSCAN_LOG_ERROR(
+              "HolovizOp: layer '{}' could not order its held sample on the activation stream "
+              "({}); dropping it.",
+              op.layer_stack_.layers()[layer].port_name,
+              ready.error().message);
+          held.reset();
+          return std::nullopt;
+        }
+      }
+      return TensorLayerSample{.sample = *held, .fresh = false};
+    }
+    held.reset();
+  }
+  return std::nullopt;
+}
+
+namespace {
+
+/// Make CUDA device \p device current until destruction, so an allocation lands on that device.
+/// Restores the previous device.
+class ScopedCudaDeviceSelection {
+ public:
+  explicit ScopedCudaDeviceSelection(int device) {
+    if (cudaGetDevice(&previous_) != cudaSuccess) {
+      return;
+    }
+    if (previous_ == device) {
+      active_ = true;
+      return;
+    }
+    active_ = cudaSetDevice(device) == cudaSuccess;
+    restore_ = active_;
+  }
+  ScopedCudaDeviceSelection(const ScopedCudaDeviceSelection&) = delete;
+  ScopedCudaDeviceSelection& operator=(const ScopedCudaDeviceSelection&) = delete;
+  ScopedCudaDeviceSelection(ScopedCudaDeviceSelection&&) = delete;
+  ScopedCudaDeviceSelection& operator=(ScopedCudaDeviceSelection&&) = delete;
+  ~ScopedCudaDeviceSelection() {
+    if (restore_) {
+      (void)cudaSetDevice(previous_);
+    }
+  }
+  [[nodiscard]] bool active() const noexcept { return active_; }
+
+ private:
+  int previous_ = 0;
+  bool active_ = false;
+  bool restore_ = false;
+};
+
+}  // namespace
+
+void HolovizOp::Impl::hold_tensor_layer_copy(std::size_t layer, const HeldCopySource& source,
+                                             const holoscan::SampleMetadata& metadata,
+                                             CUstream cuda_stream) {
+  // Copy only the rows the layer admitted, packed, so any layout the layer accepts can be redrawn
+  // (Tensor::copy() rejects padded rows and unused strides on extent-1 axes).
+  const auto copy_rows = [&]() -> holoscan::expected<holoscan::Tensor, holoscan::Error> {
+    const DLDeviceType device = source.device.device_type;
+    const bool on_device = device == kDLCUDA || device == kDLCUDAManaged;
+    // Allocate a CUDA copy on the renderer's device, which compute() verified the activation
+    // stream belongs to, so the indexing kernel can read it on a redraw. The sample's own
+    // device_id is no guide: a managed tensor reports device 0 wherever it executes.
+    std::optional<ScopedCudaDeviceSelection> selected;
+    if (on_device) {
+      selected.emplace(cuda_device_ordinal_);
+      if (!selected->active()) {
+        return holoscan::make_unexpected(holoscan::Error{
+            holoscan::ErrorCode::kFailure, "cannot select the CUDA device of the renderer"});
+      }
+    }
+    auto destination = holoscan::make_tensor(
+        source.shape,
+        source.dtype,
+        std::nullopt,
+        on_device ? holoscan::MemoryStorageType::kDevice : holoscan::MemoryStorageType::kSystem,
+        held_copy_allocator_,
+        on_device ? static_cast<void*>(cuda_stream) : nullptr);
+    if (!destination) {
+      return holoscan::make_unexpected(std::move(destination).error());
+    }
+    if (source.rows == 0U || source.row_bytes == 0U) {
+      return destination;
+    }
+    auto data = destination->mutable_data();
+    if (!data) {
+      return holoscan::make_unexpected(std::move(data).error());
+    }
+    if (on_device) {
+      // The runtime already ordered the source on cuda_stream and registered that stream as its
+      // consumer, so the producer's backing is not reused before this copy completes. The copy
+      // is ordered on the same stream; no host wait is needed.
+      cudaError_t copied = cudaMemcpy2DAsync(*data,
+                                             source.row_bytes,
+                                             source.data,
+                                             source.row_pitch,
+                                             source.row_bytes,
+                                             source.rows,
+                                             cudaMemcpyDefault,
+                                             cuda_stream);
+      if (copied == cudaErrorInvalidValue) {
+        // CUDA rejects one 2D copy across unmapped gaps, as between rows that sit in separately
+        // mapped pages of sparse virtual memory, although the LUT kernel reads such rows. Copy
+        // each admitted row on the same stream instead.
+        (void)cudaGetLastError();
+        auto* to = static_cast<std::byte*>(*data);
+        const auto* from = static_cast<const std::byte*>(source.data);
+        for (std::size_t row = 0; row < source.rows; ++row) {
+          copied = cudaMemcpyAsync(to + row * source.row_bytes,
+                                   from + row * source.row_pitch,
+                                   source.row_bytes,
+                                   cudaMemcpyDefault,
+                                   cuda_stream);
+          if (copied != cudaSuccess) {
+            break;
+          }
+        }
+      }
+      if (copied != cudaSuccess) {
+        return holoscan::make_unexpected(holoscan::Error{
+            holoscan::ErrorCode::kFailure,
+            fmt::format("held copy of CUDA rows failed: {}", cudaGetErrorString(copied))});
+      }
+      (void)destination->set_readiness_stream(cuda_stream);
+      (void)destination->set_deallocation_stream(cuda_stream);
+    } else {
+      // The layer already made the source readable on the host.
+      auto* to = static_cast<std::byte*>(*data);
+      const auto* from = static_cast<const std::byte*>(source.data);
+      if (!source.row_starts.empty()) {
+        for (std::size_t row = 0; row < source.rows; ++row) {
+          std::memcpy(to + row * source.row_bytes, source.row_starts[row], source.row_bytes);
+        }
+      } else if (source.row_pitch == source.row_bytes) {
+        std::memcpy(to, from, source.rows * source.row_bytes);
+      } else {
+        for (std::size_t row = 0; row < source.rows; ++row) {
+          std::memcpy(to + row * source.row_bytes, from + row * source.row_pitch, source.row_bytes);
+        }
+      }
+    }
+    return destination;
+  };
+
+  auto copied = copy_rows();
+  if (!copied) {
+    // A failed CUDA allocation or copy leaves a nonsticky error as this thread's last CUDA error.
+    // The failure is handled here, so clear it; otherwise the next kernel launch on this thread
+    // that checks cudaGetLastError(), such as the LUT indexing kernel, reports it as its own.
+    if (source.device.device_type == kDLCUDA || source.device.device_type == kDLCUDAManaged) {
+      (void)cudaGetLastError();
+    }
+    if (!held_copy_failed_[layer]) {
+      held_copy_failed_[layer] = true;
+      HOLOSCAN_LOG_WARN(
+          "HolovizOp: layer '{}' could not keep a copy of its sample ({}); it is drawn on the "
+          "activation that receives it but not redrawn until a copy succeeds.",
+          op.layer_stack_.layers()[layer].port_name,
+          copied.error().message);
+    }
+    return;
+  }
+  held_tensor_samples_[layer].emplace(std::move(*copied), metadata);
+  held_copy_failed_[layer] = false;
 }
 
 // build_render_list returns expected<> so hard failures (copy/upload) propagate to compute()
@@ -380,6 +625,9 @@ holoscan::expected<HolovizOp::Impl::BuildResult, holoscan::Error>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uint32_t image_index) {
   const LayerStack& layers = op.layer_stack_;
+  // The coordinate this activation selects its inputs at; a held tensor-layer copy is redrawn
+  // while it is within max_input_age of it.
+  const holoscan::TimePoint reference_time = context.activation_time();
   BuildResult result;
   std::optional<holoscan::Error> fatal_error;
   const auto cuda_stream = context.cuda_stream().get();
@@ -416,13 +664,13 @@ HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uin
   result.storage.text_runs.reserve(n);
   result.storage.text_frames.reserve(n);
   result.storage.image_frames.reserve(n);
+  result.storage.lut_frames.reserve(n);
 
   for (std::size_t i = 0; i < layers.layers().size(); ++i) {
     const std::size_t slot = op.pool_slot_for_layer_[i];
     const bool is_image_layer = std::holds_alternative<ImageLayerDesc>(layers.layers()[i].desc);
     const bool missing = is_image_layer ? image_layer_input(slot).is_missing()
                                         : tensor_layer_input(slot).is_missing();
-
     std::visit(
         // Keep variant-specific admission beside the shared frame storage and rejection state it
         // updates.
@@ -618,14 +866,14 @@ HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uin
             }
 
           } else if constexpr (std::is_same_v<T, GeometryLayerDesc>) {
-            if (missing) {
+            const std::optional<TensorLayerSample> sample =
+                tensor_layer_sample(i, slot, missing, reference_time, cuda_stream);
+            if (!sample) {
               return;
             }
-            auto payload = tensor_layer_input(slot).receive_data();
-            if (!payload) {
-              return;  // receive error on a non-missing port is unexpected but non-fatal
-            }
-            const holoscan::Tensor& tensor = *payload;
+            const holoscan::Tensor& tensor = sample->sample.data;
+            // A fresh side-layer sample is held for redraw once this branch admits it.
+            const bool hold = sample->fresh && op.trigger_layer_ != i;
             if (desc.topologies.empty()) {
               return;  // mis-declared layer: no topology to render
             }
@@ -637,7 +885,7 @@ HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uin
                   i,
                   desc.topologies.size());
             }
-            auto synchronized = tensor.synchronize_for_host();
+            auto synchronized = sample->synchronize_for_host();
             if (!synchronized) {
               fatal_error = holoscan::Error{
                   synchronized.error().code,
@@ -708,6 +956,22 @@ HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uin
               return;
             }
 
+            if (hold) {
+              const std::array<std::int64_t, 1> held_shape{static_cast<std::int64_t>(n_float)};
+              hold_tensor_layer_copy(i,
+                                     HeldCopySource{
+                                         .data = ptr,
+                                         .rows = 1U,
+                                         .row_bytes = nbytes,
+                                         .row_pitch = nbytes,
+                                         .shape = held_shape,
+                                         .dtype = tensor.dtype(),
+                                         .device = tensor.device(),
+                                     },
+                                     sample->sample.metadata,
+                                     cuda_stream);
+            }
+
             // GeometryFrameData borrows the Tensor pointer through render_->record(). Keep an
             // owning Tensor handle in BuildResult for that complete interval.
             result.storage.record_tensors[i] = tensor;
@@ -717,7 +981,7 @@ HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uin
                     .topology = desc.topologies[0],
                     .coords = {ptr, n_float},
                     .primitive_count = static_cast<uint32_t>(prim_count),
-                    .color = {1.0F, 1.0F, 1.0F, 1.0F},
+                    .color = desc.color,
                     .line_width = desc.default_line_width,
                 }});
             result.storage.geometry_frames.push_back(backends::GeometryFrameData{
@@ -727,15 +991,15 @@ HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uin
                 {static_cast<uint32_t>(i), &result.storage.geometry_frames.back()});
 
           } else if constexpr (std::is_same_v<T, TextLayerDesc>) {
-            if (missing) {
+            const std::optional<TensorLayerSample> sample =
+                tensor_layer_sample(i, slot, missing, reference_time, cuda_stream);
+            if (!sample) {
               return;
             }
-            auto payload = tensor_layer_input(slot).receive_data();
-            if (!payload) {
-              return;  // receive error on a non-missing port is unexpected but non-fatal
-            }
-            const holoscan::Tensor& tensor = *payload;
-            auto synchronized = tensor.synchronize_for_host();
+            const holoscan::Tensor& tensor = sample->sample.data;
+            // A fresh side-layer sample is held for redraw once this branch admits it.
+            const bool hold = sample->fresh && op.trigger_layer_ != i;
+            auto synchronized = sample->synchronize_for_host();
             if (!synchronized) {
               fatal_error =
                   holoscan::Error{synchronized.error().code,
@@ -761,6 +1025,43 @@ HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uin
             if (runs.empty()) {
               return;  // nothing to draw this frame (N == 0, or every row blank)
             }
+            if (hold) {
+              // Hold only what the layer can draw: the nonblank rows, in order, each cut to its
+              // header plus the longest admitted run. The decoder accepts a run that ends at the
+              // row boundary and stops at the first NUL in each shorter row, so the copy decodes
+              // to the same runs. Its size follows the admitted text, not the producer's row
+              // width or the glyph budget. decode_text_records() admitted packed rows, or one row
+              // whose row stride is never used.
+              const auto input_shape = tensor.shape_span();
+              const auto pitch = static_cast<std::size_t>(input_shape[1]);
+              std::size_t longest_run = 0;
+              for (const backends::TextRun& run : runs) {
+                longest_run = std::max(longest_run, run.utf8_text.size());
+              }
+              const auto row_bytes = kTextRunHeaderBytes + longest_run;
+              const std::array<std::int64_t, 2> held_shape{static_cast<std::int64_t>(runs.size()),
+                                                           static_cast<std::int64_t>(row_bytes)};
+              std::vector<const void*> row_starts;
+              if (runs.size() < static_cast<std::size_t>(input_shape[0])) {
+                row_starts.reserve(runs.size());
+                for (const backends::TextRun& run : runs) {
+                  row_starts.push_back(run.utf8_text.data() - kTextRunHeaderBytes);
+                }
+              }
+              hold_tensor_layer_copy(i,
+                                     HeldCopySource{
+                                         .data = tensor.data(),
+                                         .rows = runs.size(),
+                                         .row_bytes = row_bytes,
+                                         .row_pitch = pitch,
+                                         .row_starts = row_starts,
+                                         .shape = held_shape,
+                                         .dtype = tensor.dtype(),
+                                         .device = tensor.device(),
+                                     },
+                                     sample->sample.metadata,
+                                     cuda_stream);
+            }
 
             // TextFrameData borrows the Tensor bytes through render_->record(). Keep an owning
             // Tensor handle in BuildResult for that complete interval.
@@ -774,8 +1075,81 @@ HolovizOp::Impl::build_render_list(holoscan::ExecutionContext& context, std::uin
                 {static_cast<uint32_t>(i), &result.storage.text_frames.back()});
 
           } else if constexpr (std::is_same_v<T, LUTLayerDesc>) {
-            // LUT frame path is not yet implemented.
-            (void)desc;
+            // compute() already queued this activation's tables, if any; a table whose mask has
+            // not arrived waits in that queue for it.
+            const std::optional<TensorLayerSample> sample =
+                tensor_layer_sample(i, slot, missing, reference_time, cuda_stream);
+            if (!sample) {
+              return;
+            }
+            const holoscan::Tensor& tensor = sample->sample.data;
+            // A fresh side-layer sample is held for redraw once this branch admits it.
+            const bool hold = sample->fresh && op.trigger_layer_ != i;
+            auto frame = lut_mask_frame(tensor, desc);
+            if (!frame) {
+              if (last_lut_reject_[i] != frame.error().reason) {
+                last_lut_reject_[i] = frame.error().reason;
+                HOLOSCAN_LOG_ERROR(
+                    "HolovizOp::build_render_list: LUT layer '{}' rejected its sample ({}); "
+                    "dropping its samples (logged once per {} problem).",
+                    layers.layers()[i].port_name,
+                    frame.error().detail,
+                    lut_reject_reason_name(frame.error().reason));
+              }
+              return;
+            }
+            if (last_lut_reject_[i]) {
+              last_lut_reject_[i].reset();
+              HOLOSCAN_LOG_INFO(
+                  "HolovizOp::build_render_list: LUT layer '{}' admits samples again.",
+                  layers.layers()[i].port_name);
+            }
+            if (hold) {
+              // Pack the admitted rows; the source rows may be padded
+              // (frame->mask.row_pitch_bytes).
+              hold_tensor_layer_copy(i,
+                                     HeldCopySource{
+                                         .data = tensor.data(),
+                                         .rows = frame->height,
+                                         .row_bytes = static_cast<std::size_t>(frame->width) *
+                                                      backends::lut_index_bytes(frame->index_type),
+                                         .row_pitch = frame->mask.row_pitch_bytes,
+                                         .shape = tensor.shape_span(),
+                                         .dtype = tensor.dtype(),
+                                         .device = tensor.device(),
+                                     },
+                                     sample->sample.metadata,
+                                     cuda_stream);
+            }
+            // The backend reads the device indices asynchronously after the activation stream,
+            // like a direct CUDA image: keep the backing alive on the same release path. The
+            // backend keeps its palette (the declared color_lut, or the last table it was
+            // given) unless this frame brings a new one.
+            frame->stream = cuda_stream;
+            // Draw the mask with the newest pending table captured no later than it. A table
+            // captured after the mask, for example one whose mask has not arrived yet, waits for
+            // that mask; a reused mask keeps the table it was drawn with.
+            auto& pending = pending_color_luts_[i];
+            if (!pending.empty()) {
+              const LutCaptureStamp mask_stamp{sample->sample.metadata.source_clock_id,
+                                               sample->sample.metadata.capture_timestamp_ns};
+              auto table =
+                  take_color_table(pending,
+                                   mask_stamp,
+                                   applied_color_lut_stamp_[i],
+                                   [](const PendingColorTable& entry) -> const LutCaptureStamp& {
+                                     return entry.stamp;
+                                   });
+              if (table) {
+                applied_color_lut_[i] = std::move(table->values);
+                color_lut_dropped_[i] = false;
+                frame->lut = applied_color_lut_[i];
+              }
+            }
+            result.storage.asynchronous_image_tensors[i] = tensor;
+            result.storage.lut_frames.push_back(*frame);
+            result.list.layers.push_back(
+                {static_cast<uint32_t>(i), &result.storage.lut_frames.back()});
           }
         },
         layers.layers()[i].desc);
@@ -812,6 +1186,19 @@ void HolovizOp::Impl::start() {
         "HolovizOp: stop() left GPU resources live after a quiescence failure; restart is not "
         "supported."};
   }
+
+  // A restart begins from the declared color tables again.
+  for (auto& pending : pending_color_luts_) {
+    pending.clear();
+  }
+  last_color_lut_reject_.fill(std::nullopt);
+  applied_color_lut_stamp_.fill(std::nullopt);
+  color_lut_dropped_.fill(false);
+  for (auto& held : held_tensor_samples_) {
+    held.reset();
+  }
+  held_copy_failed_.fill(false);
+  last_lut_reject_.fill(std::nullopt);
 
   // Step 1: sink-specific front end — the presentable surface (window or display) or, for
   // the CUDA sink, no surface at all — plus the device and present backend for it.
@@ -857,40 +1244,44 @@ void HolovizOp::Impl::start() {
     if (!stream) {
       throw holoscan::RuntimeError{stream.error()};
     }
+    // Each handle is stored as soon as it exists, so the startup rollback below releases it if
+    // any later step of start() fails.
     image_upload_stream_ = *stream;
+
+    auto event = create_cuda_event(*context);
+    if (!event) {
+      throw holoscan::RuntimeError{event.error()};
+    }
+    image_upload_done_event_ = *event;
 
     auto r = backends::create_holoviz_render_backend(
         device_, {.stream = image_upload_stream_, .debug_name = "HolovizOp image upload"});
     if (!r) {
-      if (auto destroyed = destroy_cuda_stream(*context, image_upload_stream_); !destroyed) {
-        HOLOSCAN_LOG_ERROR(destroyed.error().message);
-      }
-      image_upload_stream_ = nullptr;
       throw_holoviz_error(r.error(), "create_holoviz_render_backend");
     }
     render_ = std::move(*r);
   };
 
-  // Undo create_upload_stream_and_renderer() when a later step of start() fails: start() throws,
-  // stop() never runs, and the render backend only borrows image_upload_stream_, so the raw
-  // handle would leak. Renderer first (it is the stream's user), then the stream.
-  const auto destroy_upload_stream_and_renderer = [this] {
-    if (render_) {
-      if (auto destroyed = render_->destroy(std::chrono::seconds{5}); !destroyed) {
-        HOLOSCAN_LOG_ERROR(translate_error(destroyed.error(), "start: render_->destroy").message);
+  // start() is one ownership transaction. If any step throws, stop() never runs, so this guard
+  // runs stop()'s teardown over whatever was created: renderer, upload event and stream, present
+  // backend, device, and window, in that order. stop() tolerates members that were never
+  // created and keeps its retention policy: if the renderer or present backend cannot prove
+  // quiescence, it retains every GPU resource and marks the operator terminal. A failed start()
+  // can therefore be retried. The last statement of start() disarms the guard.
+  struct StartupRollback {
+    Impl& impl;
+    bool armed = true;
+    explicit StartupRollback(Impl& owner) : impl(owner) {}
+    StartupRollback(const StartupRollback&) = delete;
+    StartupRollback& operator=(const StartupRollback&) = delete;
+    StartupRollback(StartupRollback&&) = delete;
+    StartupRollback& operator=(StartupRollback&&) = delete;
+    ~StartupRollback() {
+      if (armed) {
+        impl.stop();
       }
-      render_.reset();
     }
-    if (image_upload_stream_ != nullptr) {
-      auto context = device_.cuda_context();
-      if (!context) {
-        HOLOSCAN_LOG_ERROR(translate_error(context.error(), "start: Device::cuda_context").message);
-      } else if (auto destroyed = destroy_cuda_stream(*context, image_upload_stream_); !destroyed) {
-        HOLOSCAN_LOG_ERROR(destroyed.error().message);
-      }
-      image_upload_stream_ = nullptr;
-    }
-  };
+  } rollback{*this};
 
   std::visit(
       // Keep each sink's surface, device, and present-backend setup in one branch so its
@@ -935,7 +1326,6 @@ void HolovizOp::Impl::start() {
 
           auto p = backends::create_window_surface(device_);
           if (!p) {
-            destroy_upload_stream_and_renderer();
             throw_holoviz_error(p.error(), "create_window_surface");
           }
           present_ = std::move(*p);
@@ -968,7 +1358,6 @@ void HolovizOp::Impl::start() {
 
           auto p = backends::create_display_surface(device_);
           if (!p) {
-            destroy_upload_stream_and_renderer();
             throw_holoviz_error(p.error(), "create_display_surface");
           }
           present_ = std::move(*p);
@@ -1021,7 +1410,6 @@ void HolovizOp::Impl::start() {
 
           auto p = backends::create_cuda_present_backend(device_, {.format = sink.format});
           if (!p) {
-            destroy_upload_stream_and_renderer();
             throw_holoviz_error(p.error(), "create_cuda_present_backend");
           }
           cuda_present_ = p->get();
@@ -1072,7 +1460,8 @@ void HolovizOp::Impl::start() {
   }
 
   // Step 4: allocate the render slot ring to kMaxSwapchainImages (not the initial image count —
-  // see kMaxSwapchainImages' doc comment), then build pipelines.
+  // see kMaxSwapchainImages' doc comment), then build pipelines. The HolovizOp constructor
+  // already checked every device-independent layer field, including the LUT palette.
   {
     const backends::RenderConfig cfg{
         .max_frames_in_flight = kMaxSwapchainImages,
@@ -1193,6 +1582,9 @@ void HolovizOp::Impl::start() {
     }
     image_staging_devptrs_ = std::move(staging);
   }
+
+  // Startup succeeded; stop() now owns the upload stream, event, and renderer.
+  rollback.armed = false;
 }
 
 // ---- compute() --------------------------------------------------------------
@@ -1246,6 +1638,17 @@ holoscan::expected<void, holoscan::Error> HolovizOp::Impl::compute(
       HOLOSCAN_LOG_INFO("HolovizOp::compute: window close requested — signalling cooperative stop");
       context.request_stop();
       return {};
+    }
+  }
+
+  // Take this activation's color tables before anything below can skip the frame. The Runtime
+  // drains the table ports on every successful activation, so a table left unread on a skipped
+  // frame (swapchain backpressure, an exhausted output pool, a busy frame slot) would be lost and
+  // later masks would keep the old palette.
+  const auto& declared_layers = op.layer_stack_.layers();
+  for (std::size_t i = 0; i < declared_layers.size(); ++i) {
+    if (const auto* lut = std::get_if<LUTLayerDesc>(&declared_layers[i].desc)) {
+      receive_color_lut(i, *lut);
     }
   }
 
@@ -1356,7 +1759,7 @@ holoscan::expected<void, holoscan::Error> HolovizOp::Impl::compute(
     abandon_output();
     auto aborted = render_->abort_frame(cmds);
     if (!aborted) {
-      register_stream_ordered_image_release(build.storage, image_upload_stream_);
+      register_stream_ordered_image_release(build.storage, context.cuda_stream().get());
       // A failed abort proves nothing about partially queued image uploads. Preserve their
       // non-stream-aware backing until a later successful begin_frame() or renderer destruction.
       retained_image_tensors_[acquired->image_index] =
@@ -1373,9 +1776,9 @@ holoscan::expected<void, holoscan::Error> HolovizOp::Impl::compute(
   }
 
   // The HoloViz backend has now queued every direct Tensor read on image_upload_stream_. Native
-  // Holoscan/HoloMQ backing can retire at copy completion; only unsupported backing remains in the
-  // fallback array for frame-slot retention below.
-  register_stream_ordered_image_release(build.storage, image_upload_stream_);
+  // Holoscan/HoloMQ backing can retire once the activation stream passes those copies; only
+  // unsupported backing remains in the fallback array for frame-slot retention below.
+  register_stream_ordered_image_release(build.storage, context.cuda_stream().get());
 
   // Submit to GPU.
   auto done_result = render_->submit(cmds, backends::SubmitContext{acquired->image_index});
@@ -1499,6 +1902,18 @@ holoscan::expected<void, holoscan::Error> HolovizOp::Impl::compute(
   }
 
   return {};
+}
+
+std::vector<schema::ImageEncoding> HolovizOp::Impl::admitted_image_encodings(
+    const ImageFormat format) {
+  std::vector<schema::ImageEncoding> result{schema::ImageEncoding_CUSTOM};
+  for (int value = schema::ImageEncoding_MIN; value <= schema::ImageEncoding_MAX; ++value) {
+    const auto encoding = static_cast<schema::ImageEncoding>(value);
+    if (image_format_for_encoding(encoding) == format) {
+      result.push_back(encoding);
+    }
+  }
+  return result;
 }
 
 std::optional<HolovizOp::Impl::CudaSinkWire> HolovizOp::Impl::cuda_sink_wire(
@@ -1699,13 +2114,25 @@ void HolovizOp::Impl::stop() {
   // Successful renderer destruction is the other proof that asynchronous FrameData reads have
   // stopped. Release retained input backing only after that proof.
   retained_image_tensors_ = {};
+  // A held LUT copy may be the last frame's mask the backend read; release it on the same proof.
+  for (auto& held : held_tensor_samples_) {
+    held.reset();
+  }
 
-  if (image_upload_stream_ != nullptr) {
+  if (image_upload_stream_ != nullptr || image_upload_done_event_ != nullptr) {
     auto context = device_.cuda_context();
     if (!context) {
       HOLOSCAN_LOG_ERROR(translate_error(context.error(), "stop: Device::cuda_context").message);
       // Fall through: stream leaked, but continue best-effort teardown of remaining resources.
     } else {
+      // Activation streams may still wait on this event; CUDA keeps a waited-on event's
+      // dependency valid after cuEventDestroy(), and render_->destroy() already drained it.
+      if (auto event_destroyed = destroy_cuda_event(*context, image_upload_done_event_);
+          !event_destroyed) {
+        HOLOSCAN_LOG_ERROR(event_destroyed.error().message);
+      } else {
+        image_upload_done_event_ = nullptr;
+      }
       auto destroyed = destroy_cuda_stream(*context, image_upload_stream_);
       if (!destroyed) {
         HOLOSCAN_LOG_ERROR(destroyed.error().message);

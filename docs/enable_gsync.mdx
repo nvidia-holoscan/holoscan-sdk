@@ -42,5 +42,9 @@ off with `gsettings set org.gnome.shell.extensions.appindicator legacy-tray-enab
 G-SYNC panel also has to be the only active output on the X screen, and the application's frame
 rate has to stay inside the panel's variable-refresh range. When the target panel is not the
 primary output, export `__GL_SYNC_DISPLAY_DEVICE=<output>` before launching the application (the
-driver reads it once, when Vulkan first loads; Holoscan operators do not set it). The Holoscan
-visualization module README ("Fullscreen windows and G-Sync/VRR") lists the full set of conditions.
+driver reads it once, when Vulkan first loads; Holoscan operators do not set it). Show the
+pipeline's frames with `FullscreenWindowDisplayOp`, or with `HolovizOp` and a fullscreen
+`WindowSinkDesc`; both create the undecorated window the driver can flip. The Holoscan
+visualization module developer guide
+([modules/visualization/DEVELOPER.md](https://github.com/nvidia-holoscan/holoscan-sdk/blob/main/modules/visualization/DEVELOPER.md), "Fullscreen windows
+and G-Sync/VRR") lists the full set of conditions.

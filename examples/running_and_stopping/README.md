@@ -114,11 +114,13 @@ running_and_stopping: all native Python sub-runs behaved as documented
 
 ### Who decides when a pipeline ends?
 
-You do. HSDK 5.x sources do not "finish": a clock-driven source ticks until
-told otherwise, so termination is an application decision, not a framework
-inference. Sub-run A shows the idiom every example in this catalog uses:
-`run_async`, observe progress from `main()` (condition variable, never
-polling), then `request_stop()` and `wait()`.
+Choose the termination semantics explicitly. An unbounded source runs until
+stop, failure, or requested completion. An eligible finite source can declare
+`complete_after(ComputeCalls{N})`, which counts successful callbacks and closes
+outputs through EOS so downstream drains before `kCompleted`. Returning success
+without emitting still counts as a callback. The Python example demonstrates
+this natural completion; sub-run A demonstrates application-controlled stop.
+`request_completion()` remains immediate whole-run success without drain.
 
 ### Who owns SIGINT and SIGTERM?
 
@@ -238,27 +240,24 @@ produces a valid zero-work plan and completes naturally as a no-op. That is
 distinct from a
 default-constructed or compile-rejected empty `ExecutionPlan` wrapper:
 passing such a wrapper to `run()` or `run_async()` throws `CompileError`.
-Ordinary nonempty graphs with recurring sources do not infer natural
-completion from a temporarily empty input queue: they run until a cooperative
-stop or failure because HSDK 5 has no bounded-source completion witness and
-downstream-drain protocol. Sub-run E demonstrates caller-managed blocking with
-an explicit requested-completion witness. Sub-run F uses the same requested
-completion behavior through default managed blocking in a separate process,
-with its signal domain established before compilation. The other execution
-examples use async sessions.
+A temporarily empty input queue does not imply completion. Eligible finite
+sources use `complete_after(ComputeCalls{N})` and the EOS/drain protocol to
+complete naturally. An active unbounded source keeps the run open. Sub-runs E
+and F deliberately demonstrate requested completion instead; F establishes its
+managed signal domain before compilation.
 
 ## HSDK 4.x comparison
 
 | Concept | HSDK 4.x | HSDK 5.x |
 |---|---|---|
-| Ending a run | `CountCondition` / scheduler stops when conditions expire | Application requests whole-run completion or stop explicitly |
+| Ending a run | `CountCondition` / scheduler stops when conditions expire | Finite-source completion rule, immediate requested completion, or application stop |
 | Failure reporting | Exceptions / GXF error codes in logs | `termination() == kFailed` + `diagnostics()` tokens |
 | Session object | `Application::run()` blocks; no session handle | Move-only `RunSession` with RAII join |
 
-4.x pushed the decision into per-operator conditions. HSDK 5 currently has no
-operator-local deactivation or deadlock-as-success rule: whole-run completion
-or stop is explicit. A count/EOS/drain protocol is a separate capability and
-is not implied by `request_completion()`.
+Natural finite-source completion and immediate requested completion are
+separate contracts. `complete_after` closes a source and drains downstream;
+`request_completion()` does not imply EOS or drain. Inputful operators cannot
+use the finite-source completion rule.
 
 ## What's next
 

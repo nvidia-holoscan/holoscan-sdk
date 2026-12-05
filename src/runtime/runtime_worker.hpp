@@ -12,6 +12,10 @@
 #include "../compiler/execution_plan_lookup.hpp"
 #include "../compiler/execution_plan_state.hpp"
 
+namespace holoscan {
+class RunBindings;
+}  // namespace holoscan
+
 namespace holoscan::detail {
 
 /// Return the compile-admitted process group that owns a canonical vertex.
@@ -34,5 +38,9 @@ namespace holoscan::detail {
 /// This is deliberately not an installed application-author API.
 [[nodiscard]] HOLOSCAN_CORE_EXPORT RunSession run_async_worker(const ExecutionPlan& plan,
                                                                ProcessGroupId process_group);
+// Consume bindings for this worker only; foreign-group entries fail admission before lifecycle.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT RunSession run_async_worker(const ExecutionPlan& plan,
+                                                               ProcessGroupId process_group,
+                                                               RunBindings&& bindings);
 
 }  // namespace holoscan::detail

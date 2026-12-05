@@ -1,5 +1,5 @@
 Every operator has values you would otherwise hard-code: a detection threshold,
-a gain, a label. In Holoscan SDK 5.0 those values live in a **typed parameter
+a gain, a label. In Holoscan SDK those values live in a **typed parameter
 struct** — a plain C++ aggregate you declare next to your operator — plus a
 **schema** that tells the runtime what each field means and what values it may
 take. The runtime binds one validated copy of the struct to each run, and your

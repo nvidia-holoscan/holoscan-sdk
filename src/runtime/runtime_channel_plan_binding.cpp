@@ -738,10 +738,12 @@ namespace {
       !endpoint.tensor) {
     return false;
   }
-  return endpoint.tensor->strides == TensorStridePolicy::kContiguousOnly;
+  return endpoint.tensor->strides == TensorStridePolicy::kContiguousOnly ||
+         (endpoint.tensor->strides == TensorStridePolicy::kBoundedStrided &&
+          endpoint.tensor->foreign_emit_policy == InterfaceTensorEmitPolicy::kRequireExportable);
 }
 
-[[nodiscard]] bool runtime_external_tensor_uses_unsupported_strides(
+[[nodiscard]] bool runtime_external_tensor_requires_unsupported_strided_copy(
     const RuntimePortTypeOps* ops, const PortPlanRecord& port,
     const ChannelServiceStaticPlanRecord& service, const ChannelEndpointRecord& endpoint) noexcept {
   const bool descriptor_schema =
@@ -751,14 +753,17 @@ namespace {
     return runtime_external_tensor_matches_plan(ops, port, service, endpoint) &&
            std::any_of(
                service.tensor_fields.begin(), service.tensor_fields.end(), [](const auto& field) {
-                 return field.tensor.strides == TensorStridePolicy::kBoundedStrided;
+                 return field.tensor.strides == TensorStridePolicy::kBoundedStrided &&
+                        field.tensor.foreign_emit_policy !=
+                            InterfaceTensorEmitPolicy::kRequireExportable;
                });
   }
   if (!runtime_external_tensor_base_matches_plan(ops, port, service, endpoint) ||
       !endpoint.tensor) {
     return false;
   }
-  return endpoint.tensor->strides == TensorStridePolicy::kBoundedStrided;
+  return endpoint.tensor->strides == TensorStridePolicy::kBoundedStrided &&
+         endpoint.tensor->foreign_emit_policy != InterfaceTensorEmitPolicy::kRequireExportable;
 }
 
 [[nodiscard]] const EndpointClockHealthPlanRecord* find_endpoint_clock_health(

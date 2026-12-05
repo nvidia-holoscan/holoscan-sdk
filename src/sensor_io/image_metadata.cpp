@@ -59,7 +59,9 @@ const std::uint8_t* metadata_bytes(std::span<const std::byte> metadata) {
       return 2U;
     case ImageEncoding_RGB8:
     case ImageEncoding_RGBA8:
+    case ImageEncoding_BGR16:
     case ImageEncoding_RGB16:
+    case ImageEncoding_BGRA16:
     case ImageEncoding_RGBA16:
     case ImageEncoding_BGR8:
     case ImageEncoding_BGRA8:
@@ -69,7 +71,9 @@ const std::uint8_t* metadata_bytes(std::span<const std::byte> metadata) {
     case ImageEncoding_MONO32F:
     case ImageEncoding_YUYV:
     case ImageEncoding_UYVY:
+    case ImageEncoding_BGR32F:
     case ImageEncoding_RGB32F:
+    case ImageEncoding_BGRA32F:
     case ImageEncoding_RGBA32F:
     case ImageEncoding_YUV32F:
     case ImageEncoding_RGBA1010102:
@@ -146,7 +150,9 @@ struct ImagePlaneGeometry {
     case ImageEncoding_CUSTOM:
     case ImageEncoding_RGB8:
     case ImageEncoding_RGBA8:
+    case ImageEncoding_BGR16:
     case ImageEncoding_RGB16:
+    case ImageEncoding_BGRA16:
     case ImageEncoding_RGBA16:
     case ImageEncoding_BGR8:
     case ImageEncoding_BGRA8:
@@ -156,7 +162,9 @@ struct ImagePlaneGeometry {
     case ImageEncoding_MONO32F:
     case ImageEncoding_YUYV:
     case ImageEncoding_UYVY:
+    case ImageEncoding_BGR32F:
     case ImageEncoding_RGB32F:
+    case ImageEncoding_BGRA32F:
     case ImageEncoding_RGBA32F:
     case ImageEncoding_YUV32F:
     case ImageEncoding_RGBA1010102:
@@ -348,7 +356,9 @@ struct ImageSampleType {
     case ImageEncoding_UYVY:
       return ImageSampleType{kDLUInt, 8U};
     case ImageEncoding_MONO16:
+    case ImageEncoding_BGR16:
     case ImageEncoding_RGB16:
+    case ImageEncoding_BGRA16:
     case ImageEncoding_RGBA16:
       return ImageSampleType{kDLUInt, 16U};
     case ImageEncoding_MONO32:
@@ -357,7 +367,9 @@ struct ImageSampleType {
     case ImageEncoding_RGBA1010102:
       return ImageSampleType{kDLUInt, 32U};
     case ImageEncoding_MONO32F:
+    case ImageEncoding_BGR32F:
     case ImageEncoding_RGB32F:
+    case ImageEncoding_BGRA32F:
     case ImageEncoding_RGBA32F:
     case ImageEncoding_YUV32F:
       return ImageSampleType{kDLFloat, 32U};
@@ -376,7 +388,7 @@ struct ImageSampleType {
   return std::nullopt;
 }
 
-/// @brief Bits of real precision one component of an encoding can hold, where the encoding says.
+/// @brief Coded precision one component of an encoding can hold, where the encoding says.
 ///
 /// The bound \c significant_bits is measured against. This is the encoding's own container width
 /// rather than the Tensor element type, which is the distinction P010 turns on: it carries 10-bit
@@ -403,7 +415,9 @@ struct ImageSampleType {
     case ImageEncoding_I420:
       return 8U;
     case ImageEncoding_MONO16:
+    case ImageEncoding_BGR16:
     case ImageEncoding_RGB16:
+    case ImageEncoding_BGRA16:
     case ImageEncoding_RGBA16:
     // The 16-bit container the encoding's 10-bit samples sit in the high bits of. A producer
     // reporting 10 here is the case the field exists for, and one reporting 16 is claiming the
@@ -412,7 +426,9 @@ struct ImageSampleType {
       return 16U;
     case ImageEncoding_MONO32:
     case ImageEncoding_MONO32F:
+    case ImageEncoding_BGR32F:
     case ImageEncoding_RGB32F:
+    case ImageEncoding_BGRA32F:
     case ImageEncoding_RGBA32F:
     case ImageEncoding_YUV32F:
       return 32U;
@@ -491,8 +507,10 @@ struct ImageSampleType {
     case ImageEncoding_RGB8:
     case ImageEncoding_BGR8:
       return 3U * full_width;
+    case ImageEncoding_BGR16:
     case ImageEncoding_RGB16:
       return 6U * full_width;
+    case ImageEncoding_BGRA16:
     case ImageEncoding_RGBA16:
       return 8U * full_width;
     case ImageEncoding_RGBA8:
@@ -504,9 +522,11 @@ struct ImageSampleType {
       // Packed 4:2:2: one four-byte group per two horizontally adjacent pixels, and an odd width
       // keeps a group of its own for the final column rather than dropping its chroma.
       return 4U * subsampled_extent(width);
+    case ImageEncoding_BGR32F:
     case ImageEncoding_RGB32F:
     case ImageEncoding_YUV32F:
       return 12U * full_width;
+    case ImageEncoding_BGRA32F:
     case ImageEncoding_RGBA32F:
       return 16U * full_width;
   }
@@ -581,6 +601,10 @@ struct ImageSampleType {
       return "Image metadata ROI offsets must be >= 0";
     case Violation::kExposureTime:
       return "Image metadata exposure time must be >= 0";
+    case Violation::kColorRange:
+      return "Image color range is outside its enumeration";
+    case Violation::kChromaLocation:
+      return "Image chroma location is outside its enumeration";
     case Violation::kGain:
       return "Image metadata gain must be finite and >= 0";
     case Violation::kSignificantBits:
@@ -671,7 +695,7 @@ struct ImageSampleType {
       builder, stamp, frame_id, header->capture_timestamp_ns, header->device_sequence);
 }
 
-/// Widest component width any element type carries, and so the widest real precision a component
+/// Widest component width any element type carries, and so the widest coded precision a component
 /// can hold. A 64-bit float or integer component is the widest DLPack scalar; a complex value is
 /// wider than this in total but not in either of its two components, which is what this bounds.
 ///
@@ -814,6 +838,8 @@ ImageFacts image_facts(const ImageT& value, const holoscan::Tensor& tensor) noex
       .roi_offset_y = value.roi_offset_y,
       .exposure_time_ns = value.exposure_time_ns,
       .gain = value.gain,
+      .color_range = value.color_range,
+      .chroma_location = value.chroma_location,
       .plane_layouts = std::span<const ImagePlaneLayout>{value.plane_layouts},
       .tensor_byte_span = tensor_byte_span(tensor),
       .element_type = tensor_element_type(tensor),
@@ -831,6 +857,8 @@ ImageFacts image_facts(const Image& image, const holoscan::Tensor& tensor) noexc
       .roi_offset_y = image.roi_offset_y(),
       .exposure_time_ns = image.exposure_time_ns(),
       .gain = image.gain(),
+      .color_range = image.color_range(),
+      .chroma_location = image.chroma_location(),
       .plane_layouts = wire_plane_layouts(image.plane_layouts()),
       .tensor_byte_span = tensor_byte_span(tensor),
       .element_type = tensor_element_type(tensor),
@@ -849,6 +877,12 @@ ImageFactViolation validate_image_facts(const ImageFacts& facts) noexcept {
   }
   if (facts.color_space < ColorSpace_MIN || facts.color_space > ColorSpace_MAX) {
     return ImageFactViolation::kColorSpace;
+  }
+  if (facts.color_range < ColorRange_MIN || facts.color_range > ColorRange_MAX) {
+    return ImageFactViolation::kColorRange;
+  }
+  if (facts.chroma_location < ChromaLocation_MIN || facts.chroma_location > ChromaLocation_MAX) {
+    return ImageFactViolation::kChromaLocation;
   }
   if (facts.roi_offset_x < 0 || facts.roi_offset_y < 0) {
     return ImageFactViolation::kRoiOffset;
@@ -934,7 +968,9 @@ expected<std::size_t, Error> encode_image_metadata(
                                    value.roi_offset_y,
                                    plane_layouts,
                                    value.exposure_time_ns,
-                                   value.gain);
+                                   value.gain,
+                                   value.color_range,
+                                   value.chroma_location);
     FinishImageBuffer(builder, image);
     const auto size = builder.GetSize();
     if (size == 0U || size > destination.size()) {
@@ -974,6 +1010,8 @@ expected<std::vector<std::byte>, Error> build_image_metadata(const holoscan::Ten
   image.plane_layouts = options.plane_layouts;
   image.exposure_time_ns = options.exposure_time_ns;
   image.gain = options.gain;
+  image.color_range = options.color_range;
+  image.chroma_location = options.chroma_location;
 
   alignas(std::max_align_t) std::array<std::byte, flatbuffer_descriptor_metadata_capacity_v<Image>>
       storage{};
@@ -1069,6 +1107,13 @@ expected<ImageTensorMetadata, Error> image_tensor_metadata(const ImageMetadataVi
   if (metadata.device.device_id < 0) {
     return make_unexpected(
         Error{ErrorCode::kCodecError, "Image metadata Tensor device id is negative"});
+  }
+
+  if ((metadata.device.device_type == kDLCUDAHost ||
+       metadata.device.device_type == kDLCUDAManaged) &&
+      metadata.device.device_id != 0) {
+    return make_unexpected(Error{ErrorCode::kCodecError,
+                                 "Image metadata Tensor host or managed device id must be zero"});
   }
 
   for (std::uint32_t i = 0; i < rank; ++i) {

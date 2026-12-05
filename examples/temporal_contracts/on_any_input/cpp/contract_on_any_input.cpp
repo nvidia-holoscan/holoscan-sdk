@@ -83,9 +83,8 @@ struct AnyInputObservation {
   static inline std::size_t anomaly_count{};    // Guarded by mutex.
 };
 
-// Zero-input source. It MUST author a trigger: an empty contract() on a zero-input operator is
-// rejected when the graph is compiled ("NO_TRIGGER: a zero-input or partially authored contract
-// needs one trigger", surfaced as a TEMPORAL_CONTRACT_INVALID diagnostic in plan.json()).
+// A zero-input source with an empty contract compiles but remains inert.
+// PeriodicSource authors OnClock{.period} so that it runs periodically.
 class PeriodicSource final : public holoscan::Operator<> {
  public:
   PeriodicSource(std::chrono::nanoseconds period, std::uint32_t scale) noexcept

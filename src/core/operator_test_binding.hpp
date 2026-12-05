@@ -383,6 +383,22 @@ class SyntheticOperatorBinding {
     return SyntheticCapturedSamples<T>{std::move(samples)};
   }
 
+  /// @brief Count the read claims on the current binding of \p port that are still live.
+  /// @param port Input whose current synthetic binding is inspected.
+  /// @return Claims handed out by the binding's scalar reads and not yet released; 0 when
+  /// \p port has no binding.
+  template <PublishedPayload T>
+  [[nodiscard]] std::uint32_t live_read_claims(const Input<T>& port) const noexcept {
+    for (const std::unique_ptr<InputSlotBase>& input : inputs_) {
+      if (input->declaration == &port) {
+        const auto& slot = static_cast<const InputSlot<T>&>(*input);
+        // The pool's reference count is its owning slot plus one per live claim.
+        return slot.claim_pool->references.load(std::memory_order_acquire) - 1U;
+      }
+    }
+    return 0U;
+  }
+
  private:
   struct ActivationRetirement {
     SyntheticOperatorBinding& owner;

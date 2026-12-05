@@ -20,6 +20,12 @@
 // window-system lock, so another thread's poll cannot dispatch into a half-installed renderer.
 // It asserts the exclusion itself rather than a scaled cursor position: on X11 the framebuffer
 // and window sizes match, so an unpublished window would not change the delivered point.
+//
+// The ImGui boundary cases pin frame building: ImGui's current context is process-global, so a
+// render_ui() callback on one thread must not overlap another thread's event dispatch (which
+// delivers input into ImGui contexts), another renderer's frame, or a context's creation or
+// destruction. A test seam proves the boundary is held during the callback without timing; the
+// other thread's call is then shown not to complete while the callback keeps it open.
 
 #include <atomic>
 #include <chrono>
@@ -42,8 +48,10 @@
 #include <cuda.h>
 
 #include <holoviz/imgui/renderer.hpp>
+#include <holoviz/imgui/ui.hpp>
 
 #include "image_compare_test_util.hpp"
+#include "imgui/context_lock_probe.hpp"
 #include "imgui/renderer_install_hook.hpp"
 #include "x11_close_request.hpp"
 #endif
@@ -360,6 +368,152 @@ TEST(GlfwConcurrency, InputCallbackInstallExcludesOtherThreadsDispatch) {
       << "another thread's poll ran while the renderer had registered its callbacks but not yet "
          "published the state they read";
 }
+
+/// What the other thread does while a render_ui() callback holds the ImGui boundary.
+enum class BoundaryContender {
+  kPollEvents,
+  kOtherRendererFrame,
+  kCreateAndDestroyRenderer,
+};
+
+std::string contender_name(const ::testing::TestParamInfo<BoundaryContender>& info) {
+  switch (info.param) {
+    case BoundaryContender::kPollEvents:
+      return "PollEvents";
+    case BoundaryContender::kOtherRendererFrame:
+      return "OtherRendererFrame";
+    case BoundaryContender::kCreateAndDestroyRenderer:
+      return "CreateAndDestroyRenderer";
+  }
+  return "Unknown";
+}
+
+class ImGuiBoundary : public ::testing::TestWithParam<BoundaryContender> {};
+
+TEST_P(ImGuiBoundary, RenderUiCallbackExcludesOtherThreadsImGuiUse) {
+  auto window =
+      create_window({.title = "imgui boundary " + std::to_string(getpid()), .size = {64, 48}});
+  if (!window) {
+    HOLOVIZ_ENV_SKIP() << "no window system available: " << window.error().message;
+  }
+  ImGuiBridge bridge;
+  if (const std::string unavailable = bridge.create(); !unavailable.empty()) {
+    HOLOVIZ_ENV_SKIP() << unavailable;
+  }
+  // The rendering renderer receives the window's input; the contender polls that window.
+  ASSERT_TRUE(bridge.renderer.install_input_callbacks(*window).has_value());
+  auto own_context = bridge.renderer.context();
+  ASSERT_TRUE(own_context.has_value());
+
+  imgui::Renderer other;
+  if (GetParam() == BoundaryContender::kOtherRendererFrame) {
+    auto created =
+        imgui::create_renderer(bridge.device, {.stream = bridge.stream, .frames_in_flight = 2});
+    ASSERT_TRUE(created.has_value()) << created.error().message;
+    other = std::move(*created);
+  }
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool contender_started = false;
+  std::atomic<bool> callback_done{false};
+  std::atomic<bool> contender_done{false};
+  bool lock_held_during_callback = false;
+  bool contender_finished_inside_callback = false;
+  bool context_stayed_current = true;
+  bool contender_failed = false;
+  ImGuiContext* other_context_seen = nullptr;
+
+  std::thread contender([&] {
+    if (auto context = bridge.device.cuda_context(); context) {
+      (void)cuCtxSetCurrent(*context);
+    }
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      cv.wait(lock, [&] { return contender_started; });
+    }
+    // Deterministic witness: the callback's thread holds the boundary right now.
+    lock_held_during_callback = !imgui::detail::context_lock_available_for_test();
+    switch (GetParam()) {
+      case BoundaryContender::kPollEvents:
+        poll_window_events();
+        break;
+      case BoundaryContender::kOtherRendererFrame: {
+        auto other_context = other.context();
+        contender_failed = !other_context || !other.begin_frame(0, {}).has_value();
+        if (!contender_failed) {
+          auto built = other.render_ui({64, 48}, [&] {
+            other_context_seen = ImGui::GetCurrentContext();
+            ImGui::Begin("contender");
+            ImGui::Text("other");
+            ImGui::End();
+          });
+          contender_failed = !built.has_value() || other_context_seen != *other_context;
+        }
+        break;
+      }
+      case BoundaryContender::kCreateAndDestroyRenderer: {
+        auto created =
+            imgui::create_renderer(bridge.device, {.stream = bridge.stream, .frames_in_flight = 2});
+        contender_failed = !created.has_value() || !created->destroy().has_value();
+        break;
+      }
+    }
+    contender_finished_inside_callback = !callback_done.load();
+    contender_done = true;
+  });
+
+  ASSERT_TRUE(bridge.renderer.begin_frame(0, {}).has_value());
+  auto built = bridge.renderer.render_ui({64, 48}, [&] {
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      contender_started = true;
+    }
+    cv.notify_all();
+    ImGui::Begin("boundary");
+    ImGui::Text("holding");
+    ImGui::End();
+    // Keep the callback open long enough that an unserialized contender finishes well inside
+    // it, checking throughout that this frame's context stays current.
+    const auto deadline = std::chrono::steady_clock::now() + kDispatchHold;
+    while (std::chrono::steady_clock::now() < deadline && !contender_done.load()) {
+      if (ImGui::GetCurrentContext() != *own_context) {
+        context_stayed_current = false;
+      }
+      std::this_thread::yield();
+    }
+    if (ImGui::GetCurrentContext() != *own_context) {
+      context_stayed_current = false;
+    }
+    callback_done = true;
+  });
+  contender.join();
+
+  EXPECT_TRUE(built.has_value()) << built.error().message;
+  EXPECT_TRUE(lock_held_during_callback)
+      << "another thread could take the ImGui boundary while a render_ui() callback ran";
+  EXPECT_FALSE(contender_finished_inside_callback)
+      << "the other thread's ImGui use completed while the render_ui() callback was running";
+  EXPECT_TRUE(context_stayed_current) << "the callback's ImGui context was switched under it";
+  EXPECT_FALSE(contender_failed) << "the contender's own ImGui work failed";
+  if (GetParam() == BoundaryContender::kOtherRendererFrame) {
+    EXPECT_NE(other_context_seen, nullptr) << "the other renderer's callback never ran";
+  }
+
+  // Nothing submits the frames, so retire their uploads before the renderers are destroyed.
+  EXPECT_EQ(cuStreamSynchronize(bridge.stream), CUDA_SUCCESS);
+  EXPECT_TRUE(bridge.device.wait_idle().has_value());
+  if (other) {
+    EXPECT_TRUE(other.destroy().has_value());
+  }
+  EXPECT_TRUE(bridge.renderer.uninstall_input_callbacks().has_value());
+}
+
+INSTANTIATE_TEST_SUITE_P(Contenders, ImGuiBoundary,
+                         ::testing::Values(BoundaryContender::kPollEvents,
+                                           BoundaryContender::kOtherRendererFrame,
+                                           BoundaryContender::kCreateAndDestroyRenderer),
+                         contender_name);
 
 #endif  // HOLOVIZ_TEST_HAVE_X11
 

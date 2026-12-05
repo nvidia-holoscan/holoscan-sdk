@@ -7,9 +7,10 @@ window system from the path: `HolovizOp` acquires a display that no desktop sess
 video mode, and scans out to it directly through the NVIDIA driver.
 
 This page covers the supported configuration, how to select a display from an application, and
-the errors you will see when a prerequisite is missing. The visualization module's README in the
-SDK source tree (`public/modules/visualization/README.md`, section "Exclusive display") documents
-the implementation.
+the errors you will see when a prerequisite is missing. The visualization module's developer
+guide in the SDK source tree
+([modules/visualization/DEVELOPER.md](https://github.com/nvidia-holoscan/holoscan-sdk/blob/main/modules/visualization/DEVELOPER.md), section
+"Exclusive display (direct-to-display, DRM)") documents the implementation.
 
 <Warning>
 In this release exclusive display is supported on Linux only, through the kernel's DRM interface
@@ -98,7 +99,8 @@ stack.add_image_layer("video",
 // Exclusive scanout to the panel whose DRM connector name contains "DP-2", at its largest,
 // fastest mode.
 // The default LayerTrigger presents each frame as it arrives on the "video" layer; pass
-// ClockTrigger{std::chrono::nanoseconds{16'666'667}} instead to present at a fixed 60 Hz.
+// HolovizOpOptions{.trigger = ClockTrigger{std::chrono::nanoseconds{16'666'667}}} after the
+// sink instead to present at a fixed 60 Hz.
 const auto viz = graph.op<HolovizOp>("holoviz",
                                      std::move(stack),
                                      ExclusiveDisplaySinkDesc{.display_name = "DP-2"});
@@ -115,6 +117,22 @@ const auto viz = graph.op<HolovizOp>("holoviz",
 
 The surface keeps the chosen mode for the life of the operator: it never resizes, and layers are
 scaled to it. The display is released when the graph stops.
+
+When the application only needs to show one image stream, `DirectDisplayOp` does the same with
+no layer or format declaration: it reads each frame's encoding and size and stretches it over the
+display. Its constructor takes the arguments in the table above, in order: `display_name`,
+`width`, `height`, `refresh_hz`, and `present_mode`. All of them have the defaults described
+there, so by default the display runs at its largest, fastest mode:
+
+```cpp
+#include <holoscan/visualization/direct_display_op.hpp>
+
+const auto display = graph.op<DirectDisplayOp>("display", "DP-2");
+graph.add_flow(camera->frame, display->input);
+```
+
+See [DirectDisplayOp](/holoscan/sdk-user-guide/modules/visualization#directdisplayop) for the
+accepted encodings.
 
 <Warning>
 On NVIDIA integrated GPUs (Orin, Thor), high-refresh-rate and high-bandwidth modes may be unstable
@@ -133,8 +151,8 @@ GPUs are not affected.
 |---|---|
 | `Display "DP-3" is owned by the compositor and cannot be acquired for direct scanout` | A desktop session is still driving the panel. Stop the display manager (`sudo systemctl stop gdm`) and run from a text console; turning the monitor off in the desktop settings is not enough. |
 | `Failed to become DRM master: ...` | Another process holds DRM master (a running X server or compositor), or the user is not in the `video`/`render` groups. |
-| `HolovizOp: no display matches "DP-0"; connected displays: ...` | The name is an X11/RandR name or a typo. Use a name from `holoviz_direct_display --list`; the error lists the connected displays with their ownership. If it ends with `adapters skipped after enumeration errors: ...`, a GPU's display query failed with the quoted driver error (for example a missing `VK_KHR_display` or a Vulkan error) and that GPU's panels are not listed; fix the driver problem before renaming the display. |
-| `HolovizOp: no display is free for exclusive scanout` | `display_name` was empty and every panel is compositor-owned. Stop the desktop session or name a free panel. The same `adapters skipped after enumeration errors` suffix applies: a free panel on a GPU whose display query failed cannot be selected until the driver error is resolved. |
+| `HolovizOp: no display matches "DP-0"; connected displays: ...` (or `DirectDisplayOp: ...`) | The name is an X11/RandR name or a typo. Use a name from `holoviz_direct_display --list`; the error lists the connected displays with their ownership. If it ends with `adapters skipped after enumeration errors: ...`, a GPU's display query failed with the quoted driver error (for example a missing `VK_KHR_display` or a Vulkan error) and that GPU's panels are not listed; fix the driver problem before renaming the display. |
+| `HolovizOp: no display is free for exclusive scanout` (or `DirectDisplayOp: ...`) | `display_name` was empty and every panel is compositor-owned. Stop the desktop session or name a free panel. The same `adapters skipped after enumeration errors` suffix applies: a free panel on a GPU whose display query failed cannot be selected until the driver error is resolved. |
 | `No displays connected.` from `--list`, or an empty `/dev/dri` in a container | The DRM nodes are not visible. Check the `--device /dev/dri` and `--group-add` flags above and `NVIDIA_DRIVER_CAPABILITIES=all`. |
 | `Display mode refresh rate ... Hz is disabled for direct display on NVIDIA integrated GPUs` | The requested `refresh_hz` is above the 144 Hz integrated-GPU cap. Request 144 Hz or less, or set `HOLOVIZ_DISABLE_IGPU_HZ_CAP=1` to use faster modes at your own risk. |
 | `Display mode WxH ... Hz is disabled for direct display on NVIDIA integrated GPUs` | The requested mode exceeds the integrated-GPU pixel-bandwidth limit (2560x1440 at 144 Hz). Request a lower resolution or refresh rate, or set `HOLOVIZ_DISABLE_IGPU_HZ_CAP=1` to use such modes at your own risk. |

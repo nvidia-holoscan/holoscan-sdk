@@ -78,6 +78,8 @@ void GrayScaleSource::setup(holoscan::OperatorSpec& spec) {
   const std::uint64_t frame_bytes =
       static_cast<std::uint64_t>(width_) * height_ * sizeof(std::uint16_t);
   spec.output(frame, "frame")
+      .produces_field(holoscan::schema::ImageFields::encoding,
+                      {holoscan::schema::ImageEncoding_MONO16})
       .produces_tensor(holoscan::TensorOutputSpec{
           .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice,
                              .dtype = kGrayDtype,

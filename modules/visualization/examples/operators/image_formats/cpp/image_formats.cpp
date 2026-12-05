@@ -91,6 +91,7 @@ class ImageSource final : public holoscan::Operator<> {
 
   void setup(holoscan::OperatorSpec& spec) override {
     spec.output(frame, "frame")
+        .produces_field(holoscan::schema::ImageFields::encoding, {wire_encoding(arguments_.format)})
         .produces_tensor(holoscan::TensorOutputSpec{
             .representation = {.memory_kind = arguments_.cuda ? holoscan::MemoryKind::kCudaDevice
                                                               : holoscan::MemoryKind::kHost,
@@ -269,9 +270,9 @@ int main(int argc, char** argv) {
       "holoviz",
       std::move(stack),
       make_sink(),
-      ::holoscan::visualization::ClockTrigger{
-          std::chrono::nanoseconds{16'666'667}},  // 60 Hz display
-      std::chrono::nanoseconds{100ms});
+      // 60 Hz display
+      holoscan::visualization::HolovizOpOptions{
+          .trigger = holoscan::visualization::ClockTrigger{std::chrono::nanoseconds{16'666'667}}});
   // Depth-1 "latest frame" mailbox: never backpressure the source while the window starts up.
   graph.add_flow(source->frame,
                  viz->image_layer_input(0),

@@ -13,6 +13,7 @@
 #include "buffer_pool/slot_region.hpp"
 #include "context_impl.hpp"
 #include "fd_pass/sockaddr.hpp"
+#include "platform/host_utils.hpp"
 
 #include <cuda.h>
 
@@ -23,15 +24,13 @@
 #include <string>
 #include <utility>
 
-#include <unistd.h>
-
 namespace holomq {
 
 namespace {
 
 [[nodiscard]] std::size_t page_size() noexcept {
-  const long pagesize = ::sysconf(_SC_PAGESIZE);
-  return pagesize > 0 ? static_cast<std::size_t>(pagesize) : 4096U;
+  const std::size_t pagesize = platform::page_size();
+  return pagesize > 0U ? pagesize : 4096U;
 }
 
 [[nodiscard]] std::optional<std::size_t> aligned_region_bytes(

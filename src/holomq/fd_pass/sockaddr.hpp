@@ -8,14 +8,28 @@
 #include <cstddef>
 #include <string>
 
+#if defined(_WIN32)
+#include <winsock2.h>
+
+// ADDRESS_FAMILY must be defined before including the SDK's Unix-domain socket header.
+#include <afunix.h>
+#else
 #include <sys/socket.h>
 #include <sys/un.h>
+#endif
 
 #ifndef HOLOMQ_FD_PASS_USE_ABSTRACT
 #define HOLOMQ_FD_PASS_USE_ABSTRACT 0
 #endif
 
 namespace holomq::fd_pass {
+
+/// Byte-count type used by the platform's socket address APIs.
+#if defined(_WIN32)
+using SocketAddressLength = int;
+#else
+using SocketAddressLength = ::socklen_t;
+#endif
 
 /// \c socket_path_field_max() is the char-array capacity in serializable handle payloads
 /// (\ref detail::device::BufferHandleData::fd_pass_socket_path_max / \ref
@@ -51,7 +65,7 @@ namespace holomq::fd_pass {
 /// Fills \p addr for \c bind(2) / \c connect(2). Returns \c false if \p endpoint is empty or too
 /// long.
 [[nodiscard]] bool fill_sockaddr_un(const std::string& endpoint, ::sockaddr_un* addr,
-                                    ::socklen_t* out_len) noexcept;
+                                    SocketAddressLength* out_len) noexcept;
 
 static_assert(endpoint_max_length() <= socket_path_field_max() - 1U);
 

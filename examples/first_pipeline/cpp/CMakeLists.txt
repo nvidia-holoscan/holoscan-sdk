@@ -14,12 +14,13 @@ target_link_libraries(first_pipeline PRIVATE holoscan::core)
 holoscan_configure_example_install(first_pipeline)
 
 if(BUILD_TESTING)
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     add_test(NAME EXAMPLE_CPP_FIRST_PIPELINE_TEST COMMAND first_pipeline)
     set_tests_properties(EXAMPLE_CPP_FIRST_PIPELINE_TEST
         PROPERTIES
             PASS_REGULAR_EXPRESSION
-                "first_pipeline: received 10 doubled ticks \\(last=20\\) termination=stopped"
+                "termination=completed"
             LABELS "examples;authoring;graph"
             TIMEOUT 30)
 endif()

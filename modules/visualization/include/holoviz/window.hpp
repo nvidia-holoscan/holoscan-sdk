@@ -28,7 +28,7 @@
 namespace holoviz {
 
 enum class WindowSystem : uint8_t {
-  kAuto,  ///< 5.0: resolves to kGlfw.
+  kAuto,  ///< Resolves to kGlfw.
   kGlfw,
   // Reserved: kWin32, kWayland, kX11, kQnxScreen.
 };

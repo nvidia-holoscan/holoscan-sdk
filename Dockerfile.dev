@@ -9,17 +9,32 @@ ARG SAMPLE_DATA_PATH=/usr/share/holoscan/data
 ARG HOST_INSTALL_DIR=install
 ARG HOST_SDK_INSTALL_DIR=/workspace/holoscan-sdk
 ARG WORKSPACE_PATH=/workspace
-ARG SOURCES_PATH=/opt/sources
 
 # Target selection
 ARG GPU_TYPE=dgpu
 ARG CUDA_MAJOR=13
+ARG BASE_IMAGE=nvcr.io/nvidia/tensorrt:26.03-py3
+
+# Optional development-container features, each off or on. Every feature has an
+# -off/-on pair of deps-* and sdk-* stages built on the previous feature's selection,
+# so features combine freely. To add a feature, add its ARG and stage pairs and point
+# deps-feature and sdk-feature at its selection.
+ARG DEV_CONTAINER_SENSOR_BRIDGE=off
+# Holoscan Camera installs with the SDK in /usr and adds no dependencies, so it has
+# no stages.
+ARG DEV_CONTAINER_CAMERA=off
+
+# Holoscan Sensor Bridge feature. Keep the versions aligned with public/Dockerfile.
+ARG HOST_HOLOLINK_INSTALL_DIR=install-hololink
+ARG HOLOLINK_INSTALL_PATH=/opt/nvidia/hololink
+ARG NVCOMP_VERSION=5.2.0.10
+ARG DOCA_VERSION=3.4.0
 
 ############################################################
 # Base image
 ############################################################
 # CUDA 13 release containers are consolidated; there is no separate iGPU image.
-FROM nvcr.io/nvidia/tensorrt:26.03-py3 AS dgpu_cu13_base
+FROM ${BASE_IMAGE} AS dgpu_cu13_base
 
 # Keep the TensorRT base inventory available to SDK and downstream developers,
 # including DOCA packages used by some downstream applications.
@@ -53,13 +68,6 @@ ENV CUPY_CACHE_DIR=/tmp/.cupy/kernel_cache
 ARG TARGETARCH
 ARG GPU_TYPE
 ARG CUDA_MAJOR
-
-# Save installed package lists before adding packages for the source archive.
-# Open-source sources stage will diff against these to fetch only for new packages.
-ARG SOURCES_PATH
-COPY --chmod=755 public/dev-container/scripts/ ${SOURCES_PATH}/scripts/
-RUN mkdir -p ${SOURCES_PATH} \
-    && SOURCES_PATH=${SOURCES_PATH} ${SOURCES_PATH}/scripts/save-package-lists.sh
 
 ############################################################
 # NGC CLI
@@ -154,7 +162,10 @@ FROM deps-dgpu AS deps-common
 
 # Install apt dependencies
 #  build-essential, ninja-build, pkg-config: C/C++ builds and dependency discovery
-#  cmake, cmake-data: CMake 4.x for SDK and downstream builds
+#  cmake, cmake-data: CMake 4.4.5 for SDK and downstream builds. CMake 4.5.0
+#   exports FindCUDAToolkit targets as CUDAToolkit::<lib>, which consumers on
+#   CMake 4.4 and older cannot load; CMake 4.5.1 reverts that change. Keep
+#   4.4.5 until the Kitware APT repository publishes 4.5.1.
 #  libexpected-dev: public tl-expected dependency for installed SDK consumers
 #  patchelf: set library RPATHs during SDK Python wheel packaging
 #  python3-dev, python3-venv: Python extension builds and isolated tests
@@ -173,8 +184,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=holoscan-sdk-apt-
     && apt-get install --no-install-recommends --allow-downgrades -y \
         build-essential \
         libexpected-dev \
-        cmake="4.*" \
-        cmake-data="4.*" \
+        cmake="4.4.5-*" \
+        cmake-data="4.4.5-*" \
         patchelf \
         ninja-build \
         pkg-config \
@@ -244,6 +255,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=holoscan-sdk-pip-cache-$TARGET
 # git - CVE-2025-48384
 # gnupg - CVE-2025-68973
 # openssl, libssl3t64, libssl-dev - CVE-2026-45447, CVE-2026-84782
+# libbrotli1 - CVE-2026-111497
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=holoscan-sdk-apt-cache-$TARGETARCH-$GPU_TYPE \
     --mount=type=cache,target=/var/lib/apt,sharing=locked,id=holoscan-sdk-apt-lib-$TARGETARCH-$GPU_TYPE \
     apt-get update \
@@ -260,7 +272,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=holoscan-sdk-apt-
         gnupg \
         openssl \
         libssl3t64 \
-        libssl-dev
+        libssl-dev \
+        libbrotli1
 
 ARG NSYS_VERSION=2026.4.1
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=holoscan-sdk-apt-cache-$TARGETARCH-$GPU_TYPE \
@@ -289,6 +302,61 @@ RUN rm -rf /opt/nvidia/nsight-systems-cli/${NSYS_VERSION}/target-linux-*/plugins
 COPY --chmod=755 public/dev-container/scripts/development-tools.sh \
     /usr/local/bin/holoscan-development-tools
 RUN holoscan-development-tools check
+
+############################################################
+# Optional feature dependencies
+############################################################
+FROM deps-common AS deps-sensor-bridge-off
+
+# Holoscan Sensor Bridge runtime and development dependencies: RDMA for the RoCE
+# operators, DOCA GPUNetIO and verbs for the GPU RoCE transceiver, nvCOMP for the
+# CRC32 operators, and the Python packages required by the hololink module.
+# Use HSB's versioned DOCA host repository to avoid the moving latest repository.
+FROM deps-common AS deps-sensor-bridge-on
+ARG NVCOMP_VERSION
+ARG DOCA_VERSION
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=holoscan-sdk-apt-cache-$TARGETARCH-$GPU_TYPE \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked,id=holoscan-sdk-apt-lib-$TARGETARCH-$GPU_TYPE \
+    CUDA_MAJOR=$(echo "${CUDA_VERSION}" | cut -d. -f1) \
+    && UBUNTU_VERSION=$(. /etc/os-release && echo "$VERSION_ID" | tr -d .) \
+    && DOCA_DEB=doca-host_${DOCA_VERSION}-085000-26.04-ubuntu${UBUNTU_VERSION}_${TARGETARCH}.deb \
+    && curl -fsSL -o /tmp/${DOCA_DEB} https://www.mellanox.com/downloads/DOCA/DOCA_v${DOCA_VERSION}/host/${DOCA_DEB} \
+    && apt-get update \
+    && apt-get install --no-install-recommends -y /tmp/${DOCA_DEB} \
+    && printf 'Package: *\nPin: origin ""\nPin-Priority: 1001\n' > /etc/apt/preferences.d/00-hsb-local-repo \
+    && apt-get update \
+    && apt-get install --no-install-recommends -y \
+        ibverbs-providers \
+        libibverbs1 \
+        librdmacm1 \
+        rdma-core \
+        libibverbs-dev \
+        librdmacm-dev \
+        libcurlpp-dev \
+        zlib1g-dev \
+        net-tools \
+        iproute2 \
+        doca-sdk-gpunetio \
+        libdoca-sdk-gpunetio-dev \
+        libdoca-sdk-verbs-dev \
+        libnvcomp5-cuda-${CUDA_MAJOR}=${NVCOMP_VERSION}-1 \
+        libnvcomp5-dev-cuda-${CUDA_MAJOR}=${NVCOMP_VERSION}-1 \
+        libnvcomp5-static-cuda-${CUDA_MAJOR}=${NVCOMP_VERSION}-1 \
+        nvcomp-cuda-${CUDA_MAJOR}=${NVCOMP_VERSION}-1 \
+    && apt-mark hold \
+        libnvcomp5-cuda-${CUDA_MAJOR} \
+        libnvcomp5-dev-cuda-${CUDA_MAJOR} \
+        libnvcomp5-static-cuda-${CUDA_MAJOR} \
+        nvcomp-cuda-${CUDA_MAJOR} \
+    && apt-get purge -y doca-host \
+    && rm -f /tmp/${DOCA_DEB} /etc/apt/preferences.d/00-hsb-local-repo /etc/apt/sources.list.d/doca.list \
+    && rm -rf /usr/share/doca-host-*
+# The TensorRT base already provides cuda-python; the DOCA host repository
+# upgrades the base DOCA SDK packages to the version HSB is built against.
+RUN --mount=type=cache,target=/root/.cache/pip,id=holoscan-sdk-pip-cache-$TARGETARCH-$GPU_TYPE \
+    python3 -m pip install nvtx
+
+FROM deps-sensor-bridge-${DEV_CONTAINER_SENSOR_BRIDGE} AS deps-feature
 
 ############################################################
 # Vulkan validation layers (built from source)
@@ -321,7 +389,7 @@ RUN sed -i \
 # Copy Holoscan SDK binary installation
 # Note: avoid LD_LIBRARY_PATH - https://www.hpc.dtu.dk/?page_id=1180
 ############################################################
-FROM deps-common AS release-with-holoscan-sdk
+FROM deps-feature AS release-with-holoscan-sdk
 
 # Copy data from previous stages
 ARG SAMPLE_DATA_PATH
@@ -395,86 +463,28 @@ RUN KEEP_APT_ARCHIVES_CONF="/etc/apt/apt.conf.d/99-keep-archives"; \
     fi
 
 ############################################################
-# Open Source Dependencies
-#
-# Fetch and preserve source archives for third-party open-source dependencies.
-# Package lists were saved at the start of the build; use them to identify the
-# packages added by this image and keep only compressed archives to save space.
-FROM deps-common AS source-archives
+# Optional feature installations
+############################################################
+FROM release-with-holoscan-sdk AS sdk-sensor-bridge-off
 
-ARG SOURCES_PATH
+# Holoscan Sensor Bridge installation, kept apart from the SDK in /usr because
+# HSB installs top-level python, scripts, tools, and sensors directories.
+FROM release-with-holoscan-sdk AS sdk-sensor-bridge-on
+ARG HOST_HOLOLINK_INSTALL_DIR
+ARG HOLOLINK_INSTALL_PATH
+COPY public/${HOST_HOLOLINK_INSTALL_DIR}/ ${HOLOLINK_INSTALL_PATH}/
+RUN echo "${HOLOLINK_INSTALL_PATH}/lib" > /etc/ld.so.conf.d/hololink.conf \
+    && ldconfig
+ENV CMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH:+${CMAKE_PREFIX_PATH}:}${HOLOLINK_INSTALL_PATH}
+ENV PYTHONPATH=${PYTHONPATH}:${HOLOLINK_INSTALL_PATH}/python
+ENV PATH=${PATH}:${HOLOLINK_INSTALL_PATH}/bin
 
-# Enable APT source repositories (deb-src) and install dpkg-dev for apt-get source.
-# Use explicit Ubuntu archive deb-src (main, universe, updates, security) so source packages
-# are available; the base image's deb lines may be minimal or not publish source.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=holoscan-sdk-apt-cache-$TARGETARCH-$GPU_TYPE \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked,id=holoscan-sdk-apt-lib-$TARGETARCH-$GPU_TYPE \
-    . /etc/os-release \
-    && case "$(uname -m)" in aarch64) MIRROR="http://ports.ubuntu.com/ubuntu-ports";; *) MIRROR="http://archive.ubuntu.com/ubuntu";; esac \
-    && printf "deb-src %s %s main restricted universe multiverse\n" "$MIRROR" "$VERSION_CODENAME" > /etc/apt/sources.list.d/source-repos.list \
-    && printf "deb-src %s %s-updates main restricted universe multiverse\n" "$MIRROR" "$VERSION_CODENAME" >> /etc/apt/sources.list.d/source-repos.list \
-    && printf "deb-src http://security.ubuntu.com/ubuntu %s-security main restricted universe multiverse\n" "$VERSION_CODENAME" >> /etc/apt/sources.list.d/source-repos.list \
-    && for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do [ -f "$f" ] && grep -q '^deb ' "$f" && sed -n 's/^deb /deb-src /p' "$f" 2>/dev/null; done | grep -v '^deb-src http://archive.ubuntu.com\|^deb-src http://ports.ubuntu.com\|^deb-src http://security.ubuntu.com' | sort -u >> /etc/apt/sources.list.d/source-repos.list || true \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends dpkg-dev
-
-# Fetch APT source archives for packages installed in this image, minus:
-#   - packages already present in the base image (apt-before.txt)
-#   - packages with source archives available from another configured source
-#   - packages covered by committed policy exclusions, including proprietary packages
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=holoscan-sdk-apt-cache-$TARGETARCH-$GPU_TYPE \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked,id=holoscan-sdk-apt-lib-$TARGETARCH-$GPU_TYPE \
-    apt-get update \
-    && SOURCES_PATH=${SOURCES_PATH} \
-       EXCLUDE_LISTS="${SOURCES_PATH}/apt-before.txt ${SOURCES_PATH}/scripts/opensource-nvidia-apt-packages.txt ${SOURCES_PATH}/scripts/source-apt-exclusions.txt" \
-       /opt/sources/scripts/fetch-apt-sources.sh
-
-# Fetch pip package source (sdists) with analogous exclusions.
-COPY public/dev-container/scripts/fetch-pip-sources.py /tmp/fetch-pip-sources.py
-WORKDIR ${SOURCES_PATH}/pip
-RUN python3 /tmp/fetch-pip-sources.py \
-        --exclude-list ${SOURCES_PATH}/pip-before.txt \
-        --exclude-list ${SOURCES_PATH}/scripts/opensource-nvidia-pip-packages.txt \
-        --exclude-list ${SOURCES_PATH}/scripts/source-pip-exclusions.txt \
-    && echo "Pip package sources written to ${SOURCES_PATH}/pip"
-
-# Preserve matching Node runtime sources, excluding the undistributed package managers.
-RUN NODE_RELEASE=$(node --version) \
-    && NODE_SOURCE_DIR=$(mktemp -d) \
-    && curl -fsSL --retry 5 --retry-delay 3 \
-        "https://nodejs.org/dist/${NODE_RELEASE}/node-${NODE_RELEASE}.tar.xz" \
-        -o "${NODE_SOURCE_DIR}/node-${NODE_RELEASE}.tar.xz" \
-    && (cd "${NODE_SOURCE_DIR}" && sha256sum --check --status /usr/local/share/doc/nodejs/source.sha256) \
-    && tar -xJf "${NODE_SOURCE_DIR}/node-${NODE_RELEASE}.tar.xz" \
-        -C "${NODE_SOURCE_DIR}" \
-        --exclude="node-${NODE_RELEASE}/deps/npm" \
-        --exclude="node-${NODE_RELEASE}/deps/corepack" \
-    && mkdir -p "${SOURCES_PATH}/nodejs" \
-    && tar -cJf "${SOURCES_PATH}/nodejs/node-${NODE_RELEASE}-runtime-source.tar.xz" \
-        -C "${NODE_SOURCE_DIR}" "node-${NODE_RELEASE}" \
-    && cp /usr/local/share/doc/nodejs/source.sha256 "${SOURCES_PATH}/nodejs/upstream-source.sha256" \
-    && rm -rf "${NODE_SOURCE_DIR}"
-
-# Write a README so container users know where to find all OSS sources.
-RUN printf '%s\n' \
-    '# Open-source package sources' \
-    '' \
-    'This container distributes open-source software. Source code is available in' \
-    'two locations:' \
-    '' \
-    '1. **Embedded here in /opt/sources/** ' \
-    '2. **Hosted externally**' \
-    '   a. https://opensource.nvidia.com/oss/teams/nvidia/holoscan/' \
-    '   b. https://edge.urm.nvidia.com/artifactory/sw-holoscan-thirdparty-generic-local/' \
-    > ${SOURCES_PATH}/README.md
+FROM sdk-sensor-bridge-${DEV_CONTAINER_SENSOR_BRIDGE} AS sdk-feature
 
 ############################################################
 # Release (final)
 ############################################################
-FROM release-with-holoscan-sdk AS release
-
-ARG SOURCES_PATH
-COPY --from=source-archives ${SOURCES_PATH} ${SOURCES_PATH}
+FROM sdk-feature AS release
 
 # Preserve the neutral development workspace in the final image.
 ARG WORKSPACE_PATH

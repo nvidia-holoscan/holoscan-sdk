@@ -904,6 +904,14 @@ void SessionFixture::enable_drain_all(std::uint32_t max_selected_samples) {
   }};
 }
 
+void SessionFixture::enable_clock_drain_all(std::uint32_t max_selected_samples) {
+  enable_drain_all(max_selected_samples);
+  plan.temporal_triggers = {TemporalTriggerPlanRecord{
+      .owner = {.id = 2U, .plan_generation = plan.plan_generation},
+      .kind = TemporalRecordTriggerKind::kClock,
+  }};
+}
+
 void SessionFixture::enable_bracketed_window(std::uint32_t max_selected_samples) {
   plan.input_selections = {InputSelectionPlanRecord{
       .input = PortId{2U},
@@ -939,12 +947,12 @@ void SessionFixture::enable_bracketed_window(std::uint32_t max_selected_samples)
   std::int64_t observed_ns = 1;
   while (std::chrono::steady_clock::now() < deadline) {
     auto polled =
-        binding.poll(TimePoint{.timestamp_ns = observed_ns++, .clock_id = observed_clock});
+        binding.poll(TimePoint{.timestamp_ns = observed_ns++, .clock_id = observed_clock}, nullptr);
     if (!polled) {
       return make_unexpected(std::move(polled).error());
     }
     RuntimeEvent event;
-    auto drained = binding.drain(std::span<RuntimeEvent>{&event, 1U});
+    auto drained = binding.drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
     if (!drained) {
       return make_unexpected(std::move(drained).error());
     }

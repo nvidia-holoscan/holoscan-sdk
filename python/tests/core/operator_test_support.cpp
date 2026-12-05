@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <concepts>
 #include <condition_variable>
 #include <cstddef>
@@ -29,8 +30,18 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
 #include <unistd.h>
+#include <holomq/buffer_memory_type.hpp>
 #include <holomq/context_builder.hpp>
+#include <holoscan/channel/channel.hpp>
+#include <holoscan/core/domain/dlpack_utils.hpp>
 #include "../../../src/channel/holomq_tensor.hpp"
+#include "channel/channel_payload_frame.hpp"
+#include "channel/channel_tensor_test_access.hpp"
+#include "channel/channel_tensor_transport_payload.hpp"
+#include "core/domain/tensor_access.hpp"
+#include "runtime/channel_runtime_binding_access.hpp"
+#include "runtime/runtime_callback_context.hpp"
+#include "runtime/runtime_tensor_publisher.hpp"
 
 #include <holoscan/authoring/register_graph.hpp>
 #include <holoscan/authoring/register_operator.hpp>
@@ -46,12 +57,204 @@
 #include <holoscan/core/temporal_contract.hpp>
 #include <holoscan/params/register_operator.hpp>
 
+#include "../../holoscan/core/module_name.hpp"
 #include "../../holoscan/timeout.hpp"
+#include "allocator_test_support.hpp"
+#include "dlpack_producer_support.hpp"
 #include "phase_counter_support.hpp"
 #include "pipeline_test_operators.hpp"
 #include "pod_test_operators.hpp"
+#include "session_test_support.hpp"
 
 namespace {
+
+// Exercise real schema BufferHandle staging and retirement without Runtime input preparation.
+// Borrowing the producer stream selects the bounded Python queue; an endpoint-owned staging stream
+// carries its SDK StreamLifetime and selects the separate outcome route.
+class TensorPublisherMaintenanceProbe {
+ public:
+  explicit TensorPublisherMaintenanceProbe(const holoscan::Tensor& tensor,
+                                           std::uintptr_t producer_stream,
+                                           bool sdk_lifetime = false,
+                                           bool fail_after_publish = false) {
+    using namespace holoscan;
+    static std::atomic_uint64_t next{};
+    const auto name =
+        "hsdk_py_idle_" + std::to_string(getpid()) + "_" + std::to_string(next.fetch_add(1U));
+    auto runtime = ChannelRuntime::create();
+    if (!runtime) {
+      throw std::runtime_error("maintenance probe runtime creation failed");
+    }
+    runtime_.emplace(std::move(*runtime));
+    const auto& original = detail::TensorAccess::context(tensor);
+    device_ = original->tensor.dl_tensor.device.device_id;
+    const ChannelOptions options{.tensor_transfer_mode = ChannelTensorTransferMode::kBufferHandle};
+    // Two fields force the factory-owned joined stream when no external stream is supplied.
+    // Both fields share one imported-memory owner and therefore one Python release record.
+    const std::array<std::size_t, 2> offsets{0U, sizeof(PayloadDescriptor)};
+    const auto contract = channel_internal::TensorSchemaStagingOptions{
+        .max_byte_span = static_cast<std::uint64_t>(tensor.nbytes()),
+        .slot_count = 1U,
+        .memory_kind = MemoryKind::kCudaDevice,
+        .device = DeviceId{device_},
+        .foreign_emit_policy = InterfaceTensorEmitPolicy::kCopyIfNeeded};
+    const std::array staging{contract, contract};
+    auto publisher = detail::RuntimeChannelBindingAccess::create_tensor_schema_publisher(
+        *runtime_,
+        name,
+        2U * sizeof(PayloadDescriptor),
+        offsets,
+        options,
+        staging,
+        sdk_lifetime ? nullptr : reinterpret_cast<cudaStream_t>(producer_stream));
+    if (!publisher) {
+      throw std::runtime_error("maintenance probe publisher creation failed: " +
+                               runtime_error_message(publisher.error()));
+    }
+    publisher_ = std::make_unique<Publisher>(std::move(*publisher));
+    // The raw peer returns the actual buffer-handle transport envelope without adding a Tensor
+    // consumer stream. The publication callback still owns the staged source and its copy debt.
+    auto subscriber =
+        channel_internal::TensorPublisherTestAccess::transport_context(*runtime_)
+            ->subscriber_builder(name)
+            .service_options(channel_internal::payload_frame_service_options(
+                holomq::PubSubServiceOptions{.queue_policy = holomq::QueuePolicy::kBlocking,
+                                             .max_subscribers = 1U,
+                                             .max_subscriber_queue_depth = 8U,
+                                             .max_subscriber_borrowed_samples = 0U,
+                                             .publisher_history_depth = 0U,
+                                             .enable_event_wake = false},
+                channel_internal::PayloadFrameProfile::kInline,
+                2U * sizeof(PayloadDescriptor)))
+            .subscriber_options(
+                holomq::SubscriberPubSubOptions{.queue_depth = 8U, .max_borrowed_samples = 0U})
+            .payload_type<holomq::ByteSlice>()
+            .create();
+    if (!subscriber) {
+      throw std::runtime_error("maintenance probe subscriber creation failed: " +
+                               subscriber.error().message);
+    }
+    subscriber_.emplace(std::move(*subscriber));
+    const auto locked = publisher_->lock();
+    if (!locked->update_connections() || !locked->has_subscribers()) {
+      throw std::runtime_error("maintenance probe connection failed");
+    }
+    auto context = std::make_shared<DLManagedTensorContext>();
+    copy_dl_tensor_with_owned_metadata(*context, original->tensor);
+    auto owner = std::make_shared<FinalOwner>();
+    owner->original = original->memory_reference;
+    owner->probe = this;
+    context->memory_reference =
+        std::shared_ptr<TensorMemoryReference>{owner, owner->original.get()};
+    auto forwarded =
+        detail::TensorAccess::from_context(std::move(context), detail::TensorAuthority::kReadOnly);
+    const std::array fields{forwarded, forwarded};
+    auto reservation = locked->reserve_tensors(fields);
+    if (!reservation) {
+      throw std::runtime_error("maintenance probe staging failed: " +
+                               runtime_error_message(reservation.error()));
+    }
+    std::array<std::byte, 2U * sizeof(PayloadDescriptor)> payload{};
+    std::memcpy(payload.data(), &reservation->first_field.descriptor, sizeof(PayloadDescriptor));
+    std::memcpy(payload.data() + sizeof(PayloadDescriptor),
+                &reservation->field_at(1U)->descriptor,
+                sizeof(PayloadDescriptor));
+    auto emitted = locked->publish_payload(payload, std::move(*reservation));
+    if (!emitted) {
+      throw std::runtime_error("maintenance probe publication failed: " +
+                               runtime_error_message(emitted.error()));
+    }
+    if (fail_after_publish) {
+      throw std::runtime_error("maintenance probe requested construction failure");
+    }
+  }
+  TensorPublisherMaintenanceProbe(const TensorPublisherMaintenanceProbe&) = delete;
+  TensorPublisherMaintenanceProbe& operator=(const TensorPublisherMaintenanceProbe&) = delete;
+  ~TensorPublisherMaintenanceProbe() {
+    const nanobind::gil_scoped_release release;
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    // Final publication owners refer to the observation fields below. Destroy endpoints while
+    // those fields still exist. Publisher teardown can wait on CUDA copies, so keep it GIL-free.
+    // The DLPack and array-interface foreign-owner deleters in dl_converter.cpp acquire the GIL
+    // before invoking a producer deleter or Py_DECREF; these endpoints own no nanobind objects.
+    subscriber_.reset();
+    publisher_.reset();
+    runtime_.reset();
+  }
+  void start() {
+    if (worker_.joinable()) {
+      throw std::runtime_error("maintenance probe already started");
+    }
+    worker_ = std::thread{[this] {
+      bool success = cudaSetDevice(device_) == cudaSuccess;
+      if (success) {
+        auto received = subscriber_->try_take();
+        success = static_cast<bool>(received);
+      }
+      if (success) {
+        const holoscan::detail::RuntimeCallbackContextScope callback_scope{
+            holoscan::detail::RuntimeCallbackContext::kTransportMaintenance};
+        const holoscan::detail::TensorConsumerScope tensor_scope{
+            holoscan::detail::TensorConsumerScope::Mode::kRetirementOnly};
+        auto* capability = publisher_->maintenance();
+        auto attempted = capability->try_reclaim();
+        success = attempted && *attempted;
+      }
+      succeeded_.store(success, std::memory_order_release);
+      {
+        const std::lock_guard lock{mutex_};
+        finished_ = true;
+      }
+      ready_.notify_all();
+    }};
+  }
+  bool entered() const noexcept { return entered_.load(std::memory_order_acquire); }
+  bool owner_released() const noexcept { return released_.load(std::memory_order_acquire); }
+  bool maintenance_context() const noexcept { return context_.load(std::memory_order_acquire); }
+  bool join(std::uint32_t timeout_ms) {
+    std::unique_lock lock{mutex_};
+    if (!ready_.wait_for(lock, std::chrono::milliseconds{timeout_ms}, [&] { return finished_; })) {
+      return false;
+    }
+    lock.unlock();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    return succeeded_.load(std::memory_order_acquire);
+  }
+
+ private:
+  struct FinalOwner {
+    std::shared_ptr<holoscan::TensorMemoryReference> original;
+    TensorPublisherMaintenanceProbe* probe{};
+    ~FinalOwner() {
+      probe->context_.store(holoscan::detail::runtime_callback_identity().context ==
+                                holoscan::detail::RuntimeCallbackContext::kTransportMaintenance,
+                            std::memory_order_release);
+      probe->entered_.store(true, std::memory_order_release);
+      original.reset();
+      probe->released_.store(true, std::memory_order_release);
+    }
+  };
+  using Publisher = holoscan::detail::RuntimeTensorPublisher<
+      std::unique_ptr<holoscan::channel_internal::TensorSchemaPayloadPublisher>>;
+  // Endpoints can invoke FinalOwner during constructor unwinding too. Observation storage must
+  // therefore outlive them even when the explicit destructor body is never reached.
+  std::atomic<bool> entered_{};
+  std::atomic<bool> released_{};
+  std::atomic<bool> context_{};
+  std::atomic<bool> succeeded_{};
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  bool finished_{};
+  int device_{};
+  std::optional<holoscan::ChannelRuntime> runtime_;
+  std::unique_ptr<Publisher> publisher_;
+  std::optional<holomq::Subscriber<holomq::ByteSlice>> subscriber_;
+  std::thread worker_;
+};
 
 // Manufacture a real imported HoloMQ lease for CuPy stream-exchange regressions.
 class HoloMQTensorImportProbe {
@@ -93,9 +296,28 @@ class HoloMQTensorImportProbe {
       throw std::runtime_error("HoloMQ probe is not initialized");
     }
     auto owner = pool_->acquire();
-    if (!owner || (cuda_writer ? cudaMemsetAsync(owner->ptr(), 7, 64U, producer_stream_)
-                               : cudaMemset(owner->ptr(), 7, 64U)) != cudaSuccess) {
+    if (!owner) {
       throw std::runtime_error("HoloMQ probe slot is not available");
+    }
+    const bool pinned_host = owner->memory_type() == holomq::BufferMemoryType::HostPinned;
+    if (pinned_host && !cuda_writer) {
+      std::memset(owner->ptr(), 7, 64U);
+    } else {
+      void* write_pointer = owner->ptr();
+      if (pinned_host) {
+        // Registered host memory can have a different CUDA address on integrated GPUs.
+        const auto status = cudaHostGetDevicePointer(&write_pointer, owner->ptr(), 0U);
+        if (status != cudaSuccess) {
+          throw std::runtime_error(std::string("HoloMQ probe device alias lookup failed: ") +
+                                   cudaGetErrorName(status) + ": " + cudaGetErrorString(status));
+        }
+      }
+      const auto status = cuda_writer ? cudaMemsetAsync(write_pointer, 7, 64U, producer_stream_)
+                                      : cudaMemset(write_pointer, 7, 64U);
+      if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("HoloMQ probe payload initialization failed: ") +
+                                 cudaGetErrorName(status) + ": " + cudaGetErrorString(status));
+      }
     }
     auto handle = cuda_writer ? owner->export_handle(producer_stream_)
                               : owner->export_handle_unsynchronized();
@@ -160,6 +382,9 @@ class CUDATensorValueGate {
   CUDATensorValueGate& operator=(const CUDATensorValueGate&) = delete;
   ~CUDATensorValueGate() {
     release();
+    if (deadline_.joinable()) {
+      deadline_.join();
+    }
     if (queued_ && (!recorded_ || cudaEventSynchronize(event_) != cudaSuccess)) {
       return;  // Failed completion must retain memory still potentially read by the GPU.
     }
@@ -185,7 +410,26 @@ class CUDATensorValueGate {
   }
   void release() noexcept {
     std::atomic_ref<std::uint32_t>(*word_).store(1U, std::memory_order_release);
+    {
+      const std::lock_guard lock{deadline_mutex_};
+      released_ = true;
+    }
+    deadline_wake_.notify_one();
   }
+  void release_after(double seconds) {
+    if (deadline_.joinable() || !std::isfinite(seconds) || seconds <= 0.0) {
+      throw std::runtime_error("GPU memory gate accepts one positive cleanup deadline");
+    }
+    deadline_ = std::thread{[this, seconds] {
+      std::unique_lock lock{deadline_mutex_};
+      if (!deadline_wake_.wait_for(
+              lock, std::chrono::duration<double>{seconds}, [this] { return released_; })) {
+        expired_.store(true, std::memory_order_release);
+        std::atomic_ref<std::uint32_t>(*word_).store(1U, std::memory_order_release);
+      }
+    }};
+  }
+  bool expired() const noexcept { return expired_.load(std::memory_order_acquire); }
 
  private:
   std::uint32_t* word_{};
@@ -193,6 +437,11 @@ class CUDATensorValueGate {
   cudaEvent_t event_{};
   bool queued_{};
   bool recorded_{};
+  std::mutex deadline_mutex_;
+  std::condition_variable deadline_wake_;
+  bool released_{};
+  std::atomic<bool> expired_{};
+  std::thread deadline_;
 };
 
 // Keep a CUDA stream pending deterministically without running any Python or CUDA API in the
@@ -435,7 +684,8 @@ class TensorRestartSource final : public Operator<> {
 };
 
 [[nodiscard]] nanobind::tuple tensor_client_catalogs(const std::string& endpoint_name,
-                                                     const std::string& memory_kind_name) {
+                                                     const std::string& memory_kind_name,
+                                                     const bool padded_u16) {
   const MemoryKind memory_kind = [&] {
     if (memory_kind_name == "host") {
       return MemoryKind::kHost;
@@ -448,16 +698,25 @@ class TensorRestartSource final : public Operator<> {
     }
     throw RuntimeError{Error{ErrorCode::kInvalidArgument, "TEST_TENSOR_MEMORY_KIND_INVALID"}};
   }();
-  const std::array<std::int64_t, 2U> max_shape{2, 4};
+  const std::array<std::int64_t, 2U> max_shape{2, padded_u16 ? 3 : 4};
+  const std::array<std::uint64_t, 2U> max_byte_strides{10U, 2U};
+  auto bounds = tensor_bounds(max_shape);
+  if (padded_u16) {
+    bounds.max_byte_span = 16U;
+    bounds.max_abs_byte_strides = max_byte_strides;
+  }
   const TensorBoundaryContract tensor{
       .representation =
           TensorRepresentation{
               .memory_kind = memory_kind,
-              .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U},
+              .dtype = DLDataType{.code = kDLUInt,
+                                  .bits = static_cast<std::uint8_t>(padded_u16 ? 16U : 8U),
+                                  .lanes = 1U},
               .rank = 2U,
-              .strides = TensorStridePolicy::kContiguousOnly,
+              .strides = padded_u16 ? TensorStridePolicy::kBoundedStrided
+                                    : TensorStridePolicy::kContiguousOnly,
           },
-      .bounds = tensor_bounds(max_shape),
+      .bounds = bounds,
       .transfer =
           TensorTransferPolicy{
               .foreign_emit_policy = InterfaceTensorEmitPolicy::kCopyIfNeeded,
@@ -895,6 +1154,44 @@ struct RuntimeControlParams {
   std::optional<RuntimeControlSensor> backup_sensor{};
   std::string label{"initial"};
   std::filesystem::path output_path{};
+};
+
+struct NumericReadParams {
+  bool enabled{false};
+  std::int8_t i8{-7};
+  std::int16_t i16{-1000};
+  std::int64_t i64{-9007199254740993LL};
+  std::uint8_t u8{200U};
+  std::uint16_t u16{60000U};
+  std::uint32_t u32{4000000000U};
+  std::uint64_t u64{18446744073709551615ULL};
+  float f32{1.25F};
+  double f64{-2.5};
+};
+
+HOLOSCAN_PARAM_SCHEMA(NumericReadParams, param_schema("holoscan.test.NumericReadParams", 1),
+                      field<&NumericReadParams::enabled>("enabled").runtime_mutable(),
+                      field<&NumericReadParams::i8>("i8").runtime_mutable(),
+                      field<&NumericReadParams::i16>("i16").runtime_mutable(),
+                      field<&NumericReadParams::i64>("i64").runtime_mutable(),
+                      field<&NumericReadParams::u8>("u8").runtime_mutable(),
+                      field<&NumericReadParams::u16>("u16").runtime_mutable(),
+                      field<&NumericReadParams::u32>("u32").runtime_mutable(),
+                      field<&NumericReadParams::u64>("u64").runtime_mutable(),
+                      field<&NumericReadParams::f32>("f32").runtime_mutable(),
+                      field<&NumericReadParams::f64>("f64").runtime_mutable());
+
+// Precisely typed mutable scalar fields for Python language-numeric coercion checks.
+// Representative: test_numeric_parameter_reads_preserve_width_value_type_and_generation and
+// test_numeric_parameter_rejection_preserves_both_views_and_allows_recovery.
+class NumericReadProbe final : public Operator<NumericReadParams> {
+ public:
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = std::chrono::milliseconds{1}});
+    return result;
+  }
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override { return {}; }
 };
 
 HOLOSCAN_PARAM_SCHEMA(RuntimeControlParams, param_schema("holoscan.test.RuntimeControlParams", 1),
@@ -1345,6 +1642,23 @@ expected<void, Error> register_test_operator_catalog() {
         !result) {
       return result;
     }
+    if (auto result =
+            registry.register_payload(authoring::detail::make_registered_payload<TestNumericRecord>(
+                "holoscan.test.NumericRecord"));
+        !result) {
+      return result;
+    }
+    if (auto result =
+            register_row(authoring::detail::make_registered_operator<TestNumericRecordEcho>(
+                "holoscan.test.NumericRecordEcho"));
+        !result) {
+      return result;
+    }
+    if (auto result = register_row(authoring::detail::make_registered_operator<NumericReadProbe>(
+            "holoscan.test.NumericReadProbe"));
+        !result) {
+      return result;
+    }
     if (auto result = register_row(authoring::detail::make_registered_operator<TestPoseSource>(
             "holoscan.test.PoseSource"));
         !result) {
@@ -1501,8 +1815,43 @@ Diagnostic structured_diagnostic_fixture() {
 }  // namespace holoscan::python::test
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-c-arrays)
+namespace holoscan::python::test {
+void init_resource_test_support(nanobind::module_&);
+#if defined(__linux__)
+void init_capture_test_support(nanobind::module_&);
+#endif
+}  // namespace holoscan::python::test
+
 NB_MODULE(holoscan_test_support, module) {
+  holoscan::python_test_support::register_allocator_test_support(module);
+  module.def("_reset_numeric_record", &holoscan::python::test::TestNumericRecordEcho::reset);
+  module.def("_numeric_record_bytes", [] {
+    const auto value = holoscan::python::test::TestNumericRecordEcho::last();
+    if (!value) {
+      throw std::runtime_error("numeric record has not reached the C++ echo");
+    }
+    return nanobind::bytes(reinterpret_cast<const char*>(&*value), sizeof(*value));
+  });
+  module.def("_bind_functions_in_module", [](nanobind::module_ target, nanobind::callable bind) {
+    holoscan::python::bind_functions_in_module(
+        target, "holoscan.test.binding_probe", [&] { bind(); });
+  });
   holoscan::python_test_support::register_phase_counter_support(module);
+  holoscan::python_test_support::register_dlpack_producer_support(module);
+  nanobind::class_<TensorPublisherMaintenanceProbe>(module, "_TensorPublisherMaintenanceProbe")
+      .def(nanobind::init<holoscan::Tensor, std::uintptr_t, bool, bool>(),
+           nanobind::arg("tensor"),
+           nanobind::arg("producer_stream"),
+           nanobind::arg("sdk_lifetime") = false,
+           nanobind::arg("fail_after_publish") = false)
+      .def("start", &TensorPublisherMaintenanceProbe::start)
+      .def("entered", &TensorPublisherMaintenanceProbe::entered)
+      .def("owner_released", &TensorPublisherMaintenanceProbe::owner_released)
+      .def("maintenance_context", &TensorPublisherMaintenanceProbe::maintenance_context)
+      .def("join",
+           &TensorPublisherMaintenanceProbe::join,
+           nanobind::arg("timeout_ms") = 5000U,
+           nanobind::call_guard<nanobind::gil_scoped_release>());
   nanobind::class_<HoloMQTensorImportProbe>(module, "_HoloMQTensorImportProbe")
       .def(nanobind::init<bool>(), nanobind::arg("pinned_host") = false)
       .def("import_tensor",
@@ -1513,6 +1862,8 @@ NB_MODULE(holoscan_test_support, module) {
   nanobind::class_<CUDATensorValueGate>(module, "_CUDATensorValueGate")
       .def(nanobind::init<>())
       .def("block", &CUDATensorValueGate::block)
+      .def("release_after", &CUDATensorValueGate::release_after)
+      .def("expired", &CUDATensorValueGate::expired)
       .def("release", &CUDATensorValueGate::release);
   nanobind::class_<CUDATensorGate>(module, "_CUDATensorGate")
       .def(nanobind::init<>())
@@ -1575,7 +1926,12 @@ NB_MODULE(holoscan_test_support, module) {
                  throw holoscan::RuntimeError{copied.error()};
                }
              });
+  holoscan::python::test::init_resource_test_support(module);
+#if defined(__linux__)
+  holoscan::python::test::init_capture_test_support(module);
+#endif
   module.doc() = "Private Operator and reusable-Graph support for Holoscan Python tests.";
+  holoscan::python::test::init_session_test_support(module);
   auto registered = holoscan::python::test::register_test_operator_catalog();
   if (!registered) {
     throw holoscan::RuntimeError{registered.error()};
@@ -1614,7 +1970,8 @@ NB_MODULE(holoscan_test_support, module) {
   module.def("_tensor_client_catalogs",
              &holoscan::python::test::tensor_client_catalogs,
              nanobind::arg("endpoint_name"),
-             nanobind::arg("memory_kind"));
+             nanobind::arg("memory_kind"),
+             nanobind::arg("padded_u16") = false);
   module.def("_pod_client_catalog",
              &holoscan::python::test::pod_client_catalog,
              nanobind::arg("endpoint_name"));

@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # CMake package pinned here without adding an Ubuntu APT source to Debian.
 RUN pip3 install --no-cache-dir --break-system-packages cmake==4.2.1
 
-RUN npm install -g fern-api@5.89.3 pnpm@9.15.9
+RUN npm install -g fern-api@5.168.0 pnpm@9.15.9
 
 # Fern's local library parser runs as a sibling container through the Docker
 # daemon supplied by the host or Jenkins dind environment.

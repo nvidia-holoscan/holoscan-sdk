@@ -126,3 +126,31 @@ HolovizOp(
     ],
     sink={"kind": "window"},
 )
+
+# LUT layer dictionaries: a capacity-only 5.0 declaration, a table from the graph, and a seeded
+# table that the graph later replaces.
+HolovizOp(
+    graph,
+    "lut-dictionaries",
+    layers=[
+        {"kind": "lut", "port_name": "capacity", "lut_size": 16, "max_width": 64, "max_height": 32},
+        {
+            "kind": "lut",
+            "port_name": "dynamic",
+            "lut_size": 16,
+            "max_width": 64,
+            "max_height": 32,
+            "color_lut_input": True,
+        },
+        {
+            "kind": "lut",
+            "port_name": "seeded",
+            "max_width": 64,
+            "max_height": 32,
+            "color_lut": [[0.0, 0.0, 0.0, 0.0], (1.0, 0.0, 0.0, 1.0)],
+            "color_lut_input": True,
+            "view": None,
+        },
+    ],
+    sink={"kind": "window"},
+)

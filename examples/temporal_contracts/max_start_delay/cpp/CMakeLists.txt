@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# REQ: SYSTEM-025
 cmake_minimum_required(VERSION 4.0)
 project(holoscan_contract_max_start_delay LANGUAGES CXX)
 

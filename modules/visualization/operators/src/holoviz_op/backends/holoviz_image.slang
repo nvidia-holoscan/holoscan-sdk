@@ -58,8 +58,8 @@ float3 convert_yuv(float y, float2 uv) {
                            y + pc.yuv_coefficients.y * uv.x));
 }
 
-[shader("fragment")]
-float4 fragment_main(VertexOutput input) : SV_TARGET {
+// Straight-alpha source color, before the layer opacity is applied.
+float4 source_color(VertexOutput input) {
     if ((pc.flags & kImageFlagNV12) != 0u) {
         float y = sourceTexture.Sample(sourceSampler, min(input.uv_coord, pc.uv_max)).r;
         // Centered chroma: normalized coordinates coincide, but each plane has its own edge.
@@ -87,4 +87,10 @@ float4 fragment_main(VertexOutput input) : SV_TARGET {
         texel = texel.bgra;
     }
     return texel;
+}
+
+[shader("fragment")]
+float4 fragment_main(VertexOutput input) : SV_TARGET {
+    float4 color = source_color(input);
+    return float4(color.rgb, color.a * pc.opacity);
 }

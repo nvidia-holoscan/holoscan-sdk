@@ -16,3 +16,5 @@ holoscan_add_python_example(
     ARGS --topic-prefix ctest.python.camera_imu
     LABELS examples python external-topics graph
 )
+
+holoscan_require_example_contract_evidence()

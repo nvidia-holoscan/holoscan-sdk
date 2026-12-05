@@ -60,3 +60,5 @@ install(TARGETS derived_tensor_pool_capacity
     RUNTIME DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/derived_tensor_pool_capacity/cpp"
     COMPONENT holoscan-core-examples
 )
+
+holoscan_require_example_contract_evidence()

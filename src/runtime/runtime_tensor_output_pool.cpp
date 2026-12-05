@@ -7,6 +7,7 @@
 
 #include "runtime_tensor_output_plan.hpp"
 #include "runtime_tensor_output_pool.hpp"
+#include "runtime_tensor_output_reference_control.hpp"
 #include "runtime_tensor_provenance.hpp"
 #include "runtime_tensor_resource_materialization.hpp"
 
@@ -48,6 +49,7 @@
 #include "../compiler/execution_plan_contracts.hpp"
 #include "../compiler/execution_plan_lookup.hpp"
 #include "../compiler/execution_plan_state.hpp"
+#include "../core/domain/dlpack_metadata_cache.hpp"
 #include "../core/domain/tensor_access.hpp"
 #include "../core/domain/tensor_layout_validation.hpp"
 #include "../core/operator_spec_compiler_access.hpp"
@@ -805,49 +807,7 @@ enum class TensorOutputOperation : std::uint8_t {
 
 class OutputPool;
 
-class OutputPoolReferenceControl final {
- public:
-  explicit OutputPoolReferenceControl(OutputPool* pool) noexcept : pool_(pool) {}
-
-  [[nodiscard]] OutputPool* acquire() noexcept {
-    // The admission flag and count need one total order: detach must see this pin or
-    // the second flag check must see closure. Acquire/release alone permits both to miss.
-    if (detaching_.load(std::memory_order_seq_cst)) {
-      return nullptr;
-    }
-    in_flight_.fetch_add(1U, std::memory_order_seq_cst);
-    if (detaching_.load(std::memory_order_seq_cst)) {
-      release();
-      return nullptr;
-    }
-    auto* const result = pool_.load(std::memory_order_seq_cst);
-    if (result == nullptr) {
-      release();
-    }
-    return result;
-  }
-
-  void release() noexcept {
-    if (in_flight_.fetch_sub(1U, std::memory_order_seq_cst) == 1U) {
-      in_flight_.notify_all();
-    }
-  }
-
-  void detach() noexcept {
-    detaching_.store(true, std::memory_order_seq_cst);
-    pool_.store(nullptr, std::memory_order_seq_cst);
-    std::uint32_t current = in_flight_.load(std::memory_order_seq_cst);
-    while (current != 0U) {
-      in_flight_.wait(current, std::memory_order_seq_cst);
-      current = in_flight_.load(std::memory_order_seq_cst);
-    }
-  }
-
- private:
-  std::atomic<OutputPool*> pool_{};
-  std::atomic<std::uint32_t> in_flight_{};
-  std::atomic_bool detaching_{};
-};
+using OutputPoolReferenceControl = runtime_internal::OutputPoolReferenceControl<OutputPool>;
 
 struct OutputSlot {
   OutputPool* pool{};
@@ -2171,7 +2131,10 @@ class OutputPool final {
       }
       if (slot->retirement_requested.load(std::memory_order_acquire) &&
           slot->tensor_handles.load(std::memory_order_acquire) == 0U) {
-        if (slot->phase == SlotPhase::kRetained) {
+        // Cancellation can leave a ready slot retained by an escaped writer Tensor. Its
+        // final view release must resume retirement, but a still-live loan keeps authority.
+        const bool canceled_ready = slot->phase == SlotPhase::kReady && !slot->loan_live;
+        if (slot->phase == SlotPhase::kRetained || canceled_ready) {
           slot->retirement_requested.store(false, std::memory_order_release);
           begin_retirement(*slot, lock);
         } else if (slot->phase == SlotPhase::kPublicationTerminal) {
@@ -2453,6 +2416,7 @@ class OutputPool final {
     context.tensor.dl_tensor.strides =
         context.dl_strides.empty() ? nullptr : context.dl_strides.data();
     context.tensor.dl_tensor.byte_offset = 0U;
+    cache_implicit_dlpack_strides(context);
     record_test_snapshot();
     return TensorOutputLoanAccess::loan(&slot, &kLoanOps, slots_[index]);
   }

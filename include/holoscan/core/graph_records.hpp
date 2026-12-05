@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <holoscan/core/readiness_binding.hpp>
+#include <holoscan/core/resource.hpp>
+
 #include <dlpack/dlpack.h>
 
 #include <chrono>
@@ -34,6 +37,7 @@
 #include <holoscan/core/profile.hpp>
 #include <holoscan/core/rate.hpp>
 #include <holoscan/core/readiness_source.hpp>
+#include <holoscan/core/schema_field.hpp>
 #include <holoscan/core/tensor_contract_types.hpp>
 #include <holoscan/core/tensor_field.hpp>
 #include <holoscan/time/clock_registry.hpp>
@@ -103,7 +107,13 @@ struct PortConfigurationRecord {
   std::optional<Rate> declared_expected_rate;              ///< Advisory input expectation.
   std::optional<GraphPortId> follows_input;                ///< Canonical owner-local input.
   std::optional<RateRatio> follows_ratio;                  ///< Exact follows multiplier.
-  std::optional<LifecycleStage> lifecycle_binding_stage;   ///< Output binding deadline.
+  /// Owner-local input whose connected producer supplies preserved Tensor facts; empty for none.
+  std::string preserves_input;
+  bool preserve_unstated_tensor_facts{};   ///< Forward facts not declared on this output.
+  std::uint32_t preserved_tensor_facts{};  ///< TensorFact flags passed through unchanged.
+  /// Axis layouts emitted in place of named preserved ones, in ascending input-layout order.
+  std::vector<TensorAxisLayoutMapping> preserved_axis_layouts;
+  std::optional<LifecycleStage> lifecycle_binding_stage;  ///< Output binding deadline.
   /// Maximum selectable nominal average for a lifecycle-selected root output.
   std::optional<Rate> declared_max_nominal_rate;
   std::optional<std::string> diagnostic_alias;              ///< Owned diagnostic-only alias.
@@ -115,11 +125,22 @@ struct PortConfigurationRecord {
   std::optional<TensorByteSpanExpressionRecord> tensor_byte_span_expression;
   /// Immutable compile-derived Tensor memory-kind expression when authored.
   std::optional<TensorMemoryKindExpressionRecord> tensor_memory_kind_expression;
+  /// Immutable compile-derived Tensor element-type expression when authored.
+  std::optional<TensorDtypeExpressionRecord> tensor_dtype_expression;
   std::optional<PayloadOptionsRecord> payload_options;  ///< Deep-owned producer options.
   /// True when a Tensor input admits a Tensor projected out of a producer's schema payload.
   bool accepts_projected_tensor{};
   /// Field-scoped Tensor facts in canonical ascending field-id order.
   std::vector<TensorFieldConfigurationRecord> tensor_fields;
+  /// Schema enum field requirements (input) or promises (output), in ascending field-id order.
+  std::vector<SchemaFieldConstraintRecord> field_constraints;
+  /// Schema enum fields an output passes through from `preserves_input`, ascending field id.
+  std::vector<SchemaFieldPreservationRecord> preserved_fields;
+  bool preserve_unstated_fields{};  ///< Whole-schema field default, separate from Tensor facts.
+  /// Stage whose callback binds `lifecycle_tensor_facts`; absent when none are bound.
+  std::optional<LifecycleStage> lifecycle_tensor_stage;
+  /// TensorFact flags bound during `lifecycle_tensor_stage` instead of declared at setup.
+  std::uint32_t lifecycle_tensor_facts{};
 };
 
 /// @brief Describe one Graph instance in an immutable authoring snapshot.
@@ -142,6 +163,7 @@ struct VertexRecord {
   /// permits independent partitioning.
   std::string serialization_domain;
   bool cuda_graph_capture_eligible{};  ///< Operator `compute()` capture eligibility declaration.
+  std::vector<ResourceDeclaration> resources;  ///< Cold native owner contracts.
 };
 
 /// @brief Describe one copied port declaration.
@@ -161,6 +183,9 @@ struct PortRecord {
   std::uint64_t generic_loan_slot_size_bytes{};
   /// Direct Tensor field count for descriptor-backed schemas; zero for other payload families.
   std::uint16_t descriptor_tensor_field_count{};
+  /// FlatBuffers field ID of the sole direct Tensor field of a single-Tensor descriptor schema
+  /// output; no value otherwise, including for a raw Tensor.
+  std::optional<std::uint16_t> descriptor_tensor_field_id;
   PortConfigurationRecord setup;           ///< OperatorSpec declaration defaults.
   PortConfigurationRecord graph_override;  ///< Later Graph configurator requests.
 };
@@ -232,6 +257,7 @@ struct ReadinessSourceDeclarationRecord {
   /// Always false in Graph authoring snapshots. Inspect \c ReadinessPlanRecord::referenced
   /// through \c ExecutionPlan::readiness() for compiled contract usage.
   bool referenced{};
+  ReadinessBindingDeclaration binding;  ///< Cold concrete-family and supply declaration.
 };
 
 /// @brief Classify a backend-neutral region constraint.

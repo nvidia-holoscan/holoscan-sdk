@@ -96,7 +96,8 @@ enum ImageEncoding : byte {
   // 10-bit precision within the 16-bit container. plane_layouts locates both planes.
   P010 = 18,
 
-  // Specifies a four-component, 32-bit format with 10-bit R, G, B and 2-bit A.
+  // Specifies one little-endian 32-bit word: R in bits 0-9, G in 10-19, B in 20-29,
+  // A in 30-31. significant_bits is zero or 10, never the 32-bit word width.
   RGBA1010102 = 19,
 
   // Bayer mosaics. The suffix names the 2x2 filter order reading left to right, top to bottom,
@@ -114,6 +115,18 @@ enum ImageEncoding : byte {
   // Specifies a four-component, 64-bit unsigned integer format with interleaved 16-bit
   // R, G, B, A components in that order.
   RGBA16 = 25,
+
+  // Interleaved unsigned 16-bit B, G, R components.
+  BGR16 = 26,
+
+  // Interleaved unsigned 16-bit B, G, R, A components.
+  BGRA16 = 27,
+
+  // Interleaved 32-bit floating point B, G, R components.
+  BGR32F = 28,
+
+  // Interleaved 32-bit floating point B, G, R, A components.
+  BGRA32F = 29,
 }
 
 // Color primaries and transfer function the samples are encoded against. Identical bytes decode
@@ -141,6 +154,17 @@ enum ColorSpace : byte {
   // ITU-R BT.2020 primaries with the BT.2100 hybrid log-gamma transfer function.
   REC2020_HLG = 6,
 }
+
+// Code range of YUV samples, independent of primaries and transfer function. For N-bit integer
+// storage, FULL uses Y=0..(2^N-1) and chroma centered at 2^(N-1). LIMITED scales 8-bit
+// Y=16..235 and C=16..240 (neutral 128) by 2^(N-8). YUV32F stores these codes divided by 255;
+// FULL YUV32F uses Y=0..1, U/V=0..1 with neutral 0.5. RGB and gray are full-range normalized.
+enum ColorRange : byte { UNSPECIFIED = 0, FULL = 1, LIMITED = 2 }
+
+// Position of chroma in a subsampling cell, measured in luma-pixel-center coordinates.
+// CENTER: (0.5, 0.5) for 4:2:0, (0.5, 0) for 4:2:2.
+// LEFT: (0, 0.5) for 4:2:0, (0, 0) for 4:2:2. TOP_LEFT: (0, 0).
+enum ChromaLocation : byte { UNSPECIFIED = 0, CENTER = 1, LEFT = 2, TOP_LEFT = 3 }
 
 // Where one plane of a multi-planar encoding lives inside the single Tensor backing an Image.
 //
@@ -213,17 +237,28 @@ table Image {
   // Color primaries and transfer function for the samples in data.
   color_space: ColorSpace (id: 5);
 
-  // Bits of real precision per component, zero when it equals the container width, or 255 when
-  // unknown. Unknown makes no precision claim and is not subject to the bounds below. A 10-bit
-  // sensor packed into 16-bit words reports 10 here while the Tensor element type reports 16, so
-  // black level, normalization, and display mapping have the value they need.
+  // Coded precision per component: the valid-bit width a consumer uses to decode each component,
+  // zero when it equals the container width, or 255 when unknown. Unknown makes no precision claim
+  // and is not subject to the bounds below. A 10-bit sensor packed into 16-bit words reports 10
+  // here while the Tensor element type reports 16, so black level, normalization, and display
+  // mapping have the value they need. The field describes how the stored components are coded,
+  // not an estimate of the information carried from upstream: a producer that normalizes
+  // components into a width reports that width, so an 8-bit source converted into 12-bit codes
+  // reports 12 because those codes decode only as 12 bits, while a transform that changes values
+  // without renormalizing them into a defined width reports 255.
   // This field alone does not specify a pixel code range or valid-bit alignment. In particular,
   // an unscaled widening cast can retain source precision without rescaling white or shifting bits.
+  // PixelFormatConverterOp and ColorSpaceConverterOp impose an MSB-aligned normalized contract
+  // for 10/12-bit U16: shift codes left by 6/4, with generated padding bits zero. LSB-aligned
+  // producers must repack first; converters never infer alignment from values, so an LSB-aligned
+  // 10- or 12-bit frame decodes 64 or 16 times too dark rather than failing. P010 always uses
+  // bits 15-6 and reports 10. Packed RGBA1010102 reports zero or 10 for its color fields.
   //
   // Bounded by the container the encoding gives a component, since precision within a container
-  // cannot exceed it: 8 for the 8-bit encodings, 16 for MONO16, RGB16, RGBA16 and P010's words, 32 for
-  // the 32-bit ones, and 10 for RGBA1010102, whose widest colour component is 10 bits of the 32-bit
-  // word. The bound is the encoding's container and not the Tensor element type, so P010 carried as
+  // cannot exceed it: 8 for the 8-bit encodings, 16 for MONO16, the RGB16/BGR16/RGBA16/BGRA16
+  // family and P010's words, 32 for the 32-bit ones, and 10 for RGBA1010102, whose widest colour
+  // component is 10 bits of the 32-bit word. The bound is the encoding's container and not the
+  // Tensor element type, so P010 carried as
   // a byte buffer still admits the 10 bits it is defined to hold. A Bayer encoding takes the bound
   // from the element type it defers to, and CUSTOM, which names no container, is bounded only by
   // the widest component any element type provides.
@@ -284,6 +319,12 @@ table Image {
   // do not separate -- SIPL reports a single sensorGain -- and a field name that predicts a
   // sibling that never arrives is worse than a plain one.
   gain: float (id: 11);
+
+  // YUV code range; required by conversion operators for YUV input and output.
+  color_range: ColorRange (id: 12);
+
+  // Chroma sample position; required by conversion operators for subsampled YUV.
+  chroma_location: ChromaLocation (id: 13);
 }
 
 root_type Image;

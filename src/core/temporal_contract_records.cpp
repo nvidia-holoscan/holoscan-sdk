@@ -21,6 +21,8 @@
 
 #include "source_id_internal.hpp"
 
+#include "condition_internal.hpp"
+
 namespace holoscan {
 namespace {
 
@@ -28,7 +30,7 @@ namespace {
   return make_unexpected(Error{.code = ErrorCode::kInvalidArgument, .message = std::move(message)});
 }
 
-[[nodiscard]] bool valid_utf8(std::string_view text) noexcept {
+[[nodiscard]] bool valid_record_utf8(std::string_view text) noexcept {
   const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
   std::size_t index = 0;
   while (index < text.size()) {
@@ -64,7 +66,8 @@ namespace {
     }
     if ((continuation_count == 2 && code_point < 0x800U) ||
         (continuation_count == 3 && code_point < 0x10000U) ||
-        (code_point >= 0xd800U && code_point <= 0xdfffU) || code_point > 0x10ffffU) {
+        (code_point >= 0xd800U && code_point <= 0xdfffU) || code_point > 0x10ffffU ||
+        (code_point >= 0x80U && code_point <= 0x9fU)) {
       return false;
     }
     index += continuation_count + 1;
@@ -73,7 +76,7 @@ namespace {
 }
 
 [[nodiscard]] bool valid_text(std::string_view text, bool allow_empty = false) noexcept {
-  if ((!allow_empty && text.empty()) || !valid_utf8(text)) {
+  if ((!allow_empty && text.empty()) || !valid_record_utf8(text)) {
     return false;
   }
   return std::none_of(text.begin(), text.end(), [](char value) {
@@ -114,6 +117,8 @@ template <typename Value>
       return "doorbell";
     case TemporalRecordTriggerKind::kSpin:
       return "spin";
+    case TemporalRecordTriggerKind::kCondition:
+      return "condition";
     case TemporalRecordTriggerKind::kAligned:
       return "aligned";
     case TemporalRecordTriggerKind::kWindow:
@@ -923,6 +928,36 @@ void write_contract(CanonicalJson& json, const ContractRecord& contract) {
   } else {
     json.append("null");
   }
+  if (contract.condition) {
+    const auto& value = *contract.condition;
+    write_key(json, "condition", first);
+    json.append("{");
+    bool condition_first = true;
+    write_key(json, "name", condition_first);
+    json.string(value.name);
+    write_key(json, "firing", condition_first);
+    json.integer(static_cast<unsigned>(value.firing));
+    write_key(json, "resource", condition_first);
+    json.string(value.resource);
+    write_key(json, "resource_type", condition_first);
+    json.string(value.resource_type);
+    write_key(json, "external_flag", condition_first);
+    json.append(value.external_flag ? "true" : "false");
+    write_key(json, "poll_period_ns", condition_first);
+    if (value.options.poll_period)
+      json.integer(value.options.poll_period->count());
+    else
+      json.append("null");
+    write_key(json, "invocation_budget_ns", condition_first);
+    json.integer(value.options.invocation_budget.count());
+    write_key(json, "max_consecutive_overruns", condition_first);
+    json.integer(value.options.max_consecutive_overruns);
+    if (value.cuda_kernel) {
+      write_key(json, "cuda_kernel", condition_first);
+      json.append("true");
+    }
+    json.append("}");
+  }
   write_key(json, "max_start_delay_ns", first);
   if (contract.max_start_delay_ns.has_value()) {
     json.integer(*contract.max_start_delay_ns);
@@ -1032,6 +1067,7 @@ void write_edge(CanonicalJson& json, const EdgeSelectionRecord& edge) {
     case TemporalRecordTriggerKind::kNotified:
     case TemporalRecordTriggerKind::kDoorbell:
     case TemporalRecordTriggerKind::kSpin:
+    case TemporalRecordTriggerKind::kCondition:
       return TemporalRecordReferenceKind::kReadinessWitness;
     case TemporalRecordTriggerKind::kAligned:
       return TemporalRecordReferenceKind::kAlignedHigh;
@@ -1073,6 +1109,7 @@ void write_edge(CanonicalJson& json, const EdgeSelectionRecord& edge) {
     case TemporalRecordTriggerKind::kNotified:
     case TemporalRecordTriggerKind::kDoorbell:
     case TemporalRecordTriggerKind::kSpin:
+    case TemporalRecordTriggerKind::kCondition:
       return nullptr;
   }
   return nullptr;
@@ -1252,7 +1289,11 @@ void write_edge(CanonicalJson& json, const EdgeSelectionRecord& edge) {
   names.reserve(record.trigger_pins.size());
   for (std::size_t index = 0; index < record.trigger_pins.size(); ++index) {
     const auto& pin = record.trigger_pins[index];
-    if (!valid_text(pin.input_name) || !token(pin.mode) || pin.retained_pin_capacity == 0U ||
+    if (!valid_text(pin.input_name)) {
+      return invalid_record(
+          "trigger pin input name must be valid UTF-8 without control characters");
+    }
+    if (!token(pin.mode) || pin.retained_pin_capacity == 0U ||
         pin.capacity_origin != TemporalRecordBoundOrigin::kResolvedRetention) {
       return invalid_record("trigger pin requires accepted-arrival mode and finite retention");
     }
@@ -1278,17 +1319,20 @@ void write_edge(CanonicalJson& json, const EdgeSelectionRecord& edge) {
 // auditable dispatch. Splitting the switch would obscure the canonical one-shape-per-trigger rule.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 expected<void, Error> validate_temporal_record(const ContractRecord& record) {
-  if (record.version != kTemporalRecordVersion || !valid_text(record.operator_name) ||
-      !token(record.origin) || !token(record.trigger)) {
-    return invalid_record("contract record has unsupported version, identity, or enum value");
+  if (record.version != kTemporalRecordVersion || !token(record.origin) || !token(record.trigger)) {
+    return invalid_record("contract record has unsupported version or enum value");
+  }
+  if (!valid_text(record.operator_name)) {
+    return invalid_record("contract operator name must be valid UTF-8 without control characters");
   }
   auto provenance = validate_provenance(record.provenance, "contract");
   if (!provenance) {
     return provenance;
   }
   if (record.origin == TemporalRecordOrigin::kCoreSynthesized &&
-      record.trigger != TemporalRecordTriggerKind::kAnyInput) {
-    return invalid_record("only the any-input default may be Core-synthesized");
+      record.trigger != TemporalRecordTriggerKind::kAnyInput &&
+      record.trigger != TemporalRecordTriggerKind::kEach) {
+    return invalid_record("only input-driven defaults may be Core-synthesized");
   }
   auto pins = validate_trigger_pins(record);
   if (!pins) {
@@ -1300,10 +1344,18 @@ expected<void, Error> validate_temporal_record(const ContractRecord& record) {
     return invalid_record("max_start_delay and violation must form one valid positive pair");
   }
 
+  if ((record.trigger == TemporalRecordTriggerKind::kCondition) != record.condition.has_value()) {
+    return invalid_record("Condition record must match its trigger kind");
+  }
+  if (record.condition && !detail::valid_condition_record(*record.condition)) {
+    return invalid_record(
+        "Condition record has invalid identity, receiver, firing, or sampling/budget bounds");
+  }
   const bool readiness = record.trigger == TemporalRecordTriggerKind::kReadable ||
                          record.trigger == TemporalRecordTriggerKind::kNotified ||
                          record.trigger == TemporalRecordTriggerKind::kDoorbell ||
-                         record.trigger == TemporalRecordTriggerKind::kSpin;
+                         record.trigger == TemporalRecordTriggerKind::kSpin ||
+                         record.trigger == TemporalRecordTriggerKind::kCondition;
   if (readiness) {
     if (!record.trigger_source || !valid_text(record.source_provenance)) {
       return invalid_record("readiness trigger requires logical source identity and provenance");
@@ -1340,6 +1392,7 @@ expected<void, Error> validate_temporal_record(const ContractRecord& record) {
     case TemporalRecordTriggerKind::kNotified:
     case TemporalRecordTriggerKind::kDoorbell:
     case TemporalRecordTriggerKind::kSpin:
+    case TemporalRecordTriggerKind::kCondition:
       if (!record.trigger_input.empty() || record.period_ns != 0 || record.phase.has_value() ||
           !default_clock(record.trigger_clock)) {
         return invalid_record("readiness record must omit input and clock schedule fields");

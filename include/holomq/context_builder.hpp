@@ -30,6 +30,8 @@ class ContextBuilder {
   /// host pools with \c DEVICEMAP also use device-resident sync words when it is enabled, and fall
   /// back to the devicemap interleaved layout without it. Default \c true; subscribers that do not
   /// export buffers may pass \c false.
+  /// @note Windows currently supports explicit \c false for inline typed payload transport;
+  /// \c true returns \c ErrorCode::kNotSupported because native VMM handle exchange is unavailable.
   HOLOMQ_EXPORT ContextBuilder& with_vmm_fd_export(bool enable);
 
   /// AF_UNIX listen path for the FD-pass server; when empty, a default path under \c /tmp is used

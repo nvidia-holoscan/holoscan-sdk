@@ -17,7 +17,7 @@ namespace holoscan::detail {
 /// @brief Preserve exact privileged generation-zero value provenance.
 enum class ParameterGenerationZeroOrigin : std::uint8_t {
   kDefault = 0,         ///< Value came from `ParamsT{}`.
-  kTypedBaseline = 1,   ///< `OperatorHandle::set_params()` supplied the aggregate.
+  kTypedBaseline = 1,   ///< A sole Params capture or `set_params()` supplied the aggregate.
   kInputCaptured = 2,   ///< Canonical explicit field input supplied the value.
   kInputAlias = 3,      ///< A declared alias supplied the explicit field value.
   kInputMigration = 4,  ///< A qualified migration produced the explicit field value.

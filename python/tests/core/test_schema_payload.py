@@ -556,6 +556,8 @@ def test_descriptor_schema_tensor_loan():
 
 # REQ: SCHEMA-PY-003
 # REQ: GRAPH-045
+# REQ: GRAPH-048
+# REQ: GRAPH-051
 def test_descriptor_schema_projects_nonzero_tensor_field_without_copy():
     # Key setup: Select the second field of a two-Tensor schema and record both loan addresses
     # before publication transfers ownership to Runtime.

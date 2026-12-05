@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -25,7 +26,7 @@
 #include "compile_test_graph.hpp"
 #include "compiler/execution_plan_state.hpp"
 #include "compiler/plan_artifact_serialization.hpp"
-#include "compiler/tensor_memory_kind_derivation.hpp"
+#include "compiler/tensor_fact_derivation.hpp"
 #include "core/graph_compiler_access.hpp"
 #include "core/parameter_schema_test_access.hpp"
 
@@ -595,14 +596,14 @@ TEST(TensorMemoryKindDerivationCompile, CopiesPhysicalSnapshotOnlyWhenDerivation
   (void)literal_graph.op<LiteralMemoryTensorSource>("source", MemoryKind::kHost);
   const auto literal_snapshot = detail::GraphCompilerAccess::canonical_snapshot(literal_graph);
   ASSERT_NE(literal_snapshot, nullptr);
-  EXPECT_FALSE(detail::has_tensor_memory_kind_derivations(*literal_snapshot));
+  EXPECT_FALSE(detail::has_tensor_fact_derivations(*literal_snapshot));
 
   Graph derived_graph{"derived-memory-kind-snapshot"};
   test::add_compile_test_default_clock(derived_graph);
   (void)derived_graph.op<DerivedMemoryTensorSource>("source");
   const auto derived_snapshot = detail::GraphCompilerAccess::canonical_snapshot(derived_graph);
   ASSERT_NE(derived_snapshot, nullptr);
-  EXPECT_TRUE(detail::has_tensor_memory_kind_derivations(*derived_snapshot));
+  EXPECT_TRUE(detail::has_tensor_fact_derivations(*derived_snapshot));
 }
 
 // REQ: COMPILE-076
@@ -1105,6 +1106,76 @@ TEST(TensorMemoryKindDerivationCompile, OwnsBothMismatchEndpointsAfterGraphAndPl
   const auto first_primary_name = compiled_report.find("port_name=input");
   ASSERT_NE(first_primary_name, std::string::npos);
   EXPECT_EQ(compiled_report.find("port_name=input", first_primary_name + 1U), std::string::npos);
+}
+
+template <typename Payload>
+class AlternativeMemorySource final : public Operator<TensorMemoryKindTestParams> {
+ public:
+  explicit AlternativeMemorySource(bool alternative) : alternative_(alternative) {}
+  void setup(OperatorSpec& spec) override {
+    static constexpr TensorRepresentation kRepresentation{.dtype = DLDataType{kDLUInt, 8U, 1U},
+                                                          .rank = 2U};
+    static const std::array kForms{
+        TensorAlternative{.representation = kRepresentation, .bounds = tensor_bounds(4096U)}};
+    const auto contract =
+        alternative_
+            ? TensorOutputSpec{.storage = TensorOutputStorage::kRuntimePool, .alternatives = kForms}
+            : TensorOutputSpec{.representation = kRepresentation,
+                               .bounds = tensor_bounds(4096U),
+                               .storage = TensorOutputStorage::kRuntimePool};
+    const TensorOutputDerivations derived{
+        .memory_kind =
+            parameter_memory_kind(param_ref<&TensorMemoryKindTestParams::memory_kind>())};
+    if constexpr (std::is_same_v<Payload, Tensor>) {
+      spec.output(output, "output").produces_tensor(contract, derived);
+    } else {
+      spec.output(output, "output")
+          .tensor_field(TensorFieldSelector<schema::ImageT>{4U, 0U})
+          .produces_tensor(contract, derived);
+    }
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Output<Payload> output;
+
+ private:
+  bool alternative_;
+};
+
+class MemoryPreservingRelay final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input");
+    spec.output(output, "output")
+        .produces_tensor(
+            TensorOutputSpec{.representation = {.dtype = DLDataType{kDLUInt, 8U, 1U}, .rank = 2U}})
+        .preserves(input, TensorFact::kMemoryKind);
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<Tensor> input;
+  Output<Tensor> output;
+};
+
+// REQ: COMPILE-117
+TEST(TensorMemoryKindDerivationCompile, AlternativesSupplyMemoryToSchemaAndPreservationProofs) {
+  for (const bool alternative : {false, true}) {
+    Graph raw{"derived-alternative-memory-relay"};
+    test::add_compile_test_default_clock(raw);
+    const auto source = raw.op<AlternativeMemorySource<Tensor>>("source", alternative);
+    const auto relay = raw.op<MemoryPreservingRelay>("relay");
+    const auto sink = raw.op<ExactMemoryTensorSink>("sink", MemoryKind::kHost);
+    raw.add_flow(source->output, relay->input);
+    raw.add_flow(relay->output, sink->input);
+    const auto plan = compile(raw);
+    EXPECT_TRUE(plan.ok()) << plan.json();
+
+    Graph schema{"derived-alternative-memory-schema"};
+    test::add_compile_test_default_clock(schema);
+    const auto image = schema.op<AlternativeMemorySource<schema::ImageT>>("source", alternative);
+    const auto viewer = schema.op<ExactMemoryImageSink>("sink", MemoryKind::kHost);
+    schema.add_flow(image->output, viewer->input);
+    const auto image_plan = compile(schema);
+    EXPECT_TRUE(image_plan.ok()) << image_plan.json();
+  }
 }
 
 }  // namespace

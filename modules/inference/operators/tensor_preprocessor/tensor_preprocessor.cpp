@@ -21,9 +21,14 @@
 #include <holoscan/core/graph.hpp>
 #include <holoscan/sensor_io/image_metadata.hpp>
 
+#include "input_byte_span.hpp"
+
 namespace holoscan::ops {
 
 namespace {
+
+using detail::checked_add;
+using detail::checked_mul;
 
 [[nodiscard]] holoscan::MemoryKind memory_kind_from_string(const std::string& name) {
   if (name == "cuda_device")
@@ -351,10 +356,17 @@ void TensorPreprocessorOp::setup(OperatorSpec& spec) {
     // ImageT input path. The consumer receives the full schema payload so encoding,
     // color_space, and plane_layouts are available per-frame; the Tensor field of the
     // ImageT is the actual pixel buffer.
+    // The encodings pix_fmt_from_encoding() reads; CUSTOM defers to input_pix_fmt.
     spec.input(image_input_, config.input_port_name)
         .tensor_field(schema::ImageTensorFields::data)
         .expects_tensor(TensorInputSpec{
-            .representation = TensorRepresentation{.memory_kind = config.memory_kind}});
+            .representation = TensorRepresentation{.memory_kind = config.memory_kind}})
+        .expects_field(schema::ImageFields::encoding,
+                       {schema::ImageEncoding_RGB8,
+                        schema::ImageEncoding_YUYV,
+                        schema::ImageEncoding_NV12,
+                        schema::ImageEncoding_I420,
+                        schema::ImageEncoding_CUSTOM});
   }
   spec.output(output_, config.output_port_name)
       .produces_tensor(TensorOutputSpec{
@@ -455,25 +467,6 @@ struct InputView {
   YuvRange yuv_range{YuvRange::kFull};
 };
 
-// Overflow-checked helpers used for TensorInputPlane bounds validation.
-[[nodiscard]] std::optional<std::uint64_t> checked_add(std::uint64_t lhs,
-                                                       std::uint64_t rhs) noexcept {
-  std::uint64_t out{};
-  if (__builtin_add_overflow(lhs, rhs, &out)) {
-    return std::nullopt;
-  }
-  return out;
-}
-
-[[nodiscard]] std::optional<std::uint64_t> checked_mul(std::uint64_t lhs,
-                                                       std::uint64_t rhs) noexcept {
-  std::uint64_t out{};
-  if (__builtin_mul_overflow(lhs, rhs, &out)) {
-    return std::nullopt;
-  }
-  return out;
-}
-
 // Confirm one plane fits inside `total_bytes` and has row stride >= `min_row_bytes`.
 [[nodiscard]] std::optional<std::string> validate_plane_fits(const TensorInputPlane& plane,
                                                              std::uint64_t plane_rows,
@@ -508,6 +501,38 @@ struct InputView {
 }
 [[nodiscard]] bool fits_in_npp_int(std::uint64_t value) noexcept {
   return value <= static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+}
+
+// Confirm one ImageT plane is readable inside the backing Tensor. The readable extent is the
+// stride to the last row plus that row's packed bytes. The declared size must cover it, which the
+// schema enforces as kPlaneSizeTooSmall, and the declared plane must end inside the stride-aware
+// backing span. A padded plane is accepted when its last row ends at the last readable byte.
+[[nodiscard]] std::optional<std::string> validate_image_plane_fits(
+    std::uint64_t offset, std::uint64_t stride, std::uint64_t declared_size, std::uint64_t rows,
+    std::uint64_t row_bytes, std::uint64_t total_bytes, const char* plane_name) {
+  if (stride < row_bytes) {
+    return std::string("TensorPreprocessorOp: ") + plane_name + " row_stride_bytes (" +
+           std::to_string(stride) + ") smaller than plane's row-width-in-bytes (" +
+           std::to_string(row_bytes) + ")";
+  }
+  // ImageT supplies a positive int32 row count. The stride comes from a uint32 plane record
+  // or from width times at most three. With row_bytes <= stride, the extent fits in uint64_t.
+  const std::uint64_t readable = (rows - 1U) * stride + row_bytes;
+  if (declared_size < readable) {
+    return std::string("TensorPreprocessorOp: ") + plane_name + " size_bytes (" +
+           std::to_string(declared_size) + ") smaller than its readable extent (" +
+           std::to_string(readable) + ")";
+  }
+  const auto end = checked_add(offset, declared_size);
+  if (!end) {
+    return std::string("TensorPreprocessorOp: ") + plane_name + " offset + size overflows uint64_t";
+  }
+  if (*end > total_bytes) {
+    return std::string("TensorPreprocessorOp: ") + plane_name +
+           " extends past input Tensor byte span (end=" + std::to_string(*end) +
+           ", tensor bytes=" + std::to_string(total_bytes) + ")";
+  }
+  return std::nullopt;
 }
 
 // Parse a bare Tensor per `pix_fmt`. RGB24/YUYV expect rank-3 [H, W, C] or rank-4 [1, H, W, C];
@@ -580,8 +605,8 @@ struct InputView {
       return make_unexpected(
           Error{ErrorCode::kNotSupported,
                 "TensorPreprocessorOp: NV12 flat path requires equal Y and CbCr row strides "
-                "(NPP nppiNV12ToRGB expects one rSrcStep). Rewrap the frame with equal pitches "
-                "upstream or use input_kind=image with per-plane stride metadata."});
+                "(NPP nppiNV12ToRGB expects one rSrcStep). Rewrap the frame with equal Y and "
+                "CbCr pitches upstream; the ImageT path rejects unequal pitches as well."});
     }
   } else {
     // I420 Cb / Cr planes: H/2 rows, W/2 bytes/row each.
@@ -735,7 +760,8 @@ struct InputView {
         Error{ErrorCode::kFailure, "TensorPreprocessorOp: ImageT.data (Tensor) is null"});
   }
   const Tensor& tensor = *image.data;
-  if (tensor.dtype().code != kDLUInt || tensor.dtype().bits != 8U) {
+  const DLDataType dtype = tensor.dtype();
+  if (dtype.code != kDLUInt || dtype.bits != 8U) {
     return make_unexpected(
         Error{ErrorCode::kFailure, "TensorPreprocessorOp: ImageT.data must be a uint8 Tensor"});
   }
@@ -770,22 +796,86 @@ struct InputView {
   };
   const auto* base = static_cast<const std::uint8_t*>(src_device);
   const auto& planes = image.plane_layouts;
+
+  // Bound every plane the NPP calls read against the backing Tensor, as the flat-tensor path does.
+  // ImageEncoding_CUSTOM also reaches this code, so the check applies to it too. Each plane is
+  // checked with the offset and stride the kernel actually uses.
+  const auto tensor_span = detail::addressable_span_bytes(tensor);
+  if (!tensor_span) {
+    return make_unexpected(
+        Error{ErrorCode::kFailure,
+              "TensorPreprocessorOp: ImageT.data Tensor is empty or has an unsupported layout"});
+  }
+  if (!fits_in_npp_int(src_width) || !fits_in_npp_int(src_height)) {
+    return make_unexpected(Error{ErrorCode::kFailure,
+                                 "TensorPreprocessorOp: ImageT width/height exceed NPP int range"});
+  }
+  const std::uint64_t tensor_bytes = *tensor_span;
+  const std::uint64_t width = static_cast<std::uint64_t>(src_width);
+  const std::uint64_t height = static_cast<std::uint64_t>(src_height);
+  // 4:2:0 chroma is ceil(H/2) rows of ceil(W/2) samples, the extents image.fbs states for odd
+  // dimensions. NPP reads that many rows, so validate them rather than the floor.
+  const std::uint64_t chroma_rows = (height + 1U) / 2U;
+  const std::uint64_t chroma_cols = (width + 1U) / 2U;
+  const auto check_plane = [tensor_bytes](std::uint64_t offset,
+                                          std::uint64_t stride,
+                                          std::uint64_t declared_size,
+                                          std::uint64_t rows,
+                                          std::uint64_t row_bytes,
+                                          const char* name) -> std::optional<std::string> {
+    if (!fits_in_npp_int(stride)) {
+      return std::string("TensorPreprocessorOp: ") + name +
+             " row_stride_bytes exceeds the NPP int range";
+    }
+    return validate_image_plane_fits(
+        offset, stride, declared_size, rows, row_bytes, tensor_bytes, name);
+  };
+
   switch (pix_fmt) {
     case InputPixFmt::kRgb24:
+    case InputPixFmt::kYuyv: {
+      // The kernel reads from the base pointer for packed formats, so the check starts at zero.
+      const std::uint64_t bytes_per_pixel = pix_fmt == InputPixFmt::kRgb24 ? 3U : 2U;
+      const std::uint64_t row_bytes = width * bytes_per_pixel;
+      const std::uint64_t stride = planes.empty() ? row_bytes : planes[0].row_stride_bytes();
+      const std::uint64_t declared = planes.empty() ? stride * height : planes[0].size_bytes();
+      if (auto err = check_plane(0U, stride, declared, height, row_bytes, "Y plane")) {
+        return make_unexpected(Error{ErrorCode::kFailure, *err});
+      }
       view.y_ptr = base;
-      view.y_step_bytes = planes.empty() ? static_cast<int>(src_width * 3)
-                                         : static_cast<int>(planes[0].row_stride_bytes());
+      view.y_step_bytes = static_cast<int>(stride);
       break;
-    case InputPixFmt::kYuyv:
-      view.y_ptr = base;
-      view.y_step_bytes = planes.empty() ? static_cast<int>(src_width * 2)
-                                         : static_cast<int>(planes[0].row_stride_bytes());
-      break;
+    }
     case InputPixFmt::kNv12:
       if (planes.size() < 2U) {
         return make_unexpected(Error{
             ErrorCode::kFailure,
             "TensorPreprocessorOp: NV12 ImageT must declare exactly 2 plane_layouts (Y, CbCr)"});
+      }
+      // NPP's nppiNV12ToRGB takes one source step for both planes and convert_yuv_to_rgb passes
+      // the Y step, so unequal pitches would read the CbCr plane at the wrong row offsets.
+      if (planes[0].row_stride_bytes() != planes[1].row_stride_bytes()) {
+        return make_unexpected(
+            Error{ErrorCode::kNotSupported,
+                  "TensorPreprocessorOp: NV12 ImageT requires equal Y and CbCr row strides "
+                  "(NPP nppiNV12ToRGB expects one rSrcStep)"});
+      }
+      if (auto err = check_plane(planes[0].offset_bytes(),
+                                 planes[0].row_stride_bytes(),
+                                 planes[0].size_bytes(),
+                                 height,
+                                 width,
+                                 "Y plane")) {
+        return make_unexpected(Error{ErrorCode::kFailure, *err});
+      }
+      // Interleaved CbCr: one U and one V byte per chroma column.
+      if (auto err = check_plane(planes[1].offset_bytes(),
+                                 planes[1].row_stride_bytes(),
+                                 planes[1].size_bytes(),
+                                 chroma_rows,
+                                 2U * chroma_cols,
+                                 "CbCr plane")) {
+        return make_unexpected(Error{ErrorCode::kFailure, *err});
       }
       view.y_ptr = base + planes[0].offset_bytes();
       view.y_step_bytes = static_cast<int>(planes[0].row_stride_bytes());
@@ -799,11 +889,38 @@ struct InputView {
                   "TensorPreprocessorOp: I420 ImageT must declare exactly 3 plane_layouts (Y, Cb, "
                   "Cr)"});
       }
+      if (auto err = check_plane(planes[0].offset_bytes(),
+                                 planes[0].row_stride_bytes(),
+                                 planes[0].size_bytes(),
+                                 height,
+                                 width,
+                                 "Y plane")) {
+        return make_unexpected(Error{ErrorCode::kFailure, *err});
+      }
+      if (auto err = check_plane(planes[1].offset_bytes(),
+                                 planes[1].row_stride_bytes(),
+                                 planes[1].size_bytes(),
+                                 chroma_rows,
+                                 chroma_cols,
+                                 "Cb plane")) {
+        return make_unexpected(Error{ErrorCode::kFailure, *err});
+      }
+      // Cr keeps its own stride, which the kernel uses through cbcr_step_bytes_v, so validation
+      // and conversion read the same rows.
+      if (auto err = check_plane(planes[2].offset_bytes(),
+                                 planes[2].row_stride_bytes(),
+                                 planes[2].size_bytes(),
+                                 chroma_rows,
+                                 chroma_cols,
+                                 "Cr plane")) {
+        return make_unexpected(Error{ErrorCode::kFailure, *err});
+      }
       view.y_ptr = base + planes[0].offset_bytes();
       view.y_step_bytes = static_cast<int>(planes[0].row_stride_bytes());
       view.cbcr_plane = base + planes[1].offset_bytes();
       view.cbcr_plane_v = base + planes[2].offset_bytes();
       view.cbcr_step_bytes = static_cast<int>(planes[1].row_stride_bytes());
+      view.cbcr_step_bytes_v = static_cast<int>(planes[2].row_stride_bytes());
       break;
   }
   return view;
@@ -962,6 +1079,13 @@ expected<void, Error> TensorPreprocessorOp::compute(ExecutionContext& context) {
   const void* resize_src = view.y_ptr;
   int resize_src_step_u8 = view.y_step_bytes;
   if (is_yuv(view.pix_fmt)) {
+    // The RGB scratch pitch is `width * 3` in an int, so reject widths whose pitch overflows.
+    if (src_size.width > (std::numeric_limits<int>::max)() / 3) {
+      return make_unexpected(
+          Error{ErrorCode::kInvalidArgument,
+                "TensorPreprocessorOp: YUV input width too large for an RGB row pitch in NPP's "
+                "int range"});
+    }
     const std::size_t rgb_bytes =
         static_cast<std::size_t>(src_size.width) * static_cast<std::size_t>(src_size.height) * 3U;
     if (d_yuv_rgb_u8_bytes_ < rgb_bytes) {

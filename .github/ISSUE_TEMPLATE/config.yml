@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+contact_links:
+  - name: Holoscan SDK usage questions
+    url: https://forums.developer.nvidia.com/c/robotics-edge-computing/holoscan/757
+    about: Ask the Holoscan community for help using the SDK.

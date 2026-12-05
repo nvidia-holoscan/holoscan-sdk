@@ -35,6 +35,137 @@ this page assumes an admitted plan in hand.
   - Why plan records use canonical IDs, not the authoring IDs you composed with
 </Note>
 
+## Resolved defaults before execution
+
+For a short explanation before running, inspect the immutable compilation result:
+
+<Tabs>
+  <Tab title="C++">
+
+    ```cpp
+    const auto defaults = holoscan::inspect_resolved_defaults(plan);
+    if (defaults) {
+      std::cout << holoscan::format_resolved_defaults(*defaults);
+    }
+    ```
+
+  </Tab>
+  <Tab title="Python">
+
+    ```python
+    defaults = hs.inspect_resolved_defaults(plan)
+    print(defaults.format(), end="")
+    for queue in defaults.queues:
+        print(queue.source, queue.target, queue.depth, queue.origin)
+    ```
+
+  </Tab>
+</Tabs>
+
+A scalar source/sink graph can produce this excerpt (plan-local edge and clock
+IDs depend on the graph):
+
+```text
+Resolved defaults: accepted
+operator="sink" trigger=OnEach origin=core_synthesized input="sink.in" reference_clock="clock"
+operator="source" trigger=OnClock origin=authored reference_clock="clock" complete_after=ComputeCalls(limit=10)
+edge=1 source="source.out" target="sink.in" depth=1 policy=blocking origin=framework_fallback
+clock=1 name="clock" origin=authored default=true independent_progress=true capabilities="holoscan.clock.realtime.v1"
+not_reported=physical_allocator_reservations reason=known_after_allocation
+not_reported=process_local_memory_converter_insertion reason=sdk_does_not_insert_converters
+not_reported=clock_implementation_type reason=not_recorded_in_plan
+```
+
+`origin` identifies the authority for a trigger or queue depth, or clock provenance. `input` names the
+driving port and is absent on a source trigger; `reference_clock` names the domain
+and is absent on a clock-free trigger. Python exposes these resolved names directly
+on each operator row, alongside its optional typed trigger record.
+`shadowed=operator_setup:8` means an explicit depth of eight lost to a stronger
+authority. `not_reported` names a family of facts this compile-time report leaves out,
+with the reason; it is the same for every plan, does not mean zero, and is never
+something to configure. Booleans use `true`/`false`.
+Tensor transfer rows name the external topic URI and show the decision's evidence
+ID and whether an exportable copy pool is required.
+
+The report and its typed Python inspection records are experimental; fields may
+change between releases. They expose cold compiler evidence and do not establish
+new runtime control APIs.
+
+These fragments assume a compiled `plan` and the usual SDK imports/includes.
+The report owns its nested values and survives destruction of the source Graph,
+plan, or session. It contains effective triggers and authored/synthesized origins,
+finite-source completion limits, selected clock domains, capabilities and origins, queues,
+and Tensor pool bounds, entries, and unique-slot capacity contributors. Python
+exposes these as typed read-only properties; `defaults.operators` includes each
+operator's optional `trigger` and `completion`.
+
+Queue depth authority is graph edge override, `add_flow`, graph input override,
+operator setup, then derivation or fallback. `shadowed` records lower-precedence
+explicit depths even when they equal the winner. For example, an `add_flow`
+depth of four shadows an operator setup depth of eight. Changing that edge's
+Graph override to two changes both the effective depth and its origin. Explicit
+depths remain exact; existing under-sizing rejection and advisory warnings apply.
+Shadowing is reported here without adding an automatic informational diagnostic.
+
+`max_slot_bytes` is the byte span each slot is sized for. When an output declares
+pool capacity beyond its logical bounds, it is that capacity, not the byte bound
+consumers are checked against; `logical_max_byte_span` shows that bound beside it.
+`logical_payload_bytes` describes compiler-bounded payload capacity. It excludes
+allocator alignment, metadata, shared mappings, and other physical reservations,
+which are known only after allocation (`reason=known_after_allocation`); the
+typed `physical_reserved_bytes` field stays empty here. Direct-output,
+descriptor-field, and interface Tensor pools are separate rows. Capacity
+contributors describe distinct-slot bounds; summing their reason counts would
+double-count shared slots. Boundary transfer rows retain realization evidence.
+This implementation does not insert process-local memory converters and rejects
+unsupported conversion requests (`reason=sdk_does_not_insert_converters`).
+
+Port contracts appear as two kinds of row. A `connection` row covers each
+connection whose consumer states a Tensor requirement, on the port or on one of
+its schema's Tensor fields, or a schema-field requirement, and says how
+compilation settled it:
+
+```text
+connection source="relay.out" target="viewer.in" contract=proved
+connection source="runner.scores" target="sink.scores" contract=awaiting_lifecycle stage=discover facts=dtype,rank
+connection source="camera.out" target="viewer.in" contract=relaxed facts=encoding
+fact port="relay.out" dtype=uint8 origin=propagated_from_input
+fact port="stereo.out" field_id=7 dtype=uint8 origin=authored
+fact port="resize.out" form=1 dtype=float32 origin=authored
+```
+
+`proved` means every requirement follows from the producer's effective facts:
+its declarations, facts compilation derives or preserves for it, and any
+application assertion stated with `graph.configure()`.
+`awaiting_lifecycle` means the named facts bind during that stage and its barrier
+checks the connection before any data moves. `relaxed` means a requirement had
+no producer evidence and was admitted with a `PORT_CONTRACT_RELAXED` warning;
+each delivery is checked instead. A `fact` row lists one Tensor fact an output
+promises and its authority: `authored`, `propagated_from_input` (preserved),
+`application_assertion` (a Graph override), a compiler derivation such as
+`compiler_derived_dtype`, or a value derived from another fact. A fact of one
+Tensor field of a schema output carries that field's `field_id`. For an output
+that declares a family of forms, rows without `form` list the facts every form
+shares; each form then lists, under its zero-based `form` index, the facts that
+set it apart, with several admitted dtypes or ranks joined by `|`. Python exposes
+the rows as `connections` and `output_facts`.
+
+Rejected plans expose diagnostic tokens without executable-default rows. A
+compiled empty Graph is accepted with empty execution rows; a default-constructed
+C++ plan handle is invalid. Formatting is deterministic noncanonical text and
+performs no resource acquisition, queue resizing, runtime tuning, or plan mutation.
+`plan.summary()` in Python continues to format diagnostics.
+
+The plan does not record a clock's implementation type
+(`reason=not_recorded_in_plan`); report rows expose the selected domains and
+admitted capabilities without inferring a clock class from its name.
+
+This cold report does not fabricate runtime rate evidence. The existing C++
+`render_rate_queue_inspection()` path uses an owning captured
+`RateGenerationSnapshot`, which can outlive its session and must belong to the
+same plan/generation. That API also requires the rate-generation ID, edge ID, and
+format. Keep runtime evidence separate from compile-time defaults.
+
 ## Surveying plan records
 
 Public plan records are exposed through read-only accessors on
@@ -137,7 +268,16 @@ external tooling. Use it when a human or a generic tool needs to *read* the
 plan; use the digest (next section) when you only need to know whether the
 plan *changed*.
 
-The current private plan schema is `holoscan.execution_plan.private.v9`.
+The current private plan schema is `holoscan.execution_plan.private.v14`.
+It combines external readiness and Condition records with Tensor lifecycle,
+descriptor-projection and root-clock records, GPU-resident execution records, and
+explicit continuation owner and seed policy. Earlier main and external-readiness revisions used
+private v10 for different shapes. Those artifacts, the prior continuation v11
+artifacts, the parent/GPU v12 artifacts, and the earlier continuation v13 artifacts
+are incompatible with this schema. Regenerate plans with the matching SDK. Package admission checks the
+exact schema identity and each required capability's ID, version and evidence
+ID before Runtime consumes the records; additional valid offered capabilities
+remain permitted.
 Its version is independent of the SDK release number, the endpoint catalog,
 and the deployment commit manifest. See
 [Schema and artifact versions](/holoscan/sdk-user-guide/introduction/schema-and-artifact-versions)

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <holoscan/core/condition.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -270,8 +271,11 @@ class RuntimePodRoundTripSourceOperator final : public Operator<> {
       case RuntimePayloadRoundTripRoot::kReadable:
         spec.readable_source(readable_, "activation");
         break;
-      case RuntimePayloadRoundTripRoot::kSpin:
-        spec.spin_source(spin_, "activation").capacity(1U);
+      case RuntimePayloadRoundTripRoot::kCondition:
+        spin_ = holoscan::condition(
+            "activation",
+            &std::remove_cvref_t<decltype(*this)>::condition_ready,
+            holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
         break;
     }
   }
@@ -287,8 +291,9 @@ class RuntimePodRoundTripSourceOperator final : public Operator<> {
       case RuntimePayloadRoundTripRoot::kReadable:
         result.trigger(OnReadable{readable_});
         return result;
-      case RuntimePayloadRoundTripRoot::kSpin:
-        result.trigger(OnSpin{spin_});
+      case RuntimePayloadRoundTripRoot::kCondition:
+        result.trigger(
+            OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
         return result;
     }
     const auto period = RuntimePayloadRoundTripProbeState::source_behavior() ==
@@ -365,7 +370,9 @@ class RuntimePodRoundTripSourceOperator final : public Operator<> {
   RuntimePayloadRoundTripRoot root_{RuntimePayloadRoundTripRoot::kClock};
   NotificationSource notification_;
   ReadableSource readable_;
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   std::uint32_t emitted_count_{};
 };
 
@@ -1099,7 +1106,7 @@ class PredicateErrorDiagnosticSink final : public detail::RuntimeStructuralDiagn
   Graph graph{"runtime-pod-round-trip"};
   auto source = graph.op<RuntimePodRoundTripSourceOperator>("source", root);
   auto sink = graph.op<RuntimePodRoundTripSinkOperator>("sink");
-  if (root == RuntimePayloadRoundTripRoot::kSpin) {
+  if (root == RuntimePayloadRoundTripRoot::kCondition) {
     graph.partition("runtime-round-trip-spin").add(source).add(sink);
   } else if (root == RuntimePayloadRoundTripRoot::kReadable ||
              root == RuntimePayloadRoundTripRoot::kNotification) {
@@ -1112,7 +1119,7 @@ class PredicateErrorDiagnosticSink final : public detail::RuntimeStructuralDiagn
   const ClockKey default_clock = graph.add_clock<RealtimeClock>("runtime-test-clock");
   graph.set_default_clock(default_clock);
   CompileOptions options;
-  if (root == RuntimePayloadRoundTripRoot::kSpin) {
+  if (root == RuntimePayloadRoundTripRoot::kCondition) {
     options.deployment.bind_thread_placement("runtime-round-trip-spin",
                                              ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
   }
@@ -1381,7 +1388,7 @@ template <typename Sink>
         });
   };
 
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(make_binding());
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(make_binding());
   if (!storage) {
     return make_unexpected(std::move(storage.error()));
   }

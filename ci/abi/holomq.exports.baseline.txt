@@ -27,6 +27,7 @@ holomq::BufferPool::memory_type() const
 holomq::BufferPool::operator bool() const
 holomq::BufferPool::operator=(holomq::BufferPool&&)
 holomq::BufferPool::~BufferPool()
+holomq::BufferPoolAccess::has_outstanding_claims(holomq::BufferPool const&)
 holomq::BufferStreamAccess::export_handle(holomq::Buffer&, CUstream_st*, std::shared_ptr<holomq::cuda::StreamLifetime const> const&)
 holomq::BufferStreamAccess::register_consumer(holomq::Buffer&, CUstream_st*, std::shared_ptr<holomq::cuda::StreamLifetime const> const&)
 holomq::BufferStreamAccess::register_consumer(holomq::ConstBuffer&, CUstream_st*, std::shared_ptr<holomq::cuda::StreamLifetime const> const&)
@@ -69,6 +70,7 @@ holomq::EndpointStream::create()
 holomq::EndpointStream::drain_retirements()
 holomq::EndpointStream::get() const
 holomq::EndpointStream::lifetime() const
+holomq::EndpointStream::try_start_retirement_worker()
 holomq::EndpointStream::~EndpointStream()
 holomq::HostBufferImport::HostBufferImport()
 holomq::HostBufferImport::HostBufferImport(holomq::HostBufferImport&&)
@@ -129,6 +131,7 @@ holomq::log_level()
 holomq::log_literal(holomq::LogLevel, char const*)
 holomq::log_literal(holomq::LogLevel, char const*, int, char const*, char const*)
 holomq::reset_log_handler()
+holomq::restore_helper_affinity(unsigned long, bool)
 holomq::set_log_handler(void (*)(holomq::LogLevel, char const*, int, char const*, char const*, void*) noexcept, void*)
 holomq::set_log_level(holomq::LogLevel)
 magic_enum::detail::names_v<holomq::ErrorCode, (magic_enum::detail::enum_subtype)0>

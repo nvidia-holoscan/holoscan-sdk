@@ -19,11 +19,19 @@
 namespace holoscan {
 namespace inference {
 
-// Mutex used by InferContext to serialize modifications
-// to the global g_managers map.
 namespace {
-std::mutex g_managers_mutex;
-std::map<std::string, std::shared_ptr<ManagerInfer>> g_managers;
+// Keep process-wide model-name admission and its lock under the same owner.
+struct ManagerRegistry {
+  std::mutex mutex;
+  std::map<std::string, std::shared_ptr<ManagerInfer>> managers;
+
+  static ManagerRegistry& instance() noexcept { return instance_; }
+
+ private:
+  static ManagerRegistry instance_;
+};
+
+ManagerRegistry ManagerRegistry::instance_;
 }  // namespace
 
 InferStatus InferContext::execute_inference(std::shared_ptr<InferenceSpecs>& inference_specs,
@@ -50,15 +58,16 @@ InferStatus InferContext::execute_inference(std::shared_ptr<InferenceSpecs>& inf
 
   // Slow path (only used before set_inference_params() populates the cache, or if
   // the manager was reset).
-  const std::lock_guard<std::mutex> lock(g_managers_mutex);
-  if (g_managers.find(unique_id_) == g_managers.end()) {
+  auto& registry = ManagerRegistry::instance();
+  const std::lock_guard<std::mutex> lock(registry.mutex);
+  if (registry.managers.find(unique_id_) == registry.managers.end()) {
     status.set_code(holoinfer_code::H_ERROR);
     status.set_message("Inference manager, Error: Inference manager not created or is not set up.");
     return status;
   }
 
   try {
-    const auto& manager = g_managers.at(unique_id_);
+    const auto& manager = registry.managers.at(unique_id_);
 
     if (inference_specs->gpu_resident_inference_) {
       status = manager->execute_gr_inference(inference_specs, cuda_stream);
@@ -222,10 +231,11 @@ InferStatus InferContext::execute_inference_dyn_par_fast(std::shared_ptr<Inferen
 }
 
 InferStatus InferContext::set_inference_params(std::shared_ptr<InferenceSpecs>& inference_specs) {
-  const std::lock_guard<std::mutex> lock(g_managers_mutex);
+  auto& registry = ManagerRegistry::instance();
+  const std::lock_guard<std::mutex> lock(registry.mutex);
   InferStatus status = InferStatus();
 
-  if (g_managers.size() == 0) {
+  if (registry.managers.size() == 0) {
     status.set_code(holoinfer_code::H_ERROR);
     status.set_message("Inference manager, Error: Inference Manager not initiated");
     return status;
@@ -235,9 +245,9 @@ InferStatus InferContext::set_inference_params(std::shared_ptr<InferenceSpecs>& 
     auto multi_model_map = inference_specs->get_path_map();
 
     if (multi_model_map.size() == 0) {
-      if (g_managers.find("current_manager") != g_managers.end()) {
-        g_managers.at("current_manager").reset();
-        g_managers.erase("current_manager");
+      if (registry.managers.find("current_manager") != registry.managers.end()) {
+        registry.managers.at("current_manager").reset();
+        registry.managers.erase("current_manager");
       }
 
       status.set_code(holoinfer_code::H_ERROR);
@@ -253,9 +263,9 @@ InferStatus InferContext::set_inference_params(std::shared_ptr<InferenceSpecs>& 
     unique_id_ = unique_id_name;
     HOLOSCAN_LOG_INFO("Inference context ID: {}", unique_id_);
 
-    if (g_managers.find(unique_id_name) != g_managers.end()) {
-      if (g_managers.find("current_manager") != g_managers.end()) {
-        g_managers.erase("current_manager");
+    if (registry.managers.find(unique_id_name) != registry.managers.end()) {
+      if (registry.managers.find("current_manager") != registry.managers.end()) {
+        registry.managers.erase("current_manager");
       }
 
       status.set_code(holoinfer_code::H_ERROR);
@@ -267,18 +277,18 @@ InferStatus InferContext::set_inference_params(std::shared_ptr<InferenceSpecs>& 
       return status;
     }
 
-    if (g_managers.find("current_manager") == g_managers.end()) {
+    if (registry.managers.find("current_manager") == registry.managers.end()) {
       status.set_code(holoinfer_code::H_ERROR);
       status.set_message("Inference manager, Error: Current Manager not initialized.");
       HOLOSCAN_LOG_ERROR("Inference manager setup error: Inference context not initialized.");
       return status;
     }
 
-    auto node = g_managers.extract("current_manager");
+    auto node = registry.managers.extract("current_manager");
     node.key() = std::move(unique_id_name);
-    g_managers.insert(std::move(node));
+    registry.managers.insert(std::move(node));
 
-    const auto& manager = g_managers.at(unique_id_);
+    const auto& manager = registry.managers.at(unique_id_);
     status = manager->set_inference_params(inference_specs);
 
     // Cache the resolved manager pointer under the same lock that created the
@@ -299,26 +309,28 @@ InferStatus InferContext::set_inference_params(std::shared_ptr<InferenceSpecs>& 
 
 // Moved from the old infer_manager.cpp.
 InferContext::InferContext() {
-  const std::lock_guard<std::mutex> lock(g_managers_mutex);
+  auto& registry = ManagerRegistry::instance();
+  const std::lock_guard<std::mutex> lock(registry.mutex);
   try {
-    if (g_managers.find("current_manager") != g_managers.end()) {
+    if (registry.managers.find("current_manager") != registry.managers.end()) {
       HOLOSCAN_LOG_WARN("Inference context exists, cleaning up");
-      g_managers.at("current_manager").reset();
-      g_managers.erase("current_manager");
+      registry.managers.at("current_manager").reset();
+      registry.managers.erase("current_manager");
     }
-    g_managers.insert({"current_manager", std::make_shared<ManagerInfer>()});
+    registry.managers.insert({"current_manager", std::make_shared<ManagerInfer>()});
   } catch (const std::bad_alloc&) {
     throw;
   }
 }
 
 InferContext::~InferContext() {
-  const std::lock_guard<std::mutex> lock(g_managers_mutex);
+  auto& registry = ManagerRegistry::instance();
+  const std::lock_guard<std::mutex> lock(registry.mutex);
   // Release both context and registry ownership. Callers must stop using this
   // context before destroying it; resetting the cache does not synchronize readers.
   cached_manager_.reset();
-  if (g_managers.find(unique_id_) != g_managers.end()) {
-    g_managers.erase(unique_id_);
+  if (registry.managers.find(unique_id_) != registry.managers.end()) {
+    registry.managers.erase(unique_id_);
   }
 }
 
@@ -331,16 +343,18 @@ DimType InferContext::get_output_dimensions() const {
   if (cached_manager_) {
     return cached_manager_->get_output_dimensions();
   }
-  const std::lock_guard<std::mutex> lock(g_managers_mutex);
-  return g_managers.at(unique_id_)->get_output_dimensions();
+  auto& registry = ManagerRegistry::instance();
+  const std::lock_guard<std::mutex> lock(registry.mutex);
+  return registry.managers.at(unique_id_)->get_output_dimensions();
 }
 
 DimType InferContext::get_input_dimensions() const {
   if (cached_manager_) {
     return cached_manager_->get_input_dimensions();
   }
-  const std::lock_guard<std::mutex> lock(g_managers_mutex);
-  return g_managers.at(unique_id_)->get_input_dimensions();
+  auto& registry = ManagerRegistry::instance();
+  const std::lock_guard<std::mutex> lock(registry.mutex);
+  return registry.managers.at(unique_id_)->get_input_dimensions();
 }
 
 }  // namespace inference

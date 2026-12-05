@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include <holoscan/vision/holoscan_vision_export.h>
@@ -51,7 +52,7 @@ HOLOSCAN_PARAM_SCHEMA(
         .validator<&detail::finite_float>("holoscan.vision.validator.finite-f32.v1")
         .description("Bias added to every output value."),
     holoscan::field<&NormalizeOpParams::epsilon>("epsilon")
-        .range(0.F, std::numeric_limits<float>::max())
+        .range(0.F, (std::numeric_limits<float>::max)())
         .description("Nonnegative variance regularizer used with standard-deviation scale."),
     holoscan::field<&NormalizeOpParams::scale_is_stddev>("scale_is_stddev")
         .description("Interpret scale values as standard deviations."));
@@ -85,6 +86,11 @@ HOLOSCAN_PARAM_SCHEMA(
 /// established. Identity normalization preserves these fields.
 class HOLOSCAN_VISION_EXPORT NormalizeOp final : public Operator<NormalizeOpParams> {
  public:
+  /// @brief Return the provider-owned identity for this exact concrete Operator.
+  /// @return Process-lifetime token while the Vision provider remains loaded.
+  [[nodiscard]] static const void* graph_operator_type_token(
+      std::type_identity<NormalizeOp>) noexcept;
+
   /// @brief Construct an operator whose output capacity follows its connected input.
   NormalizeOp();
 

@@ -36,14 +36,22 @@ add_executable(HOLOINFER_TEST
   inference/test_core.cpp
   inference/test_inference.cpp
   inference/test_parameters.cpp
+  inference/test_operator_identity.cpp
   inference/test_green_context_build.cpp
   inference/test_fast_path_dispatch.cpp
   inference/test_multi_op_concurrency.cpp
   inference/test_fallback_chain.cpp
   inference/test_yaml_config.cpp
   inference/test_engine_cache_publication.cpp
+  inference/test_inference_op_contract.cpp
+  inference/test_inference_op_host_transmit.cpp
+  inference/test_buffer_sizing.cpp
+  inference/test_input_ingestion.cpp
   inference/test_core.hpp
   inference/test_infer_settings.hpp
+)
+target_compile_definitions(HOLOINFER_TEST PRIVATE
+  HOLOSCAN_INFERENCE_EXAMPLE_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../examples/configs"
 )
 inference_configure_test_clang_tidy(HOLOINFER_TEST)
 if(COMMAND holoscan_apply_test_optimization)
@@ -63,6 +71,8 @@ target_include_directories(HOLOINFER_TEST
     # fallback_runtime.hpp — internal (non-installed) runtime half of the fallback ladder
     # (see test_fallback_chain.cpp).
     ${CMAKE_SOURCE_DIR}/modules/inference/src
+    # output_byte_span.hpp — InferenceOp's private output-span measurement.
+    ${CMAKE_SOURCE_DIR}/modules/inference/operators/inference
     # fast_path_eligibility.hpp (header-only, no link dependency) is under the top-level
     # public include tree rather than the inference module tree.
     ${CMAKE_SOURCE_DIR}/include
@@ -114,6 +124,20 @@ target_link_libraries(TENSOR_PREPROCESSOR_TEST
     yaml-cpp::yaml-cpp
     CUDA::cudart
 )
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(HOLOINFER_TEST PRIVATE
+    "${holoscan_SOURCE_DIR}/tests/common/allocation_counter.cpp"
+  )
+  target_sources(TENSOR_PREPROCESSOR_TEST PRIVATE
+    "${holoscan_SOURCE_DIR}/tests/common/allocation_counter.cpp"
+    tensor_preprocessor/test_input_byte_span.cpp
+  )
+  target_include_directories(TENSOR_PREPROCESSOR_TEST PRIVATE
+    "${holoscan_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../operators/tensor_preprocessor"
+  )
+endif()
 
 gtest_discover_tests(TENSOR_PREPROCESSOR_TEST
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}

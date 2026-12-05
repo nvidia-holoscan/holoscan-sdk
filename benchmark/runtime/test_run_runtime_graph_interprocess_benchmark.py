@@ -224,7 +224,9 @@ def test_main_skips_before_launching_workers_on_non_linux(
     assert runner.main() == 77
 
 
-def valid_records(*, runtime_phase_trace: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+def valid_records(
+    *, runtime_phase_trace: bool = False, publisher_maintenance: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
     common = {
         "schema": "holoscan.test.runtime-interprocess-benchmark/v1",
         "benchmark": "runtime_graph_interprocess_pod_1to1",
@@ -369,6 +371,19 @@ def valid_records(*, runtime_phase_trace: bool = False) -> tuple[dict[str, Any],
         "callback_thread_evidence": {"enabled": False},
         "ingress_wake_trace": {"enabled": False},
     }
+    for record in (producer, consumer):
+        entered = publisher_maintenance and record["role"] == "producer"
+        record["support_threads"].append(
+            {
+                "role": "publisher_maintenance",
+                "requested_cpu": None,
+                "entered": entered,
+                "affinity_supported": entered,
+                "native_tid": 1004 if entered else None,
+                "observed_affinity": [0, 1] if entered else [],
+                "error": None,
+            }
+        )
     if runtime_phase_trace:
 
         def runtime_phases(*, callback_count: int, input_count: int) -> dict[str, Any]:
@@ -388,7 +403,7 @@ def valid_records(*, runtime_phase_trace: bool = False) -> tuple[dict[str, Any],
                 "stop_signals": 1,
             }
 
-        def runtime_usage(*, pump_samples: int) -> dict[str, Any]:
+        def runtime_usage(*, pump_samples: int, maintenance_samples: int = 0) -> dict[str, Any]:
             def usage_record(role: str, samples: int) -> dict[str, Any]:
                 return {
                     "role": role,
@@ -407,6 +422,7 @@ def valid_records(*, runtime_phase_trace: bool = False) -> tuple[dict[str, Any],
                 usage_record("execution_lanes", 0),
                 usage_record("channel_pump", pump_samples),
                 usage_record("notification_driver", 0),
+                usage_record("publisher_maintenance", maintenance_samples),
             ]
             aggregate_fields = {
                 field: sum(record[field] for record in roles)
@@ -429,7 +445,9 @@ def valid_records(*, runtime_phase_trace: bool = False) -> tuple[dict[str, Any],
             }
 
         producer["runtime_phases"] = runtime_phases(callback_count=10, input_count=0)
-        producer["runtime_thread_usage"] = runtime_usage(pump_samples=0)
+        producer["runtime_thread_usage"] = runtime_usage(
+            pump_samples=0, maintenance_samples=int(publisher_maintenance)
+        )
         producer["callback_thread_evidence"] = {
             "enabled": True,
             "valid": True,
@@ -506,7 +524,7 @@ def test_validate_results_proves_independent_worker_roles() -> None:
 
 def test_validate_results_accepts_tensor_plan_and_metadata_evidence() -> None:
     # Key setup: both isolated workers report one exportable 1 MiB pinned-host Tensor pool.
-    producer, consumer = valid_records()
+    producer, consumer = valid_records(publisher_maintenance=True)
     for record in (producer, consumer):
         record["payload"] = "tensor"
         record["benchmark"] = "runtime_graph_interprocess_tensor_1to1_pinned_host_full_write"
@@ -542,7 +560,7 @@ def test_validate_results_accepts_tensor_plan_and_metadata_evidence() -> None:
 
 def test_validate_results_requires_the_requested_pinned_host_writer() -> None:
     # Key setup: both workers report a CUDA-written pinned-host Tensor pool.
-    producer, consumer = valid_records()
+    producer, consumer = valid_records(publisher_maintenance=True)
     for record in (producer, consumer):
         record["payload"] = "tensor"
         record["benchmark"] = "runtime_graph_interprocess_tensor_1to1_pinned_host_full_write"
@@ -622,7 +640,7 @@ def test_validate_results_accepts_generated_time_schema_evidence() -> None:
 
 def test_validate_results_accepts_device_image_schema_evidence() -> None:
     # Key setup: both workers report Image metadata plus one 1 MiB device Tensor sidecar.
-    producer, consumer = valid_records()
+    producer, consumer = valid_records(publisher_maintenance=True)
     for role, record in (("producer", producer), ("consumer", consumer)):
         record["payload"] = "image"
         record["benchmark"] = "runtime_graph_interprocess_image_1to1_device_full_write"
@@ -674,7 +692,7 @@ def multi_tensor_records(
     bulk_work_profile: str,
     source_allocation_limit: int,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    producer, consumer = valid_records()
+    producer, consumer = valid_records(publisher_maintenance=True)
     payload_write_profile = (
         "preinitialized_immutable_backing"
         if bulk_work_profile == "descriptor_only"
@@ -799,7 +817,7 @@ def test_validate_results_accepts_multi_tensor_allocation_evidence(
 
 
 def descriptor_only_tensor_records() -> tuple[dict[str, Any], dict[str, Any]]:
-    producer, consumer = valid_records()
+    producer, consumer = valid_records(publisher_maintenance=True)
     for record in (producer, consumer):
         record["payload"] = "tensor"
         record["benchmark"] = "runtime_graph_interprocess_tensor_1to1_device_descriptor_only"
@@ -1254,11 +1272,16 @@ def test_validate_results_requires_complete_ingress_wake_trace() -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("transport_wait_samples", 7),
+        ("transport_wait_samples", -1),
+        ("transport_wait_samples", 9),
+        ("transport_wait_samples", True),
+        ("transport_wait_samples", 1.0),
+        ("transport_wait_samples", None),
+        ("transport_wait_samples", "7"),
         ("pump_wake_samples", 9),
     ],
 )
-def test_validate_results_rejects_incomplete_ingress_phase_counts(field: str, value: int) -> None:
+def test_validate_results_rejects_incomplete_ingress_phase_counts(field: str, value: Any) -> None:
     producer, consumer = valid_records(runtime_phase_trace=True)
     consumer["ingress_wake_trace"] = {
         "enabled": True,
@@ -1284,6 +1307,46 @@ def test_validate_results_accepts_complete_ingress_phase_counts() -> None:
     consumer["ingress_wake_trace"] = complete_ingress_wake_trace(readiness_poll_elided=True)
 
     runner.validate_results(validated_args(runtime_phase_trace=True), producer, None, [consumer])
+
+
+@pytest.mark.parametrize("matched_waits", [0, 1, 7, 8])
+@pytest.mark.parametrize("readiness_poll_elided", [False, True])
+def test_validate_results_accepts_optional_transport_wait_attribution(
+    matched_waits: int, readiness_poll_elided: bool
+) -> None:
+    producer, consumer = valid_records(runtime_phase_trace=True)
+    trace = complete_ingress_wake_trace(readiness_poll_elided=readiness_poll_elided)
+    trace["transport_wait_samples"] = matched_waits
+    if matched_waits == 0:
+        trace["transport_wait_to_ingress_ns"] = empty_ingress_latency_bucket()
+        trace["transport_wait_to_callback_entry_ns"] = empty_ingress_latency_bucket()
+    consumer["ingress_wake_trace"] = trace
+
+    runner.validate_results(validated_args(runtime_phase_trace=True), producer, None, [consumer])
+
+
+@pytest.mark.parametrize(
+    "bucket", ["transport_wait_to_ingress_ns", "transport_wait_to_callback_entry_ns"]
+)
+@pytest.mark.parametrize("matched_waits", [0, 7])
+def test_validate_results_rejects_transport_wait_bucket_count_mismatch(
+    bucket: str, matched_waits: int
+) -> None:
+    producer, consumer = valid_records(runtime_phase_trace=True)
+    trace = complete_ingress_wake_trace(readiness_poll_elided=True)
+    trace["transport_wait_samples"] = matched_waits
+    if matched_waits == 0:
+        trace["transport_wait_to_ingress_ns"] = empty_ingress_latency_bucket()
+        trace["transport_wait_to_callback_entry_ns"] = empty_ingress_latency_bucket()
+    trace[bucket] = (
+        ingress_latency_bucket() if matched_waits == 0 else empty_ingress_latency_bucket()
+    )
+    consumer["ingress_wake_trace"] = trace
+
+    with pytest.raises(RuntimeError, match="invalid ingress-wake latency buckets"):
+        runner.validate_results(
+            validated_args(runtime_phase_trace=True), producer, None, [consumer]
+        )
 
 
 def test_validate_results_rejects_callback_off_partition_owner() -> None:
@@ -1320,13 +1383,13 @@ def test_runtime_thread_usage_requires_zero_samples_when_unsupported() -> None:
         record["samples"] = 0
     usage["aggregate"]["samples"] = 0
 
-    runner.validate_runtime_thread_usage("consumer", usage, True)
+    runner.validate_runtime_thread_usage("consumer", usage, True, "pod")
     usage["roles"][0]["samples"] = 1
     usage["aggregate"]["samples"] = 1
 
     # Key assertion: an unsupported platform cannot claim a collected role sample.
     with pytest.raises(RuntimeError, match="invalid Runtime thread-usage samples"):
-        runner.validate_runtime_thread_usage("consumer", usage, True)
+        runner.validate_runtime_thread_usage("consumer", usage, True, "pod")
 
 
 @pytest.mark.parametrize("invalid_value", [False, 0.0])
@@ -1340,7 +1403,7 @@ def test_runtime_thread_usage_rejects_noninteger_aggregate(
 
     # Key assertion: aggregate counters require exact non-Boolean integer types.
     with pytest.raises(RuntimeError, match="inconsistent Runtime thread-usage aggregate"):
-        runner.validate_runtime_thread_usage("consumer", usage, True)
+        runner.validate_runtime_thread_usage("consumer", usage, True, "pod")
 
 
 def test_validate_results_accepts_explicit_readiness_poll_latency_buckets() -> None:
@@ -1732,3 +1795,60 @@ def test_write_summary_omits_latency_for_saturated_workload(tmp_path: Path) -> N
     # Key assertion: saturated summaries retain throughput without reading absent latency data.
     assert summary["logical_publications_per_second"]["p50"] == 500.0
     assert summary["slowest_sink_end_to_end_p50_ns"] is None
+
+
+@pytest.mark.parametrize(
+    ("role", "payload", "pump", "maintenance"),
+    [
+        ("producer", "tensor", False, True),
+        ("relay", "tensor", True, True),
+        ("relay", "pod", True, False),
+        ("consumer", "tensor", True, False),
+    ],
+)
+def test_support_threads_require_distinct_expected_roles(
+    role: str, payload: str, pump: bool, maintenance: bool
+) -> None:
+    # The Tensor relay row tests the observer contract only; the benchmark does not admit that
+    # topology. Native local Tensor fanout separately exercises concurrent pump and maintenance.
+    cpus = {"controller": 2, "channel_pump": 3, "publisher_maintenance": 3}
+    evidence = [
+        {
+            "role": name,
+            "requested_cpu": cpus[name],
+            "entered": entered,
+            "affinity_supported": entered,
+            "native_tid": 100 + index if entered else None,
+            "observed_affinity": [cpus[name]] if entered else [],
+            "error": None,
+        }
+        for index, (name, entered) in enumerate(
+            [("controller", True), ("channel_pump", pump), ("publisher_maintenance", maintenance)]
+        )
+    ]
+    runner.validate_support_threads(role, evidence, cpus, payload)
+    if maintenance:
+        wrong_affinity = copy.deepcopy(evidence)
+        wrong_affinity[-1]["observed_affinity"] = [2]
+        with pytest.raises(RuntimeError, match="publisher_maintenance CPU"):
+            runner.validate_support_threads(role, wrong_affinity, cpus, payload)
+        evidence[-1]["native_tid"] = evidence[1 if pump else 0]["native_tid"]
+        with pytest.raises(RuntimeError, match="duplicate support-thread identities"):
+            runner.validate_support_threads(role, evidence, cpus, payload)
+    else:
+        evidence[-1]["entered"] = True
+        with pytest.raises(RuntimeError, match="publisher_maintenance evidence"):
+            runner.validate_support_threads(role, evidence, cpus, payload)
+
+
+def test_support_threads_reject_duplicate_role_records() -> None:
+    producer, _ = valid_records(publisher_maintenance=True)
+    evidence = producer["support_threads"]
+    evidence[-1] = copy.deepcopy(evidence[0])
+    with pytest.raises(RuntimeError, match="support-thread roles"):
+        runner.validate_support_threads(
+            "producer",
+            evidence,
+            {"controller": -1, "channel_pump": -1, "publisher_maintenance": -1},
+            "tensor",
+        )

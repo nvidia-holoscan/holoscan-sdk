@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include "../../../src/runtime/runtime_lifecycle_progress.hpp"
+
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -20,7 +23,7 @@ namespace holoscan::python::detail {
 /// Process-lifetime cleanup owner for sessions finalized from a forbidden wait context.
 /// A hosted-language session can enter callbacks or release language-owned state on this worker;
 /// adapters must therefore make teardown safe when their interpreter is unavailable or finalizing.
-/// Exit-time draining is bounded and may deliberately abandon a non-cooperating session.
+/// Interpreter shutdown closes run admission and drains this owner before Python finalization.
 /// Representative: RunSessionReaperTest.StopsAndJoinsAnAbandonedSession.
 class RunSessionReaper final {
  public:
@@ -33,15 +36,34 @@ class RunSessionReaper final {
   };
 
   struct Node final : Retirement {
-    explicit Node(RunSession&& value) noexcept : session(std::move(value)) {}
+    explicit Node(RunSession&& value, ExecutionPlan retained_plan = {}) noexcept
+        : progress(holoscan::detail::session_lifecycle_progress(value)),
+          session(std::move(value)),
+          plan(std::move(retained_plan)) {}
 
     // Language-owned state the session can still call into, such as Python constructor
     // callbacks. Declared first so it is destroyed after the session; it is responsible for its
     // own interpreter safety.
     std::shared_ptr<void> language_state;
     void request_stop() noexcept override { session.request_stop(); }
-    void join() override { session.wait(); }
+    void join() override {
+      session.wait();
+      joined.store(true, std::memory_order_release);
+    }
+    std::shared_ptr<holoscan::detail::RuntimeLifecycleProgress> progress;
     RunSession session;
+    ExecutionPlan plan;
+    std::atomic_bool joined{};
+  };
+
+  // Allocate this ticket before starting a shared session. Enqueueing it preserves the
+  // polymorphic cleanup route used by optional operator testing without allocating a
+  // shared-pointer control block during forbidden-context finalization.
+  struct SharedNode final : Retirement {
+    explicit SharedNode(std::shared_ptr<Node> value = {}) noexcept : node(std::move(value)) {}
+    void request_stop() noexcept override { node->request_stop(); }
+    void join() override { node->join(); }
+    std::shared_ptr<Node> node;
   };
 
   [[nodiscard]] static RunSessionReaper& instance();

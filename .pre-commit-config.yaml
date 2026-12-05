@@ -7,6 +7,8 @@
 # Run manually: pre-commit run --all-files
 default_language_version:
   python: python3
+  # Follow Node LTS releases and exclude prerelease runtimes.
+  node: lts
 
 # Published skill packages must remain byte-identical to their signed source.
 # Formatting, whitespace, spelling, or copyright fixes invalidate skill.oms.sig.
@@ -86,12 +88,26 @@ repos:
 
       # run is a bootstrap entry point used before CMake/CTest exists.
       # Use the host Python, Bash, and Git; the test has no third-party Python dependencies.
+      - id: test-iceoryx2-providers
+        name: Test iceoryx2 external provider selection
+        entry: python3 scripts/test_iceoryx2_providers.py
+        language: system
+        pass_filenames: false
+        files: ^(cmake/deps/iceoryx2\.cmake|scripts/test_iceoryx2_providers\.py|tests/system/(CMakeLists\.txt|run_(subproject_configure|flatbuffers_predeclared_provider)\.cmake))$
+
       - id: test-run-script
         name: Test run script git integration
         entry: python3 scripts/test_run_script.py
         language: system
         pass_filenames: false
         files: ^(run|scripts/test_run_script\.py)$
+
+      - id: test-sccache-launcher
+        name: Test native and Unix compiler-cache launchers
+        entry: python3 scripts/test_sccache_launcher.py
+        language: system
+        pass_filenames: false
+        files: ^(cmake/modules/(SetupCache\.cmake|ccache/launch_sccache\.sh\.in)|scripts/test_sccache_launcher\.py)$
 
       - id: test-git-environment
         name: Test Git environment isolation
@@ -108,6 +124,15 @@ repos:
           - pytest
         pass_filenames: false
         files: ^scripts/(build_analysis|test_build_analysis)\.py$
+
+      - id: test-coverage-reports
+        name: Test local coverage report workflow
+        entry: pytest scripts/test_generate_coverage_report.py
+        language: python
+        additional_dependencies:
+          - pytest
+        pass_filenames: false
+        files: ^scripts/(_coverage_report|_git_environment|generate_coverage_report|test_generate_coverage_report)\.py$
 
       - id: test-install-pytorch
         name: Test PyTorch install helper
@@ -132,6 +157,20 @@ repos:
         language: system
         pass_filenames: false
         files: ^docs/
+
+      - id: check-doc-example-listings
+        name: Check documentation example listings and excerpts
+        entry: python3 docs/scripts/check_example_listings.py
+        language: system
+        pass_filenames: false
+        files: ^(docs/|examples/)
+
+      - id: test-doc-example-listings
+        name: Test documentation example listing checks
+        entry: python3 -m unittest discover -s docs/scripts/tests -p test_check_example_listings.py
+        language: system
+        pass_filenames: false
+        files: ^docs/scripts/(check_example_listings\.py|tests/test_check_example_listings\.py)$
 
       - id: check-local-markdown-links
         name: Check local Markdown file links

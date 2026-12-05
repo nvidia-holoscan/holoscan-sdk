@@ -16,9 +16,6 @@
 #include <string>
 #include <string_view>
 
-#include <sys/resource.h>
-#include <unistd.h>
-
 #include <holoscan/core/errors.hpp>
 
 #include "channel_test_support.hpp"
@@ -34,15 +31,8 @@ constexpr WaitPayload kExpectedValue = 4242U;
 using holoscan::channel_test::read_exact;
 using holoscan::channel_test::write_exact;
 
-[[nodiscard]] int env_fd(const char* const name) {
-  const char* const value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') {
-    return -1;
-  }
-  const std::string_view text(value);
-  int fd = -1;
-  const auto result = std::from_chars(text.begin(), text.end(), fd);
-  return result.ec == std::errc() && result.ptr == text.end() && fd >= 0 ? fd : -1;
+[[nodiscard]] holoscan::channel_test::PipeHandle env_fd(const char* const name) {
+  return holoscan::test::subprocess::pipe_from_environment(name);
 }
 
 [[nodiscard]] std::string env_string(const char* const name) {
@@ -55,42 +45,31 @@ using holoscan::channel_test::write_exact;
   return value.empty() ? fallback : value != "0";
 }
 
-[[nodiscard]] int finish(const int result_fd, const std::uint8_t code) {
+[[nodiscard]] int finish(const holoscan::channel_test::PipeHandle result_fd,
+                         const std::uint8_t code) {
   static_cast<void>(write_exact(result_fd, &code, sizeof(code)));
-  ::close(result_fd);
+  holoscan::test::subprocess::close_pipe(result_fd);
   return code == 0U ? 0 : 1;
 }
 
-[[nodiscard]] bool wait_for_start(const int start_fd) {
+[[nodiscard]] bool wait_for_start(const holoscan::channel_test::PipeHandle start_fd) {
   std::uint8_t start_code = 0U;
   const bool started = read_exact(start_fd, &start_code, sizeof(start_code)) && start_code == 1U;
-  ::close(start_fd);
+  holoscan::test::subprocess::close_pipe(start_fd);
   return started;
-}
-
-// Total CPU this process has consumed. Measured here rather than with RUSAGE_CHILDREN in the
-// parent, because the parent's figure accumulates over every child its test binary has ever
-// reaped, and because this isolates the wait from process startup.
-[[nodiscard]] std::chrono::microseconds process_cpu_time() {
-  ::rusage usage{};
-  if (::getrusage(RUSAGE_SELF, &usage) != 0) {
-    return std::chrono::microseconds::zero();
-  }
-  const auto to_microseconds = [](const ::timeval& value) {
-    return std::chrono::microseconds(static_cast<std::int64_t>(value.tv_sec) * 1000000 +
-                                     static_cast<std::int64_t>(value.tv_usec));
-  };
-  return to_microseconds(usage.ru_utime) + to_microseconds(usage.ru_stime);
 }
 
 }  // namespace
 
 int main() {
-  const int result_fd = env_fd("HOLOSCAN_CHANNEL_EVENT_WAIT_RESULT_FD");
-  const int start_fd = env_fd("HOLOSCAN_CHANNEL_EVENT_WAIT_START_FD");
+  const holoscan::channel_test::PipeHandle result_fd =
+      env_fd("HOLOSCAN_CHANNEL_EVENT_WAIT_RESULT_FD");
+  const holoscan::channel_test::PipeHandle start_fd =
+      env_fd("HOLOSCAN_CHANNEL_EVENT_WAIT_START_FD");
   const std::string channel_name = env_string("HOLOSCAN_CHANNEL_EVENT_WAIT_NAME");
   const bool expect_sample = env_flag("HOLOSCAN_CHANNEL_EVENT_WAIT_EXPECT_SAMPLE", true);
-  if (result_fd < 0 || start_fd < 0 || channel_name.empty()) {
+  if (!holoscan::test::subprocess::valid_pipe(result_fd) ||
+      !holoscan::test::subprocess::valid_pipe(start_fd) || channel_name.empty()) {
     return 1;
   }
 
@@ -124,7 +103,10 @@ int main() {
     return 1;
   }
 
-  const auto cpu_before = process_cpu_time();
+  const auto cpu_before = holoscan::test::subprocess::process_cpu_time();
+  if (!cpu_before) {
+    return finish(result_fd, 17U);
+  }
   const auto wall_before = std::chrono::steady_clock::now();
 
   // Exactly one call, with no surrounding loop and no sleep anywhere in this process.
@@ -132,7 +114,11 @@ int main() {
       wall_before + (expect_sample ? std::chrono::seconds(10) : std::chrono::seconds(1)));
 
   const auto wall = std::chrono::steady_clock::now() - wall_before;
-  const auto cpu = process_cpu_time() - cpu_before;
+  const auto cpu_after = holoscan::test::subprocess::process_cpu_time();
+  if (!cpu_after) {
+    return finish(result_fd, 18U);
+  }
+  const auto cpu = *cpu_after - *cpu_before;
 
   if (expect_sample) {
     if (!received) {

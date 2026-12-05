@@ -245,6 +245,13 @@ more explicit evidence in the plan.
 | `Profile::kRegulated` | Regulated-domain capability and evidence policy. |
 | `Profile::kResearch` | Research-oriented capability policy. |
 
+A region can apply a non-Standard profile to selected operators, for example
+`graph.region("critical").add(source).profile(Profile::kRealTime)`. Placing any
+root operator in such a region disables automatic clock synthesis for the whole
+root, including operators outside the region. Declare and select the intended
+clock explicitly. A non-Standard `CompileOptions::profile` or
+`require_explicit_clock=true` also requires explicit clock configuration.
+
 `kStandard` is the default and the right choice while you are developing.
 Constrained profiles change what the compiler will accept — for example, a
 compiler-generated endpoint name that is merely a warning under `kStandard`
@@ -289,7 +296,7 @@ options.deployment
 ```
 
 - **Support-thread affinity** assigns an allowed CPU set to the run-session controller or the
-  optional process-local Channel pump. It deliberately exposes affinity only:
+  optional Channel ingress and Tensor publisher-maintenance threads. It exposes affinity only:
 
 <Tabs>
   <Tab title="C++">
@@ -322,8 +329,36 @@ thread, so its binding never changes the caller's affinity. When the compiler se
 partition execution, Operator callbacks also run on that controller thread and therefore inherit
 its allowed set. If that process has only one partition runner, an explicit partition affinity must
 match the controller affinity exactly because both authorities would otherwise target that same
-thread; compilation rejects mismatched sets. A pump binding is valid even when the selected Channel
-modes need no pump; in that case Runtime creates no pump thread and performs no affinity operation.
+thread; compilation rejects mismatched sets.
+
+`kChannelPump` (`CHANNEL_PUMP` in Python) covers both Channel ingress and eligible Tensor publisher
+maintenance. An export-only session can create a maintenance thread without an ingress pump. Each
+created thread receives the full explicit role binding. Without that binding, maintenance restores
+the CPU set saved before Controller or inline-partition placement, including when Controller has
+no binding. This prevents either placement from narrowing unbound maintenance to the controller's
+CPUs. Ingress keeps its ordinary inherited placement. A role binding is valid
+when neither worker is needed; that session performs no affinity operation for the role. A placement
+failure on either created thread fails startup and joins started workers before completion.
+
+<Warning>
+A `kChannelPump` binding applies to both ingress and eligible Tensor publisher maintenance workers;
+a single-CPU binding places both on that CPU. Maintenance can run final-owner callbacks or wait for
+their CUDA work. Choose a CPU set suitable for both workers in a latency-sensitive deployment.
+Separate affinity bindings for ingress and maintenance are not available.
+</Warning>
+
+<Note title="Idle Tensor export progress">
+Eligible Tensor publishers use a maintenance worker that attempts at most eight endpoints per turn,
+then waits 10 ms after the turn completes. The cursor advances past busy endpoints and resumes on
+later turns. Sessions with eligible publishers retain this cadence even when no export claim is
+currently awaiting reclamation.
+
+No-copy forwarding can depend on a maintenance turn when finite backing prevents the next
+publication from starting. The 10 ms wait is not a retirement deadline: inventory size, busy gates,
+callbacks and scheduling can add delay. Spare backing can let ordinary publication reclaim earlier
+returns, but size it for the actual queue, fanout and consumer/CUDA claims; no fixed extra-buffer
+count guarantees that maintenance stays off the critical path.
+</Note>
 
 Worker-backed execution lanes remain independent of controller placement. Without an explicit
 partition affinity, each worker restores the controller thread's allowed CPU set from before the
@@ -400,6 +435,45 @@ plan surface:
   this feature. See [External topics](/holoscan/sdk-user-guide/composing-applications/external-topics)
   and [Interprocess Channels](/holoscan/sdk-user-guide/advanced/interprocess-channels).
 </Note>
+
+## Native readiness wait modes
+
+Use the existing `ThreadPlacement::wake_mode` on an authored partition before compiling.
+Omitting placement preserves `WakeMode::kSleepingWaitset`; selecting it explicitly has the same
+wait semantics. `WakeMode::kBusyPoll` continuously checks on that partition's dedicated Runtime
+lane. It can consume a CPU while idle; it is not a universal latency improvement. CPU affinity is
+an independent deployment choice, and selecting one core does not reserve it from other processes.
+
+The built `examples/external_readiness/demo_options.hpp` switches only placement:
+
+{/* snippet-source: examples/external_readiness/demo_options.hpp */}
+```cpp
+holoscan::ThreadPlacement placement;
+placement.wake_mode = busy() ? holoscan::WakeMode::kBusyPoll
+                             : holoscan::WakeMode::kSleepingWaitset;
+if (cpu) placement.affinity = holoscan::CPUAffinity{*cpu};
+placement.probe_failure_policy = holoscan::ProbeFailurePolicy::kFailAdmission;
+options.deployment.bind_thread_placement("worker", placement);
+```
+
+The enclosing example creates `graph.partition("worker").add(op)` and passes these compile options
+to `compile`. No FD trigger or payload read changes. From its configured example build directory,
+run `./fd_wait_modes`, `./fd_wait_modes --wait-mode=sleeping`, and
+`./fd_wait_modes --wait-mode=busy`. Add `--cpu=N` for a CPU allowed by your deployment. Busy admission
+requires the dedicated owner lane; rejected placement prints the Plan's diagnostics. Inspect
+`plan.execution_lanes()` in C++, or `execution_lanes` in `plan.json()` in Python, for the accepted
+wake mode. Do not assume a request was silently substituted or that host isolation was granted.
+
+Sleeping Conditions require a positive explicit `poll_period`. Explicit busy placement permits
+omission or ignores a valid declared period, retaining the declaration for reuse under either
+placement. Invalid periods reject in both cases. These sampling bounds do not change mandatory
+rising/level firing. A sleeping owner's wait is capped by the current 100 ms maintenance watchdog,
+even if the next Condition sample is much later; watchdog wakes do not evaluate a Condition before
+its steady-clock due time. Active withheld descriptors, incomplete polling and pending owner work
+retain a 1 ms retry path. Closed native sources alone do not force that fallback. These bounds do
+not guarantee application cadence or an uninterrupted sleep for the full sampling period. See
+[External readiness](/holoscan/sdk-user-guide/building-operators/external-readiness) for the native
+owner-thread contract, atomic resource attachment, installed example commands and trigger selection.
 
 ## Compiled configuration is immutable — on purpose
 

@@ -13,4 +13,4 @@ requirements.
 
 User-facing documentation for these modules lives in the [Holoscan Modules](https://docs.nvidia.com/holoscan/sdk-user-guide/modules) section of the user guide.
 
-Refer to the [Holoscan Ecosystem discovery page](https://nvidia-holoscan.github.io/holohub/modules/) to learn about additional Holoscan Modules.
+Refer to the [Holoscan Ecosystem discovery page](https://nvidia-holoscan.github.io/modules/) to learn about additional Holoscan Modules.

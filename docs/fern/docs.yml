@@ -40,9 +40,13 @@ ai-search:
 
 title: Holoscan SDK Documentation
 
+navbar-links:
+  - type: github
+    value: https://github.com/nvidia-holoscan/holoscan-sdk
+
 versions:
   # holoscan-version-sync:begin
-  - display-name: 5.0 (Latest)
+  - display-name: 5.1 (Latest)
   # holoscan-version-sync:end
     path: ./index.yml
     availability: beta
@@ -163,6 +167,12 @@ redirects:
     destination: "/holoscan/sdk-user-guide/getting-started"
 
   # --- Setup ---
+  # Short RDMA and GPU setup pages are consolidated into Platform Setup Tips.
+  # Keep destinations fragment-free so existing bookmarked fragments carry through.
+  - source: "/holoscan/sdk-user-guide/setup/additional-setup/gpudirect-rdma"
+    destination: "/holoscan/sdk-user-guide/setup/additional-setup"
+  - source: "/holoscan/sdk-user-guide/setup/additional-setup/igpu-dgpu"
+    destination: "/holoscan/sdk-user-guide/setup/additional-setup"
   - source: "/holoscan/sdk-user-guide/sdk_installation.html"
     destination: "/holoscan/sdk-user-guide/setup/sdk-installation"
   - source: "/holoscan/sdk-user-guide/sdk_installation"
@@ -170,7 +180,7 @@ redirects:
   - source: "/holoscan/sdk-user-guide/additional_setup.html"
     destination: "/holoscan/sdk-user-guide/setup/additional-setup"
   - source: "/holoscan/sdk-user-guide/set_up_gpudirect_rdma.html"
-    destination: "/holoscan/sdk-user-guide/setup/additional-setup/gpudirect-rdma"
+    destination: "/holoscan/sdk-user-guide/setup/additional-setup"
   - source: "/holoscan/sdk-user-guide/enable_gsync.html"
     destination: "/holoscan/sdk-user-guide/setup/additional-setup/gsync"
   - source: "/holoscan/sdk-user-guide/disable_variable_backlight.html"
@@ -178,7 +188,7 @@ redirects:
   - source: "/holoscan/sdk-user-guide/enable_exclusive_display.html"
     destination: "/holoscan/sdk-user-guide/setup/additional-setup/exclusive-display"
   - source: "/holoscan/sdk-user-guide/use_igpu_with_dgpu.html"
-    destination: "/holoscan/sdk-user-guide/setup/additional-setup/igpu-dgpu"
+    destination: "/holoscan/sdk-user-guide/setup/additional-setup"
   - source: "/holoscan/sdk-user-guide/optimize_jetpack.html"
     destination: "/holoscan/sdk-user-guide/setup/additional-setup/jetpack"
   - source: "/holoscan/sdk-user-guide/deployment_stack.html"
@@ -291,7 +301,7 @@ redirects:
     destination: "/holoscan/sdk-user-guide/yocto"
   # Kept setup pages whose slugs were shortened in the 5.0 restructure.
   - source: "/holoscan/sdk-user-guide/setup/additional-setup/enabling-gpu-direct-rdma"
-    destination: "/holoscan/sdk-user-guide/setup/additional-setup/gpudirect-rdma"
+    destination: "/holoscan/sdk-user-guide/setup/additional-setup"
   - source: "/holoscan/sdk-user-guide/setup/additional-setup/enable-g-sync"
     destination: "/holoscan/sdk-user-guide/setup/additional-setup/gsync"
   - source: "/holoscan/sdk-user-guide/setup/additional-setup/disable-variable-backlight"
@@ -299,7 +309,7 @@ redirects:
   - source: "/holoscan/sdk-user-guide/setup/additional-setup/enable-exclusive-display"
     destination: "/holoscan/sdk-user-guide/setup/additional-setup/exclusive-display"
   - source: "/holoscan/sdk-user-guide/setup/additional-setup/use-i-gpu-with-d-gpu"
-    destination: "/holoscan/sdk-user-guide/setup/additional-setup/igpu-dgpu"
+    destination: "/holoscan/sdk-user-guide/setup/additional-setup"
   - source: "/holoscan/sdk-user-guide/setup/additional-setup/optimizing-jet-pack"
     destination: "/holoscan/sdk-user-guide/setup/additional-setup/jetpack"
   - source: "/holoscan/sdk-user-guide/setup/third-party-hardware-setup"
@@ -373,8 +383,6 @@ redirects:
     destination: "/holoscan/sdk-user-guide/introduction/migrating-from-4x"
   - source: "/holoscan/sdk-user-guide/holo-hub/holo-hub-overview"
     destination: "/holoscan/sdk-user-guide/resources/holohub"
-  # Legacy Sphinx AJA / Emergent pages moved to HoloHub (Holoscan SDK v3.0+).
+  # Legacy Sphinx AJA page moved to HoloHub (Holoscan SDK v3.0+), now archived on its archive-4x branch.
   - source: "/holoscan/sdk-user-guide/aja_setup.html"
-    destination: "https://nvidia-holoscan.github.io/holohub/operators/aja_source/"
-  - source: "/holoscan/sdk-user-guide/emergent_setup.html"
-    destination: "https://nvidia-holoscan.github.io/holohub/operators/emergent_source/"
+    destination: "https://github.com/nvidia-holoscan/holohub/tree/archive-4x/operators/aja_source"

@@ -76,6 +76,7 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
     unset(_cuda_sink_option)
     unset(_cuda_sink_value)
     unset(_cuda_sink_test)
+    holoscan_require_example_contract_evidence()
 endif()
 
 install(TARGETS cuda_sink_example

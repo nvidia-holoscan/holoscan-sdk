@@ -55,6 +55,15 @@ endfunction()
 file(REMOVE_RECURSE "${HOLOSCAN_PATCH_TEST_ROOT}")
 file(MAKE_DIRECTORY "${HOLOSCAN_PATCH_TEST_ROOT}")
 
+# The build tree can live below the SDK checkout. Reproduce that layout even
+# when this script is run from an archive or a standalone temporary directory.
+find_package(Git REQUIRED)
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
+        "${GIT_EXECUTABLE}" init --quiet "${HOLOSCAN_PATCH_TEST_ROOT}"
+    COMMAND_ERROR_IS_FATAL ANY
+)
+
 # A one-patch command applies to an archive-like directory without Git metadata
 # and is idempotent when invoked again.
 set(_holoscan_single_root "${HOLOSCAN_PATCH_TEST_ROOT}/single")
@@ -75,6 +84,27 @@ _holoscan_assert_content("${_holoscan_single_source}/value.txt" "after\n")
 _holoscan_run_patch_command(
     "${_holoscan_single_source}" SUCCESS "${_holoscan_single_root}/change.patch")
 _holoscan_assert_content("${_holoscan_single_source}/value.txt" "after\n")
+
+# A dependency with its own repository still patches relative to that root and
+# retains its Git metadata on both initial application and an idempotent rerun.
+set(_holoscan_git_source "${HOLOSCAN_PATCH_TEST_ROOT}/git-dependency/source")
+file(MAKE_DIRECTORY "${_holoscan_git_source}")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
+        "${GIT_EXECUTABLE}" init --quiet "${_holoscan_git_source}"
+    COMMAND_ERROR_IS_FATAL ANY
+)
+file(READ "${_holoscan_git_source}/.git/config" _holoscan_git_config)
+file(READ "${_holoscan_git_source}/.git/HEAD" _holoscan_git_head)
+file(WRITE "${_holoscan_git_source}/value.txt" "before\n")
+_holoscan_run_patch_command(
+    "${_holoscan_git_source}" SUCCESS "${_holoscan_single_root}/change.patch")
+_holoscan_assert_content("${_holoscan_git_source}/value.txt" "after\n")
+_holoscan_run_patch_command(
+    "${_holoscan_git_source}" SUCCESS "${_holoscan_single_root}/change.patch")
+_holoscan_assert_content("${_holoscan_git_source}/value.txt" "after\n")
+_holoscan_assert_content("${_holoscan_git_source}/.git/config" "${_holoscan_git_config}")
+_holoscan_assert_content("${_holoscan_git_source}/.git/HEAD" "${_holoscan_git_head}")
 
 # Later patches may depend on context introduced by earlier patches. Validate
 # and apply in forward order, then detect an already-applied series by reversing

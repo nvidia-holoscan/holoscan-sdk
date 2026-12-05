@@ -11,9 +11,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -146,6 +148,21 @@ struct GeneratedSchemaNativeTraits<Native> {
   using root_type = typename Native::TableType;
   static constexpr std::size_t max_serialized_size =
       schema::FlatBufferSchemaBinding<root_type>::max_serialized_size;
+
+  /// @brief Read an enum field exposed by the generated schema binding.
+  /// @param payload Owning native schema value.
+  /// @param field_id FlatBuffers field identifier.
+  /// @param value Destination for the field's integer value.
+  /// @return Whether this binding exposes the selected field.
+  [[nodiscard]] static bool enum_field_value(const Native& payload, std::uint16_t field_id,
+                                             std::int64_t* value) noexcept {
+    using Binding = schema::FlatBufferSchemaBinding<root_type>;
+    if constexpr (requires { Binding::enum_field_value(payload, field_id, value); }) {
+      return value != nullptr && Binding::enum_field_value(payload, field_id, value);
+    } else {
+      return false;
+    }
+  }
 };
 
 /// @brief Delegate descriptor-Tensor traits to the native type's generated root binding.
@@ -369,7 +386,7 @@ struct DescriptorTensorPortTypeOpsFactory {
   static_assert(std::is_trivially_copyable_v<Envelope>);
   static_assert(MetadataCapacity <= kMaxDescriptorTensorMetadataCapacity,
                 "descriptor Tensor metadata capacity exceeds the 64 KiB Runtime wire bound");
-  static_assert(sizeof(Envelope) <= std::numeric_limits<std::uint32_t>::max());
+  static_assert(sizeof(Envelope) <= (std::numeric_limits<std::uint32_t>::max)());
   static_assert(std::is_empty_v<Prepare> && std::default_initializable<Prepare>);
   static_assert(std::is_empty_v<Reset> && std::default_initializable<Reset>);
   static_assert(std::is_empty_v<Encode> && std::default_initializable<Encode>);
@@ -475,10 +492,12 @@ struct DescriptorTensorPortTypeOpsFactory {
     constexpr std::size_t kMetadataOffset = kPayloadBase + offsetof(Payload, metadata);
     if (bytes.size() < kMetadataOffset || bytes.size() > sizeof(Envelope) ||
         expected_generation == 0U) {
-      return make_unexpected(Error{ErrorCode::kProtocolError});
+      return make_unexpected(Error{ErrorCode::kProtocolError,
+                                   "descriptor Tensor envelope size or generation is invalid"});
     }
     if (descriptor_carriage_mask != 0U && descriptor_carriage_mask != kAllTensorsMask) {
-      return make_unexpected(Error{ErrorCode::kProtocolError});
+      return make_unexpected(
+          Error{ErrorCode::kProtocolError, "descriptor Tensor carriage mask is invalid"});
     }
     const bool descriptors_required = descriptor_carriage_mask != 0U;
     DecodedEnvelope envelope;
@@ -543,18 +562,21 @@ struct DescriptorTensorPortTypeOpsFactory {
     envelope.metadata_bytes = bytes.subspan(kMetadataOffset, metadata_size);
     auto metadata_valid = Payload::verify_metadata(envelope.metadata_bytes);
     if (!metadata_valid) {
-      return make_unexpected(Error{ErrorCode::kProtocolError});
+      return make_unexpected(
+          Error{ErrorCode::kProtocolError, "descriptor Tensor metadata failed verification"});
     }
     if (descriptors_required) {
       for (std::size_t index = 0U; index < kTensorCount; ++index) {
         if (!read_descriptor_wire_value(bytes,
                                         kDescriptorsOffset + index * sizeof(PayloadDescriptor),
                                         envelope.descriptors[index])) {
-          return make_unexpected(Error{ErrorCode::kProtocolError});
+          return make_unexpected(Error{ErrorCode::kProtocolError,
+                                       "descriptor Tensor sidecar descriptor is truncated"});
         }
         auto valid = Payload::validate_descriptor(envelope.descriptors[index]);
         if (!valid || envelope.descriptors[index].schema_id != Payload::expected_schema_family_id) {
-          return make_unexpected(Error{ErrorCode::kProtocolError});
+          return make_unexpected(
+              Error{ErrorCode::kProtocolError, "descriptor Tensor sidecar descriptor is invalid"});
         }
       }
     }
@@ -624,7 +646,7 @@ struct DescriptorTensorPortTypeOpsFactory {
       return make_unexpected(std::move(encoded).error());
     }
     if (*encoded == 0U || *encoded > Payload::metadata_capacity ||
-        *encoded > std::numeric_limits<std::uint32_t>::max()) {
+        *encoded > (std::numeric_limits<std::uint32_t>::max)()) {
       return make_unexpected(Error{ErrorCode::kResourceExhausted});
     }
     const auto metadata_size = static_cast<std::uint32_t>(*encoded);
@@ -828,6 +850,20 @@ struct DescriptorTensorPortTypeOpsFactory {
     return {};
   }
 
+  // Generated bindings publish a reader for the enum fields a port may constrain.
+  [[nodiscard]] static bool enum_field_value(const void* payload, const std::uint16_t field_id,
+                                             std::int64_t* value) noexcept {
+    using Binding = schema::FlatBufferSchemaBinding<Root>;
+    if constexpr (requires(const Native& native, std::int64_t* out) {
+                    Binding::enum_field_value(native, field_id, out);
+                  }) {
+      return payload != nullptr && value != nullptr &&
+             Binding::enum_field_value(*static_cast<const Native*>(payload), field_id, value);
+    } else {
+      return false;
+    }
+  }
+
   [[nodiscard]] static holoscan::detail::RuntimePortTypeOps make() noexcept {
     return holoscan::detail::RuntimePortTypeOps{
         .payload_size = sizeof(Native),
@@ -847,6 +883,7 @@ struct DescriptorTensorPortTypeOpsFactory {
         .descriptor_offset = offsetof(Envelope, payload) + offsetof(Payload, descriptor) +
                              offsetof(typename Payload::descriptor_carriage_type, descriptors),
         .descriptor_tensor_static_count = static_cast<std::uint32_t>(kTensorCount),
+        .schema_enum_field_value = &enum_field_value,
         .encode_payload = nullptr,
         .construct_sample = nullptr,
         .destroy_sample =
@@ -980,6 +1017,27 @@ concept ValidStandardDescriptorTensorReset =
       { codec.reset(value) } noexcept -> std::same_as<void>;
     };
 
+// Retain a bounded, single-line provider cause without allowing error formatting to throw.
+inline Error descriptor_codec_exception(const std::string_view phase,
+                                        const std::exception& cause) noexcept {
+  try {
+    std::string message{phase};
+    message += ": ";
+    const char* text = cause.what();
+    constexpr std::size_t kCauseLimit = 128U;
+    std::size_t index = 0U;
+    for (; text != nullptr && index < kCauseLimit && text[index] != '\0'; ++index) {
+      const auto byte = static_cast<unsigned char>(text[index]);
+      message += byte >= 0x20U && byte <= 0x7EU ? static_cast<char>(byte) : '?';
+    }
+    if (text != nullptr && index == kCauseLimit && text[index] != '\0')
+      message += "...";
+    return Error{ErrorCode::kCodecError, std::move(message)};
+  } catch (...) {
+    return Error{ErrorCode::kResourceExhausted};
+  }
+}
+
 template <typename Native, typename Root, typename Codec, auto... TensorMembers>
 struct StandardDescriptorTensorCallbacks {
   using TensorOffset = flatbuffers::Offset<schema::Tensor>;
@@ -1019,8 +1077,12 @@ struct StandardDescriptorTensorCallbacks {
       } catch (const std::bad_alloc&) {
         return make_unexpected(Error{ErrorCode::kResourceExhausted,
                                      "descriptor sample preparation allocation failed"});
+      } catch (const std::exception& cause) {
+        return make_unexpected(
+            descriptor_codec_exception("descriptor sample preparation failed", cause));
       } catch (...) {
-        return make_unexpected(Error{ErrorCode::kFailure, "descriptor sample preparation failed"});
+        return make_unexpected(
+            Error{ErrorCode::kCodecError, "descriptor sample preparation failed"});
       }
     }
   };
@@ -1086,6 +1148,9 @@ struct StandardDescriptorTensorCallbacks {
       } catch (const std::bad_alloc&) {
         return make_unexpected(
             Error{ErrorCode::kResourceExhausted, "descriptor metadata exceeds bounded storage"});
+      } catch (const std::exception& cause) {
+        return make_unexpected(
+            descriptor_codec_exception("descriptor metadata encoding failed", cause));
       } catch (...) {
         return make_unexpected(
             Error{ErrorCode::kCodecError, "descriptor metadata encoding failed"});
@@ -1118,6 +1183,9 @@ struct StandardDescriptorTensorCallbacks {
       } catch (const std::bad_alloc&) {
         return make_unexpected(Error{ErrorCode::kResourceExhausted,
                                      "descriptor metadata assignment allocation failed"});
+      } catch (const std::exception& cause) {
+        return make_unexpected(
+            descriptor_codec_exception("descriptor metadata assignment failed", cause));
       } catch (...) {
         return make_unexpected(
             Error{ErrorCode::kCodecError, "descriptor metadata assignment failed"});

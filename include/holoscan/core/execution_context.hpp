@@ -16,9 +16,11 @@
 
 #include <holoscan/holoscan_core_export.h>
 #include <holoscan/core/activation.hpp>
+#include <holoscan/core/emit_attempt.hpp>
 #include <holoscan/core/errors.hpp>
 #include <holoscan/core/expected.hpp>
 #include <holoscan/core/lifecycle.hpp>
+#include <holoscan/core/lifecycle_control.hpp>
 #include <holoscan/core/operator_ref.hpp>
 #include <holoscan/core/parameter.hpp>
 #include <holoscan/core/parameter_compute_control.hpp>
@@ -53,6 +55,57 @@ class HOLOSCAN_CORE_EXPORT ExecutionContext {
   /// @brief Return the activation identity.
   /// @return Tag frozen for this callback.
   [[nodiscard]] Tag tag() const noexcept;
+
+  /// @brief Return why the active cooperative work turn was admitted.
+  /// @return Work reason, independent of activation().reason.
+  /// @retval ErrorCode::kInvalidArgument No active opted-in work item is bound.
+  /// @note The ordinary, inert, and CUDA Graph capture contexts have no work origin.
+  /// The existing callback-only facade lifetime still applies.
+  [[nodiscard]] expected<WorkActivationReason, Error> activation_reason() const noexcept;
+
+  /// @brief Return the initial activation Tag of this cooperative work item.
+  /// @return Value metadata retained across fresh continuation callbacks.
+  /// @retval ErrorCode::kInvalidArgument No active opted-in work item is bound.
+  /// @note This grants no access to a retired input selection or borrowed callback facade.
+  [[nodiscard]] expected<Tag, Error> origin_tag() const noexcept;
+
+  /// @brief Stage one fresh callback for the same work item after successful retirement.
+  /// @return Success, or a typed unavailable/conflicting-action error.
+  /// @note Repeating the same action coalesces. No callback is suspended, and a failed callback
+  /// or retirement never commits this action. Later input admission remains gated by the work.
+  /// @note Successful requests allocate no memory. Rejected continuation requests may allocate
+  /// bounded diagnostic text; allocation failure preserves the typed error and never throws.
+  [[nodiscard]] expected<void, Error> request_continuation() noexcept;
+
+  /// @brief Stage a continuation waiting on the exact blocked publication from this turn.
+  /// @param token Token returned by this live work turn's unaccepted publication attempt.
+  /// @return Success, or a typed stale/mismatched/conflicting-action error.
+  /// @note Runtime registers and rechecks the complete route condition without polling. No
+  /// reservation or borrowed callback resource crosses retirement. Ignoring or catching an
+  /// action error does not restore successful completion authority.
+  /// @note Successful registration allocates no memory; failure diagnostics follow
+  /// request_continuation().
+  [[nodiscard]] expected<void, Error> request_continuation_when_writable(
+      const CapacityWaitToken& token) noexcept;
+
+  /// @brief Stage successful completion of the current work item after callback retirement.
+  /// @return Success, or a typed unavailable/conflicting-action error.
+  /// @note Successful return without another action has the same meaning. This is neither source
+  /// EOS nor whole-run completion. A blocked publication obligation cannot be bypassed.
+  /// @note Successful requests allocate no memory; failure diagnostics follow
+  /// request_continuation().
+  [[nodiscard]] expected<void, Error> complete_work_item() noexcept;
+
+  /// @brief Finish this work and seal a finite zero-input notification source.
+  /// @return Success, or a typed unavailable/conflicting-action error.
+  /// @retval ErrorCode::kInvalidArgument The active work is inputful or has a conflicting action.
+  /// @note Successful full callback retirement commits the irreversible admission seal. Already
+  /// accepted notification jobs and their continuation work drain before ordered output EOS.
+  /// Repeating this action coalesces. It is not whole-run cancellation, and a blocked publication
+  /// obligation cannot be bypassed. The source stays sealed through subsequent lifecycle changes.
+  /// @note Successful requests allocate no memory; failure diagnostics follow
+  /// request_continuation().
+  [[nodiscard]] expected<void, Error> request_source_end_of_stream() noexcept;
 
   /// @brief Return the Runtime-owned CUDA stream assigned to this activation.
   /// @return Borrowed stream reference kept alive by the RunSession through framework-managed
@@ -155,10 +208,14 @@ class HOLOSCAN_CORE_EXPORT ExecutionContext {
   /// exhausted.
   /// @retval ErrorCode::kLifecycleRunState The run cannot accept the request in its current phase.
   /// @retval ErrorCode::kClosed Lifecycle restart ingress has begun stopping or has retired.
-  /// @note This call never invokes lifecycle code, traverses the graph, dynamically allocates, or
-  /// waits for completion. Acceptance only queues the request and installs its activation fence;
-  /// restart execution begins after this compute callback retires and before this Operator can
-  /// begin another compute callback.
+  /// @note Accepted requests never invoke lifecycle code, traverse the graph, dynamically allocate,
+  /// or wait for completion. New continuation-admission rejection diagnostics may allocate bounded
+  /// text; allocation failure preserves the typed error. Existing ordinary coded failures are
+  /// unchanged. Acceptance only queues the request and installs its activation fence.
+  /// A live continuation obligation, including this requesting callback, rejects default
+  /// fail-fast admission. Explicit DRAIN_THEN_RESTART waits for the accepted work prefix to settle.
+  /// For accepted requests, restart execution begins after this compute callback retires and
+  /// before this Operator can begin another compute callback.
   /// @note During CUDA Graph member capture, no restart binding exists; an otherwise-valid request
   /// returns `ErrorCode::kLifecycleTransactionsDisabled`.
   [[nodiscard]] expected<LifecycleRestartReceipt, Error> request_restart(
@@ -181,14 +238,67 @@ class HOLOSCAN_CORE_EXPORT ExecutionContext {
   /// @retval ErrorCode::kLifecycleRunState The run cannot accept the request in its current phase.
   /// @retval ErrorCode::kClosed Lifecycle restart ingress has begun stopping or has retired.
   /// @warning The call cannot grant authority, choose a closure, or wait for its own receipt.
-  /// @note This call is nonblocking and does not dynamically allocate. Acceptance only queues the
-  /// request and installs its activation fence. A target already computing finishes that callback
-  /// before restart execution; an idle target restarts at the control safe point before its next
-  /// compute callback.
+  /// @note This call is nonblocking. Accepted requests and ordinary coded failures do not allocate;
+  /// continuation-admission rejection may allocate bounded diagnostics with a code-only fallback.
+  /// Acceptance only queues the request and installs its activation fence. A target already
+  /// computing finishes that callback before restart execution; an idle target restarts at the
+  /// control safe point before its next compute callback.
   /// @note During CUDA Graph member capture, no restart binding exists; an otherwise-valid request
   /// returns `ErrorCode::kLifecycleTransactionsDisabled`.
   [[nodiscard]] expected<LifecycleRestartReceipt, Error> request_restart(
       OperatorRef target, LifecycleRestartOptions options = {}) noexcept;
+
+  /// @brief Request explicit restart admission for the current Operator.
+  /// @param options Restart stage, admission policy, and finite positive drain timeout when
+  /// draining.
+  /// @return An observational receipt after admission, or a typed error before acceptance.
+  /// @retval ErrorCode::kLifecycleInvalidCallingContext No active admission callback is bound.
+  /// @retval ErrorCode::kInvalidArgument The admission policy or timeout is invalid.
+  /// @retval ErrorCode::kNotSupported The affected route cannot prove bounded drain support.
+  /// @see request_restart for target, stage, authority, capacity, and run-state errors.
+  /// @note Drain admission seals the supported accepted prefix before returning. Existing work and
+  /// its continuations may still execute until that prefix settles; acceptance does not install
+  /// the executable restart fence. The fixed deadline may expire before restart entry.
+  /// @note Call only during the active callback. A contribution may be withdrawn before entry by
+  /// its submitting Operator in the same lifecycle epoch; withdrawal does not undo a begun restart.
+  /// Duplicate-drain identity includes the requested timeout; a duplicate retains the first
+  /// accepted cut and deadline.
+  [[nodiscard]] expected<LifecycleRestartReceipt, Error> request_restart_with_admission(
+      LifecycleRestartAdmissionOptions options) noexcept;
+  /// @brief Request explicit restart admission for an authorized same-session target.
+  /// @param target Generation-stamped target admitted by the callback's restart policy.
+  /// @param options Admission and timeout with the same semantics as the self-target overload.
+  /// @return An observational receipt, or a typed error before acceptance.
+  /// @retval ErrorCode::kLifecycleInvalidCallingContext No active admission callback is bound.
+  /// @retval ErrorCode::kInvalidArgument The admission policy or timeout is invalid.
+  /// @retval ErrorCode::kNotSupported The affected route cannot prove bounded drain support.
+  /// @see request_restart for target, stage, authority, capacity, and run-state errors.
+  [[nodiscard]] expected<LifecycleRestartReceipt, Error> request_restart_with_admission(
+      OperatorRef target, LifecycleRestartAdmissionOptions options) noexcept;
+  /// @brief Inspect one receipt without changing its fixed drain deadline.
+  /// @param receipt Exact receipt minted by this run session.
+  /// @return Current receipt state and optional deadline, or a typed identity/availability error.
+  /// @retval ErrorCode::kLifecycleInvalidCallingContext No active inspection callback is bound.
+  /// @retval ErrorCode::kLifecycleTransactionsDisabled Receipt storage is unavailable.
+  /// @retval ErrorCode::kCrossSessionOperatorRef The receipt is unknown or belongs to another run.
+  /// @note Inspection is passive: it does not drive expiry, withdrawal, or restart entry. A past
+  /// deadline alone does not imply the returned state has already advanced to expired.
+  [[nodiscard]] expected<LifecycleRestartAdmissionView, Error> inspect_restart(
+      LifecycleRestartReceipt receipt) const noexcept;
+  /// @brief Withdraw a contribution submitted by this operator in its current lifecycle epoch.
+  /// @param receipt Exact queued-drain receipt accepted from this operator and epoch.
+  /// @return Success after withdrawal or an already-terminal pre-entry contribution; otherwise
+  /// a typed error without withdrawing another authority's contribution.
+  /// @retval ErrorCode::kLifecycleInvalidCallingContext No active withdrawal callback is bound.
+  /// @retval ErrorCode::kNotSupported Queued-drain withdrawal storage is unavailable.
+  /// @retval ErrorCode::kInvalidArgument The receipt belongs to an ordinary restart.
+  /// @retval ErrorCode::kNotFound No receipt matches all supplied identity fields.
+  /// @retval ErrorCode::kCrossSessionOperatorRef The receipt belongs to another plan or run.
+  /// @retval ErrorCode::kLifecycleRestartUnauthorized The submitting operator or epoch differs.
+  /// @retval ErrorCode::kLifecycleRunState Restart execution has already entered.
+  /// @note A repeated authorized withdrawal of a contribution that terminated before entry is
+  /// idempotent and preserves its terminal disposition. It never reverses committed source EOS.
+  [[nodiscard]] expected<void, Error> withdraw_restart(LifecycleRestartReceipt receipt) noexcept;
 
   /// @brief Return the atomically published rate view for one owned input.
   /// @tparam T Exact published payload type.

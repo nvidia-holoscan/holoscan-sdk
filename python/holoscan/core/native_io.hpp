@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -23,10 +24,20 @@
 
 #include "native_operator.hpp"
 #include "payload.hpp"
+#include "readiness.hpp"
+#include "resources.hpp"
 
 namespace holoscan {
 
 namespace nb = nanobind;
+
+/// Copy an enum value or iterable for both setup and graph-level field declarations.
+[[nodiscard]] std::vector<std::uint32_t> field_value_list(nb::handle values,
+                                                          std::string_view token);
+
+// Share Python keyword aliases between declaration validation and handle lookup.
+[[nodiscard]] bool python_keyword(std::string_view name);
+[[nodiscard]] std::string keyword_port_name(std::string_view name);
 
 // Immutable class-level declaration used to create one run-specific native port binding.
 struct NativePortDefinition {
@@ -36,6 +47,11 @@ struct NativePortDefinition {
   const authoring::RegisteredPayloadType* payload{};
   GilSafeObject view;
   GilSafeObject schema_type;
+  GilSafeObject tensor_spec;
+  std::vector<std::string> attribute_aliases;
+  GilSafeObject preserves;  ///< List of holoscan.Preserve from the class attribute, or None.
+  std::optional<TensorFact> discover_facts;  ///< Facts the class attribute binds at Discover.
+  GilSafeObject field_values;  ///< Field name to values from the class attribute, or None.
 };
 
 class PyNativeOperatorBindings;
@@ -76,6 +92,7 @@ class PyNativePort {
   [[nodiscard]] PySample receive() const;
   [[nodiscard]] nb::object receive_data() const;
   void emit(nb::handle data, nb::handle options) const;
+  [[nodiscard]] EmitAttempt try_emit(nb::handle data, nb::handle options) const;
   void forward(const PySample& sample, nb::handle data, nb::handle options) const;
   void forward_selected(const PySelectedSample& sample, nb::handle options) const;
   [[nodiscard]] std::shared_ptr<PyTensorLoan> allocate_tensor(
@@ -88,13 +105,27 @@ class PyNativePort {
                                 std::optional<TensorByteSpanExpression> byte_span,
                                 std::optional<TensorMemoryKindExpression> memory_kind,
                                 std::optional<std::string> field);
-  PyNativePort& expects_tensor(const PyTensorInputSpec& spec);
+  PyNativePort& expects_tensor(const PyTensorInputSpec& spec,
+                               std::optional<std::string> field = std::nullopt);
   PyNativePort& accepts_projected_tensor();
   PyNativePort& expected_rate(std::uint64_t numerator, std::uint64_t denominator);
   PyNativePort& nominal_rate(std::uint64_t numerator, std::uint64_t denominator);
+  PyNativePort& lifecycle_tensor_facts(LifecycleStage stage, TensorFact facts);
+  PyNativePort& lifecycle_tensor_requirement(LifecycleStage stage, TensorFact facts);
+  // Bind this port's declared lifecycle Tensor facts from its owner's lifecycle callback.
+  void bind_lifecycle_tensor_facts(LifecycleContext& context, PortDirection direction,
+                                   const TensorRepresentation& representation,
+                                   const std::optional<TensorBounds>& bounds) const;
   PyNativePort& follows(const PyNativePort& input, std::uint32_t numerator,
                         std::uint32_t denominator);
   PyNativePort& follows(const PyNativePort& input, RateRatio ratio);
+  PyNativePort& preserves(const PyNativePort& input, std::optional<TensorFact> facts,
+                          nb::handle axis_layouts);
+  PyNativePort& expects_field(const std::string& field, nb::handle values);
+  PyNativePort& produces_field(const std::string& field, nb::handle values);
+  PyNativePort& preserves_fields(const PyNativePort& input);
+  PyNativePort& preserves_field(const PyNativePort& input, const std::string& field,
+                                nb::handle mappings);
   [[nodiscard]] TensorByteSpanExpression input_max_byte_span() const;
 
   [[nodiscard]] PortRef contract_input_ref() const;
@@ -106,6 +137,9 @@ class PyNativePort {
  private:
   [[nodiscard]] NativePortBinding& binding() const;
   [[nodiscard]] NativePortBinding& bound(PortDirection direction) const;
+  PyNativePort& declare_lifecycle_tensor_facts(PortDirection direction, LifecycleStage stage,
+                                               TensorFact facts);
+  void field_values(PortDirection direction, std::string_view field, nb::handle values);
   void emit_value(nb::handle data, EmitOptions options) const;
 
   std::shared_ptr<PyNativeOperatorBindings> bindings_;
@@ -118,7 +152,9 @@ class PyNativePort {
     nb::handle value, std::string attribute_name);
 
 [[nodiscard]] std::shared_ptr<PyNativeOperatorBindings> make_native_operator_bindings(
-    const std::vector<NativePortDefinition>& definitions, HostedParameterSnapshot parameters,
+    const std::vector<NativePortDefinition>& definitions,
+    const std::vector<NativeSourceDefinition>& sources,
+    const std::vector<NativeResourceDefinition>& resources, HostedParameterSnapshot parameters,
     ParameterByteSpanResolver parameter_byte_span_resolver,
     ParameterMemoryKindResolver parameter_memory_kind_resolver);
 

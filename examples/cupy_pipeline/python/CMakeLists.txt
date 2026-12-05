@@ -38,3 +38,5 @@ if(BUILD_TESTING)
         SKIP_RETURN_CODE 77
     )
 endif()
+
+holoscan_require_example_contract_evidence()

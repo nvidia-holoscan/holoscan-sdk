@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -343,8 +344,9 @@ expected<void> HolovizRenderBackend::allocate_impl(const LayerStack& layers,
             VIZ_UNWRAP(HolovizLUTLayerState,
                        state,
                        allocate_holoviz_lut_layer(*device_, spec, config.max_frames_in_flight));
-            stats_.texture_pool_bytes +=
-                static_cast<size_t>(spec.max_width) * spec.max_height * config.max_frames_in_flight;
+            // The index mask is an R32Uint texture: four bytes per texel.
+            stats_.texture_pool_bytes += static_cast<size_t>(spec.max_width) * spec.max_height *
+                                         sizeof(std::uint32_t) * config.max_frames_in_flight;
             return LayerState{std::move(state)};
           }
         },

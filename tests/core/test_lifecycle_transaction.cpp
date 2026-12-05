@@ -925,5 +925,498 @@ TEST(LifecycleTransaction, PostConstructionTransitionsAllocateNoMemory) {
   EXPECT_EQ(allocations, 0U);
 }
 
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, DeferredReservationIsHiddenAndAbortNeverReusesIdentities) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  const auto first = kernel.reserve_deferred(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure));
+  ASSERT_TRUE(first);
+  EXPECT_FALSE(kernel.inspect(first->receipt));
+  EXPECT_FALSE(kernel.transaction_state(first->transaction_id));
+  EXPECT_FALSE(kernel.is_fenced(1U));
+  EXPECT_EQ(kernel.pending_request_count(), 0U);
+  EXPECT_EQ(kernel.pending_transaction_count(), 0U);
+  EXPECT_EQ(kernel.reserved_event_count(), kStructuralEventsPerRequest);
+  EXPECT_FALSE(kernel.begin_quiescing(first->transaction_id));
+  ASSERT_TRUE(kernel.abort_deferred(*first));
+  EXPECT_EQ(kernel.reserved_event_count(), 0U);
+  EXPECT_FALSE(kernel.commit_deferred(*first));
+  EXPECT_FALSE(kernel.abort_deferred(*first));
+
+  const auto second = kernel.reserve_deferred(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure));
+  ASSERT_TRUE(second);
+  EXPECT_GT(second->receipt.receipt_id, first->receipt.receipt_id);
+  EXPECT_GT(second->receipt.acceptance_sequence, first->receipt.acceptance_sequence);
+  EXPECT_GT(second->transaction_id, first->transaction_id);
+  EXPECT_GT(second->fence_id, first->fence_id);
+  ASSERT_TRUE(kernel.preflight_commit_deferred(*second));
+  ASSERT_TRUE(kernel.commit_deferred(*second));
+  const auto view = kernel.inspect(second->receipt);
+  ASSERT_TRUE(view);
+  EXPECT_EQ(view->state, LifecycleTransactionState::kWaitingForDrain);
+  EXPECT_FALSE(kernel.abort_deferred(*second));
+  EXPECT_FALSE(kernel.is_fenced(1U));
+  EXPECT_EQ(kernel.pending_transaction_count(), 0U);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, DormantReservationRejectsOverlapButAllowsDisjointOrdinaryProgress) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> dormant_closure{1U};
+  constexpr std::array<OperatorInstanceId, 1> ordinary_closure{2U};
+  const auto dormant = kernel.reserve_deferred(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, dormant_closure));
+  ASSERT_TRUE(dormant);
+  EXPECT_FALSE(kernel.submit(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, dormant_closure)));
+  EXPECT_FALSE(kernel.submit(request(LifecycleTransactionRequestOrigin::kParameter,
+                                     1U,
+                                     dormant_closure,
+                                     LifecycleStage::kArm,
+                                     LifecycleStage::kArm,
+                                     11U)));
+  ASSERT_TRUE(kernel.commit_deferred(*dormant));
+  const auto ordinary = kernel.submit(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 2U, ordinary_closure));
+  ASSERT_TRUE(ordinary);
+  const auto ordinary_id = transaction_id(kernel, *ordinary);
+  EXPECT_NE(ordinary_id, dormant->transaction_id);
+  EXPECT_EQ(kernel.pending_transaction_count(), 1U);
+  EXPECT_FALSE(kernel.preflight_promote_deferred(dormant->transaction_id));
+  ASSERT_TRUE(
+      kernel.acknowledge_gate(ordinary_id, 2U, LifecycleTransactionGate::kControlSafePoint));
+  ASSERT_TRUE(kernel.begin_quiescing(ordinary_id));
+  ASSERT_TRUE(kernel.begin_restarting(ordinary_id));
+  ASSERT_TRUE(kernel.publish(ordinary_id));
+  EXPECT_FALSE(kernel.is_fenced(1U));
+  ASSERT_TRUE(kernel.preflight_promote_deferred(dormant->transaction_id));
+  ASSERT_TRUE(kernel.promote_deferred(dormant->transaction_id));
+  EXPECT_TRUE(kernel.is_fenced(1U));
+  EXPECT_EQ(kernel.pending_request_count(), 1U);
+  EXPECT_EQ(kernel.pending_transaction_count(), 1U);
+  EXPECT_EQ(kernel.inspect(dormant->receipt)->state, LifecycleTransactionState::kQueued);
+  EXPECT_FALSE(kernel.submit(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, dormant_closure)));
+  EXPECT_FALSE(kernel.begin_quiescing(dormant->transaction_id));
+  ASSERT_TRUE(kernel.acknowledge_gate(
+      dormant->transaction_id, 1U, LifecycleTransactionGate::kControlSafePoint));
+  ASSERT_TRUE(kernel.begin_quiescing(dormant->transaction_id));
+  ASSERT_TRUE(kernel.begin_restarting(dormant->transaction_id));
+  ASSERT_TRUE(kernel.publish(dormant->transaction_id));
+  EXPECT_EQ(kernel.inspect(dormant->receipt)->state, LifecycleTransactionState::kPublished);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, DeferredExactJoinPreservesIndependentWithdrawnTombstone) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  auto input = request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure);
+  const auto first = kernel.reserve_deferred(input);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(kernel.commit_deferred(*first));
+  const auto second = kernel.reserve_deferred(input, first->transaction_id);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->transaction_id, first->transaction_id);
+  EXPECT_EQ(second->fence_id, first->fence_id);
+  EXPECT_NE(second->receipt.receipt_id, first->receipt.receipt_id);
+  EXPECT_FALSE(kernel.preflight_promote_deferred(first->transaction_id));
+  ASSERT_TRUE(kernel.commit_deferred(*second));
+  ASSERT_TRUE(
+      kernel.terminalize_deferred_receipt(first->receipt, LifecycleTransactionState::kWithdrawn));
+  EXPECT_FALSE(kernel.release_deferred(first->transaction_id));
+  ASSERT_TRUE(kernel.preflight_promote_deferred(first->transaction_id));
+  ASSERT_TRUE(kernel.promote_deferred(first->transaction_id));
+  EXPECT_EQ(kernel.pending_request_count(), 1U);
+  EXPECT_EQ(kernel.inspect(second->receipt)->coalesced_into_transaction, first->transaction_id);
+  EXPECT_EQ(kernel.inspect(first->receipt)->state, LifecycleTransactionState::kWithdrawn);
+  EXPECT_FALSE(
+      kernel.terminalize_deferred_receipt(second->receipt, LifecycleTransactionState::kWithdrawn));
+  ASSERT_TRUE(kernel.acknowledge_gate(
+      first->transaction_id, 1U, LifecycleTransactionGate::kControlSafePoint));
+  ASSERT_TRUE(kernel.begin_quiescing(first->transaction_id));
+  ASSERT_TRUE(kernel.begin_restarting(first->transaction_id));
+  ASSERT_TRUE(kernel.publish(first->transaction_id));
+  EXPECT_EQ(kernel.inspect(first->receipt)->state, LifecycleTransactionState::kWithdrawn);
+  EXPECT_EQ(kernel.inspect(second->receipt)->state, LifecycleTransactionState::kPublished);
+  EXPECT_EQ(kernel.pending_request_count(), 0U);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, CommittedDeferredJoinRequiresEveryContributorExecutorGate) {
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  constexpr std::array first_gates{LifecycleTransactionGate::kControlSafePoint,
+                                   LifecycleTransactionGate::kActivationRetired};
+  for (const auto first_gate : first_gates) {
+    LifecycleTransactionKernel kernel(capacity());
+    auto input = request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure);
+    const auto idle = kernel.reserve_deferred(input);
+    ASSERT_TRUE(idle);
+    ASSERT_TRUE(kernel.commit_deferred(*idle));
+    input.target_state = LifecycleTransactionTargetState::kRunning;
+    const auto running = kernel.reserve_deferred(input, idle->transaction_id);
+    ASSERT_TRUE(running);
+    ASSERT_TRUE(kernel.commit_deferred(*running));
+    EXPECT_EQ(running->transaction_id, idle->transaction_id);
+    EXPECT_EQ(running->fence_id, idle->fence_id);
+    ASSERT_TRUE(kernel.promote_deferred(idle->transaction_id));
+    ASSERT_TRUE(kernel.acknowledge_gate(idle->transaction_id, 1U, first_gate));
+    const auto premature = kernel.begin_quiescing(idle->transaction_id);
+    ASSERT_FALSE(premature);
+    EXPECT_EQ(premature.error().code, LifecycleTransactionKernelErrorCode::kGateUnsatisfied);
+    const auto second_gate = first_gate == LifecycleTransactionGate::kControlSafePoint
+                                 ? LifecycleTransactionGate::kActivationRetired
+                                 : LifecycleTransactionGate::kControlSafePoint;
+    ASSERT_TRUE(kernel.acknowledge_gate(idle->transaction_id, 1U, second_gate));
+    EXPECT_TRUE(kernel.begin_quiescing(idle->transaction_id));
+  }
+}
+
+void check_deferred_survivor_gate(bool external_first, bool withdraw_external) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  auto first_input = request(external_first ? LifecycleTransactionRequestOrigin::kExternalControl
+                                            : LifecycleTransactionRequestOrigin::kComputeSelf,
+                             1U,
+                             closure);
+  first_input.target_state = external_first ? LifecycleTransactionTargetState::kIdle
+                                            : LifecycleTransactionTargetState::kRunning;
+  const auto first = kernel.reserve_deferred(first_input);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(kernel.commit_deferred(*first));
+  auto second_input = request(external_first ? LifecycleTransactionRequestOrigin::kComputeSelf
+                                             : LifecycleTransactionRequestOrigin::kExternalControl,
+                              1U,
+                              closure);
+  second_input.target_state = external_first ? LifecycleTransactionTargetState::kRunning
+                                             : LifecycleTransactionTargetState::kIdle;
+  const auto second = kernel.reserve_deferred(second_input, first->transaction_id);
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(kernel.commit_deferred(*second));
+  ASSERT_EQ(first->transaction_id, second->transaction_id);
+  ASSERT_EQ(first->fence_id, second->fence_id);
+  const auto withdrawn = external_first == withdraw_external ? first->receipt : second->receipt;
+  const auto survivor = external_first == withdraw_external ? second->receipt : first->receipt;
+  ASSERT_TRUE(
+      kernel.terminalize_deferred_receipt(withdrawn, LifecycleTransactionState::kWithdrawn));
+  for (const auto gate : {LifecycleTransactionGate::kControlSafePoint,
+                          LifecycleTransactionGate::kActivationRetired}) {
+    const auto premature = kernel.acknowledge_gate(first->transaction_id, 1U, gate);
+    ASSERT_FALSE(premature);
+    EXPECT_EQ(premature.error().code, LifecycleTransactionKernelErrorCode::kInvalidTransition);
+  }
+  ASSERT_TRUE(kernel.promote_deferred(first->transaction_id));
+  const auto survivor_gate = withdraw_external ? LifecycleTransactionGate::kActivationRetired
+                                               : LifecycleTransactionGate::kControlSafePoint;
+  ASSERT_TRUE(kernel.acknowledge_gate(first->transaction_id, 1U, survivor_gate));
+  ASSERT_TRUE(kernel.begin_quiescing(first->transaction_id));
+  ASSERT_TRUE(kernel.begin_restarting(first->transaction_id));
+  ASSERT_TRUE(kernel.publish(first->transaction_id));
+  const auto withdrawn_view = kernel.inspect(withdrawn);
+  const auto survivor_view = kernel.inspect(survivor);
+  ASSERT_TRUE(withdrawn_view);
+  ASSERT_TRUE(survivor_view);
+  EXPECT_EQ(withdrawn_view->state, LifecycleTransactionState::kWithdrawn);
+  EXPECT_EQ(survivor_view->state, LifecycleTransactionState::kPublished);
+  EXPECT_EQ(withdrawn_view->fence_id, first->fence_id);
+  EXPECT_EQ(survivor_view->fence_id, first->fence_id);
+  EXPECT_EQ(kernel.pending_request_count(), 0U);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleDeferredSurvivorGate, ExternalFirstWithdrawExternal) {
+  check_deferred_survivor_gate(true, true);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleDeferredSurvivorGate, ExternalFirstWithdrawCompute) {
+  check_deferred_survivor_gate(true, false);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleDeferredSurvivorGate, ComputeFirstWithdrawExternal) {
+  check_deferred_survivor_gate(false, true);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleDeferredSurvivorGate, ComputeFirstWithdrawCompute) {
+  check_deferred_survivor_gate(false, false);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, DeferredTerminalizationIgnoresUnexposedJoin) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  auto input = request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure);
+  const auto first = kernel.reserve_deferred(input);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(kernel.commit_deferred(*first));
+  const auto survivor = kernel.reserve_deferred(input, first->transaction_id);
+  ASSERT_TRUE(survivor);
+  ASSERT_TRUE(kernel.commit_deferred(*survivor));
+  input.origin = LifecycleTransactionRequestOrigin::kComputeSelf;
+  input.target_state = LifecycleTransactionTargetState::kRunning;
+  const auto hidden = kernel.reserve_deferred(input, first->transaction_id);
+  ASSERT_TRUE(hidden);
+  ASSERT_FALSE(kernel.inspect(hidden->receipt));
+  ASSERT_TRUE(
+      kernel.terminalize_deferred_receipt(first->receipt, LifecycleTransactionState::kWithdrawn));
+  EXPECT_FALSE(kernel.preflight_promote_deferred(first->transaction_id));
+  ASSERT_TRUE(kernel.abort_deferred(*hidden));
+  ASSERT_TRUE(kernel.promote_deferred(first->transaction_id));
+  ASSERT_TRUE(kernel.acknowledge_gate(
+      first->transaction_id, 1U, LifecycleTransactionGate::kControlSafePoint));
+  ASSERT_TRUE(kernel.begin_quiescing(first->transaction_id));
+  ASSERT_TRUE(kernel.begin_restarting(first->transaction_id));
+  ASSERT_TRUE(kernel.publish(first->transaction_id));
+  const auto withdrawn_view = kernel.inspect(first->receipt);
+  const auto survivor_view = kernel.inspect(survivor->receipt);
+  ASSERT_TRUE(withdrawn_view);
+  ASSERT_TRUE(survivor_view);
+  EXPECT_EQ(withdrawn_view->state, LifecycleTransactionState::kWithdrawn);
+  EXPECT_EQ(survivor_view->state, LifecycleTransactionState::kPublished);
+  EXPECT_EQ(survivor_view->fence_id, first->fence_id);
+  EXPECT_FALSE(kernel.inspect(hidden->receipt));
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, AbortedDeferredJoinDoesNotStrengthenExecutorGate) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  auto input = request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure);
+  const auto idle = kernel.reserve_deferred(input);
+  ASSERT_TRUE(idle);
+  ASSERT_TRUE(kernel.commit_deferred(*idle));
+  input.target_state = LifecycleTransactionTargetState::kRunning;
+  const auto running = kernel.reserve_deferred(input, idle->transaction_id);
+  ASSERT_TRUE(running);
+  EXPECT_FALSE(kernel.preflight_promote_deferred(idle->transaction_id));
+  ASSERT_TRUE(kernel.abort_deferred(*running));
+  ASSERT_TRUE(kernel.promote_deferred(idle->transaction_id));
+  EXPECT_FALSE(kernel.acknowledge_gate(
+      idle->transaction_id, 1U, LifecycleTransactionGate::kActivationRetired));
+  ASSERT_TRUE(kernel.acknowledge_gate(
+      idle->transaction_id, 1U, LifecycleTransactionGate::kControlSafePoint));
+  EXPECT_TRUE(kernel.begin_quiescing(idle->transaction_id));
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, DeferredJoinRejectsChangedEffectAndCannotJoinOrdinaryTransaction) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  constexpr std::array<OperatorInstanceId, 2> wider{1U, 2U};
+  const auto input = request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure);
+  const auto first = kernel.reserve_deferred(input);
+  ASSERT_TRUE(first);
+  EXPECT_FALSE(kernel.reserve_deferred(input, first->transaction_id));
+  ASSERT_TRUE(kernel.commit_deferred(*first));
+  auto changed = input;
+  changed.closure = wider;
+  EXPECT_FALSE(kernel.reserve_deferred(changed, first->transaction_id));
+  changed = input;
+  changed.effective_stage = LifecycleStage::kConfigure;
+  EXPECT_FALSE(kernel.reserve_deferred(changed, first->transaction_id));
+  changed = input;
+  ++changed.compatibility.deadline;
+  EXPECT_FALSE(kernel.reserve_deferred(changed, first->transaction_id));
+  changed = input;
+  changed.origin = LifecycleTransactionRequestOrigin::kParameter;
+  changed.candidate_generation = 11U;
+  EXPECT_FALSE(kernel.reserve_deferred(changed, first->transaction_id));
+  EXPECT_EQ(kernel.reserved_event_count(), kStructuralEventsPerRequest);
+  ASSERT_TRUE(kernel.promote_deferred(first->transaction_id));
+  EXPECT_FALSE(kernel.reserve_deferred(input, first->transaction_id));
+  EXPECT_FALSE(kernel.reserve_deferred(input));
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, AbortedDuplicateLeavesAcceptedReservationAndFailedFenceIntact) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  auto input = request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure);
+  const auto failed = kernel.submit(input);
+  ASSERT_TRUE(failed);
+  const auto failed_id = transaction_id(kernel, *failed);
+  ASSERT_TRUE(kernel.acknowledge_gate(failed_id, 1U, LifecycleTransactionGate::kControlSafePoint));
+  ASSERT_TRUE(kernel.begin_quiescing(failed_id));
+  ASSERT_TRUE(kernel.rollback(failed_id, false));
+  ASSERT_TRUE(kernel.is_fenced(1U));
+
+  input.target_state = LifecycleTransactionTargetState::kFailedStopped;
+  const auto first = kernel.reserve_deferred(input);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(kernel.commit_deferred(*first));
+  const auto duplicate = kernel.reserve_deferred(input, first->transaction_id);
+  ASSERT_TRUE(duplicate);
+  ASSERT_TRUE(kernel.abort_deferred(*duplicate));
+  EXPECT_TRUE(kernel.is_fenced(1U));
+  EXPECT_EQ(kernel.inspect(first->receipt)->state, LifecycleTransactionState::kWaitingForDrain);
+  ASSERT_TRUE(
+      kernel.terminalize_deferred_receipt(first->receipt, LifecycleTransactionState::kWithdrawn));
+  ASSERT_TRUE(kernel.release_deferred(first->transaction_id));
+  EXPECT_TRUE(kernel.is_fenced(1U));
+  EXPECT_EQ(kernel.pending_request_count(), 0U);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, FinalDeferredTerminalNeedsExplicitCutReleaseAndNeverEnters) {
+  auto limits = capacity();
+  limits.max_pending_transactions = 1U;
+  LifecycleTransactionKernel kernel(limits);
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  constexpr std::array<OperatorInstanceId, 1> other{2U};
+  const auto first = kernel.reserve_deferred(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure));
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(kernel.commit_deferred(*first));
+  ASSERT_TRUE(kernel.terminalize_deferred_receipt(first->receipt,
+                                                  LifecycleTransactionState::kDrainExpired));
+  EXPECT_FALSE(kernel.preflight_promote_deferred(first->transaction_id));
+  EXPECT_FALSE(kernel.promote_deferred(first->transaction_id));
+  EXPECT_FALSE(kernel.reserve_deferred(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 2U, other)));
+  ASSERT_TRUE(kernel.release_deferred(first->transaction_id));
+  EXPECT_FALSE(kernel.is_fenced(1U));
+  EXPECT_EQ(kernel.inspect(first->receipt)->state, LifecycleTransactionState::kDrainExpired);
+  EXPECT_TRUE(kernel.reserve_deferred(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 2U, other)));
+  ASSERT_TRUE(kernel.retire_receipt(first->receipt));
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, DeferredFenceReservationCannotBeStolenByOrdinarySubmission) {
+  auto limits = capacity();
+  limits.max_fenced_operators = 1U;
+  LifecycleTransactionKernel kernel(limits);
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  constexpr std::array<OperatorInstanceId, 1> other{2U};
+  const auto deferred = kernel.reserve_deferred(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure));
+  ASSERT_TRUE(deferred);
+  const auto rejected =
+      kernel.submit(request(LifecycleTransactionRequestOrigin::kExternalControl, 2U, other));
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().capacity, LifecycleTransactionCapacityKind::kFencedOperators);
+  EXPECT_FALSE(kernel.is_fenced(1U));
+  EXPECT_FALSE(kernel.is_fenced(2U));
+  ASSERT_TRUE(kernel.commit_deferred(*deferred));
+  ASSERT_TRUE(kernel.promote_deferred(deferred->transaction_id));
+  EXPECT_TRUE(kernel.is_fenced(1U));
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, DeferredReservesEveryEventualPoolBeforeAcceptance) {
+  struct Case {
+    LifecycleTransactionCapacityKind expected;
+    void (*set_zero)(LifecycleTransactionKernelCapacity&);
+  };
+  constexpr std::array cases{
+      Case{LifecycleTransactionCapacityKind::kPendingRequests,
+           [](auto& value) { value.max_pending_requests = 0U; }},
+      Case{LifecycleTransactionCapacityKind::kPendingTransactions,
+           [](auto& value) { value.max_pending_transactions = 0U; }},
+      Case{LifecycleTransactionCapacityKind::kReceipts,
+           [](auto& value) { value.max_receipts = 0U; }},
+      Case{LifecycleTransactionCapacityKind::kFencedOperators,
+           [](auto& value) { value.max_fenced_operators = 0U; }},
+      Case{LifecycleTransactionCapacityKind::kEvents, [](auto& value) { value.max_events = 0U; }},
+      Case{LifecycleTransactionCapacityKind::kAuditRecords,
+           [](auto& value) { value.max_audit_records = 0U; }},
+      Case{LifecycleTransactionCapacityKind::kQuiesceRecords,
+           [](auto& value) { value.max_quiesce_records = 0U; }},
+      Case{LifecycleTransactionCapacityKind::kRollbackRecords,
+           [](auto& value) { value.max_rollback_records = 0U; }},
+  };
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  for (const auto& test_case : cases) {
+    auto limits = capacity();
+    test_case.set_zero(limits);
+    LifecycleTransactionKernel kernel(limits);
+    const auto result = kernel.reserve_deferred(
+        request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure));
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, LifecycleTransactionKernelErrorCode::kCapacityExceeded);
+    EXPECT_EQ(result.error().capacity, test_case.expected);
+    EXPECT_FALSE(kernel.is_fenced(1U));
+    EXPECT_EQ(kernel.pending_request_count(), 0U);
+    EXPECT_EQ(kernel.pending_transaction_count(), 0U);
+    EXPECT_EQ(kernel.reserved_event_count(), 0U);
+  }
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, StopCancelsDeferredSurvivorsWithoutRewritingWithdrawal) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  const auto input = request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure);
+  const auto first = kernel.reserve_deferred(input);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(kernel.commit_deferred(*first));
+  const auto second = kernel.reserve_deferred(input, first->transaction_id);
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(kernel.commit_deferred(*second));
+  ASSERT_TRUE(
+      kernel.terminalize_deferred_receipt(first->receipt, LifecycleTransactionState::kWithdrawn));
+  kernel.request_stop();
+  EXPECT_EQ(kernel.inspect(first->receipt)->state, LifecycleTransactionState::kWithdrawn);
+  EXPECT_EQ(kernel.inspect(second->receipt)->state, LifecycleTransactionState::kCanceled);
+  EXPECT_FALSE(kernel.promote_deferred(first->transaction_id));
+  EXPECT_FALSE(kernel.complete_stop_cleanup());
+  ASSERT_TRUE(kernel.release_deferred(first->transaction_id));
+  ASSERT_TRUE(kernel.complete_stop_cleanup());
+  EXPECT_EQ(kernel.pending_request_count(), 0U);
+  EXPECT_EQ(kernel.pending_transaction_count(), 0U);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, HiddenReservationRejectsForgedTicketsAndRemainsAbortableAfterStop) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 1> closure{1U};
+  const auto reservation = kernel.reserve_deferred(
+      request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure));
+  ASSERT_TRUE(reservation);
+  auto forged = *reservation;
+  ++forged.receipt.acceptance_sequence;
+  EXPECT_FALSE(kernel.commit_deferred(forged));
+  EXPECT_FALSE(kernel.abort_deferred(forged));
+  forged = *reservation;
+  ++forged.fence_id;
+  EXPECT_FALSE(kernel.preflight_commit_deferred(forged));
+  EXPECT_FALSE(kernel.abort_deferred(forged));
+  kernel.request_stop();
+  EXPECT_FALSE(kernel.commit_deferred(*reservation));
+  EXPECT_FALSE(kernel.inspect(reservation->receipt));
+  EXPECT_FALSE(kernel.complete_stop_cleanup());
+  ASSERT_TRUE(kernel.abort_deferred(*reservation));
+  EXPECT_EQ(kernel.reserved_event_count(), 0U);
+  ASSERT_TRUE(kernel.complete_stop_cleanup());
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleTransaction, DeferredReservationPromotionAndCompletionAllocateNoMemory) {
+  LifecycleTransactionKernel kernel(capacity());
+  constexpr std::array<OperatorInstanceId, 2> closure{1U, 2U};
+  bool completed = false;
+  std::size_t allocations = 0U;
+  {
+    const ScopedAllocationCounter counter;
+    const auto ticket = kernel.reserve_deferred(
+        request(LifecycleTransactionRequestOrigin::kExternalControl, 1U, closure));
+    if (ticket && kernel.preflight_commit_deferred(*ticket) && kernel.commit_deferred(*ticket) &&
+        kernel.preflight_promote_deferred(ticket->transaction_id) &&
+        kernel.promote_deferred(ticket->transaction_id) &&
+        kernel.acknowledge_gate(
+            ticket->transaction_id, 1U, LifecycleTransactionGate::kControlSafePoint) &&
+        kernel.begin_quiescing(ticket->transaction_id) &&
+        kernel.begin_restarting(ticket->transaction_id)) {
+      completed = kernel.publish(ticket->transaction_id).has_value();
+    }
+    allocations = counter.count();
+  }
+  EXPECT_TRUE(completed);
+  EXPECT_EQ(allocations, 0U);
+}
+
 }  // namespace
 }  // namespace holoscan::test

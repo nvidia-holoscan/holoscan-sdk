@@ -58,6 +58,9 @@ class EndpointStream {
   [[nodiscard]] HOLOMQ_EXPORT static std::unique_ptr<EndpointStream> create() noexcept;
   /// Enqueue native retirement without CUDA calls, waits, or allocation on this thread.
   HOLOMQ_EXPORT ~EndpointStream();
+  /// Start the retirement worker without draining or CUDA calls. Return false on allocation,
+  /// thread creation, or shutdown-registration failure, leaving cleanup callers able to retain.
+  [[nodiscard]] HOLOMQ_EXPORT static bool try_start_retirement_worker() noexcept;
   /// Drain queued worker tasks on a normal host thread. Unresolved Closing nodes and GPU
   /// callbacks are not waited for; this must not be called from a CUDA host function.
   HOLOMQ_EXPORT static void drain_retirements() noexcept;

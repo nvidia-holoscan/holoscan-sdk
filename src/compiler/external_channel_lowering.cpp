@@ -10,18 +10,22 @@
 #include <cstdint>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "compiler/descriptor_tensor_coverage.hpp"
 #include "compiler/detail/checked_arithmetic.hpp"
 #include "compiler/execution_plan_contracts.hpp"
 #include "compiler/execution_plan_identity.hpp"
 #include "compiler/physical_plan_lowering_internal.hpp"
 #include "compiler/snapshot_lookup.hpp"
+#include "compiler/tensor_layout_summary.hpp"
 #include "compiler/tensor_provider_compatibility.hpp"
 #include "core/domain/tensor_layout_validation.hpp"
+#include "core/tensor_boundary_representation.hpp"
 
 namespace holoscan::detail {
 namespace {
@@ -34,31 +38,32 @@ constexpr std::string_view kDescriptorTensorExternalTopicLoweringUnavailable{
     "PHYSICAL_DESCRIPTOR_TENSOR_EXTERNAL_TOPIC_LOWERING_UNAVAILABLE"};
 constexpr std::uint64_t kProfileMaxInlineLogicalBytes = 65'536U;
 
-[[nodiscard]] std::string dtype_summary(const std::optional<DLDataType>& dtype) {
-  if (!dtype) {
-    return "any";
-  }
-  return std::to_string(dtype->code) + ":" + std::to_string(dtype->bits) + ":" +
-         std::to_string(dtype->lanes);
-}
-
-[[nodiscard]] std::string layout_summary(const std::optional<TensorRepresentation>& layout) {
-  if (!layout) {
-    return "memory=any,dtype=any,rank=any";
-  }
-  const std::string memory =
-      layout->memory_kind ? std::string(memory_kind_name(*layout->memory_kind)) : "any";
-  const std::string rank = layout->rank ? std::to_string(*layout->rank) : "any";
-  return "memory=" + memory + ",dtype=" + dtype_summary(layout->dtype) + ",rank=" + rank;
-}
-
 [[nodiscard]] std::string boundary_layout_summary(const TensorBoundaryContractRecord& provider) {
-  return layout_summary(TensorRepresentation{
-      .memory_kind = provider.memory_kind,
-      .dtype = provider.dtype,
-      .rank = provider.rank,
-      .strides = provider.strides,
-  });
+  return tensor_layout_summary(tensor_boundary_representation(provider));
+}
+
+// Imported fields retain the catalog path's existing missing-field disposition explicitly.
+[[nodiscard]] DescriptorTensorCoverage imported_descriptor_tensor_coverage(
+    std::span<const DescriptorTensorTopicFieldRecord> fields, const PortRecord& consumer) {
+  return descriptor_schema_coverage(
+      fields.size(),
+      consumer,
+      MissingDescriptorField::kSkip,
+      [&](std::optional<std::uint16_t> field_id,
+          std::uint32_t tensor_index,
+          const std::optional<TensorRepresentation>& layout,
+          const std::optional<TensorContractRecord>& contract)
+          -> std::optional<DescriptorFieldCoverage> {
+        const auto field =
+            !field_id ? fields.begin() : std::ranges::find_if(fields, [&](const auto& candidate) {
+              return candidate.field_id == *field_id && candidate.tensor_index == tensor_index;
+            });
+        if (field == fields.end())
+          return std::nullopt;
+        return DescriptorFieldCoverage{
+            .coverage = tensor_boundary_provider_coverage(field->tensor, layout, contract),
+            .provided = tensor_boundary_representation(field->tensor)};
+      });
 }
 
 [[nodiscard]] bool lifecycle_target_admitted(
@@ -310,8 +315,8 @@ void lower_external_channel_services(
     const RuntimePackageCapabilityView& package_capabilities,
     std::span<const VertexProcessPlacementPlanRecord> process_placements,
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets,
-    std::span<const ExecutionPartitionRecord> execution_partitions,
-    PhysicalTopologyFacts& topology) {
+    std::span<const ExecutionPartitionRecord> execution_partitions, PhysicalTopologyFacts& topology,
+    const MissingEvidencePolicy missing_tensor_evidence) {
   const auto& endpoint_by_port = topology.endpoint_by_port;
   const auto& device_by_port = topology.device_by_port;
   const auto& cache_by_output = topology.cache_by_output;
@@ -408,20 +413,19 @@ void lower_external_channel_services(
         valid_logical_tensor(*topic.tensor, true) && logical_span_fits(*topic.tensor) &&
         matching != result.payload_edges.end()) {
       const auto* target = find_port(snapshot, GraphPortId{matching->target.value()});
-      std::vector<DiagnosticMismatch> mismatches;
       if (target != nullptr && target->owner_kind == PortOwnerKind::kOperator &&
-          !tensor_boundary_provider_satisfies_input(*topic.tensor,
-                                                    resolved_layout(*target),
-                                                    resolved_tensor_contract(*target),
-                                                    &mismatches)) {
-        reject_physical_plan(result,
-                             kTensorLayoutMismatch,
-                             source_for(snapshot, target->owner, matching->target),
-                             port_pointer(matching->target, "/tensor_layout"),
-                             layout_summary(resolved_layout(*target)),
-                             boundary_layout_summary(*topic.tensor));
-        result.errors.back().detail = physical_edge_detail(
-            snapshot, find_port(snapshot, topic.graph_port), target, std::move(mismatches));
+          !admit_tensor_coverage(
+              result,
+              tensor_boundary_provider_coverage(
+                  *topic.tensor, resolved_layout(*target), resolved_tensor_contract(*target)),
+              missing_tensor_evidence,
+              snapshot,
+              find_port(snapshot, topic.graph_port),
+              target,
+              source_for(snapshot, target->owner, matching->target),
+              port_pointer(matching->target, "/tensor_layout"),
+              tensor_layout_summary(resolved_layout(*target)),
+              boundary_layout_summary(*topic.tensor))) {
         continue;
       }
     }
@@ -525,14 +529,23 @@ void lower_external_channel_services(
         const auto& logical = field.tensor;
         const bool complete = logical.memory_kind && logical.dtype && logical.rank &&
                               valid_logical_tensor(logical, true) && logical_span_fits(logical);
+        if (complete && logical.strides == TensorStridePolicy::kBoundedStrided &&
+            logical.foreign_emit_policy != InterfaceTensorEmitPolicy::kRequireExportable) {
+          reject_physical_plan(result,
+                               kTensorLogicalRequirementsInvalid,
+                               source,
+                               field_pointer + "/strides",
+                               "require-exportable backing for a bounded-strided external Tensor",
+                               "bounded_strided_copy_unsupported");
+          fields_valid = false;
+          continue;
+        }
         const bool supported_policy =
             logical.foreign_emit_policy !=
                 InterfaceTensorEmitPolicy::kInlineSmallHostThenCopyIfNeeded &&
             (!logical.memory_conversion ||
              *logical.memory_conversion == MemoryConversionPolicy::kDefault ||
-             *logical.memory_conversion == MemoryConversionPolicy::kDisable) &&
-            (logical.foreign_emit_policy == InterfaceTensorEmitPolicy::kRequireExportable ||
-             logical.strides == TensorStridePolicy::kContiguousOnly);
+             *logical.memory_conversion == MemoryConversionPolicy::kDisable);
         if (!complete || !supported_policy) {
           reject_physical_plan(
               result,
@@ -699,6 +712,29 @@ void lower_external_channel_services(
       if (!fields_valid) {
         continue;
       }
+      // Each imported field's catalog contract is complete evidence for that Tensor, so the
+      // consumer's requirements are proved here under the same policy as a raw Tensor import.
+      if (topic.imported) {
+        const auto coverage =
+            imported_descriptor_tensor_coverage(topic.tensor_fields, *adjacent_port);
+        if (!admit_tensor_coverage(
+                result,
+                coverage.coverage,
+                missing_tensor_evidence,
+                snapshot,
+                port,
+                adjacent_port,
+                source_for(snapshot, adjacent_port->owner, adjacent_port_id),
+                port_pointer(
+                    adjacent_port_id,
+                    coverage.field_id
+                        ? "/tensor_fields/" + std::to_string(*coverage.field_id) + "/tensor_layout"
+                        : "/tensor_layout"),
+                tensor_layout_summary(coverage.target),
+                tensor_layout_summary(coverage.source))) {
+          continue;
+        }
+      }
       append_endpoint_records();
       append_import_generation_capacity();
       continue;
@@ -718,6 +754,18 @@ void lower_external_channel_services(
                            "/external_topics/" + std::to_string(topic.id.value) + "/tensor",
                            "complete finite logical Tensor requirements",
                            provided);
+      continue;
+    }
+    // Exportable backing preserves a bounded layout without copying. Staging still requires
+    // contiguous data, so reject bounded-strided copy policies before Runtime binding.
+    if (topic.tensor->strides == TensorStridePolicy::kBoundedStrided &&
+        emit_policy != InterfaceTensorEmitPolicy::kRequireExportable) {
+      reject_physical_plan(result,
+                           kTensorLogicalRequirementsInvalid,
+                           source_for(snapshot, topic.vertex, PortId{topic.graph_port.value}),
+                           "/external_topics/" + std::to_string(topic.id.value) + "/tensor/strides",
+                           "require-exportable backing for a bounded-strided external Tensor",
+                           "bounded_strided_copy_unsupported");
       continue;
     }
     // An imported CUDA Tensor with no staging pool has no planned device or consumer stream.

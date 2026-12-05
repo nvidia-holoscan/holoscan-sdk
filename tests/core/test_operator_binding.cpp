@@ -98,18 +98,26 @@ struct LateThrowingMoveSchemaPayload {
 };
 
 // Payload whose copy constructor conditionally throws; probes copy-exception safety in
-// emit() and receive_data(). Used by: PreEntryValueAndSampleCopyExceptionsRemainCallerVisible
+// emit(), receive(), and receive_data(). The external switch lets a frozen selection fail
+// copying without rebinding its finite claim pool.
+// Used by: PreEntryValueAndSampleCopyExceptionsRemainCallerVisible and both
+// OwningReceiveCopyFailure tests, which verify exactly-once release and recovery under finite
+// read-credit pressure.
 struct ThrowingCopySchemaPayload {
   std::uint32_t value{};
   bool throw_on_copy{};
+  const bool* copy_failure_override{};
 
   ThrowingCopySchemaPayload() = default;
-  ThrowingCopySchemaPayload(std::uint32_t value, bool throw_on_copy)
-      : value(value), throw_on_copy(throw_on_copy) {}
+  ThrowingCopySchemaPayload(std::uint32_t value, bool throw_on_copy,
+                            const bool* copy_failure_override = nullptr)
+      : value(value), throw_on_copy(throw_on_copy), copy_failure_override(copy_failure_override) {}
   ThrowingCopySchemaPayload(const ThrowingCopySchemaPayload& other)
-      : value(other.value), throw_on_copy(other.throw_on_copy) {
+      : value(other.value),
+        throw_on_copy(other.throw_on_copy),
+        copy_failure_override(other.copy_failure_override) {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-    if (other.throw_on_copy) {
+    if (copy_failure_override != nullptr ? *copy_failure_override : other.throw_on_copy) {
       throw std::runtime_error{"synthetic payload copy failure"};
     }
 #endif
@@ -1152,7 +1160,7 @@ class InvalidBuilderOperator final : public Operator<> {
     kTensorRank,
     kTensorBytes,
     kReadableCapacity,
-    kSpinCapacity,
+    kReadableZeroCapacity,
     kNotificationCapacity,
     kNotificationSenders,
     kDoorbellCapacity,
@@ -1164,7 +1172,7 @@ class InvalidBuilderOperator final : public Operator<> {
   Output<std::uint32_t> output_{"output"};
   Output<Tensor> tensor_{"tensor"};
   ReadableSource readable_;
-  SpinSource spin_;
+  ReadableSource spin_;
   NotificationSource notification_;
   DoorbellSource doorbell_;
 
@@ -1196,8 +1204,8 @@ class InvalidBuilderOperator final : public Operator<> {
       case Kind::kReadableCapacity:
         spec.readable_source(readable_, "readable").capacity(2);
         break;
-      case Kind::kSpinCapacity:
-        spec.spin_source(spin_, "spin").capacity(0);
+      case Kind::kReadableZeroCapacity:
+        spec.readable_source(spin_, "spin").capacity(0);
         break;
       case Kind::kNotificationCapacity:
         spec.notification_source(notification_, "notification").capacity(0);
@@ -1356,6 +1364,88 @@ TEST(OperatorBindingConformance, ScalarBorrowConsumesNoReadCreditsAndExpiresAtRe
   EXPECT_DEATH((void)view.metadata(), "");
   EXPECT_DEATH((void)*view, "");
   EXPECT_DEATH((void)view.operator->(), "");
+#endif
+}
+
+// REQ: OPERATOR-015
+TEST(OperatorBindingConformance, OwningReceiveCopyFailureReleasesEachAcquiredClaimExactlyOnce) {
+  // Key setup: Make owning payload copies fail after the binding grants a read claim.
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  using Payload = ThrowingCopySchemaPayload;
+  ErasedInputProbe<Payload> state{
+      Sample<Payload>{Payload{55, true}, {.sequence = 9U}},
+      std::array{Sample<Payload>{Payload{0, false}, {}}, Sample<Payload>{Payload{0, false}, {}}},
+      1U};
+  detail::RuntimeInputBinding binding{
+      .state = &state, .ops = &ErasedInputProbe<Payload>::kOps, .generation = 1U};
+  Input<Payload> input{"input"};
+  detail::RuntimePortBindingAccess::bind_input(input, &binding);
+
+  for (std::uint32_t attempt = 1U; attempt <= 8U; ++attempt) {
+    auto received = input.receive();
+    ASSERT_FALSE(received);
+    // Key assertion: Every acquired claim is released exactly once despite repeated copy
+    // exceptions.
+    EXPECT_EQ(received.error().code, ErrorCode::kFailure);
+    EXPECT_EQ(state.claim.release_count, attempt);
+    EXPECT_EQ(state.claim.retain_count, 0U);
+  }
+  state.scalar.data.throw_on_copy = false;
+  {
+    auto recovered = input.receive();
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->data.value, 55U);
+    EXPECT_EQ(recovered->metadata.sequence, 9U);
+    EXPECT_EQ(state.claim.release_count, 8U);
+  }
+  EXPECT_EQ(state.claim.release_count, 9U);
+  detail::RuntimePortBindingAccess::unbind_input(input, &binding);
+#else
+  GTEST_SKIP() << "Semantic copy failure requires exceptions";
+#endif
+}
+
+// REQ: OPERATOR-015
+// REQ: OPERATOR-019
+TEST(OperatorBindingConformance, OwningReceiveCopyFailurePreservesFiniteCreditAndRetainedSample) {
+  // Key setup: Retain a sample while repeated owning copies fail against two finite read credits.
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  bool fail_copy = false;
+  ThrowingCopyReceiveOperator op;
+  test::SyntheticOperatorFixture fixture{op};
+  ASSERT_TRUE(fixture.declare_ports());
+  ASSERT_TRUE(fixture.bind_sample(
+      op.input_, Sample<ThrowingCopySchemaPayload>{{55, false, &fail_copy}, {.sequence = 9U}}));
+  auto retained = op.input_.receive();
+  ASSERT_TRUE(retained);
+  fail_copy = true;
+  // The fixture has two independent slots. Keep one occupied throughout failures on the other.
+  for (std::uint32_t attempt = 0U; attempt < 8U; ++attempt) {
+    auto received = op.input_.receive();
+    ASSERT_FALSE(received);
+    // Key assertion: Repeated failures do not exhaust finite credits or invalidate the retained
+    // sample.
+    EXPECT_EQ(received.error().code, ErrorCode::kFailure);
+    EXPECT_EQ(retained->data.value, 55U);
+    EXPECT_EQ(retained->metadata.sequence, 9U);
+  }
+  fail_copy = false;
+  auto recovered = op.input_.receive();
+  ASSERT_TRUE(recovered);
+  EXPECT_EQ(recovered->data.value, 55U);
+  auto exhausted = op.input_.receive();
+  ASSERT_FALSE(exhausted);
+  EXPECT_EQ(exhausted.error().code, ErrorCode::kResourceExhausted);
+  // Copies share a claim; its slot returns only when the final sample owner releases it.
+  std::optional<Sample<ThrowingCopySchemaPayload>> copy{*retained};
+  retained = make_unexpected(Error{ErrorCode::kFailure});
+  EXPECT_FALSE(op.input_.receive());
+  copy.reset();
+  auto reused = op.input_.receive();
+  ASSERT_TRUE(reused);
+  EXPECT_EQ(reused->metadata.sequence, 9U);
+#else
+  GTEST_SKIP() << "Semantic copy failure requires exceptions";
 #endif
 }
 
@@ -1846,7 +1936,7 @@ TEST(OperatorBindingConformance, SyntheticDeclarationRejectsInvalidFiniteBuilder
       InvalidBuilderOperator::Kind::kTensorRank,
       InvalidBuilderOperator::Kind::kTensorBytes,
       InvalidBuilderOperator::Kind::kReadableCapacity,
-      InvalidBuilderOperator::Kind::kSpinCapacity,
+      InvalidBuilderOperator::Kind::kReadableZeroCapacity,
       InvalidBuilderOperator::Kind::kNotificationCapacity,
       InvalidBuilderOperator::Kind::kNotificationSenders,
       InvalidBuilderOperator::Kind::kDoorbellCapacity,

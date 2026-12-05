@@ -29,8 +29,9 @@ namespace holoscan::schema {
 /// Authoring and decoding share this bound so a layout that builds cannot fail to decode.
 constexpr std::size_t kMaximumImagePlanes = 4U;
 
-/// @brief Indicate that an image's real precision is unknown.
-/// Unlike zero, this value makes no claim about the component's container width.
+/// @brief Indicate that an image's coded precision is unknown.
+/// Unlike zero, this value makes no claim about the component's container width. A transform
+/// that changes values without renormalizing them into a defined valid-bit width publishes it.
 inline constexpr std::uint8_t kUnknownImageSignificantBits = 255U;
 
 /** @brief Options encoded into serialized Image metadata. */
@@ -51,9 +52,13 @@ struct ImageMetadataOptions {
   uint64_t device_sequence = 0;
   /// Color primaries and transfer function the samples are encoded against.
   ColorSpace color_space = ColorSpace_UNSPECIFIED;
-  /// Bits of real precision per component; zero when it equals the container width,
-  /// or \ref kUnknownImageSignificantBits when unknown. This does not specify a code range
-  /// or the alignment of valid bits within the container.
+  /// Coded precision per component: the valid-bit width a consumer uses to decode each
+  /// component, such as 10 for a 10-bit sensor in 16-bit words. Zero when it equals the
+  /// container width, or \ref kUnknownImageSignificantBits when unknown. A producer that
+  /// normalizes components into a width reports that width; the field does not estimate the
+  /// information carried from upstream, and it does not specify a code range or the alignment
+  /// of valid bits within the container. The Vision converters read and write partial-width
+  /// U16 codes MSB-aligned; an unscaled scalar cast leaves its codes in the low bits.
   uint8_t significant_bits = 0;
   /// Column of the first pixel within the full sensor frame.
   int32_t roi_offset_x = 0;
@@ -74,6 +79,10 @@ struct ImageMetadataOptions {
   /// Linear sensor gain applied to the frame; zero when not reported. One combined figure rather
   /// than an analog stage awaiting a digital sibling, which is why it is not named analog_gain.
   float gain = 0.0F;
+  /// YUV code range, independent of the color primaries and transfer function.
+  ColorRange color_range = ColorRange_UNSPECIFIED;
+  /// Chroma sample location for subsampled YUV.
+  ChromaLocation chroma_location = ChromaLocation_UNSPECIFIED;
 };
 
 /** @brief Non-owning view of parsed Image metadata.

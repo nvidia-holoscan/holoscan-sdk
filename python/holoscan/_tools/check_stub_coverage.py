@@ -58,13 +58,57 @@ def _is_dataclass(node: ast.ClassDef) -> bool:
     return False
 
 
+_PROTOCOL_GENERATED_MEMBERS = {
+    "__abstractmethods__",
+    "__parameters__",
+    "__protocol_attrs__",
+}
+
+
+def _is_protocol_base(base: ast.expr, bindings: dict[str, str]) -> bool:
+    if isinstance(base, ast.Subscript):
+        base = base.value
+    if isinstance(base, ast.Name):
+        return bindings.get(base.id) == "Protocol"
+    return (
+        isinstance(base, ast.Attribute)
+        and base.attr == "Protocol"
+        and isinstance(base.value, ast.Name)
+        and bindings.get(base.value.id) in {"typing", "typing_extensions"}
+    )
+
+
 def _classes(tree: ast.Module) -> dict[str, set[str]]:
-    return {
-        node.name: _defined_names(node.body)
-        | (_DATACLASS_GENERATED_MEMBERS if _is_dataclass(node) else set())
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and _is_public(node.name)
-    }
+    classes: dict[str, set[str]] = {}
+    bindings: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and _is_public(node.name):
+            members = _defined_names(node.body)
+            if _is_dataclass(node):
+                members |= _DATACLASS_GENERATED_MEMBERS
+            if any(_is_protocol_base(base, bindings) for base in node.bases):
+                # Protocol supplies these itself; putting them in a refined structural
+                # stub would incorrectly make them requirements on implementing owners.
+                members |= _PROTOCOL_GENERATED_MEMBERS
+            classes[node.name] = members
+        # Only imported typing Protocols supply these members, never similarly named
+        # local classes. Track aliases and invalidate names on top-level rebinding.
+        for name in _declarations([node]):
+            bindings.pop(name, None)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                bindings.pop(name, None)
+                if isinstance(node, ast.Import) and alias.name in {"typing", "typing_extensions"}:
+                    bindings[name] = alias.name
+                elif (
+                    isinstance(node, ast.ImportFrom)
+                    and node.level == 0
+                    and node.module in {"typing", "typing_extensions"}
+                    and alias.name == "Protocol"
+                ):
+                    bindings[name] = "Protocol"
+    return classes
 
 
 def _explicit_exports(tree: ast.Module) -> set[str] | None:

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -18,9 +19,17 @@
 #include <holoscan/vision/convert_to_op.hpp>
 
 #include "detail/cvcuda_tensor.hpp"
+#include "detail/image_field_preservation.hpp"
 #include "detail/image_payload.hpp"
 
 namespace holoscan::vision {
+
+const void* ConvertToOp::graph_operator_type_token(std::type_identity<ConvertToOp>) noexcept {
+  // Writable storage keeps distinct concrete identities separate under data folding.
+  static constinit std::byte token{};
+  return &token;
+}
+
 namespace {
 
 constexpr TensorRepresentation kCudaTensorRepresentation{
@@ -52,21 +61,21 @@ constexpr TensorRepresentation kCudaTensorRepresentation{
 [[nodiscard]] DLDataType to_dl_data_type(VisionElementType element_type) {
   switch (element_type) {
     case VisionElementType::kU8:
-      return DLDataType{kDLUInt, 8U, 1U};
+      return dtype::kUInt8;
     case VisionElementType::kS8:
-      return DLDataType{kDLInt, 8U, 1U};
+      return dtype::kInt8;
     case VisionElementType::kU16:
-      return DLDataType{kDLUInt, 16U, 1U};
+      return dtype::kUInt16;
     case VisionElementType::kS16:
-      return DLDataType{kDLInt, 16U, 1U};
+      return dtype::kInt16;
     case VisionElementType::kS32:
-      return DLDataType{kDLInt, 32U, 1U};
+      return dtype::kInt32;
     case VisionElementType::kF32:
-      return DLDataType{kDLFloat, 32U, 1U};
+      return dtype::kFloat32;
     case VisionElementType::kF64:
-      return DLDataType{kDLFloat, 64U, 1U};
+      return dtype::kFloat64;
   }
-  return DLDataType{kDLFloat, 32U, 1U};
+  return dtype::kFloat32;
 }
 
 [[nodiscard]] NVCVRoundMode to_nvcv_rounding(RoundingMode rounding) {
@@ -103,8 +112,8 @@ void ConvertToOp::setup(OperatorSpec& spec) {
           .representation = kCudaTensorRepresentation,
           .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
       });
-  spec.output(output, "output")
-      .tensor_field(schema::ImageTensorFields::data)
+  auto& image = spec.output(output, "output");
+  image.tensor_field(schema::ImageTensorFields::data)
       .produces_tensor(
           TensorOutputSpec{
               .representation = {.memory_kind = MemoryKind::kCudaDevice,
@@ -112,9 +121,25 @@ void ConvertToOp::setup(OperatorSpec& spec) {
               .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
               .storage = TensorOutputStorage::kRuntimePool,
           },
-          // The producer bound is measured in bytes. Multiplying by output element size is a safe
-          // dtype ratio because every admitted input element occupies at least one byte.
-          input_max_byte_span(input).multiplied_by(output_element_size));
+          TensorOutputDerivations{
+              // The producer bound is measured in bytes. Multiplying by output element size is a
+              // safe dtype ratio because every admitted input element occupies at least one byte.
+              .max_byte_span = input_max_byte_span(input).multiplied_by(output_element_size),
+              .dtype = parameter_dtype(
+                  param_ref<&ConvertToOpParams::output_type>(),
+                  {
+                      dtype_case(VisionElementType::kU8, to_dl_data_type(VisionElementType::kU8)),
+                      dtype_case(VisionElementType::kS8, to_dl_data_type(VisionElementType::kS8)),
+                      dtype_case(VisionElementType::kU16, to_dl_data_type(VisionElementType::kU16)),
+                      dtype_case(VisionElementType::kS16, to_dl_data_type(VisionElementType::kS16)),
+                      dtype_case(VisionElementType::kS32, to_dl_data_type(VisionElementType::kS32)),
+                      dtype_case(VisionElementType::kF32, to_dl_data_type(VisionElementType::kF32)),
+                      dtype_case(VisionElementType::kF64, to_dl_data_type(VisionElementType::kF64)),
+                  }),
+          })
+      .preserves(input);
+  detail::preserve_image_encoding(image, input, detail::ImageFieldChange::kConvert);
+  detail::preserve_image_color_space(image, input, true);
 }
 
 Contract ConvertToOp::contract() const {

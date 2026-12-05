@@ -10,6 +10,16 @@ namespace holoscan {
 OperatorBase::OperatorBase() = default;
 OperatorBase::~OperatorBase() = default;
 
+#if defined(_MSC_VER) && !defined(HOLOSCAN_CORE_STATIC_DEFINE)
+// MSVC does not emit the explicitly defaulted specialization in this translation unit.
+// Keep out-of-line bodies so shared Core owns the exported constructor and destructor.
+template <>
+HOLOSCAN_CORE_EXPORT Operator<NoParams>::Operator() {}
+
+template <>
+HOLOSCAN_CORE_EXPORT Operator<NoParams>::~Operator() {}
+#endif
+
 expected<void, Error> OperatorBase::invoke_compute(ExecutionContext& context) {
   return compute(context);
 }

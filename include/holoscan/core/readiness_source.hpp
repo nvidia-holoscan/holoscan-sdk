@@ -26,6 +26,7 @@ enum class ReadinessSourceKind : std::uint8_t {
   kNotification = 1,  ///< Bounded counted notification source posted from foreign callbacks.
   kDoorbell = 2,      ///< Bounded monotonic device-completion source.
   kSpin = 3,          ///< Capacity-one false-to-true polling source.
+  kCondition = 4,     ///< Capacity-one explicitly edge or level native Condition.
 };
 
 /// @brief Refer to one logical source without carrying adapter ownership.
@@ -69,6 +70,7 @@ class BasicSourceRef {
   std::uint64_t plan_provenance_{};
 
   friend struct detail::ReadinessSourceAccess;
+  friend class LifecycleContext;
 };
 
 /// @brief Refer to one logical level-readable source.
@@ -281,7 +283,8 @@ class NotificationSender {
   /// @brief Attempt to accept one notification witness without blocking.
   /// @return Success only after current-generation validation, finite credit
   /// reservation, source-sequence assignment, and witness publication.
-  /// @retval ErrorCode::kNotReady Binding exists but its operator has not completed \c kStart.
+  /// @retval ErrorCode::kNotReady The run has not completed startup, or restart admission/
+  /// publication keeps this authority inactive.
   /// @retval ErrorCode::kBackpressured Accepted-through-retirement capacity is full.
   /// @retval ErrorCode::kStaleEndpoint A successful restart replaced this sender generation.
   /// @retval ErrorCode::kClosed Normal stop or session destruction closed the source.

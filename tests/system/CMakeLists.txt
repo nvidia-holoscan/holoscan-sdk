@@ -3,6 +3,15 @@
 
 include("${holoscan_SOURCE_DIR}/tests/cmake/consumer_test.cmake")
 
+if(HOLOSCAN_ENABLE_COVERAGE AND Python3_Interpreter_FOUND)
+    add_test(NAME COVERAGE.report_workflow
+        COMMAND ${CMAKE_COMMAND} -E env HOLOSCAN_COVERAGE_INTEGRATION=1
+            ${Python3_EXECUTABLE} -m pytest -q
+            "${holoscan_SOURCE_DIR}/scripts/test_generate_coverage_report.py")
+    set_tests_properties(COVERAGE.report_workflow PROPERTIES
+        LABELS "coverage;tooling" TIMEOUT 120)
+endif()
+
 add_test(NAME CMAKE.expected_grouped_cpack
     COMMAND ${CMAKE_COMMAND}
         "-DHOLOSCAN_SDK_SOURCE_DIR=${holoscan_SOURCE_DIR}"
@@ -76,6 +85,18 @@ set_tests_properties(SYSTEM.example_readme_tier_banners
     PROPERTIES LABELS "ea2;examples;documentation"
 )
 
+# Direct CMake builds may populate iceoryx2 without a CPM source override.
+# Reuse the selected checkout in child configures instead of fetching the default pin.
+set(_holoscan_test_iceoryx2_source "${CPM_iceoryx2-cxx_SOURCE}")
+if(NOT _holoscan_test_iceoryx2_source)
+    FetchContent_GetProperties(iceoryx2-cxx SOURCE_DIR _holoscan_test_iceoryx2_source)
+endif()
+
+set(_holoscan_test_iceoryx2_prefix "${HOLOMQ_ICEORYX2_PREFIX}")
+if(NOT _holoscan_test_iceoryx2_prefix)
+    set(_holoscan_test_iceoryx2_prefix "$ENV{HOLOMQ_ICEORYX2_PREFIX}")
+endif()
+
 # Configures Holoscan under a parent project and then inspects the install rules that
 # configuration generated. The second half matters because an install rule rooted at
 # CMAKE_SOURCE_DIR configures without complaint from here and only resolves into the parent tree
@@ -86,6 +107,9 @@ add_test(NAME CMAKE.subproject_configure
         "-DHOLOSCAN_SUBPROJECT_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/subproject"
         "-DHOLOSCAN_SUBPROJECT_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/subproject"
         "-DHOLOSCAN_VERIFY_INSTALL_SOURCES_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/verify_subproject_install_sources.cmake"
+        "-DCPM_iceoryx2-cxx_SOURCE:PATH=${_holoscan_test_iceoryx2_source}"
+        "-DHOLOMQ_ICEORYX2_PREFIX:PATH=${_holoscan_test_iceoryx2_prefix}"
+        "-DHOLOMQ_ICEORYX2_CXX_VERSION:STRING=${HOLOMQ_ICEORYX2_CXX_VERSION}"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/run_subproject_configure.cmake
 )
 set_tests_properties(CMAKE.subproject_configure
@@ -139,6 +163,12 @@ if(HOLOSCAN_BUILD_BENCHMARKS)
             TIMEOUT 600
     )
 endif()
+
+holoscan_add_installed_consumer_test(
+    CMAKE.cccl_installed_package_consumer
+    SOURCE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cccl_installed_consumer"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cccl_installed_consumer"
+)
 
 holoscan_add_installed_consumer_test(
     EXPECTED_HELPERS_SMOKE.installed_package_consumer
@@ -305,6 +335,7 @@ if(HOLOSCAN_BUILD_EXAMPLES AND HOLOSCAN_INSTALL_EXAMPLE_SOURCE)
     # REQ: SYSTEM-004
     # REQ: SYSTEM-008
     # REQ: SYSTEM-012
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     # REQ: SYSTEM-014
     # REQ: SYSTEM-015
@@ -334,6 +365,9 @@ if(HOLOSCAN_BUILD_EXAMPLES AND HOLOSCAN_INSTALL_EXAMPLE_SOURCE)
             "-DHOLOSCAN_CONSUMER_CACHE=${operator_testing_consumer_cache}"
             "-DHOLOSCAN_WEB_TUNER_COMPONENT_ENABLED=${HOLOSCAN_BUILD_EXPERIMENTAL_PARAMS_WEB_TUNER}"
             "-DHOLOSCAN_PYTHON_COMPONENT_ENABLED=${HOLOSCAN_BUILD_PYTHON}"
+            "-DHOLOSCAN_READINESS_EXAMPLES_ENABLED=$<TARGET_EXISTS:fd_wait_modes>"
+            "-DHOLOSCAN_RDMA_EXAMPLES_ENABLED=$<TARGET_EXISTS:rdma_admission>"
+            "-DHOLOSCAN_NANOBIND_SOURCE_DIR=${nanobind_SOURCE_DIR}"
             "-DHOLOSCAN_PYTHON_EXECUTABLE=${Python3_EXECUTABLE}"
             "-DHOLOSCAN_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
             "-DHOLOSCAN_MSVC_RUNTIME_LIBRARY=${CMAKE_MSVC_RUNTIME_LIBRARY}"
@@ -430,6 +464,8 @@ set_tests_properties(GRAPH_ARTIFACT_INSTALL.default_package_excludes_generation
 add_test(NAME CONFIG.cpack_granular_configuration
     COMMAND ${CMAKE_COMMAND}
         "-DHOLOSCAN_CPACK_CONFIG=${holoscan_BINARY_DIR}/CPackConfig.cmake"
+        "-DHOLOSCAN_EXPECT_ESSENTIAL_EXAMPLES=$<TARGET_EXISTS:fd_wait_modes>"
+        "-DHOLOSCAN_EXPECT_RDMA_READINESS_EXAMPLES=$<TARGET_EXISTS:rdma_admission>"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/check_granular_cpack_configuration.cmake
 )
 set_tests_properties(CONFIG.cpack_granular_configuration
@@ -438,6 +474,19 @@ set_tests_properties(CONFIG.cpack_granular_configuration
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # REQ: SYSTEM-012
+    add_test(NAME CONFIG.python_example_payload_options
+        COMMAND ${CMAKE_COMMAND}
+            "-DHOLOSCAN_EXAMPLE_HELPER=${holoscan_SOURCE_DIR}/examples/cmake/HoloscanExampleInstall.cmake"
+            "-DHOLOSCAN_TEST_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/python_example_payload_options"
+            "-DHOLOSCAN_GENERATOR=${CMAKE_GENERATOR}"
+            "-DHOLOSCAN_GENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+            "-DHOLOSCAN_GENERATOR_TOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_python_example_options.cmake
+    )
+    set_tests_properties(CONFIG.python_example_payload_options PROPERTIES
+        TIMEOUT 90 LABELS "installed-package;examples;python")
+
     add_test(NAME CONFIG.vision_cvcuda_install
         COMMAND ${CMAKE_COMMAND}
             "-DHOLOSCAN_SOURCE_DIR=${holoscan_SOURCE_DIR}"
@@ -457,14 +506,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 "-DHOLOSCAN_PACKAGE_VERSION=${PROJECT_VERSION}"
                 "-DHOLOSCAN_BUILD_TESTING_LIBRARY=${HOLOSCAN_BUILD_TESTING_LIBRARY}"
                 "-DHOLOSCAN_BUILD_EXAMPLES=${HOLOSCAN_BUILD_EXAMPLES}"
+                "-DHOLOSCAN_READINESS_EXAMPLES_ENABLED=$<TARGET_EXISTS:fd_wait_modes>"
+                "-DHOLOSCAN_RDMA_EXAMPLES_ENABLED=$<TARGET_EXISTS:rdma_admission>"
                 "-DHOLOSCAN_BUILD_SHARED_LIBS=${BUILD_SHARED_LIBS}"
                 "-DHOLOSCAN_INSTALL_INCLUDE_DIR=${CMAKE_INSTALL_INCLUDEDIR}"
                 "-DHOLOSCAN_THIRD_PARTY_INCLUDE_DIR=${HOLOSCAN_THIRD_PARTY_INCLUDE_DIR}"
                 "-DHOLOSCAN_THIRD_PARTY_INSTALL_LIB_DIR=${HOLOSCAN_THIRD_PARTY_INSTALL_LIB_DIR}"
+                "-DHOLOSCAN_THIRD_PARTY_INSTALL_CMAKE_DIR=${HOLOSCAN_THIRD_PARTY_INSTALL_CMAKE_DIR}"
                 "-DHOLOSCAN_THIRD_PARTY_INSTALL_BIN_DIR=${HOLOSCAN_THIRD_PARTY_INSTALL_BIN_DIR}"
                 "-DHOLOSCAN_BUILD_VISION=${HOLOSCAN_BUILD_VISION}"
                 "-DHOLOSCAN_BUILD_INFERENCE=${HOLOSCAN_BUILD_INFERENCE}"
                 "-DHOLOSCAN_BUILD_VISUALIZATION=${HOLOSCAN_BUILD_VISUALIZATION}"
+                "-DHOLOSCAN_BUILD_PYTHON=${HOLOSCAN_BUILD_PYTHON}"
                 "-DHOLOSCAN_CPACK_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cpack_granular_debian_packages"
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_granular_cpack_debian_packages.cmake
         )
@@ -646,6 +699,34 @@ holoscan_add_installed_consumer_test(
         "-DHOLOSCAN_EXPECT_TERMINAL_SUMMARY_COUNT=1"
 )
 
+set(_rdma_build_targets rdma_readiness)
+set(_rdma_install_components holoscan-rdma-readiness)
+set(_rdma_consumer_cache "${CMAKE_CURRENT_BINARY_DIR}/rdma-consumer-cache.cmake")
+file(WRITE "${_rdma_consumer_cache}"
+    "set(HOLOSCAN_TEST_PYTHON_PROVIDER ${HOLOSCAN_BUILD_PYTHON} CACHE BOOL \"\")\n")
+if(HOLOSCAN_BUILD_PYTHON)
+    list(APPEND _rdma_build_targets holoscan-python)
+    list(APPEND _rdma_install_components holoscan-python_libs holoscan-rdma-readiness-python_libs)
+    file(APPEND "${_rdma_consumer_cache}"
+        "set(Python_EXECUTABLE [==[${Python3_EXECUTABLE}]==] CACHE FILEPATH \"\")\n"
+        "set(nanobind_DIR [==[${nanobind_SOURCE_DIR}/cmake]==] CACHE PATH \"\")\n"
+        "set(HOLOSCAN_TEST_PYTHON_INSTALL_DIR [==[${CMAKE_INSTALL_LIBDIR}/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages]==] CACHE STRING \"\")\n")
+endif()
+string(REPLACE ";" "\\;" _rdma_build_targets_arg "${_rdma_build_targets}")
+string(REPLACE ";" "\\;" _rdma_install_components_arg "${_rdma_install_components}")
+# REQ: OPERATOR-083
+# REQ: OPERATOR-090
+holoscan_add_installed_consumer_test(
+    RDMA.installed_package_consumer
+    SOURCE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rdma_installed_consumer"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rdma_installed_consumer"
+    LABELS rdma readiness
+    TIMEOUT 180
+    CMAKE_ARGS "-DHOLOSCAN_EXTRA_BUILD_TARGETS=${_rdma_build_targets_arg}"
+        "-DHOLOSCAN_EXTRA_INSTALL_COMPONENTS=${_rdma_install_components_arg}"
+        "-DHOLOSCAN_CONSUMER_INITIAL_CACHE=${_rdma_consumer_cache}"
+)
+
 # REQ: COMPILE-009
 # REQ: GRAPH-026
 # REQ: COMPILE-053
@@ -662,6 +743,27 @@ holoscan_add_installed_consumer_test(
     LABELS compile
     CMAKE_ARGS
         "-DHOLOSCAN_BUILD_SHARED_LIBS=${BUILD_SHARED_LIBS}"
+)
+
+holoscan_add_installed_consumer_test(
+    LOGGER.installed_error_macro_consumer
+    SOURCE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/logger_macro_installed_consumer"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/logger_macro_installed_consumer"
+    LABELS logger compile
+)
+
+holoscan_add_installed_consumer_test(
+    COMPILE.installed_minmax_macro_consumer
+    SOURCE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/minmax_installed_consumer"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/minmax_installed_consumer"
+    LABELS compile
+)
+
+holoscan_add_installed_consumer_test(
+    COMPILE.installed_holomq_buffer_header_consumer
+    SOURCE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../holomq/buffer_header_installed_consumer"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/holomq_buffer_header_installed_consumer"
+    LABELS compile
 )
 
 add_executable(subgraph_smoke subgraph_smoke.cpp)
@@ -823,10 +925,12 @@ holoscan_add_installed_consumer_test(
 )
 
 add_executable(interprocess_runtime_child interprocess_runtime_child.cpp)
-target_link_libraries(interprocess_runtime_child PRIVATE holoscan::core)
+target_link_libraries(interprocess_runtime_child PRIVATE
+    holoscan::core holoscan_subprocess_test_support)
 
 add_executable(interprocess_runtime_smoke interprocess_runtime_smoke.cpp)
-target_link_libraries(interprocess_runtime_smoke PRIVATE holoscan::core)
+target_link_libraries(interprocess_runtime_smoke PRIVATE
+    holoscan::core holoscan_subprocess_test_support)
 target_compile_definitions(interprocess_runtime_smoke PRIVATE
     HOLOSCAN_INTERPROCESS_RUNTIME_CHILD_EXE="$<TARGET_FILE:interprocess_runtime_child>"
 )
@@ -899,6 +1003,9 @@ add_test(NAME CHANNEL_SCHEMA.predeclared_flatbuffers_provider_install
         "-DHOLOSCAN_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
         "-DHOLOSCAN_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}"
         "-DHOLOSCAN_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+        "-DCPM_iceoryx2-cxx_SOURCE:PATH=${_holoscan_test_iceoryx2_source}"
+        "-DHOLOMQ_ICEORYX2_PREFIX:PATH=${_holoscan_test_iceoryx2_prefix}"
+        "-DHOLOMQ_ICEORYX2_CXX_VERSION:STRING=${HOLOMQ_ICEORYX2_CXX_VERSION}"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/run_flatbuffers_predeclared_provider.cmake
 )
 set_tests_properties(CHANNEL_SCHEMA.predeclared_flatbuffers_provider_install
@@ -1197,6 +1304,63 @@ add_test(NAME CHANNEL_SCHEMA.multi_tensor_schema_codec_validation
 set_tests_properties(CHANNEL_SCHEMA.multi_tensor_schema_codec_validation
     PROPERTIES LABELS "ea2;channel;schema;tensor;third-party;codegen")
 
+# Generated struct-vector codecs are only exercised by compiling and running one: the generator
+# tests assert on emitted text, which cannot catch a header that fails to build or round-trip.
+# REQ: SCHEMA-025
+holoscan_add_flatbuffer_schema(
+    TARGET struct_vector_schema_codegen
+    SCHEMA descriptor_tensor_schema_codegen/struct_vector_test.fbs
+    OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/descriptor_tensor_schema_codegen/generated-struct-vector"
+    TRAITS_HEADER struct_vector_traits.hpp
+    MAX_SERIALIZED_SIZE 512
+)
+
+add_executable(struct_vector_codec_validation
+    descriptor_tensor_schema_codegen/struct_vector_codec_validation.cpp)
+add_dependencies(struct_vector_codec_validation struct_vector_schema_codegen)
+target_compile_features(struct_vector_codec_validation PRIVATE cxx_std_20)
+target_include_directories(struct_vector_codec_validation
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/descriptor_tensor_schema_codegen/generated-struct-vector")
+target_link_libraries(struct_vector_codec_validation
+    PRIVATE
+        holoscan::core
+        holoscan::schema
+        GTest::gtest_main)
+set_target_properties(struct_vector_codec_validation PROPERTIES CXX_EXTENSIONS OFF)
+include(GoogleTest)
+# REQ: SCHEMA-025
+gtest_discover_tests(struct_vector_codec_validation DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX CHANNEL_SCHEMA.
+    PROPERTIES LABELS "ea2;channel;schema;codegen")
+
+# REQ: SCHEMA-026
+holoscan_add_flatbuffer_schema(
+    TARGET table_vector_schema_codegen
+    SCHEMA descriptor_tensor_schema_codegen/table_vector_test.fbs
+    OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/descriptor_tensor_schema_codegen/generated-table-vector"
+    TRAITS_HEADER table_vector_traits.hpp
+    MAX_SERIALIZED_SIZE 2048
+)
+
+add_executable(table_vector_codec_validation
+    descriptor_tensor_schema_codegen/table_vector_codec_validation.cpp)
+add_dependencies(table_vector_codec_validation table_vector_schema_codegen)
+target_compile_features(table_vector_codec_validation PRIVATE cxx_std_20)
+target_include_directories(table_vector_codec_validation
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/descriptor_tensor_schema_codegen/generated-table-vector")
+target_link_libraries(table_vector_codec_validation
+    PRIVATE
+        holoscan::core
+        holoscan::schema
+        GTest::gtest_main)
+set_target_properties(table_vector_codec_validation PROPERTIES CXX_EXTENSIONS OFF)
+# REQ: SCHEMA-026
+gtest_discover_tests(table_vector_codec_validation DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX CHANNEL_SCHEMA.
+    PROPERTIES LABELS "ea2;channel;schema;codegen")
+
 # REQ: GRAPH-045
 holoscan_add_flatbuffer_schema(
     TARGET tensor_projection_large_schema
@@ -1245,6 +1409,8 @@ target_link_libraries(multi_tensor_schema_runtime_validation
 set_target_properties(multi_tensor_schema_runtime_validation PROPERTIES CXX_EXTENSIONS OFF)
 
 foreach(validation_case IN ITEMS
+        idle-mixed-field-export
+        idle-output-owned-export
         contracts
         rate-fields
         rate-fields-fixed
@@ -1357,6 +1523,12 @@ holoscan_add_installed_consumer_test(
 # remains a release qualification target, but does not compile this Linux
 # process-boundary fixture.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(matrix_publisher_close_test test_close_matrix_publisher.cpp)
+    target_link_libraries(matrix_publisher_close_test PRIVATE holoscan::core GTest::gtest_main)
+    gtest_discover_tests(matrix_publisher_close_test DISCOVERY_MODE PRE_TEST
+        TEST_PREFIX "SYSTEM."
+        PROPERTIES TIMEOUT 30 LABELS "system;external-client;matrix;linux")
+
     add_executable(external_client_matrix external_client_matrix.cpp)
     target_link_libraries(external_client_matrix
         PRIVATE
@@ -1366,6 +1538,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
 
     function(holoscan_add_external_matrix_test test_name cell_index)
+        # REQ: EXTERNAL-013
         # REQ: CHAN-132
         # REQ: CHAN-136
         # REQ: SYSTEM-001

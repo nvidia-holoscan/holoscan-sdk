@@ -7,10 +7,9 @@
 
 #include <cuda_runtime.h>
 
-#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -95,6 +94,15 @@ namespace {
     HOLOSCAN_LOG_ERROR("{}: tensor reports a negative byte size", module);
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
+  const HoloInfer::Buffer& destination_buffer =
+      destination_on_cuda ? *buffer.device_buffer_ : *buffer.host_buffer_;
+  if (static_cast<size_t>(nbytes) > destination_buffer.get_bytes()) {
+    HOLOSCAN_LOG_ERROR("{}: input tensor ({} bytes) exceeds its buffer ({} bytes)",
+                       module,
+                       nbytes,
+                       destination_buffer.get_bytes());
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
   void* destination =
       destination_on_cuda ? buffer.device_buffer_->data() : buffer.host_buffer_->data();
   // kDLCUDAHost is CUDA-pinned host memory (allocated via cudaMallocHost) — it is
@@ -141,8 +149,16 @@ expected<void, Error> get_data_per_model(const std::map<std::string, Input<Tenso
       return make_unexpected(Error{ErrorCode::kReceiveError});
     }
 
-    const std::vector<int64_t> shape64 = tensor->shape();
-    dims_per_tensor[name].assign(shape64.begin(), shape64.end());
+    const auto shape64 = tensor->shape_span();
+    // dims_per_tensor stores extents as int, so reject any extent that would not fit before the
+    // narrowing assign below.
+    for (const int64_t extent : shape64) {
+      if (extent < 0 || extent > std::numeric_limits<int>::max()) {
+        HOLOSCAN_LOG_ERROR(
+            "{}: extent of input tensor '{}' is outside the int range", module, name);
+        return make_unexpected(Error{ErrorCode::kInvalidArgument});
+      }
+    }
 
     const HoloInfer::holoinfer_datatype dtype = dlpack_dtype_to_holoinfer(tensor->dtype());
     if (dtype == HoloInfer::holoinfer_datatype::h_Unsupported) {
@@ -150,12 +166,18 @@ expected<void, Error> get_data_per_model(const std::map<std::string, Input<Tenso
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
     }
 
-    const size_t element_count = static_cast<size_t>(
-        std::accumulate(shape64.begin(), shape64.end(), int64_t{1}, std::multiplies<int64_t>()));
+    // The element count drives both the first allocation and every later resize, and the buffer
+    // multiplies it by the element size. Check both products instead of wrapping silently.
+    std::size_t element_count = 0U;
+    if (!HoloInfer::checked_element_count(
+            shape64, HoloInfer::get_element_size(dtype), element_count)) {
+      HOLOSCAN_LOG_ERROR("{}: element count of input tensor '{}' overflows", module, name);
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    }
 
     auto it = data_per_tensor.find(name);
     if (it == data_per_tensor.end()) {
-      std::vector<int64_t> alloc_dims = shape64;
+      std::vector<int64_t> alloc_dims(shape64.begin(), shape64.end());
       const auto status =
           HoloInfer::allocate_buffers(data_per_tensor, alloc_dims, dtype, name, input_on_cuda, 0);
       if (status.get_code() != HoloInfer::holoinfer_code::H_SUCCESS) {
@@ -164,6 +186,12 @@ expected<void, Error> get_data_per_model(const std::map<std::string, Input<Tenso
       }
       it = data_per_tensor.find(name);
     } else {
+      // The buffer keeps the dtype it was allocated with. A changed dtype would make the copy size
+      // disagree with the buffer, so reject it instead of copying into a stale allocation.
+      if (it->second->get_datatype() != dtype) {
+        HOLOSCAN_LOG_ERROR("{}: dtype of input tensor '{}' changed between ticks", module, name);
+        return make_unexpected(Error{ErrorCode::kInvalidArgument});
+      }
       if (input_on_cuda) {
         it->second->device_buffer_->resize(element_count);
       } else {
@@ -175,6 +203,7 @@ expected<void, Error> get_data_per_model(const std::map<std::string, Input<Tenso
     if (!copied) {
       return copied;
     }
+    dims_per_tensor[name].assign(shape64.begin(), shape64.end());
   }
   return {};
 }
@@ -238,7 +267,8 @@ expected<void, Error> transmit_data_per_model(const HoloInfer::MultiMappings& mo
         return make_unexpected(Error{ErrorCode::kFailure});
       }
 
-      auto writer = loan->write(context.cuda_stream());
+      // A host-placed loan admits only a host write; a stream-ordered write is CUDA-only.
+      auto writer = transmit_on_cuda ? loan->write(context.cuda_stream()) : loan->write_host();
       if (!writer) {
         HOLOSCAN_LOG_ERROR("{}: failed to open writer for output tensor '{}': {}",
                            module,
@@ -266,9 +296,20 @@ expected<void, Error> transmit_data_per_model(const HoloInfer::MultiMappings& mo
                            cudaGetErrorString(status));
         return make_unexpected(Error{ErrorCode::kFailure});
       }
+      // A host write is complete when it is committed, so wait for the copy to land.
+      if (!transmit_on_cuda) {
+        const cudaError_t synchronized = cudaStreamSynchronize(stream);
+        if (synchronized != cudaSuccess) {
+          HOLOSCAN_LOG_ERROR("{}: cudaStreamSynchronize failed for output tensor '{}': {}",
+                             module,
+                             tensor_name,
+                             cudaGetErrorString(synchronized));
+          return make_unexpected(Error{ErrorCode::kFailure});
+        }
+      }
 
-      // commit() records the readiness event on the compute stream so downstream consumers do
-      // not read the tensor before the copy has landed.
+      // For a device output, commit() records the readiness event on the compute stream so
+      // downstream consumers do not read the tensor before the copy has landed.
       auto committed = std::move(*writer).commit();
       if (!committed) {
         HOLOSCAN_LOG_ERROR("{}: failed to commit output tensor '{}': {}",

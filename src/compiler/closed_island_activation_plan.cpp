@@ -260,6 +260,13 @@ struct ReadinessRootFacts {
                                      *trigger,
                                      ReadinessSourceKind::kSpin,
                                      ClosedIslandReadinessRootKind::kPhysical);
+    case TemporalRecordTriggerKind::kCondition:
+      return physical_readiness_root(state,
+                                     vertex,
+                                     owner,
+                                     *trigger,
+                                     ReadinessSourceKind::kCondition,
+                                     ClosedIslandReadinessRootKind::kPhysical);
     default:
       return std::nullopt;
   }
@@ -342,9 +349,7 @@ struct ReadinessRootFacts {
       edge.queue_policy != QueuePolicy::kBlocking || edge.queue_depth != 1U ||
       edge.producer_max_emits_per_compute != 1U || edge.fanout != 1U || edge.cache_capacity != 0U ||
       source_port->direction != PortDirection::kOutput ||
-      source_port->max_emits_per_compute != 1U || target_port->direction != PortDirection::kInput ||
-      process_local_channel_delivery_kind(edge) !=
-          ProcessLocalChannelDeliveryKind::kDirectRetained) {
+      source_port->max_emits_per_compute != 1U || target_port->direction != PortDirection::kInput) {
     return std::nullopt;
   }
 
@@ -363,13 +368,13 @@ struct ReadinessRootFacts {
     }
   }
 
-  const bool supported_payload =
-      (edge.payload_identity.kind == PayloadIdentityKind::kPod &&
-       edge.payload_identity.payload_kind == PayloadKind::kInlineTyped &&
-       edge.payload_identity.pod.has_value()) ||
-      (edge.payload_identity.kind == PayloadIdentityKind::kSchema &&
-       edge.payload_identity.payload_kind == PayloadKind::kSerializedBytes &&
-       edge.payload_identity.schema.has_value());
+  // An island carries described custom-POD and owning generated-schema payloads only; scalar,
+  // Tensor and Python-object edges keep the ordinary path.
+  const ProcessLocalPayloadFamily family = process_local_payload_family(edge.payload_identity);
+  const bool supported_payload = ((family == ProcessLocalPayloadFamily::kInline &&
+                                   edge.payload_identity.kind == PayloadIdentityKind::kPod) ||
+                                  family == ProcessLocalPayloadFamily::kGeneratedSchema) &&
+                                 process_local_payload_described(edge.payload_identity, family);
   if (!supported_payload || !exact_process_local_service(state, edge)) {
     return std::nullopt;
   }

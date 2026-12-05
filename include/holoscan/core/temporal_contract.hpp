@@ -27,6 +27,7 @@
 
 #include <holoscan/holoscan_core_export.h>
 #include <holoscan/core/activation.hpp>
+#include <holoscan/core/condition.hpp>
 #include <holoscan/core/errors.hpp>
 #include <holoscan/core/expected.hpp>
 #include <holoscan/core/parameter_schema.hpp>
@@ -61,7 +62,7 @@ class BoundPredicate;
 
 namespace detail {
 class ContractBuilderAccess;
-class ContractTestAccess;
+class TemporalContractAccess;
 struct PredicateBindingFactoryAccess;
 struct PredicateInputFactoryAccess;
 
@@ -109,7 +110,7 @@ template <typename Config>
       const std::uint32_t version = PredicateConfigCodec<Config>::version;
       const std::size_t maximum = PredicateConfigCodec<Config>::max_encoded_bytes;
       if (schema.empty() || version == 0U || maximum == 0U ||
-          maximum > std::numeric_limits<std::uint64_t>::max()) {
+          maximum > (std::numeric_limits<std::uint64_t>::max)()) {
         return std::nullopt;
       }
       auto encoded = PredicateConfigCodec<Config>::encode(config);
@@ -338,7 +339,7 @@ class HOLOSCAN_CORE_EXPORT PredicateBinding {
   std::unique_ptr<Impl> impl_;
 
   friend class detail::ContractBuilderAccess;
-  friend class detail::ContractTestAccess;
+  friend class detail::TemporalContractAccess;
   friend struct detail::PredicateBindingFactoryAccess;
 };
 
@@ -1081,10 +1082,13 @@ class HOLOSCAN_CORE_EXPORT Contract {
   /// @param trigger Bound logical doorbell source reference.
   /// @return This contract for chained cold authoring.
   Contract& trigger(OnDoorbell trigger);
+
   /// @brief Declare one false-to-true polling trigger.
   /// @param trigger Bound logical spin source reference.
   /// @return This contract for chained cold authoring.
   Contract& trigger(OnSpin trigger);
+  /// @brief Set an explicitly selected native Condition trigger.
+  Contract& trigger(OnCondition trigger);
   /// @brief Declare one deterministic oldest-head alignment trigger.
   /// @param trigger Ordered member set and inclusive comparison window copied immediately.
   /// @return This contract for chained cold authoring.
@@ -1224,6 +1228,17 @@ class HOLOSCAN_CORE_EXPORT Contract {
   /// @note This rule supplies no activation trigger. Without an explicit trigger, contract
   /// normalization reports `NO_TRIGGER` before completion-placement validation.
   Contract& complete_after(ComputeCalls rule);
+  /// @brief Allow one admitted work item to continue in later callback activations.
+  /// @return This contract for chained cold authoring.
+  /// @note Supported with OnEach, OnAnyInput, or zero-input OnNotified. Each turn retires
+  /// normally; applications retain owning state rather than borrowed callback views. Later
+  /// inputs remain queued until the work item completes. ComputeCalls completion is incompatible.
+  Contract& allow_continuation();
+  /// @brief Request one initial work item after successful startup of each new run session.
+  /// @return This contract for chained cold authoring.
+  /// @note Requires explicit continuation opt-in and a zero-input OnNotified trigger. Failed
+  /// startup and lifecycle restart do not seed work. This declaration does not supply a trigger.
+  Contract& seed_on_run_start();
   /// @brief Bind the maximum compute-start delay from the trigger's frozen source time to a
   /// duration Parameter field.
   /// @note Uses the same trigger-specific source instant and inclusive final-entry check as the
@@ -1251,7 +1266,7 @@ class HOLOSCAN_CORE_EXPORT Contract {
   class Impl;
   std::unique_ptr<Impl> impl_;
   friend class detail::ContractBuilderAccess;
-  friend class detail::ContractTestAccess;
+  friend class detail::TemporalContractAccess;
 };
 
 }  // namespace holoscan

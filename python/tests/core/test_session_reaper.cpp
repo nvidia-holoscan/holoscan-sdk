@@ -76,7 +76,8 @@ TEST(RunSessionReaperTest, DefersRetiredDestructionInRuntimeCallbacks) {
   ASSERT_TRUE(reaper.wait_until_idle_for(5s));
   for (const auto context : {holoscan::detail::RuntimeCallbackContext::kCompute,
                              holoscan::detail::RuntimeCallbackContext::kLifecycle,
-                             holoscan::detail::RuntimeCallbackContext::kDispatcher}) {
+                             holoscan::detail::RuntimeCallbackContext::kDispatcher,
+                             holoscan::detail::RuntimeCallbackContext::kTransportMaintenance}) {
     const holoscan::detail::RuntimeCallbackContextScope scope{context};
     RunSessionReaper::destroy_retired();
     EXPECT_FALSE(destroyed.load());
@@ -85,7 +86,7 @@ TEST(RunSessionReaperTest, DefersRetiredDestructionInRuntimeCallbacks) {
   EXPECT_TRUE(destroyed.load());
 }
 
-// REQ: PY-API-005
+// REQ: PY-API-045
 TEST(RunSessionReaperTest, StopsAndJoinsAnAbandonedSession) {
   using namespace std::chrono_literals;
   using holoscan::python::detail::RunSessionReaper;
@@ -142,6 +143,35 @@ TEST(RunSessionReaperTest, StopsAndJoinsAnAbandonedSession) {
         lock, 5s, [] { return retirement_notifications.load(std::memory_order_relaxed) == 1U; }));
   }
   EXPECT_EQ(retirement_notifications.load(std::memory_order_relaxed), 1U);
+}
+
+// REQ: PY-API-045
+// REQ: PY-API-041
+TEST(RunSessionReaperTest, PolymorphicRetirementJoinsASharedSession) {
+  using namespace std::chrono_literals;
+  using holoscan::python::detail::RunSessionReaper;
+
+  PipelineObservation::reset();
+  holoscan::Graph graph{"shared-session-reaper"};
+  auto source = graph.op<CounterSource>("source");
+  source.set_params(CounterSourceParams{.limit = 1'000U});
+  const auto sink = graph.op<Sink>("sink");
+  graph.add_flow(source->out, sink->in, holoscan::ConnectionOptions{.queue_depth = 4U});
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  const auto plan = holoscan::compile(graph);
+  ASSERT_TRUE(plan.ok());
+  auto ticket = std::make_unique<RunSessionReaper::SharedNode>();
+  auto node = std::make_shared<RunSessionReaper::Node>(holoscan::run_async(plan), plan);
+  const std::weak_ptr<RunSessionReaper::Node> observed = node;
+  ticket->node = node;
+  auto& reaper = RunSessionReaper::instance();
+  reaper.enqueue(std::move(ticket));
+  ASSERT_TRUE(reaper.wait_until_idle_for(5s));
+  EXPECT_TRUE(node->joined.load(std::memory_order_acquire));
+  RunSessionReaper::destroy_retired();
+  EXPECT_FALSE(observed.expired());
+  node.reset();
+  EXPECT_TRUE(observed.expired());
 }
 
 }  // namespace

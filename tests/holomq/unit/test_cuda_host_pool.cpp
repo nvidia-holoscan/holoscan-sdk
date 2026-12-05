@@ -27,8 +27,11 @@
 #include <utility>
 #include <vector>
 
-#include <sys/wait.h>
+#include "support/subprocess.hpp"
+
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -50,8 +53,9 @@ constexpr std::uint32_t kPatternSeed = 0xA5A50000U;
 [[nodiscard]] std::string make_socket_path() {
   static std::atomic<std::uint64_t> next_socket_id{0U};
   const std::uint64_t socket_id = next_socket_id.fetch_add(1U, std::memory_order_relaxed);
-  std::string path = "/tmp/holomq_host_" + std::to_string(static_cast<long>(::getpid())) + "_" +
-                     std::to_string(socket_id) + ".sock";
+  std::string path = "/tmp/holomq_host_" +
+                     std::to_string(static_cast<long>(holoscan::test::subprocess::process_id())) +
+                     "_" + std::to_string(socket_id) + ".sock";
   if (path.size() > holomq::fd_pass::endpoint_max_length()) {
     return {};
   }
@@ -60,7 +64,11 @@ constexpr std::uint32_t kPatternSeed = 0xA5A50000U;
 
 void cleanup_socket_path(const std::string& socket_path) {
   if (holomq::fd_pass::endpoint_uses_filesystem_path()) {
+#if defined(_WIN32)
+    static_cast<void>(socket_path);
+#else
     static_cast<void>(::unlink(socket_path.c_str()));
+#endif
   }
 }
 
@@ -183,30 +191,14 @@ void expect_host_import_rejects_out_of_range_slot(const InvalidHostPoolGeometry 
   cleanup_socket_path(socket_path);
 }
 
-[[nodiscard]] bool read_exact(const int fd, void* const buffer, const std::size_t length) {
-  auto* out = static_cast<std::uint8_t*>(buffer);
-  std::size_t done = 0U;
-  while (done < length) {
-    const ssize_t n = ::read(fd, out + done, length - done);
-    if (n <= 0) {
-      return false;
-    }
-    done += static_cast<std::size_t>(n);
-  }
-  return true;
+[[nodiscard]] bool read_exact(const holoscan::test::subprocess::PipeHandle fd, void* const buffer,
+                              const std::size_t length) {
+  return holoscan::test::subprocess::read_exact(fd, buffer, length);
 }
 
-[[nodiscard]] bool write_exact(const int fd, const void* const buffer, const std::size_t length) {
-  const auto* in = static_cast<const std::uint8_t*>(buffer);
-  std::size_t done = 0U;
-  while (done < length) {
-    const ssize_t n = ::write(fd, in + done, length - done);
-    if (n <= 0) {
-      return false;
-    }
-    done += static_cast<std::size_t>(n);
-  }
-  return true;
+[[nodiscard]] bool write_exact(const holoscan::test::subprocess::PipeHandle fd,
+                               const void* const buffer, const std::size_t length) {
+  return holoscan::test::subprocess::write_exact(fd, buffer, length);
 }
 
 #ifndef HOLOMQ_CUDA_HOST_IMPORT_CHILD_EXE
@@ -217,29 +209,13 @@ void run_host_pool_cross_process_import_test(const HostPoolCrossProcessConfig& c
   const char* const import_child_exe = HOLOMQ_CUDA_HOST_IMPORT_CHILD_EXE;
   ASSERT_NE(import_child_exe[0], '\0') << "HOLOMQ_CUDA_HOST_IMPORT_CHILD_EXE not configured";
 
-  int handle_pipe[2]{};
-  int result_pipe[2]{};
-  ASSERT_EQ(::pipe(handle_pipe), 0);
-  ASSERT_EQ(::pipe(result_pipe), 0);
-
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(handle_pipe[1]);
-    ::close(result_pipe[0]);
-
-    const std::string handle_fd_str = std::to_string(handle_pipe[0]);
-    const std::string result_fd_str = std::to_string(result_pipe[1]);
-    static_cast<void>(::setenv("HOLOMQ_IMPORT_HANDLE_FD", handle_fd_str.c_str(), 1));
-    static_cast<void>(::setenv("HOLOMQ_IMPORT_RESULT_FD", result_fd_str.c_str(), 1));
-    static_cast<void>(::setenv("HOLOMQ_IMPORT_VMM_FD_EXPORT", config.vmm_fd_export ? "1" : "0", 1));
-
-    ::execl(import_child_exe, "holomq_cuda_host_import_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-
-  ::close(handle_pipe[0]);
-  ::close(result_pipe[1]);
+  auto child_cleanup = holoscan::test::subprocess::ChildProcess::spawn(
+      import_child_exe,
+      {{"HOLOMQ_IMPORT_VMM_FD_EXPORT", config.vmm_fd_export ? "1" : "0"}},
+      "HOLOMQ_IMPORT_RESULT_FD",
+      "HOLOMQ_IMPORT_HANDLE_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   skip_unless_cuda_available();
 
@@ -275,17 +251,17 @@ void run_host_pool_cross_process_import_test(const HostPoolCrossProcessConfig& c
 
   const holomq::BufferHandle handle = exported_or.value();
   EXPECT_EQ(handle.memory_type(), buffer.memory_type());
-  ASSERT_TRUE(write_exact(handle_pipe[1], &handle, sizeof(handle)));
-  ::close(handle_pipe[1]);
+  ASSERT_TRUE(write_exact(child_cleanup.start_fd(), &handle, sizeof(handle)));
+  child_cleanup.close_start();
 
   std::uint8_t ok = 0U;
-  ASSERT_TRUE(read_exact(result_pipe[0], &ok, 1U));
-  ::close(result_pipe[0]);
+  ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ok, 1U));
+  child_cleanup.close_result();
 
-  int status = 0;
-  ASSERT_EQ(::waitpid(child, &status, 0), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  ASSERT_EQ(WEXITSTATUS(status), 0);
+  holoscan::test::subprocess::ExitStatus status{};
+  ASSERT_EQ(child_cleanup.wait(&status), child);
+  ASSERT_TRUE(status.exited);
+  ASSERT_EQ(status.exit_code, 0);
   ASSERT_EQ(ok, 1U) << "child stage/error code " << static_cast<unsigned>(ok);
 
   ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
@@ -331,7 +307,12 @@ TEST(CudaHostPoolTest, DevicemapInterleavedOwnerAcquireRelease) {
   ASSERT_TRUE(verify_host_pattern(buffer.ptr(), buffer.size_bytes(), kPatternSeed));
 }
 
+// REQ: MQ-TRANSFER-003
 TEST(CudaHostPoolTest, PageableHostPoolMemoryType) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
 
   holomq::cuda::Context cuda_ctx = make_cuda_context();
@@ -357,8 +338,10 @@ TEST(CudaHostPoolTest, PageableHostPoolMemoryType) {
   holomq::Buffer buffer = std::move(buffer_or).value();
   EXPECT_EQ(buffer.memory_type(), holomq::BufferMemoryType::HostPageable);
   EXPECT_FALSE(buffer.cuda_device_ordinal().has_value());
+#endif  // defined(_WIN32)
 }
 
+// REQ: MQ-TRANSFER-001
 TEST(CudaHostPoolTest, DevicemapInterleavedCrossProcessImport) {
   run_host_pool_cross_process_import_test(
       HostPoolCrossProcessConfig{.vmm_fd_export = false,
@@ -369,6 +352,7 @@ TEST(CudaHostPoolTest, DevicemapInterleavedCrossProcessImport) {
 // A DEVICEMAP pool keeps its generation words in device memory whenever fd-pass export is
 // available, so consumer readiness waits do not poll host memory; it uses the interleaved layout
 // only without fd-pass export.
+// REQ: MQ-TRANSFER-003
 TEST(CudaHostPoolTest, DevicemapPoolUsesSplitGenerationWithFdExport) {
   skip_unless_cuda_available();
 
@@ -381,6 +365,13 @@ TEST(CudaHostPoolTest, DevicemapPoolUsesSplitGenerationWithFdExport) {
     const std::string socket_path = make_socket_path();
     ASSERT_FALSE(socket_path.empty());
     auto context_or = make_context(socket_path, vmm_fd_export);
+#if defined(_WIN32)
+    if (vmm_fd_export) {
+      ASSERT_FALSE(context_or);
+      EXPECT_EQ(context_or.error().code, holomq::ErrorCode::kNotSupported);
+      continue;
+    }
+#endif
     ASSERT_TRUE(context_or.has_value());
     auto pool_or = context_or->create_host_pinned_buffer_pool(
         kBufferBytes, kDefaultBufferCount, kDevicemapInterleavedHostRegisterFlags);
@@ -397,14 +388,25 @@ TEST(CudaHostPoolTest, DevicemapPoolUsesSplitGenerationWithFdExport) {
   }
 }
 
+// REQ: MQ-TRANSFER-001
 TEST(CudaHostPoolTest, DevicemapSplitGenerationCrossProcessImport) {
+#if defined(_WIN32)
+  GTEST_SKIP()
+      << "Windows split-generation cross-process import requires native VMM handle exchange";
+#else
   run_host_pool_cross_process_import_test(
       HostPoolCrossProcessConfig{.vmm_fd_export = true,
                                  .use_registered_host_pool = true,
                                  .host_register_flags = kDevicemapInterleavedHostRegisterFlags});
+#endif  // defined(_WIN32)
 }
 
+// REQ: MQ-TRANSFER-004
 TEST(CudaHostPoolTest, SplitGenerationVmmExportImportWithFdPass) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
 
   holomq::cuda::Context cuda_ctx = make_cuda_context();
@@ -447,9 +449,15 @@ TEST(CudaHostPoolTest, SplitGenerationVmmExportImportWithFdPass) {
   ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
   ASSERT_EQ(cuStreamDestroy(stream), CUDA_SUCCESS);
   cleanup_socket_path(socket_path);
+#endif  // defined(_WIN32)
 }
 
+// REQ: MQ-TRANSFER-004
 TEST(CudaHostPoolTest, PageableSplitGenerationVmmExportImportWithFdPass) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
 
   holomq::cuda::Context cuda_ctx = make_cuda_context();
@@ -491,11 +499,17 @@ TEST(CudaHostPoolTest, PageableSplitGenerationVmmExportImportWithFdPass) {
   ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
   ASSERT_EQ(cuStreamDestroy(stream), CUDA_SUCCESS);
   cleanup_socket_path(socket_path);
+#endif  // defined(_WIN32)
 }
 
 // A reusable import drops each remote lease while retaining the exact slot mapping for the next
 // producer generation.
+// REQ: MQ-TRANSFER-005
 TEST(CudaHostPoolTest, ReusablePageableImportReacquiresTheSamePoolSlot) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
 
   holomq::cuda::Context cuda_ctx = make_cuda_context();
@@ -538,10 +552,16 @@ TEST(CudaHostPoolTest, ReusablePageableImportReacquiresTheSamePoolSlot) {
   }
 
   cleanup_socket_path(socket_path);
+#endif  // defined(_WIN32)
 }
 
 // The table overload routes opaque handle slot identities without a runtime-side scan.
+// REQ: MQ-TRANSFER-005
 TEST(CudaHostPoolTest, ReusableImportRoutesIntoAPreallocatedSlotTable) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
 
   holomq::cuda::Context cuda_ctx = make_cuda_context();
@@ -585,10 +605,16 @@ TEST(CudaHostPoolTest, ReusableImportRoutesIntoAPreallocatedSlotTable) {
   imports[*first_index].release();
   imports[*second_index].release();
   cleanup_socket_path(socket_path);
+#endif  // defined(_WIN32)
 }
 
 // A bounded borrow control can retarget among slots while retaining one validated pool mapping.
+// REQ: MQ-TRANSFER-005
 TEST(CudaHostPoolTest, ReusableImportRebindsWithinTheSamePool) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
 
   holomq::cuda::Context cuda_ctx = make_cuda_context();
@@ -629,10 +655,16 @@ TEST(CudaHostPoolTest, ReusableImportRebindsWithinTheSamePool) {
   imported.release();
 
   cleanup_socket_path(socket_path);
+#endif  // defined(_WIN32)
 }
 
 // A reusable generic import releases its current lease while retaining the validated pool mapping.
+// REQ: MQ-TRANSFER-005
 TEST(CudaHostPoolTest, GenericImportRebindsWithinTheSamePool) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
 
   holomq::cuda::Context cuda_ctx = make_cuda_context();
@@ -681,10 +713,16 @@ TEST(CudaHostPoolTest, GenericImportRebindsWithinTheSamePool) {
   imported.release();
 
   cleanup_socket_path(socket_path);
+#endif  // defined(_WIN32)
 }
 
 // A cold-bound producer lease cannot begin a new generation while any imported view is live.
+// REQ: MQ-TRANSFER-005
 TEST(CudaHostPoolTest, ColdBoundOwnerWaitsForImportedViewsBeforeReuse) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
 
   holomq::cuda::Context cuda_ctx = make_cuda_context();
@@ -718,26 +756,51 @@ TEST(CudaHostPoolTest, ColdBoundOwnerWaitsForImportedViewsBeforeReuse) {
   EXPECT_TRUE(buffer.export_handle_unsynchronized().has_value());
 
   cleanup_socket_path(socket_path);
+#endif  // defined(_WIN32)
 }
 
 // A received handle must not construct a payload SlotRegion beyond its claimed host pool.
+// REQ: MQ-TRANSFER-006
 TEST(CudaHostPoolTest, RejectsPayloadSlotOutsideClaimedPool) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
   expect_host_import_rejects_out_of_range_slot(InvalidHostPoolGeometry::kPayload);
+#endif  // defined(_WIN32)
 }
 
 // Split layouts must also contain the selected slot in the imported generation VMM pool.
+// REQ: MQ-TRANSFER-006
 TEST(CudaHostPoolTest, RejectsGenerationSlotOutsideClaimedPool) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows pageable or split-generation host-pool fixture requires native VMM "
+                  "handle exchange";
+#else
   skip_unless_cuda_available();
   expect_host_import_rejects_out_of_range_slot(InvalidHostPoolGeometry::kGeneration);
+#endif  // defined(_WIN32)
 }
 
+// REQ: MQ-TRANSFER-001
 TEST(CudaHostPoolTest, PageableSplitGenerationCrossProcessImport) {
+#if defined(_WIN32)
+  GTEST_SKIP()
+      << "Windows split-generation cross-process import requires native VMM handle exchange";
+#else
   run_host_pool_cross_process_import_test(
       HostPoolCrossProcessConfig{.vmm_fd_export = true, .use_registered_host_pool = false});
+#endif  // defined(_WIN32)
 }
 
+// REQ: MQ-TRANSFER-001
 TEST(CudaHostPoolTest, DefaultRegisterFlagsSplitGenerationCrossProcessImport) {
+#if defined(_WIN32)
+  GTEST_SKIP()
+      << "Windows split-generation cross-process import requires native VMM handle exchange";
+#else
   run_host_pool_cross_process_import_test(HostPoolCrossProcessConfig{
       .vmm_fd_export = true, .use_registered_host_pool = true, .host_register_flags = 0U});
+#endif  // defined(_WIN32)
 }

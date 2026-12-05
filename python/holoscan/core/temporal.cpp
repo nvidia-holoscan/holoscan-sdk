@@ -7,6 +7,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/string_view.h>
 #include <nanobind/stl/vector.h>
 
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <holoscan/core/temporal_contract.hpp>
 
 #include "clocks.hpp"
+#include "core/condition_internal.hpp"
 #include "module_name.hpp"
 #include "native_io.hpp"
 #include "time.hpp"
@@ -289,8 +291,127 @@ void init_temporal(nb::module_& module) {
                    [](const PyOnWindow& value) { return PyClockKey{value.wait_clock()}; })
       .def_prop_ro("max_pending_windows", &PyOnWindow::max_pending_windows);
 
+  python::bind_enum_in_module<ConditionFiring>(module, "holoscan", "ConditionFiring")
+      .value("RISING_EDGE", ConditionFiring::kRisingEdge)
+      .value("LEVEL_TRIGGERED", ConditionFiring::kLevelTriggered);
+  python::bind_class_in_module<ConditionOptions>(module, "holoscan", "ConditionOptions")
+      .def(
+          "__init__",
+          [](ConditionOptions* self, nb::handle budget, nb::handle period, nb::handle overruns) {
+            const ConditionOptions options{
+                .poll_period = period.is_none()
+                                   ? std::nullopt
+                                   : std::optional{python_duration(period, "poll_period")},
+                .invocation_budget = python_duration(budget, "invocation_budget"),
+                .max_consecutive_overruns =
+                    unsigned_option<std::uint32_t>(overruns, "max_consecutive_overruns")};
+            if (const auto field = detail::invalid_condition_option(options); !field.empty())
+              throw_temporal_error("CONDITION_OPTIONS_INVALID", field);
+            new (self) ConditionOptions{options};
+          },
+          nb::kw_only(),
+          nb::arg("invocation_budget"),
+          nb::arg("poll_period").none() = nb::none(),
+          nb::arg("max_consecutive_overruns") = ConditionOptions{}.max_consecutive_overruns,
+          nb::sig("def __init__(self, *, invocation_budget: datetime.timedelta | "
+                  "holoscan.time.Duration, "
+                  "poll_period: datetime.timedelta | holoscan.time.Duration | None = None, "
+                  "max_consecutive_overruns: int = 3) -> None"))
+      .def_prop_ro(
+          "invocation_budget",
+          [](const ConditionOptions& value) { return PyDuration{value.invocation_budget.count()}; })
+      .def_prop_ro(
+          "poll_period",
+          [](const ConditionOptions& value) -> nb::object {
+            return value.poll_period ? nb::cast(PyDuration{value.poll_period->count()})
+                                     : nb::none();
+          },
+          nb::sig("def poll_period(self) -> holoscan.time.Duration | None"))
+      .def_ro("max_consecutive_overruns", &ConditionOptions::max_consecutive_overruns);
+  python::bind_class_in_module<ConditionBinding>(module, "holoscan", "ConditionBinding")
+      .def_prop_ro("name", &ConditionBinding::name);
+  python::bind_functions_in_module(module, "holoscan", [&] {
+    module.def("condition_flag",
+               &condition_flag,
+               nb::arg("name"),
+               nb::arg("options"),
+               "Declare native sampled state; attach a ConditionFlag before the run.");
+  });
+  python::bind_class_in_module<OnCondition>(module, "holoscan", "OnCondition")
+      .def(
+          "__init__",
+          [](OnCondition* self, ConditionBinding binding, nb::handle firing, nb::handle clock) {
+            if (!nb::isinstance<ConditionFiring>(firing))
+              throw nb::type_error("firing must be ConditionFiring");
+            new (self) OnCondition{std::move(binding),
+                                   nb::cast<ConditionFiring>(firing),
+                                   clock_key_option(clock, "clock")};
+          },
+          nb::arg("condition"),
+          nb::kw_only(),
+          nb::arg("firing"),
+          nb::arg("clock").none() = nb::none(),
+          nb::sig("def __init__(self, condition: holoscan.ConditionBinding, *, "
+                  "firing: holoscan.ConditionFiring, clock: holoscan.clocks.ClockKey | None = "
+                  "None) -> None"));
+
+  python::bind_class_in_module<OnReadable>(module, "holoscan", "OnReadable")
+      .def(
+          "__init__",
+          [](OnReadable* self, const PyReadinessSource<ReadableSource>& event) {
+            new (self) OnReadable{event.native()};
+          },
+          nb::arg("event"));
+  python::bind_class_in_module<OnNotified>(module, "holoscan", "OnNotified")
+      .def(
+          "__init__",
+          [](OnNotified* self, const PyReadinessSource<NotificationSource>& event) {
+            new (self) OnNotified{event.native()};
+          },
+          nb::arg("event"));
+  python::bind_class_in_module<OnDoorbell>(module, "holoscan", "OnDoorbell")
+      .def(
+          "__init__",
+          [](OnDoorbell* self, const PyReadinessSource<DoorbellSource>& event) {
+            new (self) OnDoorbell{event.native()};
+          },
+          nb::arg("event"));
+
   auto contract_type = python::bind_class_in_module<Contract>(module, "holoscan", "Contract");
   contract_type.def(nb::init<>())
+      .def(
+          "trigger",
+          [](Contract& contract, OnCondition trigger) -> Contract& {
+            return contract.trigger(std::move(trigger));
+          },
+          nb::arg("trigger"),
+          nb::rv_policy::reference_internal,
+          nb::sig("def trigger(self, trigger: holoscan.OnCondition) -> typing.Self"))
+      .def(
+          "trigger",
+          [](Contract& contract, OnReadable trigger) -> Contract& {
+            return contract.trigger(std::move(trigger));
+          },
+          nb::arg("trigger"),
+          nb::rv_policy::reference_internal,
+          nb::sig("def trigger(self, trigger: holoscan.OnReadable) -> typing.Self"))
+      .def(
+          "trigger",
+          [](Contract& contract, OnNotified trigger) -> Contract& {
+            return contract.trigger(std::move(trigger));
+          },
+          nb::arg("trigger"),
+          nb::rv_policy::reference_internal,
+          nb::sig("def trigger(self, trigger: holoscan.OnNotified) -> typing.Self"))
+      .def(
+          "trigger",
+          [](Contract& contract, OnDoorbell trigger) -> Contract& {
+            return contract.trigger(std::move(trigger));
+          },
+          nb::arg("trigger"),
+          nb::rv_policy::reference_internal,
+          nb::sig("def trigger(self, trigger: holoscan.OnDoorbell) -> typing.Self"))
+
       .def(
           "trigger",
           [](Contract& contract, OnAnyInput trigger) -> Contract& {
@@ -417,6 +538,20 @@ void init_temporal(nb::module_& module) {
           "consume the budget; it does not restart when the operator becomes ready. The check "
           "runs immediately before compute entry, with equality on time. Callback duration is "
           "excluded. Pair this budget with an explicit on_violation action.")
+      .def("allow_continuation",
+           &Contract::allow_continuation,
+           nb::rv_policy::reference_internal,
+           nb::sig("def allow_continuation(self) -> typing.Self"),
+           "Allow one work item to continue across fresh callbacks. Retain owning application "
+           "state between turns; callback contexts and input views expire normally. Supported "
+           "with OnEach, OnAnyInput, or zero-input OnNotified, without complete_after.")
+      .def("seed_on_run_start",
+           &Contract::seed_on_run_start,
+           nb::rv_policy::reference_internal,
+           nb::sig("def seed_on_run_start(self) -> typing.Self"),
+           "Request one work item after successful startup of each new RunSession. Requires "
+           "allow_continuation and a zero-input OnNotified trigger. Failed startup and lifecycle "
+           "restart do not seed work.")
       .def(
           "complete_after",
           [](Contract& contract, nb::handle limit) -> Contract& {

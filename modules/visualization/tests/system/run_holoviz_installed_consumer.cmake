@@ -30,6 +30,7 @@ foreach(discovery_mode IN ITEMS component unqualified)
         -B "${consumer_build_dir}"
         "-DCMAKE_PREFIX_PATH:PATH=${install_prefix}"
         "-DHOLOVIZ_DISCOVERY_MODE:STRING=${discovery_mode}"
+        "-DHOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES=${HOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES}"
     )
     execute_process(COMMAND ${consumer_configure_command} COMMAND_ERROR_IS_FATAL ANY)
     set(consumer_build_command

@@ -442,7 +442,9 @@ CompileOptions make_compile_options(
     std::optional<LifecycleTransactionOptions> lifecycle_transactions,
     AutomaticQueueSizingOptions automatic_queue_sizing, CudaExecutionCompileOptions cuda_execution,
     OpaqueObjectPayloadPolicy opaque_object_payloads,
-    SerializationDomainSplitPolicy serialization_domain_splits) {
+    SerializationDomainSplitPolicy serialization_domain_splits,
+    MissingEvidencePolicy missing_tensor_evidence, MissingEvidencePolicy missing_field_evidence,
+    bool require_explicit_clock) {
   CompileOptions options;
   options.deployment = std::move(deployment);
   options.profile = profile;
@@ -453,6 +455,9 @@ CompileOptions make_compile_options(
   options.cuda_execution = cuda_execution;
   options.opaque_object_payloads = opaque_object_payloads;
   options.serialization_domain_splits = serialization_domain_splits;
+  options.missing_tensor_evidence = missing_tensor_evidence;
+  options.missing_field_evidence = missing_field_evidence;
+  options.require_explicit_clock = require_explicit_clock;
   return options;
 }
 
@@ -604,6 +609,9 @@ void init_plan(nb::module_& module) {
       .value("ALLOW", OpaqueObjectPayloadPolicy::kAllow)
       .value("WARN", OpaqueObjectPayloadPolicy::kWarn)
       .value("REJECT", OpaqueObjectPayloadPolicy::kReject);
+  python::bind_enum_in_module<MissingEvidencePolicy>(module, "holoscan", "MissingEvidencePolicy")
+      .value("REJECT", MissingEvidencePolicy::kReject)
+      .value("WARN", MissingEvidencePolicy::kWarn);
   python::bind_enum_in_module<SerializationDomainSplitPolicy>(
       module, "holoscan.execution", "SerializationDomainSplitPolicy")
       .value("WARN", SerializationDomainSplitPolicy::kWarn)
@@ -905,7 +913,10 @@ void init_plan(nb::module_& module) {
              AutomaticQueueSizingOptions automatic_queue_sizing,
              CudaExecutionCompileOptions cuda_execution,
              OpaqueObjectPayloadPolicy opaque_object_payloads,
-             SerializationDomainSplitPolicy serialization_domain_splits) {
+             SerializationDomainSplitPolicy serialization_domain_splits,
+             MissingEvidencePolicy missing_tensor_evidence,
+             MissingEvidencePolicy missing_field_evidence,
+             bool require_explicit_clock) {
             new (self) CompileOptions{make_compile_options(std::move(deployment),
                                                            profile,
                                                            auto_insert_converters,
@@ -914,7 +925,10 @@ void init_plan(nb::module_& module) {
                                                            automatic_queue_sizing,
                                                            cuda_execution,
                                                            opaque_object_payloads,
-                                                           serialization_domain_splits)};
+                                                           serialization_domain_splits,
+                                                           missing_tensor_evidence,
+                                                           missing_field_evidence,
+                                                           require_explicit_clock)};
           },
           nb::kw_only(),
           nb::arg("deployment") = DeploymentBinding{},
@@ -925,7 +939,10 @@ void init_plan(nb::module_& module) {
           nb::arg("automatic_queue_sizing") = AutomaticQueueSizingOptions{},
           nb::arg("cuda_execution") = CudaExecutionCompileOptions{},
           nb::arg("opaque_object_payloads") = OpaqueObjectPayloadPolicy::kAllow,
-          nb::arg("serialization_domain_splits") = SerializationDomainSplitPolicy::kWarn)
+          nb::arg("serialization_domain_splits") = SerializationDomainSplitPolicy::kWarn,
+          nb::arg("missing_tensor_evidence") = MissingEvidencePolicy::kWarn,
+          nb::arg("missing_field_evidence") = MissingEvidencePolicy::kWarn,
+          nb::arg("require_explicit_clock") = false)
       .def_rw("deployment", &CompileOptions::deployment)
       .def_rw("profile", &CompileOptions::profile)
       .def_rw("auto_insert_converters", &CompileOptions::auto_insert_converters)
@@ -942,7 +959,10 @@ void init_plan(nb::module_& module) {
       .def_rw("automatic_queue_sizing", &CompileOptions::automatic_queue_sizing)
       .def_rw("cuda_execution", &CompileOptions::cuda_execution)
       .def_rw("opaque_object_payloads", &CompileOptions::opaque_object_payloads)
-      .def_rw("serialization_domain_splits", &CompileOptions::serialization_domain_splits);
+      .def_rw("serialization_domain_splits", &CompileOptions::serialization_domain_splits)
+      .def_rw("missing_tensor_evidence", &CompileOptions::missing_tensor_evidence)
+      .def_rw("missing_field_evidence", &CompileOptions::missing_field_evidence)
+      .def_rw("require_explicit_clock", &CompileOptions::require_explicit_clock);
 
   for (const char* name :
        {"ParamStorageMode", "ParamRuntimeUpdatePolicy", "ParamExhaustionPolicy"}) {
@@ -1094,12 +1114,13 @@ void init_plan(nb::module_& module) {
               &TensorByteSpanDerivationPlanRecord::resolved_max_staging_byte_span)
       .def_ro("update_disposition", &TensorByteSpanDerivationPlanRecord::update_disposition);
 
-  auto memory_kind_update_type =
-      python::bind_enum_in_module<TensorMemoryKindDerivationUpdateDisposition>(
-          module, "holoscan.execution", "TensorMemoryKindDerivationUpdateDisposition");
-  memory_kind_update_type
-      .value("FROZEN_COMPILE_TIME", TensorMemoryKindDerivationUpdateDisposition::kFrozenCompileTime)
-      .value("RECOMPILE_REQUIRED", TensorMemoryKindDerivationUpdateDisposition::kRecompileRequired);
+  // One fact-neutral enum serves every Parameter-derived fact record except byte spans.
+  python::bind_enum_in_module<TensorFactDerivationUpdateDisposition>(
+      module, "holoscan.execution", "TensorFactDerivationUpdateDisposition")
+      .value("FROZEN_COMPILE_TIME", TensorFactDerivationUpdateDisposition::kFrozenCompileTime)
+      .value("RECOMPILE_REQUIRED", TensorFactDerivationUpdateDisposition::kRecompileRequired);
+  module.attr("TensorMemoryKindDerivationUpdateDisposition") =
+      module.attr("TensorFactDerivationUpdateDisposition");
   python::bind_class_in_module<TensorMemoryKindDerivationPlanRecord>(
       module,
       "holoscan.execution",
@@ -1114,6 +1135,17 @@ void init_plan(nb::module_& module) {
       .def_ro("parameter_path", &TensorMemoryKindDerivationPlanRecord::parameter_path)
       .def_ro("resolved_memory_kind", &TensorMemoryKindDerivationPlanRecord::resolved_memory_kind)
       .def_ro("update_disposition", &TensorMemoryKindDerivationPlanRecord::update_disposition);
+  python::bind_class_in_module<TensorDtypeDerivationPlanRecord>(
+      module, "holoscan.execution", "TensorDtypeDerivation", doc::plan::kTensorDtypeDerivation)
+      .def_prop_ro(
+          "output",
+          [](const TensorDtypeDerivationPlanRecord& value) { return value.output.value(); })
+      .def_ro("field_id", &TensorDtypeDerivationPlanRecord::field_id)
+      .def_ro("tensor_index", &TensorDtypeDerivationPlanRecord::tensor_index)
+      .def_ro("parameter_schema_id", &TensorDtypeDerivationPlanRecord::parameter_schema_id)
+      .def_ro("parameter_path", &TensorDtypeDerivationPlanRecord::parameter_path)
+      .def_ro("resolved_dtype", &TensorDtypeDerivationPlanRecord::resolved_dtype)
+      .def_ro("update_disposition", &TensorDtypeDerivationPlanRecord::update_disposition);
 
   // `__dict__` holds the Plan's own owner set for Python constructor callbacks.
   python::bind_class_in_module<ExecutionPlan>(
@@ -1178,6 +1210,32 @@ void init_plan(nb::module_& module) {
           nb::arg("field_id").none() = nb::none(),
           nb::arg("tensor_index").none() = nb::none(),
           doc::plan::kFindTensorMemoryKindDerivation)
+      .def_prop_ro("tensor_dtype_derivations",
+                   [](const ExecutionPlan& plan) {
+                     const auto records = plan.tensor_dtype_derivations();
+                     return std::vector<TensorDtypeDerivationPlanRecord>{records.begin(),
+                                                                         records.end()};
+                   })
+      .def(
+          "find_tensor_dtype_derivation",
+          [](const ExecutionPlan& plan,
+             const std::string& operator_path,
+             const std::string& output_name,
+             std::optional<std::uint16_t>
+                 field_id,
+             std::optional<std::uint16_t>
+                 tensor_index) -> std::optional<TensorDtypeDerivationPlanRecord> {
+            const auto* record = plan.find_tensor_dtype_derivation(
+                operator_path, output_name, field_id, tensor_index);
+            return record == nullptr ? std::nullopt
+                                     : std::optional<TensorDtypeDerivationPlanRecord>{*record};
+          },
+          nb::arg("operator_path"),
+          nb::arg("output_name"),
+          nb::kw_only(),
+          nb::arg("field_id").none() = nb::none(),
+          nb::arg("tensor_index").none() = nb::none(),
+          doc::plan::kFindTensorDtypeDerivation)
       .def("json", [](const ExecutionPlan& plan) { return std::string{plan.json()}; })
       .def("summary", &plan_summary)
       .def("require_no_errors", &ExecutionPlan::require_no_errors)

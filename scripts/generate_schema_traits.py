@@ -264,6 +264,12 @@ def native_preparation_inventory(
                 containers[path] = "max_bytes"
                 continue
             if base == "Vector":
+                if element == "Obj":
+                    # The owning codec takes these; prepared storage still needs
+                    # an element bound kind, which is the follow-up stage.
+                    raise GenerationError(
+                        f"{location}: vectors of structs or tables cannot use prepared storage"
+                    )
                 if element not in SCALARS and element != "String":
                     raise GenerationError(f"{location}: only scalar/string vectors are prepared")
                 containers[path] = "max_elements"
@@ -818,14 +824,17 @@ ORDINARY = Template(r"""/*
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
 
+#include <holoscan/core/schema_field.hpp>
 $bfbs_api_include#include <holoscan/schema/flatbuffer_schema_package.hpp>
 
 #include "$header"$bfbs_embed_include
 
+$selector
 namespace holoscan::schema {
 
 template <>
@@ -841,6 +850,7 @@ $bfbs_binding  static constexpr std::uint32_t compatibility_epoch = ${epoch}U;
       make_schema_identity(family_identity, file_identifier);
   static constexpr std::size_t max_serialized_size = ${maximum}U;
   static constexpr bool descriptor_tensor = false;
+$enum_field_reader
 };
 
 }  // namespace holoscan::schema
@@ -957,7 +967,125 @@ def merge_fragments(target: Fragments, source: Fragments) -> None:
     target.assign += source.assign
 
 
+def struct_vector_codec(
+    native: str, accessor: str, path: str, *, prefix: str, local: str, cursor: str
+) -> Fragments:
+    """Decode fragments for a vector whose elements are FlatBuffers structs.
+
+    The object API stores these as ``std::vector<Struct>`` and the wire form is a
+    contiguous inline block, so this is the scalar-vector path with an element
+    copy where that path has a cast: ``Get`` on a struct vector returns a pointer
+    into the block rather than a value. Elements are dense and inline, so unlike
+    a string or table vector there is no per-element null to reject.
+    """
+    result = Fragments()
+    result.reset = f"{prefix}{native}.clear();\n"
+    result.validate = (
+        f"{prefix}if (const auto* {local} = {accessor}();\n"
+        f"{prefix}    {local} != nullptr && {local}->size() > kMetadataCapacity) {{\n"
+        f"{prefix}  return holoscan::make_unexpected(holoscan::Error{{\n"
+        f"{prefix}      holoscan::ErrorCode::kProtocolError,\n"
+        f'{prefix}      "{cpp_string(path)}: vector exceeds descriptor metadata capacity"}});\n'
+        f"{prefix}}}\n"
+    )
+    result.assign = (
+        f"{prefix}if (const auto* {local} = {accessor}(); {local} != nullptr) {{\n"
+        f"{prefix}  {native}.resize({local}->size());\n"
+        f"{prefix}  for (flatbuffers::uoffset_t {cursor} = 0U; "
+        f"{cursor} < {local}->size(); ++{cursor}) {{\n"
+        f"{prefix}    {native}[{cursor}] = *{local}->Get({cursor});\n"
+        f"{prefix}  }}\n"
+        f"{prefix}}} else {{\n"
+        f"{prefix}  {native}.clear();\n"
+        f"{prefix}}}\n"
+    )
+    return result
+
+
+def table_vector_codec(
+    model: Model,
+    element_index: int,
+    native: str,
+    accessor: str,
+    path: str,
+    ancestors: tuple[int, ...],
+    *,
+    prefix: str,
+    local: str,
+    cursor: str,
+    tag: str,
+) -> Fragments:
+    """Decode fragments for a vector whose elements are FlatBuffers tables.
+
+    Each element is an offset to an independently laid out table, so unlike the
+    struct form there is no block to copy: every element is walked by the same
+    nested-table codec used for a single table field, re-entered from inside the
+    loop body. Validation and assignment need separate loops because the
+    generated codec emits all validation before any mutation.
+    """
+    element_object = model.objects[element_index]
+    native_type = f"{cpp_type(element_object.name)}T"
+    element_root = f"element_root{tag}"
+    child = nested_codec(
+        model,
+        element_index,
+        f"{native}[{cursor}]->",
+        f"{element_root}->",
+        path,
+        ancestors,
+        indent=len(prefix) + 4,
+        tag=f"{tag}_{element_index}",
+    )
+    loop = (
+        f"{prefix}  for (flatbuffers::uoffset_t {cursor} = 0U; "
+        f"{cursor} < {local}->size(); ++{cursor}) {{\n"
+    )
+    missing = (
+        f"{prefix}    if ({element_root} == nullptr) {{\n"
+        f"{prefix}      return holoscan::make_unexpected(holoscan::Error{{\n"
+        f"{prefix}          holoscan::ErrorCode::kProtocolError,\n"
+        f'{prefix}          "{cpp_string(path)}: table-vector element is missing"}});\n'
+        f"{prefix}    }}\n"
+    )
+    result = Fragments()
+    # Elements do not exist until assignment creates them, so there is nothing for
+    # prepare to reserve here; child.prepare is deliberately dropped.
+    result.reset = f"{prefix}{native}.clear();\n"
+    result.validate = (
+        f"{prefix}if (const auto* {local} = {accessor}();\n"
+        f"{prefix}    {local} != nullptr && {local}->size() > kMetadataCapacity) {{\n"
+        f"{prefix}  return holoscan::make_unexpected(holoscan::Error{{\n"
+        f"{prefix}      holoscan::ErrorCode::kProtocolError,\n"
+        f'{prefix}      "{cpp_string(path)}: vector exceeds descriptor metadata capacity"}});\n'
+        f"{prefix}}}\n"
+        f"{prefix}if (const auto* {local} = {accessor}(); {local} != nullptr) {{\n"
+        f"{loop}"
+        f"{prefix}    const auto* {element_root} = {local}->Get({cursor});\n"
+        f"{missing}"
+        f"{child.validate}"
+        f"{prefix}  }}\n"
+        f"{prefix}}}\n"
+    )
+    result.assign = (
+        f"{prefix}if (const auto* {local} = {accessor}(); {local} != nullptr) {{\n"
+        f"{prefix}  {native}.resize({local}->size());\n"
+        f"{loop}"
+        f"{prefix}    const auto* {element_root} = {local}->Get({cursor});\n"
+        f"{missing}"
+        f"{prefix}    if (!{native}[{cursor}]) {{\n"
+        f"{prefix}      {native}[{cursor}] = std::make_shared<{native_type}>();\n"
+        f"{prefix}    }}\n"
+        f"{child.assign}"
+        f"{prefix}  }}\n"
+        f"{prefix}}} else {{\n"
+        f"{prefix}  {native}.clear();\n"
+        f"{prefix}}}\n"
+    )
+    return result
+
+
 def value_field_codec(
+    model: Model,
     field: Field,
     native: str,
     accessor: str,
@@ -966,16 +1094,25 @@ def value_field_codec(
     indent: int,
     local: str,
     nested: bool,
+    ancestors: tuple[int, ...],
+    tag: str = "",
 ) -> Fragments:
     """Emit the shared scalar, string, and vector native-value codec fragments."""
     prefix = " " * indent
-    base, element = field.type.base, field.type.element
+    # Tagging the loop cursor keeps a vector inside a table-vector element from
+    # shadowing the element loop's own cursor.
+    cursor = f"index{tag}"
+    base, element, index = field.type.base, field.type.element, field.type.index
     result = Fragments()
     if base in SCALARS:
         default = scalar_default(field, path)
         result.reset = (
-            f"{prefix}{native} =\n"
-            f"{prefix}    static_cast<std::remove_cvref_t<decltype({native})>>({default});\n"
+            f"{prefix}{native} = {{}};\n"
+            if field.optional
+            else (
+                f"{prefix}{native} =\n"
+                f"{prefix}    static_cast<std::remove_cvref_t<decltype({native})>>({default});\n"
+            )
         )
         result.assign = f"{prefix}{native} = {accessor}();\n"
         return result
@@ -1000,11 +1137,33 @@ def value_field_codec(
     if base != "Vector":
         raise AssertionError(f"{path}: value_field_codec received unsupported base type '{base}'")
     if element == "Obj":
-        noun = "nested vectors" if nested else "vectors"
-        raise GenerationError(
-            f"{path}: {noun} of tables or structs are unsupported "
-            "by descriptor traits generation"
-            + ("" if nested else "; provide a hand-written standard codec")
+        check_object(model, index, f"{path}: vector element type index '{index}' is invalid")
+        element_object = model.objects[index]
+        if element_object.name == "holoscan.schema.Tensor":
+            # Runtime carriage finds Tensors by a direct root field id, so one
+            # reached only through a vector index has no id to be found by.
+            raise GenerationError(
+                f"{path}: Tensor fields must be direct members of the descriptor root "
+                "so their canonical field ids remain available to Runtime carriage"
+            )
+        if not element_object.is_struct:
+            return table_vector_codec(
+                model,
+                index,
+                native,
+                accessor,
+                path,
+                ancestors,
+                prefix=prefix,
+                local=local,
+                cursor=cursor,
+                tag=tag,
+            )
+        # Elements sit inline in the metadata envelope, so they are bound by the
+        # same alignment as a nested struct field.
+        check_alignment(model, index, path)
+        return struct_vector_codec(
+            native, accessor, path, prefix=prefix, local=local, cursor=cursor
         )
     if element in {"Union", "UType"}:
         noun = "nested vector element type" if nested else "vectors of unions"
@@ -1029,9 +1188,9 @@ def value_field_codec(
     if element == "String":
         result.validate += (
             f"{prefix}if (const auto* {local} = {accessor}(); {local} != nullptr) {{\n"
-            f"{prefix}  for (flatbuffers::uoffset_t index = 0U; "
-            f"index < {local}->size(); ++index) {{\n"
-            f"{prefix}    const auto* element = {local}->Get(index);\n"
+            f"{prefix}  for (flatbuffers::uoffset_t {cursor} = 0U; "
+            f"{cursor} < {local}->size(); ++{cursor}) {{\n"
+            f"{prefix}    const auto* element = {local}->Get({cursor});\n"
             f"{prefix}    if (element == nullptr || element->size() > kMetadataCapacity) {{\n"
             f"{prefix}      return holoscan::make_unexpected(holoscan::Error{{\n"
             f"{prefix}          holoscan::ErrorCode::kProtocolError,\n"
@@ -1043,10 +1202,10 @@ def value_field_codec(
         result.assign = (
             f"{prefix}if (const auto* {local} = {accessor}(); {local} != nullptr) {{\n"
             f"{prefix}  {native}.resize({local}->size());\n"
-            f"{prefix}  for (flatbuffers::uoffset_t index = 0U; "
-            f"index < {local}->size(); ++index) {{\n"
-            f"{prefix}    const auto* element = {local}->Get(index);\n"
-            f"{prefix}    {native}[index].assign(element->c_str(), element->size());\n"
+            f"{prefix}  for (flatbuffers::uoffset_t {cursor} = 0U; "
+            f"{cursor} < {local}->size(); ++{cursor}) {{\n"
+            f"{prefix}    const auto* element = {local}->Get({cursor});\n"
+            f"{prefix}    {native}[{cursor}].assign(element->c_str(), element->size());\n"
             f"{prefix}  }}\n"
             f"{prefix}}} else {{\n"
             f"{prefix}  {native}.clear();\n"
@@ -1056,10 +1215,10 @@ def value_field_codec(
         result.assign = (
             f"{prefix}if (const auto* {local} = {accessor}(); {local} != nullptr) {{\n"
             f"{prefix}  {native}.resize({local}->size());\n"
-            f"{prefix}  for (flatbuffers::uoffset_t index = 0U; "
-            f"index < {local}->size(); ++index) {{\n"
-            f"{prefix}    {native}[index] = static_cast<typename "
-            f"std::remove_cvref_t<decltype({native})>::value_type>({local}->Get(index));\n"
+            f"{prefix}  for (flatbuffers::uoffset_t {cursor} = 0U; "
+            f"{cursor} < {local}->size(); ++{cursor}) {{\n"
+            f"{prefix}    {native}[{cursor}] = static_cast<typename "
+            f"std::remove_cvref_t<decltype({native})>::value_type>({local}->Get({cursor}));\n"
             f"{prefix}  }}\n"
             f"{prefix}}} else {{\n"
             f"{prefix}  {native}.clear();\n"
@@ -1075,13 +1234,24 @@ def nested_codec(
     root_prefix: str,
     path: str,
     ancestors: tuple[int, ...],
+    *,
+    indent: int = 6,
+    tag: str = "",
 ) -> Fragments:
+    """Emit the codec fragments for one nested table.
+
+    ``indent`` and ``tag`` exist so a table-vector element can reuse this walk
+    from inside a loop body: the body is one level deeper, and its locals must
+    not shadow the ones the enclosing table already declared.
+    """
     if object_index in ancestors:
         raise GenerationError(
             f"{path}: recursive tables are unsupported by descriptor traits generation; "
             "provide a hand-written standard codec"
         )
     ancestors = (*ancestors, object_index)
+    prefix = " " * indent
+    outer = " " * (indent - 2)
     result = Fragments()
     for field in model.objects[object_index].fields:
         name = field.name
@@ -1095,13 +1265,16 @@ def nested_codec(
             merge_fragments(
                 result,
                 value_field_codec(
+                    model,
                     field,
                     native,
                     f"{root_prefix}{member}",
                     nested_path,
-                    indent=6,
-                    local="nested_field",
+                    indent=indent,
+                    local=f"nested_field{tag}",
                     nested=True,
+                    ancestors=ancestors,
+                    tag=tag,
                 ),
             )
         elif base == "Obj":
@@ -1118,41 +1291,51 @@ def nested_codec(
             referenced = cpp_type(object_.name)
             native_type = referenced if object_.is_struct else f"{referenced}T"
             if object_.is_struct:
+                local = f"nested_field{tag}"
                 result.reset += (
-                    f"      if ({native}) {{\n        *{native} = {native_type}{{}};\n      }}\n"
+                    f"{prefix}if ({native}) {{\n"
+                    f"{prefix}  *{native} = {native_type}{{}};\n"
+                    f"{prefix}}}\n"
                 )
                 result.assign += (
-                    f"      if (const auto* nested_field = {root_prefix}{member}(); "
-                    "nested_field != nullptr) {\n"
-                    f"        if (!{native}) {{\n"
-                    f"          {native} = std::make_shared<{native_type}>();\n"
-                    "        }\n"
-                    f"        *{native} = *nested_field;\n"
-                    "      } else {\n"
-                    f"        {native}.reset();\n"
-                    "      }\n"
+                    f"{prefix}if (const auto* {local} = {root_prefix}{member}(); "
+                    f"{local} != nullptr) {{\n"
+                    f"{prefix}  if (!{native}) {{\n"
+                    f"{prefix}    {native} = std::make_shared<{native_type}>();\n"
+                    f"{prefix}  }}\n"
+                    f"{prefix}  *{native} = *{local};\n"
+                    f"{prefix}}} else {{\n"
+                    f"{prefix}  {native}.reset();\n"
+                    f"{prefix}}}\n"
                 )
             else:
-                variable = f"nested_object_{index}"
+                variable = f"nested_object_{index}{tag}"
                 child = nested_codec(
-                    model, index, f"{native}->", f"{variable}->", nested_path, ancestors
+                    model,
+                    index,
+                    f"{native}->",
+                    f"{variable}->",
+                    nested_path,
+                    ancestors,
+                    indent=indent,
+                    tag=tag,
                 )
-                result.prepare += f"    if ({native}) {{\n{child.prepare}    }}\n"
-                result.reset += f"      if ({native}) {{\n{child.reset}      }}\n"
+                result.prepare += f"{outer}if ({native}) {{\n{child.prepare}{outer}}}\n"
+                result.reset += f"{prefix}if ({native}) {{\n{child.reset}{prefix}}}\n"
                 result.validate += (
-                    f"      if (const auto* {variable} = {root_prefix}{member}(); "
-                    f"{variable} != nullptr) {{\n{child.validate}      }}\n"
+                    f"{prefix}if (const auto* {variable} = {root_prefix}{member}(); "
+                    f"{variable} != nullptr) {{\n{child.validate}{prefix}}}\n"
                 )
                 result.assign += (
-                    f"      if (const auto* {variable} = {root_prefix}{member}(); "
+                    f"{prefix}if (const auto* {variable} = {root_prefix}{member}(); "
                     f"{variable} != nullptr) {{\n"
-                    f"        if (!{native}) {{\n"
-                    f"          {native} = std::make_shared<{native_type}>();\n"
-                    "        }\n"
+                    f"{prefix}  if (!{native}) {{\n"
+                    f"{prefix}    {native} = std::make_shared<{native_type}>();\n"
+                    f"{prefix}  }}\n"
                     f"{child.assign}"
-                    "      } else {\n"
-                    f"        {native}.reset();\n"
-                    "      }\n"
+                    f"{prefix}}} else {{\n"
+                    f"{prefix}  {native}.reset();\n"
+                    f"{prefix}}}\n"
                 )
         else:
             raise GenerationError(
@@ -1162,9 +1345,116 @@ def nested_codec(
     return result
 
 
+def reaches_table_vector(model: Model, object_index: int, seen: tuple[int, ...]) -> bool:
+    """Report whether a vector of tables is reachable from ``object_index``.
+
+    Only schemas that can carry a null element need an encode preflight, so this
+    keeps the emitted codec byte-identical for every other shape.
+    """
+    if object_index in seen:
+        return False
+    seen = (*seen, object_index)
+    for field in model.objects[object_index].fields:
+        type_ = field.type
+        if type_.base not in {"Obj", "Vector"} or (
+            type_.base == "Vector" and type_.element != "Obj"
+        ):
+            continue
+        check_object(model, type_.index, f"{field.name}: object type index is invalid")
+        if model.objects[type_.index].is_struct:
+            continue
+        if type_.base == "Vector":
+            return True
+        if reaches_table_vector(model, type_.index, seen):
+            return True
+    return False
+
+
+def null_preflight(
+    model: Model,
+    object_index: int,
+    native_prefix: str,
+    path: str,
+    *,
+    indent: int,
+    depth: int,
+    separator: str = ".",
+) -> str:
+    """Emit statements rejecting null table-vector elements anywhere under ``native_prefix``.
+
+    A null element cannot be expressed as a table offset, and the generated
+    per-element ``Pack`` dereferences the element rather than checking it, so a
+    null below the root would fault instead of returning. Encode therefore walks
+    the whole native value before building any offset and fails on the first
+    null it finds, at any depth.
+    """
+    prefix = " " * indent
+    # The cursor is tagged by depth so an element loop nested inside another one
+    # does not shadow the cursor its enclosing loop already declared.
+    cursor = "element" if depth == 0 else f"element_{depth + 1}"
+    result = ""
+    for field in model.objects[object_index].fields:
+        type_ = field.type
+        if type_.base not in {"Obj", "Vector"} or (
+            type_.base == "Vector" and type_.element != "Obj"
+        ):
+            continue
+        nested_path = f"{path}{separator}{field.name}"
+        check_object(model, type_.index, f"{nested_path}: object type index is invalid")
+        if model.objects[type_.index].is_struct:
+            continue
+        native = f"{native_prefix}{cpp_field_name(field.name)}"
+        if type_.base == "Obj":
+            if not reaches_table_vector(model, type_.index, ()):
+                continue
+            body = null_preflight(
+                model, type_.index, f"{native}->", nested_path, indent=indent + 2, depth=depth
+            )
+            result += f"{prefix}if ({native}) {{\n{body}{prefix}}}\n"
+            continue
+        body = null_preflight(
+            model, type_.index, f"{cursor}->", nested_path, indent=indent + 2, depth=depth + 1
+        )
+        result += (
+            f"{prefix}for (const auto& {cursor} : {native}) {{\n"
+            f"{prefix}  if (!{cursor}) {{\n"
+            f"{prefix}    return holoscan::make_unexpected(holoscan::Error{{\n"
+            f"{prefix}        holoscan::ErrorCode::kProtocolError,\n"
+            f'{prefix}        "{cpp_string(nested_path)}: table-vector element is null"}});\n'
+            f"{prefix}  }}\n"
+            f"{body}"
+            f"{prefix}}}\n"
+        )
+    return result
+
+
+def vector_encode(model: Model, element: str, index: int, member: str, name: str, path: str) -> str:
+    """Return the builder expression that encodes a vector field.
+
+    Table elements are packed one at a time from the object API, which has no
+    bulk form for a vector of offsets; `null_preflight` has already rejected the
+    null elements that the per-element ``Pack`` would otherwise dereference.
+    """
+    if element != "Obj" or model.objects[index].is_struct:
+        return vector_expression(element, index, member, path)
+    referenced = cpp_type(model.objects[index].name)
+    cursor = f"_{name}_index"
+    return (
+        f"builder.CreateVector<flatbuffers::Offset<{referenced}>>(\n"
+        f"            value.{member}.size(),\n"
+        f"            [&builder, &value](std::size_t {cursor}) {{\n"
+        f"              return {referenced}::Pack(builder, value.{member}[{cursor}].get());\n"
+        "            })"
+    )
+
+
 def vector_expression(element: str, index: int, member: str, path: str) -> str:
     if element == "String":
         return f"builder.CreateVectorOfStrings(value.{member})"
+    if element == "Obj":
+        # vector_encode routes table elements elsewhere, so only the struct form
+        # reaches here and it encodes directly from the object-API vector.
+        return f"builder.CreateVectorOfStructs(value.{member})"
     if index < 0:
         return f"builder.CreateVector(value.{member})"
     wire_types = {
@@ -1255,6 +1545,7 @@ def descriptor_fragments(
             merge_fragments(
                 codec,
                 value_field_codec(
+                    model,
                     field,
                     f"value.{member}",
                     f"root.{member}",
@@ -1262,6 +1553,7 @@ def descriptor_fragments(
                     indent=4,
                     local="field",
                     nested=False,
+                    ancestors=(model.root_index,),
                 ),
             )
             if base == "String":
@@ -1271,7 +1563,7 @@ def descriptor_fragments(
                     f"        : builder.CreateString(value.{member});\n"
                 )
             elif base == "Vector":
-                expression = vector_expression(element, index, member, path)
+                expression = vector_encode(model, element, index, member, name, path)
                 encode_offsets += (
                     f"    using _{name}_offset_type = decltype({expression});\n"
                     f"    const _{name}_offset_type _{name} = value.{member}.empty()\n"
@@ -1339,10 +1631,32 @@ def descriptor_fragments(
                 f"{path}: object-API base type '{base}' is unsupported "
                 "by descriptor traits generation; provide a hand-written standard codec"
             )
-        encode_adds += (
-            f"    root_builder.add_{member}(value.{member});\n"
-            if base in SCALARS and not is_tensor
-            else f"    root_builder.add_{member}(_{name});\n"
+        if base in SCALARS and field.optional:
+            encode_adds += (
+                f"    if (value.{member}) {{\n"
+                f"      root_builder.add_{member}(*value.{member});\n"
+                "    }\n"
+            )
+        else:
+            encode_adds += (
+                f"    root_builder.add_{member}(value.{member});\n"
+                if base in SCALARS and not is_tensor
+                else f"    root_builder.add_{member}(_{name});\n"
+            )
+    if reaches_table_vector(model, model.root_index, ()):
+        # The preflight has to run before the first offset is built, so it leads
+        # the encode body rather than sitting beside the field it guards.
+        encode_offsets = (
+            null_preflight(
+                model,
+                model.root_index,
+                "value.",
+                args.root_logical_path,
+                indent=4,
+                depth=0,
+                separator=":",
+            )
+            + encode_offsets
         )
     return assertions, codec, encode_offsets, encode_adds
 
@@ -1386,6 +1700,112 @@ def selector(native: str, names: list[str], ids: list[int]) -> str:
     if namespace is None:
         return declaration + "\n"
     return f"namespace {namespace} {{\n\n{declaration}\n}}  // namespace {namespace}\n\n"
+
+
+# Largest enum value a port field constraint can name (one bit per value).
+MAXIMUM_CONSTRAINED_ENUM_VALUE = 63
+
+
+def constrained_enum_fields(model: Model) -> list[tuple[Field, Enum]]:
+    """Return root enum fields whose values fit a port field constraint, by field id."""
+    result = []
+    for field in sorted(model.root.fields, key=lambda item: item.field_id or 0):
+        # Optional enums have no value-set absence semantics. A union's type field selects a
+        # member rather than describing data; neither exposes a constrainable field.
+        if (
+            field.deprecated
+            or field.optional
+            or field.field_id is None
+            or field.type.base not in SCALARS
+            or field.type.base == "UType"
+        ):
+            continue
+        enum = enum_at(model, field.type.index, f"{model.root.name}.{field.name}")
+        if (
+            enum is None
+            or enum.bit_flags
+            or any(not 0 <= value.value <= MAXIMUM_CONSTRAINED_ENUM_VALUE for value in enum.values)
+        ):
+            continue
+        result.append((field, enum))
+    return result
+
+
+def enum_field_selector(model: Model, native: str) -> str:
+    """Emit selectors for root enum fields whose values fit a port field constraint."""
+    entries = ""
+    for field, enum in constrained_enum_fields(model):
+        namespace, short = qualified_cpp_name(cpp_type(enum.name))
+        qualified = f"{namespace}::" if namespace else ""
+        enum_type = f"{qualified}{short}"
+        entries += (
+            "  inline static constexpr "
+            f"holoscan::SchemaEnumFieldSelector<{native}, {enum_type}> "
+            f'{cpp_field_name(field.name)}{{{field.field_id}U, "{cpp_string(field.name)}", '
+            f"&{qualified}EnumName{short}}};\n"
+        )
+    if not entries:
+        return ""
+    namespace, short = qualified_cpp_name(native)
+    declaration = f"struct {short.removesuffix('T')}Fields {{\n{entries}}};\n"
+    if namespace is None:
+        return declaration + "\n"
+    return f"namespace {namespace} {{\n\n{declaration}\n}}  // namespace {namespace}\n\n"
+
+
+def enum_field_reader(model: Model, native: str) -> str:
+    """Emit a reader for the constrained root enum fields, so emits can be checked by field id."""
+    cases = "".join(
+        f"      case {field.field_id}U:\n"
+        f"        *value = static_cast<std::int64_t>(source.{cpp_field_name(field.name)});\n"
+        "        return true;\n"
+        for field, _ in constrained_enum_fields(model)
+    )
+    if not cases:
+        return ""
+    fields = constrained_enum_fields(model)
+    names = ""
+    descriptors = ""
+    for field, enum in fields:
+        namespace, short = qualified_cpp_name(cpp_type(enum.name))
+        qualified = f"{namespace}::" if namespace else ""
+        function = f"{cpp_field_name(field.name)}_value_name"
+        enum_type = f"{qualified}{short}"
+        names += (
+            f"\n  [[nodiscard]] static const char* {function}(\n"
+            "      const std::uint32_t value) noexcept {\n"
+            f"    return value > {MAXIMUM_CONSTRAINED_ENUM_VALUE}U\n"
+            '               ? ""\n'
+            f"               : {qualified}EnumName{short}(static_cast<{enum_type}>(value));\n"
+            "  }\n"
+        )
+        descriptors += (
+            f"      holoscan::SchemaEnumFieldDescriptor{{{field.field_id}U, "
+            f'"{cpp_string(field.name)}", &{function}}},\n'
+        )
+    table = (
+        "\n  /// Constrainable enum fields, for bindings that name fields at run time.\n"
+        f"  static constexpr std::array<holoscan::SchemaEnumFieldDescriptor, {len(fields)}> "
+        "enum_fields{\n"
+        f"{descriptors}"
+        "  };\n"
+    )
+    return (
+        names
+        + table
+        + (
+            "\n  /// @brief Read one constrained enum field by FlatBuffers field id.\n"
+            "  [[nodiscard]] static bool enum_field_value(\n"
+            f"      const {native}& source, const std::uint16_t field_id,\n"
+            "      std::int64_t* value) noexcept {\n"
+            "    switch (field_id) {\n"
+            f"{cases}"
+            "      default:\n"
+            "        return false;\n"
+            "    }\n"
+            "  }\n"
+        )
+    )
 
 
 def metadata_clone_qualified(args: Args, model: Model) -> bool:
@@ -1509,6 +1929,7 @@ DESCRIPTOR = Template(r"""/*
 #include <string_view>
 #include <type_traits>
 
+#include <holoscan/core/schema_field.hpp>
 #include <holoscan/core/tensor_field.hpp>
 $bfbs_api_include#include <holoscan/schema/flatbuffer_schema_package.hpp>
 
@@ -1537,7 +1958,7 @@ $tensor_ids  };
   static constexpr std::array<std::string_view, $tensor_count> tensor_field_names{
 $tensor_names  };
   static constexpr std::size_t tensor_count = ${tensor_count}U;
-
+$enum_field_reader
 $native_accessor
 $metadata_clone
 };
@@ -1661,7 +2082,8 @@ def generate_descriptor(args: Args, model: Model, prepared_storage: str = "") ->
         tensor_count=count,
         tensor_ids="".join(f"    {field_id}U,\n" for field_id in ids),
         tensor_names="".join(f'    "{name}",\n' for name in names),
-        selector=selector(native, names, ids),
+        selector=selector(native, names, ids) + enum_field_selector(model, native),
+        enum_field_reader=enum_field_reader(model, native),
         tensor_accessors=accessors,
         assertions=assertions,
         native_accessor=native_accessor(native, names),
@@ -1725,7 +2147,8 @@ def reachable_python_objects(model: Model) -> list[int]:
                     check_object(model, child, "Python schema vector object reference is invalid")
                     if not model.objects[child].is_struct:
                         raise GenerationError(
-                            f"{path}: vectors of tables are unsupported by Python schema generation"
+                            f"{path}: vectors of tables are unsupported by Python schema "
+                            "generation; only the C++ descriptor codec supports them"
                         )
                     visit(child)
                 elif element not in SCALARS | {"String"}:
@@ -2112,7 +2535,10 @@ def cpp_python_adapter(model: Model) -> str:
                 if element == "Obj":
                     child_object = model.objects[child]
                     if not child_object.is_struct:
-                        raise GenerationError(f"{path}: vectors of tables are unsupported")
+                        raise GenerationError(
+                            f"{path}: vectors of tables are unsupported by Python schema "
+                            "generation; only the C++ descriptor codec supports them"
+                        )
                     to_fields += (
                         f"      auto converted = to_foreign_{child}(element);\n"
                         "      if (!converted) {\n"
@@ -2557,7 +2983,17 @@ def python_fixed_array_element_type(model: Model, field: Field) -> tuple[str, bo
 def validate_python_bound_names(names: list[str], external: dict[str, str]) -> None:
     """Reject public and imported spellings that would overwrite one another."""
     bound_names = names + [python_name(name) for name in external]
-    stub_helper_names = {"Any", "ClassVar", "Final", "IntEnum", "IntFlag", "Mapping", "_builtins"}
+    stub_helper_names = {
+        "Any",
+        "ClassVar",
+        "Final",
+        "IntEnum",
+        "IntFlag",
+        "Mapping",
+        "Self",
+        "sys",
+        "_builtins",
+    }
     reserved_names = sorted(stub_helper_names.intersection(bound_names))
     if reserved_names:
         raise GenerationError(
@@ -2844,6 +3280,11 @@ def python_schema_stub(args: Args, model: Model) -> str:
             for field in fields
         )
         members = "    __match_args__: ClassVar[tuple[str, ...]]\n"
+        # Dataclasses add this protocol on the consumer's Python, not the generator's Python.
+        members += (
+            "    if sys.version_info >= (3, 13):\n"
+            "        def __replace__(self, /, **changes: Any) -> Self: ...\n"
+        )
         if not object_.is_struct:
             members += "    __hash__: ClassVar[None]  # type: ignore[assignment]\n"
         if index == model.root_index:
@@ -2875,7 +3316,8 @@ def python_schema_stub(args: Args, model: Model) -> str:
         "# Generated by holoscan_add_flatbuffer_schema(PYTHON). Do not edit.\n\n"
         "import builtins as _builtins\n"
         "from enum import IntEnum, IntFlag\n"
-        "from typing import Any, Any as _Any, ClassVar, Final, Mapping\n"
+        "import sys\n"
+        "from typing import Any, Any as _Any, ClassVar, Final, Mapping, Self\n"
         f"{imports}\n"
         f"{constants}{enums}{classes}"
         f"__all__ = {exports!r}\n"
@@ -3155,7 +3597,7 @@ def generate_prepared_storage(model: Model, policy: NativePreparationPolicy) -> 
 #include <holoscan/schema/prepared_schema_runtime.hpp>
 
 namespace {package}::detail {{
-{codec_declaration}static_assert({maximum}ULL <= std::numeric_limits<std::size_t>::max(),
+{codec_declaration}static_assert({maximum}ULL <= (std::numeric_limits<std::size_t>::max)(),
               "native bounds exceed size_t");
 struct GeneratedPreparedStorage {{
   void prepare([[maybe_unused]] {native}& value,
@@ -3262,7 +3704,14 @@ def main() -> int:
                     "holoscan.schema.Tensor field"
                 )
             reject_tensor(model)
-            contents = ORDINARY.substitute(substitutions(args, model)) + prepared_storage
+            contents = (
+                ORDINARY.substitute(
+                    substitutions(args, model),
+                    selector=enum_field_selector(model, f"{cpp_type(model.root_name)}T"),
+                    enum_field_reader=enum_field_reader(model, f"{cpp_type(model.root_name)}T"),
+                )
+                + prepared_storage
+            )
         if args.python_output is not None:
             assert args.python_registration_output is not None
             assert args.python_stub_output is not None

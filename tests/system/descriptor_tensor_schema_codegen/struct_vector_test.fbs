@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+include "tensor.fbs";
+
+namespace app3p;
+
+struct PlaneLayout {
+  offset: ulong;
+  stride: uint;
+}
+
+table PlaneGroup {
+  label: string (id: 0);
+  layouts: [PlaneLayout] (id: 1);
+}
+
+table StructVectorFrame {
+  layouts: [PlaneLayout] (id: 0);
+  group: PlaneGroup (id: 1);
+  frame: holoscan.schema.Tensor (id: 2);
+}
+
+root_type StructVectorFrame;
+file_identifier "SVF1";

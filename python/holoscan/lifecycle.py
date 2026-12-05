@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Graph lifecycle authoring values."""
+"""Graph lifecycle authoring, restart admission, and run-scoped control values."""
 
 from __future__ import annotations as _annotations
 

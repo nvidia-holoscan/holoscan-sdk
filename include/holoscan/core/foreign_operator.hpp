@@ -22,6 +22,7 @@
 #include <holoscan/core/lifecycle.hpp>
 #include <holoscan/core/operator.hpp>
 #include <holoscan/core/parameter.hpp>
+#include <holoscan/core/readiness_source.hpp>
 
 namespace holoscan {
 
@@ -29,6 +30,9 @@ class Contract;
 class ExecutionContext;
 class LifecycleContext;
 class OperatorSpec;
+namespace detail {
+struct ForeignOperatorSpecAccess;
+}  // namespace detail
 
 /// @brief Bound free-form callback message bytes copied by ForeignOperatorCore.
 inline constexpr std::size_t kForeignOperatorMessageCapacity = kDiagnosticMessageCapacity;
@@ -98,6 +102,47 @@ class HOLOSCAN_CORE_EXPORT ForeignOperatorSpec {
       const authoring::RegisteredPayloadType& payload, std::string_view name,
       std::optional<std::uint32_t> max_emits_per_compute = std::nullopt) noexcept;
 
+  /// @brief Declare an adapter-owned native readable source during setup.
+  /// @param source Stable per-instance declaration retained by the foreign callback context.
+  /// @param name Exact local source name.
+  /// @param capacity Positive bounded witness capacity (exactly one for readable sources).
+  /// @param clock Source clock, or the graph default when omitted.
+  /// @return Declaration success or the native typed declaration error.
+  [[nodiscard]] expected<void, Error> readable_source(ReadableSource& source, std::string_view name,
+                                                      std::uint32_t capacity, ClockKey clock = {});
+
+  /// @brief Declare an adapter-owned native notification source during setup.
+  /// @param source Stable per-instance declaration retained by the foreign callback context.
+  /// @param name Exact local source name.
+  /// @param capacity Positive bounded witness capacity (exactly one for readable sources).
+  /// @param clock Source clock, or the graph default when omitted.
+  /// @return Declaration success or the native typed declaration error.
+  [[nodiscard]] expected<void, Error> notification_source(NotificationSource& source,
+                                                          std::string_view name,
+                                                          std::uint32_t capacity,
+                                                          ClockKey clock = {});
+
+  /// @brief Declare a notification source with an explicit finite sender-record budget.
+  /// @param source Stable per-instance declaration.
+  /// @param name Exact local source name.
+  /// @param capacity Positive bounded witness capacity.
+  /// @param clock Source clock, or the graph default.
+  /// @param sender_reference_capacity Finite live generation-capability records.
+  /// @return Declaration success or the native typed declaration error.
+  [[nodiscard]] expected<void, Error> notification_source(NotificationSource& source,
+                                                          std::string_view name,
+                                                          std::uint32_t capacity, ClockKey clock,
+                                                          std::uint32_t sender_reference_capacity);
+
+  /// @brief Declare an adapter-owned native doorbell source during setup.
+  /// @param source Stable per-instance declaration retained by the foreign callback context.
+  /// @param name Exact local source name.
+  /// @param capacity Positive bounded witness capacity (exactly one for readable sources).
+  /// @param clock Source clock, or the graph default when omitted.
+  /// @return Declaration success or the native typed declaration error.
+  [[nodiscard]] expected<void, Error> doorbell_source(DoorbellSource& source, std::string_view name,
+                                                      std::uint32_t capacity, ClockKey clock = {});
+
  private:
   ForeignOperatorSpec(OperatorSpec& spec, std::vector<authoring::OpaquePortRef>& ports) noexcept
       : spec_(&spec), ports_(&ports) {}
@@ -106,6 +151,7 @@ class HOLOSCAN_CORE_EXPORT ForeignOperatorSpec {
   std::vector<authoring::OpaquePortRef>* ports_{};
 
   friend class ForeignOperatorCore;
+  friend struct detail::ForeignOperatorSpecAccess;
 };
 
 /// @brief Provide the raw C-shaped callback table for one foreign Operator instance.

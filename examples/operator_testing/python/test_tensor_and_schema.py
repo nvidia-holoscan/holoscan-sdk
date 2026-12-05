@@ -22,7 +22,7 @@ class ImageSource(hs.Operator):
             hs.tensor.OutputSpec(
                 storage="runtime_pool",
                 memory_kind=hs.tensor.MemoryKind.HOST,
-                dtype=hs.tensor.DLDataType(1, 8, 1),
+                dtype="uint8",
                 rank=1,
             ),
             hs.tensor.byte_span(4),
@@ -33,7 +33,7 @@ class ImageSource(hs.Operator):
         return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(1)
 
     def compute(self, context):
-        request = hs.tensor.LoanRequest(shape=(4,), dtype=hs.tensor.DLDataType(1, 8, 1))
+        request = hs.tensor.LoanRequest(shape=(4,), dtype="uint8")
         with self.out.allocate_tensors(Image(width=4, height=1), {"data": request}) as loan:
             (ctypes.c_uint8 * 4).from_address(loan.tensors["data"].data)[:] = (10, 20, 30, 40)
 

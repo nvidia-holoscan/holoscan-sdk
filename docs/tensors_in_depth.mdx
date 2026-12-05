@@ -40,6 +40,10 @@ path** — the design goes out of its way to make that unnecessary.
     fanout release-stream caps
   - How deployment Parameters and proven input bounds derive finite pool-slot
     capacity while a new execution plan is compiled
+  - How compilation proves each consumer's Tensor requirements from the
+    connected producer, and what an unproved requirement reports
+  - How to declare a family of Tensor forms, and how to reserve pool capacity
+    beyond what an output emits
 </Note>
 
 ## Two stream roles order every device tensor
@@ -114,12 +118,16 @@ the readiness event on that stream and nothing else — it does not flush, it
 does not block, and adding your own `cudaStreamSynchronize` before `emit()`
 only wastes latency.
 
+C++ element types use the named constants in `<holoscan/core/tensor_dtype.hpp>`,
+such as `holoscan::dtype::kUInt8` and `holoscan::dtype::kFloat32`. Python specs
+also accept element-type strings such as `"uint8"` and `"float32"`.
+
 The following device-memory pattern is taken from the shipping
 `tensors_in_depth` example; the camera source uses the analogous host-pool
 path.
 
 ```cpp
-constexpr DLDataType kByteDtype{kDLUInt, 8U, 1U};
+constexpr auto kByteDtype = holoscan::dtype::kUInt8;
 constexpr std::size_t kFrameBytes = 256U;
 constexpr holoscan::TensorRepresentation kDeviceByteFrame{
     .memory_kind = holoscan::MemoryKind::kCudaDevice, .dtype = kByteDtype, .rank = 1U};
@@ -179,7 +187,7 @@ authority stayed with the producer's guard and was spent at commit.
 
 ## One stream per active execution partition and device
 
-By default, Holoscan 5.0 materializes **one non-blocking CUDA stream per active
+By default, Holoscan SDK materializes **one non-blocking CUDA stream per active
 (process group, execution partition, device) tuple**. A host-only partition
 gets no CUDA stream; a partition with CUDA-active operators on two devices gets
 one stream on each device. Every CUDA-active operator resolves to exactly one
@@ -223,7 +231,7 @@ jitter improvement.
 
 This is a deliberate change from Holoscan 4.x:
 
-| | Holoscan 4.x | Holoscan 5.0 |
+| | Holoscan 4.x | Holoscan 5.x |
 |---|---|---|
 | Stream assignment | One unique internal stream per operator | One stream per active execution partition + device by default; optional shared process-group + device policy |
 | How `compute()` gets it | `receive_cuda_stream(port)` on the input context | `ExecutionContext::cuda_stream()` |
@@ -632,6 +640,43 @@ The
 keeps the selectable memory kind independent of its byte-span and rate-derived
 capacity calculations, and pins its consumers to the selected kind.
 
+### Derive the element type from deployment parameters
+
+An operator whose output element type follows a setting, such as a numeric
+conversion, can state that type through the same mechanism. Map each value of a
+Boolean or schema-declared enum Parameter to a `DLDataType`:
+
+```cpp
+enum class OutputType : std::uint8_t { kU8, kF32 };
+
+spec.output(output, "output")
+    .produces_tensor(
+        holoscan::TensorOutputSpec{
+            .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice, .rank = 3U},
+            .bounds = holoscan::tensor_bounds(max_output_bytes),
+            .storage = holoscan::TensorOutputStorage::kRuntimePool,
+        },
+        holoscan::TensorOutputDerivations{
+            .dtype = holoscan::parameter_dtype(
+                holoscan::param_ref<&ConvertParams::output_type>(),
+                {
+                    holoscan::dtype_case(OutputType::kU8, holoscan::dtype::kUInt8),
+                    holoscan::dtype_case(OutputType::kF32, holoscan::dtype::kFloat32),
+                }),
+        });
+```
+
+The rules match memory kind: the mapping covers every admitted value, the
+Parameter is compile-time or `.recompile_required()`, and the output states no
+literal `dtype`, `alternatives`, or `max_shape`. Unlike a derived memory kind,
+a derived element type does not need `kRuntimePool` storage: a pass-through
+output, such as a converter that writes into a buffer it does not own, can
+derive it too. Compilation writes the selected type into the output's contract,
+so downstream requirements are proved against it and every emitted Tensor is
+checked. `ExecutionPlan::find_tensor_dtype_derivation()` (Python:
+`Plan.find_tensor_dtype_derivation()`) returns the evidence. Vision's
+`ConvertToOp` derives its output element type from `output_type` this way.
+
 ### Size queue entries from nominal rates
 
 Byte-span derivation answers **how many logical payload bytes fit in one
@@ -947,6 +992,638 @@ Device-wide synchronization and teardown can also spend CPU waiting for queued G
 depending on CUDA context scheduling flags. Blocking retirement events do not change the
 wait policy of `cudaDeviceSynchronize()` or stream synchronization.
 
+## Compile proves every Tensor requirement
+
+A consumer's `TensorInputSpec` is a requirement that compilation must prove
+from the connected producer, not only a value the producer must not
+contradict. For each fact the consumer constrains (memory kind, dtype, rank,
+stride policy, maximum rank, per-axis extents and strides, and maximum byte
+span), the compiler takes the producer's evidence from its declared contract,
+its Parameter-derived facts, or its planned runtime pool, and classifies the
+connection:
+
+| Outcome | Meaning | Diagnostic |
+| --- | --- | --- |
+| Satisfied | Every Tensor the producer may emit meets the requirement. | None |
+| Incompatible | The producer may emit a Tensor the consumer rejects. | `GRAPH_TENSOR_LAYOUT_EDGE_CONFLICT` when the edge or declaration is added; `PHYSICAL_TENSOR_LAYOUT_MISMATCH` from `compile()` |
+| Unresolved | The producer states nothing about a required fact. | `PORT_CONTRACT_RELAXED` under Warn (default through 5.2); `PORT_CONTRACT_UNRESOLVED` under Reject (default from 5.3) |
+| Checker limit | Both ports declare so many forms that comparing them exceeds a fixed budget. | `PORT_CONTRACT_CHECKER_LIMIT` from `compile()` |
+| Preservation conflict | A forwarding operator's own declaration excludes a fact it passes through from its input. | `PORT_CONTRACT_PRESERVATION_CONFLICT` from `compile()` |
+| Field conflict | The producer may emit a schema field value, such as an Image encoding, the consumer does not accept. | `GRAPH_FIELD_EDGE_CONFLICT` when the edge or declaration is added; `PORT_CONTRACT_FIELD_MISMATCH` from `compile()` |
+| Unstated field | The producer promises no value for a required schema field. | `PORT_CONTRACT_RELAXED` warning from `compile()` in 5.1; `PORT_CONTRACT_UNRESOLVED` from Holoscan SDK 5.3 |
+
+The rules follow from treating a contract as the set of Tensors a port may
+emit or accept:
+
+- An omitted consumer fact places no obligation, so ports without
+  requirements are unaffected.
+- An omitted producer fact is not evidence. A forwarding operator whose output
+  declares only `.memory_kind` cannot feed a consumer that requires a dtype or
+  rank without missing evidence being reported under Warn or Reject; declare the facts it guarantees, or
+  [preserve them from its input](#pass-facts-through-a-forwarding-operator).
+- A bound is not an exact value. `TensorBounds{.max_rank = 4U}` admits ranks 0
+  through 4, so it cannot satisfy a consumer that requires exactly rank 3.
+- Per-axis bounds imply at least that many axes. A producer's largest Tensor
+  must fit inside one accepted form on every axis at once; covering each axis
+  with a different form is not enough.
+- Tensor fields of a schema payload are proved field by field. A field the
+  producer does not describe is unresolved, not skipped.
+
+Adding an edge rejects only known conflicts. Missing evidence is reported by
+`compile()`, after Parameter-derived facts are resolved, so the result does
+not depend on the order in which edges were added. Each diagnostic names the
+consumer and producer ports and lists every failing fact; an unresolved fact
+shows `provided=unspecified`.
+
+Received Tensors are still checked against the consumer's contract, so a
+producer that breaks its own declaration fails at the receiving port with
+`kProtocolError`. That message names the connection, the failing fact, and the
+observed and required values.
+
+### Migrate existing graphs
+
+`CompileOptions::missing_tensor_evidence` selects what happens to an unresolved
+connection. The default is `MissingEvidencePolicy::kWarn` through Holoscan SDK
+5.2: an unresolved connection is admitted with a `PORT_CONTRACT_RELAXED` advisory
+and each delivered Tensor is checked. Both Tensor and schema-field policies
+become `kReject` by default in 5.3. Known conflicts and checker-limit failures
+remain errors under Warn.
+
+Accepted plans log one warning summary per compile under the automatic diagnostic
+logging policy. Call `log_diagnostics(plan)` to list the individual connections.
+To require complete evidence now, set both policies to Reject:
+
+```cpp
+holoscan::CompileOptions options;
+options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+const holoscan::ExecutionPlan plan = holoscan::compile(graph, std::move(options));
+```
+
+```python
+options = hs.CompileOptions(
+    missing_tensor_evidence=hs.MissingEvidencePolicy.REJECT,
+    missing_field_evidence=hs.MissingEvidencePolicy.REJECT,
+)
+plan = hs.compile(graph, options)
+```
+
+<Warning>
+  A relaxed connection is checked only for each received Tensor, so a mismatch
+  fails while the graph runs rather than before it starts. The policy never
+  relaxes an incompatible connection. Treat it as a temporary migration aid
+  and declare the producer's facts instead.
+</Warning>
+
+When the producer is an operator you cannot change, state its facts from the
+application instead (see
+[State facts for a producer you do not control](#state-facts-for-a-producer-you-do-not-control)).
+That fixes one output precisely, and each emitted Tensor is still checked
+against the declaration, while the policy weakens every unresolved connection.
+
+### Accept or promise a family of forms
+
+Many operators accept more than one Tensor form: a CV-CUDA image operator takes
+HWC (rank 3) or NHWC (rank 4) data in several element types. For one form, state
+owned `ranks` and `dtypes` sets directly on the input or output declaration:
+
+```cpp
+spec.input(input, "input").expects_tensor(holoscan::TensorInputSpec{
+    .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice},
+    .ranks = {3U, 4U},
+    .dtypes = {holoscan::dtype::kUInt8, holoscan::dtype::kUInt16},
+});
+```
+
+```python
+spec.input(self.inp).expects_tensor(hs.tensor.InputSpec(
+    memory_kind=hs.tensor.MemoryKind.CUDA_DEVICE,
+    ranks=[3, 4],
+    dtypes=["uint8", "uint16"],
+))
+```
+
+The two sets admit all four combinations independently. Correlated facts belong
+in separate `TensorAlternative` forms. For example, to accept only 8-bit rank-3
+or 16-bit rank-4 data:
+
+```cpp
+holoscan::TensorInputSpec accepted{
+    .alternatives = {
+        {.representation = {.dtype = holoscan::dtype::kUInt8, .rank = 3U}},
+        {.representation = {.dtype = holoscan::dtype::kUInt16, .rank = 4U}},
+    },
+};
+```
+
+```python
+accepted = hs.tensor.InputSpec(alternatives=[
+    hs.tensor.TensorAlternative(dtype="uint8", rank=3),
+    hs.tensor.TensorAlternative(dtype="uint16", rank=4),
+])
+```
+
+The declarations own their rank sets, dtype sets, and alternatives. A helper can
+return a spec after its local arrays have gone out of scope. C++ input and output
+specs use `const` rather than `constexpr`. Shape and stride views inside
+`TensorBounds` still have their documented call lifetime. Exact rank/dtype and
+their corresponding set are mutually exclusive, as are direct sets and a separate
+alternatives family. Python set getters return tuple snapshots; an unset set is
+an empty tuple. Only `dtype` and `storage` accept string names; memory kind and
+stride policy use their enums.
+
+### What fixes the rank and what limits it
+
+| Declaration or preserved fact | Rank meaning |
+| --- | --- |
+| `representation.rank` / Python `rank=` | Fixes one exact logical rank, including scalar rank zero. |
+| `ranks` | Permits the listed ranks; a single value fixes an exact rank. |
+| `representation.axis_layout` / Python `axis_layout=` | Fixes the layout’s rank; a multi-rank set in that form is invalid. |
+| Discover-bound `kAxisLayout` / `kBounds` | A bound layout fixes rank; bound bounds narrow its domain. Both settle the rank evidence at Discover rather than promising a setup rank. |
+| `TensorFact::kAxisLayout` | Preserves the axis layout, optionally through a rank-preserving map; the layout fixes rank. |
+| `bounds.max_rank` | Limits an unknown rank; it does not promise that rank. |
+| `bounds.max_shape` / per-axis bounds | Require at least the listed axes and respect the maximum rank; they do not alone fix an exact rank. |
+| `TensorFact::kRank` | Preserves the producer's exact rank or admitted rank domain, including pending state. |
+| `TensorFact::kBounds` | Preserves rank limits, axis bounds, and byte-span bounds; it does not invent an exact rank. |
+
+A form that lists several element types together with a `max_shape` becomes one
+form per element type, because the shape sizes each type differently: an 8×8
+`uint8` form spans 64 bytes and an 8×8 `uint16` form 128. Diagnostics then
+number the forms in that expanded order.
+
+An output can promise a family with `TensorOutputSpec{.alternatives = ...}`.
+Every received Tensor must match at least one accepted form, and compilation
+proves that each form a producer may emit is accepted by some consumer form.
+The consumer's forms do not have to line up one-to-one with the producer's:
+a producer promising ranks {3, 4} is covered by a consumer that lists rank 3
+and rank 4 as two forms. When a form is uncovered, the diagnostic names it,
+for example `alternative[0].dtype: provided=uint16, required=uint8`.
+
+### Pass facts through a forwarding operator
+
+A Runtime pool also needs a finite allocation byte bound. The example below
+uses 64 MiB; choose a bound for the largest output your operator supports.
+
+An operator that resizes, crops, or reformats frames often keeps the element
+type and rank of whatever it receives, without knowing them in advance. Declare
+that with `preserves()` instead of leaving the facts unstated:
+
+```cpp
+spec.input(input, "input")
+    .expects_tensor(holoscan::TensorInputSpec{
+        .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice}});
+spec.output(output, "output")
+    .produces_tensor(holoscan::TensorOutputSpec{
+        .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice},
+        .bounds = holoscan::TensorBounds{
+            .max_rank = 4U, .max_byte_span = 64U * 1024U * 1024U},
+        .storage = holoscan::TensorOutputStorage::kRuntimePool,
+    })
+    .preserves(input);
+```
+
+```python
+frames = spec.input(self.inp)
+spec.output(self.out).produces_tensor(
+    hs.tensor.OutputSpec(memory_kind=hs.tensor.MemoryKind.HOST)
+).preserves(frames)
+```
+
+With no flags, `preserves(input)` forwards every fact the output does not
+itself declare, including facts added in later releases. The output's own
+memory, stride, bound, and derived-fact promises remain authoritative. When the
+output authors an exact rank or rank family, the default also excludes Bounds and AxisLayout.
+A Discover binding of rank, bounds or axis layout has the same rank authority and exclusions.
+Bounds authored at setup without an exact rank do not by themselves exclude AxisLayout.
+Bounds includes the byte span, even if a relay merely restates the same rank: select
+`TensorFact::kBounds` explicitly if it is unchanged, or declare the output's new geometry and
+byte limit.
+Application assertions remain checked against the inherited producer facts. Use an
+explicit `TensorFact` set for a converter that changes other unstated facts;
+explicit flags still reject a fact also declared on the output.
+
+Compilation copies the connected producer's evidence for each named fact into
+the output's contract, through any number of forwarding operators, so a
+requirement downstream is proved from the original source. The copied facts are
+the source's own, not narrowed by what the forwarding input accepts, and each
+emitted Tensor is checked against them. A diagnostic names the origin, for
+example `(preserved from resize.input)`. The Vision image operators preserve
+dtype and rank this way.
+
+Preserving the rank without the bounds passes on the producer's whole rank
+range, including the lowest rank its maximum shape implies, but not the extents
+themselves, which the forwarding operator may change. A producer bounded by
+`max_shape=[8, 8, 3]` and `max_rank=4` passes on ranks 3 and 4, exactly as one
+declaring `ranks=[3, 4]` does.
+
+A preserved fact must not also be declared on the output. The
+`GRAPH_TENSOR_PRESERVATION_CONFLICT` error names the output, its preserved
+input and each fact declared twice, and points to `graph.configure(...)` for
+stating a preserved fact for one application. A rank bound on such an output limits
+the preserved rank rather than promising every rank up to the bound, so until
+compilation propagates the rank, a consumer that accepts only some ranks within
+the bound is neither proved nor rejected. Once the producer's rank or rank
+range is known, it must lie within that bound, and within any rank an
+application asserts for the output: otherwise `compile()` fails with
+`PORT_CONTRACT_PRESERVATION_CONFLICT`, naming the producer and the preserving
+input, instead of freezing a contract no Tensor could satisfy. When the producer
+does not state a preserved fact, an application assertion about it stands as the
+output's promise: compilation uses it to prove downstream requirements, and each
+emitted Tensor is checked against it.
+
+### State facts for a producer you do not control
+
+When an operator states less than an application knows about its output, the
+application can state the rest with an output override:
+
+```cpp
+// The vendor operator promises only host memory; this deployment emits int16 rank-3 scores.
+graph.configure(vendor->output).produces_tensor(holoscan::TensorOutputSpec{
+    .representation = {.dtype = holoscan::dtype::kInt16, .rank = 3U}});
+```
+
+```python
+graph.configure(vendor.out).produces_tensor(
+    hs.tensor.OutputSpec(dtype="int16", rank=3)
+)
+```
+
+An override refines the operator's own declaration: it may fill in or narrow
+facts, but a fact that contradicts or widens the declaration fails with
+`GRAPH_TENSOR_OVERRIDE_CONFLICT`. When the operator declares a family of forms,
+a bound in the override applies to every form, and a form or rank the bound
+excludes is dropped. Configuring the same output again replaces the earlier
+override; each one is checked against the operator's own declaration. Supplied facts count toward proof, are
+checked on every emit, and appear as `application_assertion` in the plan and
+as `(application-declared on vendor.output)` in diagnostics. When the operator
+exposes a Parameter that selects its behavior, prefer configuring that
+Parameter: it changes what the operator does, while an override only promises
+it.
+
+### Bind facts when a model loads
+
+Some operators learn their Tensor facts only when they discover a device or
+load a model. Such an output declares at setup the envelope every Tensor will
+fit, names the facts it binds at Discover, and binds them in its Discover
+callback:
+
+```cpp
+void setup(holoscan::OperatorSpec& spec) override {
+  spec.output(scores_, "scores")
+      .produces_tensor(holoscan::TensorOutputSpec{
+          .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice},
+          .bounds = holoscan::TensorBounds{.max_rank = 8U, .max_byte_span = 256U << 20U},
+          .storage = holoscan::TensorOutputStorage::kRuntimePool,
+      })
+      .lifecycle_tensor_facts(holoscan::LifecycleStage::kDiscover,
+                              holoscan::TensorFact::kDtype | holoscan::TensorFact::kRank);
+  spec.lifecycle().stage(holoscan::LifecycleStage::kDiscover, &ModelRunner::discover);
+}
+
+holoscan::LifecycleStatus discover(holoscan::LifecycleContext& ctx) noexcept {
+  load_model();
+  auto bound = ctx.bind_tensor_facts(
+      scores_, holoscan::TensorRepresentation{.dtype = model_dtype(), .rank = model_rank()});
+  return bound ? holoscan::LifecycleStatus::kOk : holoscan::LifecycleStatus::kFatalFailure;
+}
+```
+
+```python
+class ModelRunner(hs.Operator):
+    scores = hs.Output("scores", hs.payload.Tensor)
+
+    def setup(self, spec):
+        spec.output(self.scores).produces_tensor(
+            hs.tensor.OutputSpec(
+                storage="runtime_pool",
+                memory_kind=hs.tensor.MemoryKind.CUDA_DEVICE,
+                bounds=hs.tensor.TensorBounds(max_rank=8, max_byte_span=256 << 20),
+            )
+        ).lifecycle_tensor_facts(
+            hs.lifecycle.LifecycleStage.DISCOVER,
+            hs.tensor.TensorFact.DTYPE | hs.tensor.TensorFact.RANK,
+        )
+        spec.lifecycle().stage(hs.lifecycle.LifecycleStage.DISCOVER, "discover")
+
+    def discover(self, context):
+        self.load_model()
+        context.bind_tensor_facts(
+            self.scores,
+            hs.tensor.TensorRepresentation(dtype=self.model_dtype, rank=self.model_rank),
+        )
+        return hs.lifecycle.LifecycleStatus.OK
+```
+
+The element type, rank, bounds, and axis layout can be bound this way, on a
+bare `Tensor` port; memory kind and strides cannot, because allocation depends
+on them. Supply exactly the declared facts, and bounds exactly when
+`TensorFact::kBounds` is declared. An input declares
+`lifecycle_tensor_requirement()` and binds with `bind_tensor_requirement()` the
+same way, narrowing the requirement it declares with `expects_tensor()`; an
+input that accepts any Tensor until Discover omits `expects_tensor()`.
+
+A binding states one value for each fact it binds. When the envelope is a
+family of forms, such as dtypes `{float32, int32}` or ranks `{2, 3}`, the
+binding selects the forms that agree with it and keeps each one's other facts:
+an input that accepts rank 2 or 3 and binds only its element type still
+accepts both ranks. Compilation treats a family whose fact is bound at Discover
+as one value still to be chosen, so a `float32` consumer of a
+`{float32, int32}` family waits for the binding, and only a family with no
+acceptable member fails at compile. A bound axis layout fixes the rank and
+bound bounds can lower the maximum rank, so binding either one also leaves the
+rank to be chosen: a rank-3 or `HWC` consumer of an output that declares ranks
+up to 4 and binds its axis layout waits for the binding.
+
+Compilation proves what the envelope already settles and rejects what no
+binding could satisfy, such as another memory kind or a rank above the
+envelope's maximum. A connection that only the bound facts can prove is not
+reported as unproved: the plan records it in `port_contract_obligations()`.
+When every Discover callback has returned, Core checks those connections with
+the bound facts and fails startup before allocation when one does not hold:
+
+| Diagnostic | Cause |
+|---|---|
+| `PORT_TENSOR_BINDING_INVALID` | A declared fact is missing, an undeclared fact differs from the envelope, or the bound facts fall outside it |
+| `PORT_TENSOR_BIND_NOT_AUTHORIZED` | The port declares no facts for this stage, or belongs to another operator |
+| `PORT_CONTRACT_UNRESOLVED` | An operator returned from Discover without binding a declared fact |
+| `PORT_CONTRACT_BINDING_MISMATCH` | A connection does not hold with the bound facts; the diagnostic names both ports and the fact |
+| `PORT_TENSOR_BINDING_CONFLICT` | A restart binds facts other than those bound at startup |
+
+After startup, every emitted Tensor is checked against the bound facts, and
+every received Tensor against the bound requirement. Connections were proved
+against the facts bound at startup, so a restart that reruns Discover must bind
+the same facts; a restart that binds others is rolled back. While a failed
+restart restores the old generation, restating the published facts succeeds
+without effect. Across a process boundary, a producer's setup envelope supplies
+proof; its Discover bindings are not communicated, including through a remote
+preserving relay. Missing setup evidence follows Warn/Reject without a local
+Discover obligation. A remote consumer binding its own requirement at Discover
+remains unsupported and reports `PORT_CONTRACT_LIFECYCLE_CROSS_PROCESS_UNSUPPORTED`.
+
+An output that preserves a fact its input's producer binds at Discover, such as
+a forwarding operator that preserves the element type and rank, passes the
+fact through unbound: its own consumers wait for the same binding, and the plan
+records the output in `port_contract_derivations()`. At the barrier, Core
+derives the output's contract from the producer's bound facts, applying any
+axis-layout mapping, before it checks the output's connections. The
+forwarding operator needs no Discover callback of its own. The output keeps
+only the forms the binding selected, so the facts a family correlates still
+pass through together: when a `{float32, rank 2}` or `{int32, rank 3}` producer
+binds its element type, an operator that preserves only the rank emits rank 2
+after a `float32` binding, and its rank-2 consumer waits for that binding.
+
+The output's own limits still apply to the bound facts. A rank bound the
+output declares, or a fact an application asserts for it, limits what the
+binding may pass through just as it limits a fact known at compile time: an
+output limited to rank 2 whose producer binds rank 3 fails the barrier with
+`PORT_CONTRACT_BINDING_MISMATCH`, naming the bound value and the output's
+limit. A binding that leaves several forms leaves the producer free to emit any
+of them, so each must fit: binding the element type of a `{float32, rank 2}`,
+`{float32, rank 3}` or `{int32, rank 2}` producer to `float32` fails that
+rank-2 output at the barrier, while binding it to `int32` passes.
+Preserving only `kBounds` passes on the producer's rank limit, byte span
+and axis bounds, not its exact rank, so the operator may still change the rank
+within those bounds.
+
+`InferenceOp` loads its models in Discover and binds each output's element type
+and rank, and, unless `dynamic_input_dims` is set, its byte span. A model
+output larger than the output's 256 MiB capacity fails at Discover with
+`PORT_TENSOR_BINDING_INVALID`, naming the output, its span and the capacity.
+It binds no input requirement, because it accepts a model's rank with or
+without a leading unit batch axis.
+
+Across a process boundary, a producer's Discover facts are not communicated to
+its remote consumers. Compilation uses only the setup envelope and the selected
+missing-evidence policy; no process-local Discover obligation is recorded for
+that edge. Delivery still checks each Tensor against the remote requirement.
+A remote consumer requiring evidence absent from the envelope must either admit
+missing evidence with Warn or obtain a truthful setup declaration. A consumer
+that binds its own requirement at Discover is still unsupported across processes.
+
+
+### Prove image encodings and axis layouts
+
+Rank, dtype and shape do not say what an image's axes or values mean: a rank-3
+`uint8` Tensor may be interleaved or planar, RGB or BGR. Two further facts
+cover that.
+
+An **axis layout** (`HW`, `HWC`, `CHW`, `NHWC`, `NCHW`) is a Tensor fact like
+the others. It fixes the rank, so an output that states `HWC` also proves a
+rank-3 requirement, and a different rank beside it is a declaration error. A
+Tensor's shape cannot show its layout, so the layout is proved at compile time
+and only the rank is checked for each Tensor:
+
+```cpp
+spec.output(output, "frames").produces_tensor(holoscan::TensorOutputSpec{
+    .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice,
+                       .dtype = holoscan::dtype::kUInt8,
+                       .axis_layout = holoscan::TensorAxisLayout::kHWC}});
+```
+
+```python
+hs.tensor.InputSpec(axis_layout=hs.tensor.TensorAxisLayout.NCHW)
+```
+
+A schema's **enum fields**, such as an Image's `encoding` and `color_space`,
+are constrained by name. An input requires one of a set of values, an output
+promises a set, and the compiler proves each connection as it does Tensor
+facts:
+
+```cpp
+spec.input(input, "frames")
+    .expects_field(holoscan::schema::ImageFields::encoding,
+                   {holoscan::schema::ImageEncoding_RGB8, holoscan::schema::ImageEncoding_RGBA8});
+spec.output(output, "frames")
+    .produces_field(holoscan::schema::ImageFields::encoding,
+                    {holoscan::schema::ImageEncoding_RGB8});
+```
+
+```python
+from holoscan.schema.image import ImageEncoding
+
+spec.input(self.inp).expects_field("encoding", [ImageEncoding.RGB8, ImageEncoding.RGBA8])
+spec.output(self.out).produces_field("encoding", ImageEncoding.RGB8)
+```
+
+`CUSTOM` and `UNSPECIFIED` are values like any other: they satisfy a
+requirement only when the consumer lists them. A promised value is checked on
+every emit, and an emit outside the promise fails at the producer, naming the
+field, the value, and the promise.
+
+A no-flag `preserves(input)` retains facts the output binds itself at Discover
+and inherits every remaining preserved fact that its producer binds. It also forwards an unstated axis layout. With a layout
+map, use `preserves(input, layouts)` in C++ or
+`preserves(input, axis_layouts=layouts)` in Python; the map applies when the
+output leaves its own layout unstated. Python layout arguments require
+`TensorAxisLayout` enum values.
+
+Both facts pass through a forwarding operator. `TensorFact::kAxisLayout`
+preserves the layout, optionally through a map that keeps the rank, and
+`preserves_field()` passes an enum field through, optionally changing named
+values:
+
+```cpp
+// An interleaved-to-planar converter; RGB8 becomes its planar form, R8_G8_B8.
+spec.output(output, "planes")
+    .preserves(input, holoscan::TensorFact::kDtype | holoscan::TensorFact::kAxisLayout, kToPlanar)
+    .preserves_field(input, holoscan::schema::ImageFields::encoding,
+                     {{holoscan::schema::ImageEncoding_RGB8,
+                       {holoscan::schema::ImageEncoding_R8_G8_B8}}});
+```
+
+The Vision image operators pass encoding, color space and layout through
+exactly as each one changes them per frame. `PixelFormatConverterOp` and
+`ColorSpaceConverterOp` derive their output encoding from the configured
+`output_format` Parameter. When the color converter leaves that format unset,
+it preserves known input encoding; absent input evidence remains unresolved.
+The pixel converter proves a declared `input_color_space`, or preserves input
+color-space evidence when that declaration is absent. The color converter derives
+its destination color space from `output_color_space`.
+Each Holoviz image layer requires an encoding its format renders, or `CUSTOM`;
+`BayerDemosaicOp` requires a
+Bayer, single-channel or `CUSTOM` image; and `TensorPreprocessorOp`'s Image
+input requires an encoding it reads, or `CUSTOM`. An application can state the
+values of a producer it does not control with
+`graph.configure(port).produces_field()`, like a Tensor override. No application
+assertion is needed for the converters' Parameter-derived promises.
+
+A producer that states no value for a required field is admitted with a
+`PORT_CONTRACT_RELAXED` warning in Holoscan SDK 5.1 and 5.2, and fails compilation
+from 5.3. While it is admitted, each message is checked against the consumer's
+requirement as it is delivered: a value the consumer does not accept fails the
+emit, or the receipt of a transported message, and the diagnostic names the
+connection, the field, the value and the accepted values. Declare the field on
+the producer now, or opt into the 5.3 behavior with
+`CompileOptions::missing_field_evidence =
+MissingEvidencePolicy::kReject`. This is separate from
+`CompileOptions::missing_tensor_evidence`, which also admits missing evidence
+with warnings through 5.2; set both to `kReject` to require every connection to be proved at
+compile:
+
+```cpp
+holoscan::CompileOptions options;
+options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+auto plan = holoscan::compile(graph, std::move(options));
+```
+
+### When an operator can emit more than your consumer accepts
+
+A producer may promise a family such as NV12 and P010 while a consumer accepts
+only NV12. If you configured the producer for a fixed mode, state that choice on
+its output before connecting it:
+
+```cpp
+// The application configured the decoder's source for 8-bit content.
+graph.configure(decoder->frame)
+    .produces_field(holoscan::schema::ImageFields::encoding,
+                    {holoscan::schema::ImageEncoding_NV12});
+```
+
+This is an application assertion about the producer's configuration. It may
+state an open field or narrow an existing promise; it cannot widen the promise.
+The runtime checks the narrowed promise on every emit, so a P010 frame fails
+before delivery. Insert a converter when the producer can change formats during
+the session. An operator that knows its format from a Parameter should declare
+that dependency itself.
+
+Python consumers can also require the Tensor inside an Image:
+
+```python
+from holoscan.schema.image import Image
+
+class Viewer(hs.Operator):
+    frame = hs.Input(Image, tensor_spec=hs.tensor.InputSpec(dtype="uint8", rank=3))
+```
+
+The setup spelling is
+`spec.input(self.frame).expects_tensor(requirement, field="data")`. A schema with
+one Tensor field may omit `field=`; a schema with multiple Tensor fields must
+name one. These requirements use the same compiler proof and delivery checks as
+C++ `tensor_field(...).expects_tensor()`.
+
+### Fields selected by Parameters
+
+An operator can promise its selected encoding directly from a Boolean or a
+closed enum Parameter. The selecting field must be compile-time or
+recompile-required, and its mapping must cover the complete declared domain.
+Each case can name one or several destination values:
+
+```cpp
+spec.output(frame, "frame").produces_field(
+    holoscan::schema::ImageFields::encoding,
+    holoscan::parameter_field(holoscan::param_ref<&CameraParams::rgba>(),
+        {holoscan::field_case(false, holoscan::schema::ImageEncoding_RGB8),
+         holoscan::field_case(true, holoscan::schema::ImageEncoding_RGBA8)}));
+```
+
+Compilation resolves the selecting Parameter before proving connections,
+including connections to another process. The setup-time promise is the union
+of all cases. A literal or mapped promise has one authoring source. A nullable projected
+promise may name a preserved fallback, with one effective source per resolved case. An application may narrow the selected set but cannot
+contradict it. Every emitted value is checked against the resolved promise.
+The defaults report names its origin `derived_from_parameter`.
+
+The equivalent Python declaration is:
+
+```python
+class Camera(hs.Operator):
+    rgba = hs.Param(False, recompile_required=True)
+    frame = hs.Output(Image, field_values={
+        "encoding": hs.ParameterField("rgba", {
+            False: ImageEncoding.RGB8,
+            True: ImageEncoding.RGBA8,
+        }),
+    })
+```
+
+`spec.output(self.frame).produces_field("encoding", hs.ParameterField(...))`
+is the setup spelling. Integer or `IntEnum` Parameters must declare a finite
+`allowed=` domain; the mapping must cover it exactly.
+
+For a structured C++ Parameter, `parameter_projected_field<Projector>()` takes
+a versioned semantic identity and an explicit finite envelope. The projector
+runs during compilation and returns an optional vector of values. An empty or
+out-of-envelope result rejects compilation; `std::nullopt` leaves the field
+unstated unless the expression names a fallback with `.or_preserves(input)`.
+The SDK pixel and color converters use this for `PixelFormat`, whose encoding
+depends on layout and element type together. With no output format selected,
+the color converter preserves the input encoding; a selected format overrides
+that fallback. Invalid projections never use the fallback.
+
+### Default schema enum-field preservation
+
+A pure schema forwarder can pass every enum field through without listing each
+one. This default is separate from Tensor-fact preservation:
+
+```cpp
+spec.output(output, "output").preserves(input).preserves_fields(input);
+```
+
+```python
+class Forwarder(hs.Operator):
+    inp = hs.Input(Image)
+    out = hs.Output(Image, preserves=(
+        hs.Preserve(inp),
+        hs.Preserve(inp, fields=hs.ALL_FIELDS),
+    ))
+```
+
+The default includes every constrainable enum field in the generated schema.
+An output's literal or non-null Parameter promise wins for that field, as does
+an explicit `preserves_field(..., mappings)` declaration, regardless of call
+order. A nullable projected promise uses the input only in its null case.
+Use `.or_preserves(input)` to select that fallback for one projected field
+without enabling the whole-schema default.
+
+The input and output must carry the same schema. An input with no evidence
+leaves the field unresolved; it cannot invent a promise. An application
+assertion may fill that gap but cannot contradict known forwarded values.
+Every emitted message is checked against the resolved effective promises.
+An explicitly empty Python field selection still raises; `hs.ALL_FIELDS` is a
+distinct immutable selection. In setup, use
+`spec.output(self.out).preserves_fields(spec.input(self.inp))`.
+
 <Anchor id="preview-limitations" />
 
 ## Current limitations
@@ -981,10 +1658,9 @@ The current release draws four hard lines you should plan around:
 - **Pass-through outputs do not provide runtime-owned storage.** An output
   whose `TensorOutputSpec` keeps the default `kPassThrough` storage intent
   publishes caller-supplied backing instead of borrowing from a runtime pool.
-  Any `TensorInputSpec` memory-kind, dtype, or rank requirements declared
-  by the consumer are nevertheless checked before the received value enters
-  its cache; a mismatch fails with `kProtocolError`. Explicitly conflicting
-  producer and consumer declarations also reject during authoring. Select
+  Compilation still proves the consumer's `TensorInputSpec` requirements from
+  the output's own contract, and each received value is checked before it
+  enters the consumer's cache; a mismatch fails with `kProtocolError`. Select
   `kRuntimePool` with finite output bounds when the runtime must provision
   backing storage rather than merely validate pass-through values. See
   [payload type rules](/holoscan/sdk-user-guide/data-and-payloads/payload-type-rules)
@@ -1022,5 +1698,13 @@ The current release draws four hard lines you should plan around:
 - Parameter-derived slot bytes are resolved when a new plan is compiled;
   Runtime consumes the ordinary finite allocation and performs no expression
   evaluation while the graph runs.
+- Compilation checks each consumer requirement against declared, derived, or
+  pooled producer facts. Missing evidence is admitted with `PORT_CONTRACT_RELAXED`
+  under the default Warn policy through SDK 5.2. Explicit
+  `MissingEvidencePolicy::kReject` rejects it with `PORT_CONTRACT_UNRESOLVED`;
+  Reject becomes the default in SDK 5.3. Known conflicts and checker-limit
+  failures always reject.
+- `TensorAlternative` declares a family of accepted or promised forms; each
+  producer form must be accepted by some consumer form.
 
 Next: [Configuring applications](/holoscan/sdk-user-guide/configuration/configuring-applications).

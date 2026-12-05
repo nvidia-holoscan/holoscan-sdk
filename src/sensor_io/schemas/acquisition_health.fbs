@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+namespace holoscan.schema;
+
+// What one acquisition source can say about its own health, whatever it is acquiring.
+//
+// SampleMetadata can flag a sample degraded but has no room to say how much was lost to degrade
+// it, so a source that missed two hundred samples and a source that missed one publish the same
+// flag. This table is where that count, and the few others in the same position, are allowed to
+// exist.
+//
+// Every field is sensor-agnostic on purpose. Lost samples, degraded samples, invalid samples, and
+// counter regressions are properties of acquiring from a device, not properties of cameras, so a
+// monitor that understands this table understands every source in the graph. Anything true of only
+// one vendor's receiver belongs in a vendor table that includes this one:
+//
+//   include "acquisition_health.fbs";
+//   table HsbDiagnostic {
+//     health: holoscan.schema.AcquisitionHealth;
+//     crc_failures: ulong;
+//   }
+//
+// As with Imu, that composes rather than inherits -- FlatBuffers has no inheritance -- so the
+// wrapper is a distinct port type that does not connect to a port expecting an AcquisitionHealth.
+// What it buys is that a monitor knowing only this table still decodes the health member out of a
+// vendor message without knowing what the vendor is, and a recording keeps both.
+//
+// A semantic change to these fields produces new generated package evidence and forces every
+// consumer to rebuild, because compatibility is exact-match with no evolution or negotiation.
+// Bump COMPATIBILITY_EPOCH in CMakeLists.txt as part of any such change.
+table AcquisitionHealth {
+  // Identity of the sample this record describes, or zero when the source has none.
+  //
+  // This and the capture coordinate below are not diagnostics; they are the correlation handle. A
+  // payload port and a diagnostics port are separate edges with separate queues, so arrival order
+  // carries no relationship between them and a record without a handle can only be attributed to a
+  // sample by guessing.
+  frame_id: ulong (id: 0);
+
+  // Capture coordinate of that sample, meaningful only against capture_clock_id.
+  //
+  // Spelled as a coordinate plus a domain rather than reusing holoscan.schema.Time, which pairs
+  // publication and acquisition times and is a different concept.
+  capture_timestamp_ns: long (id: 1);
+
+  // Plan-local clock domain the capture coordinate belongs to, or zero when absent.
+  //
+  // This number is plan-local and is not a durable process- or deployment-global identity, so a
+  // reader outside the plan that produced it must resolve it through that plan's clock catalog
+  // before treating it as a domain. Two records from different plans carrying the same number are
+  // not thereby in the same domain, and a recording that preserves this field without also
+  // preserving its catalog scope has preserved a number rather than a meaning.
+  capture_clock_id: ulong (id: 2);
+
+  // Counts stream restarts, so an intentional counter reset stays distinguishable from corruption.
+  //
+  // Counters that decrease normally mean a corrupt producer, but a source that stops and starts
+  // legitimately resets them. Without this a consumer must either alarm on every restart or trust
+  // a corrupt stream.
+  epoch: ulong (id: 3);
+
+  // Samples this source published during the current epoch.
+  //
+  // The counters below are cumulative within an epoch rather than per-record deltas, and that is a
+  // deliberate cost. A diagnostics stream is itself droppable: it is a second port, it may be
+  // unsubscribed, and its queue may overflow before the one carrying payloads does. Deltas are
+  // only correct if every record arrives, so one lost record corrupts the total for the rest of
+  // the run and nothing detects it. A cumulative counter makes any single record sufficient on its
+  // own, so a consumer that missed the last hundred records still recovers the true totals from
+  // the next one it sees.
+  published: ulong (id: 4);
+
+  // Missing samples inferred from observed forward gaps in the device counter during this epoch.
+  // Samples produced before the epoch's first observation or after its last one cannot be
+  // inferred, so this is a lower bound on what the device failed to deliver.
+  lost: ulong (id: 5);
+
+  // Published samples carrying degraded evidence.
+  degraded: ulong (id: 6);
+
+  // Published samples not valid for ordinary processing.
+  invalid: ulong (id: 7);
+
+  // Times the device counter repeated or moved backwards.
+  //
+  // Reported separately from lost because a device that restarted its counter did not lose the
+  // difference. Charging a regression as loss reports a spurious gap of device-counter width,
+  // which is the kind of false alarm that gets a diagnostics channel switched off.
+  regressions: ulong (id: 8);
+
+  // Samples this source received from the device during this epoch and then did not publish.
+  //
+  // Reported separately from lost because the two have different causes. A lost sample never
+  // reached the operator, which points at the link or the driver. A dropped sample arrived and was
+  // discarded by the operator -- a full queue, an exhausted pool, an unusable timestamp -- which
+  // points at a pipeline that cannot keep up. Telling those apart is the first question asked when
+  // samples go missing.
+  dropped: ulong (id: 9);
+
+  // Times during this epoch the source's own frame timeout expired with no sample arriving.
+  //
+  // A device that stalls and then resumes keeps a contiguous counter, so lost stays zero and the
+  // record would otherwise stay nominal through the stall. One expiry counts once, so a stall that
+  // spans several consecutive timeouts counts each of them.
+  timeouts: ulong (id: 10);
+}
+
+root_type AcquisitionHealth;
+file_identifier "HSAH";

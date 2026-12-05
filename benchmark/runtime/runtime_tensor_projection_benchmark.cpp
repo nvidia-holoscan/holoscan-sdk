@@ -187,11 +187,12 @@ class ProjectionBenchmarkFixture {
     result = session_->flush_process_local_activation_cut();
     if (!result)
       return result;
-    result = binding_->poll(TimePoint{static_cast<std::int64_t>(generation_), ClockId{1U}});
+    result =
+        binding_->poll(TimePoint{static_cast<std::int64_t>(generation_), ClockId{1U}}, nullptr);
     if (!result)
       return result;
     detail::RuntimeEvent event;
-    auto drained = binding_->drain(std::span{&event, 1U});
+    auto drained = binding_->drain(std::span{&event, 1U}, nullptr);
     if (!drained || *drained != 1U) {
       return make_unexpected(Error{ErrorCode::kNotReady});
     }

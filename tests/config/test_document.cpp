@@ -484,5 +484,51 @@ TEST(ConfigDocument, ErrorDomainOwnsExactTokensStagesAndBoundedCauseChain) {
             ConfigOperationStage::kAcquireGuard);
 }
 
+// REQ: CONFIG-003
+// REQ: CONFIG-001
+TEST(ConfigDocument, CrossDocumentViewEditsOwnNestedValuesAndRollbackLaterFailure) {
+  const Document original = Document::from_value(ConfigValue::object(std::array{
+      ConfigObjectEntry{"payload", ConfigValue::string("original")},
+      ConfigObjectEntry{"enabled", ConfigValue::boolean(true)},
+  }));
+  const auto original_digest = original.digest();
+  // Key setup: The edit must own nested values after the foreign document and view retire.
+  const Edit replacement = [] {
+    const Document source = Document::from_value(ConfigValue::object(std::array{
+        ConfigObjectEntry{
+            "foreign",
+            ConfigValue::object(std::array{
+                ConfigObjectEntry{"name", ConfigValue::string(std::string(256U, 'x'))},
+                ConfigObjectEntry{"samples",
+                                  ConfigValue::array(std::array{ConfigValue::signed_integer(7),
+                                                                ConfigValue::signed_integer(11)})},
+            })},
+    }));
+    return Edit::replace("/payload", source.at("/foreign"));
+  }();
+  // Both the foreign Document and its temporary ConfigView are gone before application.
+  auto updated = original.try_patched(replacement);
+  ASSERT_TRUE(updated);
+  EXPECT_EQ(updated->at("/payload/name").as_string(), std::string(256U, 'x'));
+  EXPECT_EQ(updated->at("/payload/samples/1").as_signed_integer(), 11);
+  EXPECT_TRUE(updated->at("/enabled").as_bool());
+  EXPECT_EQ(original.at("/payload").as_string(), "original");
+  EXPECT_EQ(original.digest().semantic, original_digest.semantic);
+
+  const auto updated_digest = updated->digest();
+  const std::array edits{Edit::replace("/enabled", ConfigValue::boolean(false)),
+                         Edit::replace("/missing", replacement.value().view())};
+  auto rejected = updated->try_patched(edits);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code(), ConfigErrorCode::kPathNotFound);
+  // Key assertion: A late batch failure preserves the previous document and permits retry.
+  EXPECT_TRUE(updated->at("/enabled").as_bool());
+  EXPECT_EQ(updated->digest().semantic, updated_digest.semantic);
+  auto recovered = updated->try_patched(edits.front());
+  ASSERT_TRUE(recovered);
+  EXPECT_FALSE(recovered->at("/enabled").as_bool());
+  EXPECT_EQ(recovered->at("/payload/samples/0").as_signed_integer(), 7);
+}
+
 }  // namespace
 }  // namespace holoscan::config::test

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <concepts>
 #include <condition_variable>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -35,12 +37,15 @@
 #include <holoscan/core/tensor_output_loan.hpp>
 #include <holoscan/sensor_io/image_metadata.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
+#include <holoscan/testing/compile_options.hpp>
 #include <holoscan/time/realtime_clock.hpp>
+#include <holoscan/vision/color_space_converter_op.hpp>
 #include <holoscan/vision/convert_to_op.hpp>
 #include <holoscan/vision/copy_make_border_op.hpp>
 #include <holoscan/vision/custom_crop_op.hpp>
 #include <holoscan/vision/non_maximum_suppression_op.hpp>
 #include <holoscan/vision/normalize_op.hpp>
+#include <holoscan/vision/pixel_format_converter_op.hpp>
 #include <holoscan/vision/reformat_op.hpp>
 #include <holoscan/vision/remap_op.hpp>
 #include <holoscan/vision/resize_op.hpp>
@@ -94,6 +99,7 @@ constexpr TensorRepresentation kColorImageTensorRepresentation{
 enum class ImageFixture {
   kSingleChannel,
   kTwoChannel,
+  kAmbiguousCHW,
 };
 
 struct PipelineObservation {
@@ -186,11 +192,18 @@ class ImageSource final : public Operator<> {
 
   void setup(OperatorSpec& spec) override {
     const std::size_t maximum_byte_span =
-        fixture_ == ImageFixture::kTwoChannel ? kTwoChannelInputValues.size() : kInputValues.size();
+        fixture_ == ImageFixture::kAmbiguousCHW
+            ? 27U
+            : (fixture_ == ImageFixture::kTwoChannel ? kTwoChannelInputValues.size()
+                                                     : kInputValues.size());
+    auto representation = kInputTensorRepresentation;
+    if (fixture_ == ImageFixture::kAmbiguousCHW) {
+      representation.axis_layout = TensorAxisLayout::kCHW;
+    }
     spec.output(output, "output")
         .tensor_field(schema::ImageTensorFields::data)
         .produces_tensor(TensorOutputSpec{
-            .representation = kInputTensorRepresentation,
+            .representation = representation,
             .bounds =
                 TensorBounds{
                     .max_rank = 3U,
@@ -215,10 +228,15 @@ class ImageSource final : public Operator<> {
     if (stream == nullptr) {
       return pipeline_failure(ErrorCode::kNotSupported);
     }
+    constexpr std::array<std::int64_t, 3> cube_shape{3, 3, 3};
+    constexpr std::array<std::uint8_t, 27> cube_values{};
     const std::span<const std::int64_t> shape =
-        fixture_ == ImageFixture::kTwoChannel ? kTwoChannelInputShape : kInputShape;
+        fixture_ == ImageFixture::kAmbiguousCHW
+            ? cube_shape
+            : (fixture_ == ImageFixture::kTwoChannel ? kTwoChannelInputShape : kInputShape);
     const std::span<const std::uint8_t> values =
-        fixture_ == ImageFixture::kTwoChannel
+        fixture_ == ImageFixture::kAmbiguousCHW ? std::span<const std::uint8_t>{cube_values}
+        : fixture_ == ImageFixture::kTwoChannel
             ? std::span<const std::uint8_t>{kTwoChannelInputValues}
             : std::span<const std::uint8_t>{kInputValues};
     auto loan = output.allocate_tensor(TensorLoanRequest{.shape = shape, .dtype = kU8});
@@ -239,9 +257,12 @@ class ImageSource final : public Operator<> {
     if (!committed) {
       return pipeline_failure(committed.error().code);
     }
-    const auto descriptor =
-        image_descriptor(fixture_ == ImageFixture::kTwoChannel ? schema::ImageEncoding_CUSTOM
-                                                               : schema::ImageEncoding_MONO8);
+    auto descriptor =
+        image_descriptor(fixture_ == ImageFixture::kSingleChannel ? schema::ImageEncoding_MONO8
+                                                                  : schema::ImageEncoding_CUSTOM);
+    if (fixture_ == ImageFixture::kAmbiguousCHW) {
+      descriptor.width = descriptor.height = 3;
+    }
     auto emitted = output.emit_tensor(std::move(*loan),
                                       descriptor,
                                       EmitOptions{.capture_time = context.activation_time(),
@@ -355,6 +376,10 @@ class ImageSink final : public Operator<> {
   graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
 
   CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
   for (const char* operator_path : {"source", "normalize", "reformat", "convert"}) {
     options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
         .operator_path = operator_path, .output_port = "output", .device = DeviceId{0}});
@@ -414,6 +439,10 @@ void check_resize_pipeline(std::optional<float> stddev_scale = std::nullopt) {
   graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
 
   CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
   options.deployment
       .bind_tensor_output_device(TensorOutputDevicePlacement{
           .operator_path = "source", .output_port = "output", .device = DeviceId{0}})
@@ -494,6 +523,10 @@ TEST(VisionPipeline, ChainsCubicResizeAndCustomCropWithoutStaging) {
   graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
 
   CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
   options.deployment
       .bind_tensor_output_device(TensorOutputDevicePlacement{
           .operator_path = "source", .output_port = "output", .device = DeviceId{0}})
@@ -537,7 +570,520 @@ TEST(VisionPipeline, ChainsCubicResizeAndCustomCropWithoutStaging) {
   EXPECT_TRUE(PipelineObservation::image.plane_layouts.empty());
 }
 
+// Requires exactly the uint8 rank-3 image the source emits. Vision operators state neither fact,
+// so only their preserved dtype and rank prove it.
+class ExactImageSink final : public Operator<> {
+ public:
+  explicit ExactImageSink(TensorRepresentation required = kInputTensorRepresentation)
+      : required_(required) {}
+
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .queue_depth(1U)
+        .tensor_field(schema::ImageTensorFields::data)
+        .expects_tensor(TensorInputSpec{.representation = required_});
+  }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+  Input<schema::ImageT> input;
+
+ private:
+  TensorRepresentation required_;
+};
+
+// REQ: COMPILE-116
+// REQ: COMPILE-123
+// REQ: COMPILE-120
+TEST(VisionPipeline, PreservedSourceFactsProveARequirementAcrossTheChain) {
+  Graph graph{"vision-preservation-test"};
+  const auto source = graph.op<ImageSource>("source");
+  auto resize = graph.op<ResizeOp>("resize");
+  resize.set_params(ResizeOpParams{.width = 4, .height = 4});
+  auto crop = graph.op<CustomCropOp>("crop");
+  crop.set_params(CustomCropOpParams{.x = 1, .y = 1, .width = 2, .height = 2});
+  auto reformat = graph.op<ReformatOp>("reformat");
+  const auto sink = graph.op<ExactImageSink>("sink");
+  graph.add_flow(source->output, resize->input);
+  graph.add_flow(resize->output, crop->input);
+  graph.add_flow(crop->output, reformat->input);
+  graph.add_flow(reformat->output, sink->input);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
+
+  CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+  for (const char* path : {"source", "resize", "crop", "reformat"}) {
+    options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+        .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+  }
+  const ExecutionPlan plan = compile(graph, std::move(options));
+
+  EXPECT_TRUE(plan.ok()) << plan.json();
+  EXPECT_EQ(plan.json().find("PORT_CONTRACT_UNRESOLVED"), std::string::npos);
+}
+
+// Requires an encoding and an axis layout of the image a chain delivers.
+class EncodedImageSink final : public Operator<> {
+ public:
+  EncodedImageSink(schema::ImageEncoding encoding, TensorAxisLayout layout)
+      : encoding_(encoding), layout_(layout) {}
+
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .queue_depth(1U)
+        .expects_field(schema::ImageFields::encoding, {encoding_})
+        .tensor_field(schema::ImageTensorFields::data)
+        .expects_tensor(TensorInputSpec{.representation = {.axis_layout = layout_}});
+  }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+  Input<schema::ImageT> input;
+
+ private:
+  schema::ImageEncoding encoding_;
+  TensorAxisLayout layout_;
+};
+
+[[nodiscard]] ExecutionPlan compile_encoded_chain(schema::ImageEncoding required,
+                                                  TensorAxisLayout layout) {
+  Graph graph{"vision-encoding-test"};
+  const auto source = graph.op<ImageSource>("source");
+  auto resize = graph.op<ResizeOp>("resize");
+  resize.set_params(ResizeOpParams{.width = 4, .height = 4});
+  auto crop = graph.op<CustomCropOp>("crop");
+  crop.set_params(CustomCropOpParams{.x = 1, .y = 1, .width = 2, .height = 2});
+  auto reformat = graph.op<ReformatOp>("reformat");
+  const auto sink = graph.op<EncodedImageSink>("sink", required, layout);
+  // The application knows its source emits interleaved RGB8.
+  graph.configure(source->output)
+      .produces_field(schema::ImageFields::encoding, {schema::ImageEncoding_RGB8})
+      .produces_tensor(TensorOutputSpec{.representation = {.axis_layout = TensorAxisLayout::kHWC}});
+  graph.add_flow(source->output, resize->input);
+  graph.add_flow(resize->output, crop->input);
+  graph.add_flow(crop->output, reformat->input);
+  graph.add_flow(reformat->output, sink->input);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
+
+  CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+  for (const char* path : {"source", "resize", "crop", "reformat"}) {
+    options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+        .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+  }
+  return compile(graph, std::move(options));
+}
+
+// Each image operator states what it does to the encoding and the axis layout, so a consumer's
+// requirement on them is proved across the chain: Reformat turns interleaved RGB8 into planar.
+// REQ: VISION-019
+TEST(VisionPipeline, EncodingAndAxisLayoutFollowEachOperator) {
+  const ExecutionPlan planar =
+      compile_encoded_chain(schema::ImageEncoding_R8_G8_B8, TensorAxisLayout::kCHW);
+  EXPECT_TRUE(planar.ok()) << planar.json();
+  EXPECT_EQ(planar.json().find("PORT_CONTRACT_RELAXED"), std::string::npos) << planar.json();
+
+  const ExecutionPlan interleaved =
+      compile_encoded_chain(schema::ImageEncoding_RGB8, TensorAxisLayout::kCHW);
+  EXPECT_FALSE(interleaved.ok());
+  EXPECT_NE(interleaved.json().find("PORT_CONTRACT_FIELD_MISMATCH"), std::string::npos)
+      << interleaved.json();
+
+  const ExecutionPlan hwc =
+      compile_encoded_chain(schema::ImageEncoding_R8_G8_B8, TensorAxisLayout::kHWC);
+  EXPECT_FALSE(hwc.ok());
+  EXPECT_NE(hwc.json().find("PHYSICAL_TENSOR_LAYOUT_MISMATCH"), std::string::npos) << hwc.json();
+}
+
+// A compile-only recipient that isolates encoding proof from Tensor requirements.
+class EncodingOnlySink final : public Operator<> {
+ public:
+  explicit EncodingOnlySink(schema::ImageEncoding encoding) : encoding_(encoding) {}
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input").expects_field(schema::ImageFields::encoding, {encoding_});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<schema::ImageT> input;
+
+ private:
+  schema::ImageEncoding encoding_;
+};
+
+// REQ: SCHEMA-023
+// REQ: SCHEMA-024
+TEST(VisionPipeline, ConverterParametersProveTheirSelectedEncoding) {
+  // Key setup: both converters select RGB8 before connection proof.
+  for (const bool color : {false, true}) {
+    for (const auto required : {schema::ImageEncoding_RGB8, schema::ImageEncoding_RGBA8}) {
+      Graph graph{"parameterized-pixel-encoding"};
+      const auto source = graph.op<ImageSource>("source");
+      const auto sink = graph.op<EncodingOnlySink>("sink", required);
+      const PixelFormat rgb{.layout = PixelLayout::kRGB, .element_type = PixelElementType::kU8};
+      if (color) {
+        auto converter = graph.op<ColorSpaceConverterOp>("converter");
+        converter.set_params(ColorSpaceConverterOpParams{
+            .output_color_space = schema::ColorSpace_SRGB, .output_format = rgb});
+        graph.add_flow(source->output, converter->input);
+        graph.add_flow(converter->output, sink->input);
+      } else {
+        auto converter = graph.op<PixelFormatConverterOp>("converter");
+        converter.set_params(PixelFormatConverterOpParams{.output_format = rgb});
+        graph.add_flow(source->output, converter->input);
+        graph.add_flow(converter->output, sink->input);
+      }
+      graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+      auto options = holoscan::testing::strict_compile_options();
+      for (const char* path : {"source", "converter"}) {
+        options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+            .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+      }
+      const auto plan = compile(graph, std::move(options));
+      // Key assertion: only the selected encoding is proved.
+      EXPECT_EQ(plan.ok(), required == schema::ImageEncoding_RGB8) << plan.json();
+      if (!plan.ok()) {
+        const auto diagnostics = plan.diagnostics();
+        const auto failed = std::ranges::find(
+            diagnostics, std::string{"PORT_CONTRACT_FIELD_MISMATCH"}, &Diagnostic::token);
+        ASSERT_NE(failed, diagnostics.end()) << plan.json();
+        ASSERT_TRUE(failed->detail);
+        EXPECT_NE(failed->detail->error.message.find("Parameter output_format"), std::string::npos);
+      }
+    }
+  }
+}
+
+// Compile-only consumer used by DeclaredPixelColorSpaceProvesTheOutputOrPreservesInput.
+class ColorSpaceOnlySink final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .expects_field(schema::ImageFields::color_space, {schema::ColorSpace_REC709});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<schema::ImageT> input;
+};
+
+// REQ: VISION-019
+// REQ: SCHEMA-024
+TEST(VisionPipeline, DeclaredPixelColorSpaceProvesTheOutputOrPreservesInput) {
+  const std::array<std::optional<schema::ColorSpace>, 3> upstream{
+      std::nullopt, schema::ColorSpace_UNSPECIFIED, schema::ColorSpace_REC709};
+  for (const auto tag : upstream) {
+    for (const bool declared : {false, true}) {
+      for (const auto policy : {MissingEvidencePolicy::kWarn, MissingEvidencePolicy::kReject}) {
+        // Graph topology (Image payload): source -> pixel -> sink[REC709].
+        // Key setup: a declaration proves REC709 even with absent or UNSPECIFIED input evidence.
+        Graph graph{"declared-pixel-color-space"};
+        const auto source = graph.op<ImageSource>("source");
+        if (tag) {
+          graph.configure(source->output).produces_field(schema::ImageFields::color_space, {*tag});
+        }
+        auto pixel = graph.op<PixelFormatConverterOp>("pixel");
+        PixelFormatConverterOpParams params;
+        params.input_color_space =
+            declared ? schema::ColorSpace_REC709 : schema::ColorSpace_UNSPECIFIED;
+        pixel.set_params(params);
+        const auto sink = graph.op<ColorSpaceOnlySink>("sink");
+        graph.add_flow(source->output, pixel->input);
+        graph.add_flow(pixel->output, sink->input);
+        graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+        auto options = holoscan::testing::strict_compile_options();
+        options.missing_field_evidence = policy;
+        for (const char* path : {"source", "pixel"}) {
+          options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+              .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+        }
+        const auto plan = compile(graph, std::move(options));
+        const bool proven = declared || tag == schema::ColorSpace_REC709;
+        // Key assertions: absent declarations preserve known facts and leave missing facts open.
+        EXPECT_EQ(plan.ok(), proven || (!tag && policy == MissingEvidencePolicy::kWarn))
+            << plan.json();
+        const bool relaxed = std::ranges::any_of(plan.diagnostics(), [](const auto& diagnostic) {
+          return diagnostic.token == "PORT_CONTRACT_RELAXED";
+        });
+        EXPECT_EQ(relaxed, !declared && !tag && policy == MissingEvidencePolicy::kWarn)
+            << plan.json();
+      }
+    }
+  }
+}
+
+// REQ: SCHEMA-024
+TEST(VisionPipeline, AbsentColorOutputFormatPreservesItsInputEncoding) {
+  // Key setup: all upstream facts are available and the absent format keeps RGB8.
+  //   source[RGB8] -> color[format=none] -> sink[RGB8 or RGBA8]
+  for (const auto required : {schema::ImageEncoding_RGB8, schema::ImageEncoding_RGBA8}) {
+    for (const auto policy : {MissingEvidencePolicy::kWarn, MissingEvidencePolicy::kReject}) {
+      Graph graph{"absent-color-format"};
+      const auto source = graph.op<ImageSource>("source");
+      graph.configure(source->output)
+          .produces_field(schema::ImageFields::encoding, {schema::ImageEncoding_RGB8});
+      auto color = graph.op<ColorSpaceConverterOp>("converter");
+      color.set_params(ColorSpaceConverterOpParams{.output_color_space = schema::ColorSpace_SRGB});
+      const auto sink = graph.op<EncodingOnlySink>("sink", required);
+      graph.add_flow(source->output, color->input);
+      graph.add_flow(color->output, sink->input);
+      graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+      auto options = holoscan::testing::strict_compile_options();
+      options.missing_field_evidence = policy;
+      for (const char* path : {"source", "converter"})
+        options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+            .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+      const auto plan = compile(graph, std::move(options));
+      // Key assertion: preserving RGB8 proves the match and refutes RGBA8 under either policy.
+      EXPECT_EQ(plan.ok(), required == schema::ImageEncoding_RGB8) << plan.json();
+      if (required == schema::ImageEncoding_RGB8) {
+        EXPECT_EQ(plan.json().find("PORT_CONTRACT_RELAXED"), std::string::npos);
+      } else {
+        const auto diagnostics = plan.diagnostics();
+        EXPECT_NE(std::ranges::find(
+                      diagnostics, std::string{"PORT_CONTRACT_FIELD_MISMATCH"}, &Diagnostic::token),
+                  diagnostics.end());
+      }
+    }
+  }
+}
+
+// REQ: VISION-019
+TEST(VisionPipeline, NonSquareResizeRejectsAnAmbiguousPlanarCube) {
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 ||
+      cudaSetDevice(0) != cudaSuccess || cudaFree(nullptr) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    GTEST_SKIP() << "No usable CUDA device";
+  }
+  Graph graph{"ambiguous-planar-cube-resize"};
+  const auto source = graph.op<ImageSource>("source", ImageFixture::kAmbiguousCHW);
+  auto resize = graph.op<ResizeOp>("resize");
+  resize.set_params(ResizeOpParams{.width = 4, .height = 2});
+  const auto sink =
+      graph.op<ExactImageSink>("sink",
+                               TensorRepresentation{.memory_kind = MemoryKind::kCudaDevice,
+                                                    .dtype = kU8,
+                                                    .axis_layout = TensorAxisLayout::kCHW});
+  graph.add_flow(source->output, resize->input);
+  graph.add_flow(resize->output, sink->input);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  CompileOptions options;
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+  for (const char* path : {"source", "resize"}) {
+    options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+        .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+  }
+  const auto plan = compile(graph, std::move(options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto session = run_async(plan);
+  const bool ended = session.wait_for(5s);
+  session.request_stop();
+  session.wait();
+  ASSERT_TRUE(ended);
+  EXPECT_EQ(session.termination(), RunTermination::kFailed);
+  const auto diagnostics = session.diagnostics();
+  EXPECT_TRUE(std::ranges::any_of(diagnostics, [](const auto& diagnostic) {
+    return diagnostic.detail &&
+           (diagnostic.detail->error.message.find("plane layouts") != std::string::npos ||
+            std::ranges::any_of(diagnostic.detail->causes, [](const Error& cause) {
+              return cause.message.find("plane layouts") != std::string::npos;
+            }));
+  }));
+}
+
+struct CustomCubeProbe {
+  static inline std::atomic<unsigned> received{};
+};
+
+class CustomCubeSource final : public Operator<> {
+ public:
+  CustomCubeSource(bool batched, bool cube) : batched_(batched), cube_(cube) {}
+  void setup(OperatorSpec& spec) override {
+    auto& declaration = spec.output(output, "output");
+    declaration.produces_field(schema::ImageFields::encoding, {schema::ImageEncoding_CUSTOM});
+    declaration.tensor_field(schema::ImageTensorFields::data)
+        .produces_tensor(
+            TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kCudaDevice,
+                                                .dtype = kU8,
+                                                .axis_layout = batched_ ? TensorAxisLayout::kNHWC
+                                                                        : TensorAxisLayout::kHWC},
+                             .bounds = tensor_bounds(54U),
+                             .storage = TensorOutputStorage::kRuntimePool});
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1ms}).complete_after(ComputeCalls{1U});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext& context) override {
+    const std::array<std::int64_t, 4> shape{2, cube_ ? 3 : 2, cube_ ? 3 : 4, 3};
+    const auto dimensions = batched_ ? std::span<const std::int64_t>{shape}
+                                     : std::span<const std::int64_t>{shape}.subspan(1U);
+    auto loan = output.allocate_tensor(TensorLoanRequest{.shape = dimensions, .dtype = kU8});
+    if (!loan)
+      return make_unexpected(loan.error());
+    auto writer = loan->write(context.cuda_stream());
+    if (!writer)
+      return make_unexpected(writer.error());
+    if (cudaMemsetAsync(writer->data(), 0, writer->byte_size(), context.cuda_stream().get()) !=
+        cudaSuccess)
+      return make_unexpected(Error{ErrorCode::kFailure});
+    auto committed = std::move(*writer).commit();
+    if (!committed)
+      return make_unexpected(committed.error());
+    schema::ImageT metadata;
+    metadata.height = cube_ ? 3 : 2;
+    metadata.width = cube_ ? 3 : 4;
+    metadata.encoding = schema::ImageEncoding_CUSTOM;
+    if (cube_)
+      metadata.plane_layouts.emplace_back(0U, 9U, 27U);
+    return output.emit_tensor(std::move(*loan), metadata);
+  }
+  Output<schema::ImageT> output;
+
+ private:
+  bool batched_;
+  bool cube_;
+};
+
+class CustomCubeSink final : public Operator<> {
+ public:
+  explicit CustomCubeSink(bool batched) : batched_(batched) {}
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .tensor_field(schema::ImageTensorFields::data)
+        .expects_tensor(
+            TensorInputSpec{.representation = {.memory_kind = MemoryKind::kCudaDevice,
+                                               .dtype = kU8,
+                                               .axis_layout = batched_ ? TensorAxisLayout::kNHWC
+                                                                       : TensorAxisLayout::kHWC}});
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    const auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(sample.error());
+    const auto& image = sample->data;
+    if (!image.data || image.width != 3 || image.height != 3 || image.plane_layouts.size() != 1U ||
+        image.plane_layouts.front().row_stride_bytes() != 9U ||
+        image.plane_layouts.front().size_bytes() != 27U || image.data->ndim() != (batched_ ? 4 : 3))
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    CustomCubeProbe::received.fetch_add(1U);
+    return {};
+  }
+  Input<schema::ImageT> input;
+
+ private:
+  bool batched_;
+};
+
+// REQ: VISION-019
+TEST(VisionPipeline, CustomCubesRemainAdmissibleAcrossTwoResizes) {
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 ||
+      cudaSetDevice(0) != cudaSuccess || cudaFree(nullptr) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    GTEST_SKIP() << "No usable CUDA device";
+  }
+  for (const bool batched : {false, true}) {
+    for (const bool starts_as_cube : {false, true}) {
+      CustomCubeProbe::received.store(0U);
+      Graph graph{"custom-cube-two-transforms"};
+      const auto source = graph.op<CustomCubeSource>("source", batched, starts_as_cube);
+      auto first = graph.op<ResizeOp>("first");
+      auto second = graph.op<ResizeOp>("second");
+      ResizeOpParams parameters;
+      parameters.width = parameters.height = 3;
+      parameters.max_batch_size = 2;
+      first.set_params(parameters);
+      second.set_params(parameters);
+      const auto sink = graph.op<CustomCubeSink>("sink", batched);
+      graph.add_flow(source->output, first->input);
+      graph.add_flow(first->output, second->input);
+      graph.add_flow(second->output, sink->input);
+      graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+      CompileOptions options;
+      options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+      options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+      for (const char* path : {"source", "first", "second"}) {
+        options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+            .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+      }
+      const auto plan = compile(graph, options);
+      ASSERT_TRUE(plan.ok()) << plan.json();
+      auto session = run_async(plan);
+      const bool ended = session.wait_for(5s);
+      session.request_stop();
+      session.wait();
+      ASSERT_TRUE(ended);
+      EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+      EXPECT_EQ(CustomCubeProbe::received.load(), 1U);
+    }
+  }
+}
+
+[[nodiscard]] ExecutionPlan compile_converted_chain(VisionElementType output_type) {
+  Graph graph{"vision-converted-dtype-test"};
+  const auto source = graph.op<ImageSource>("source");
+  auto convert = graph.op<ConvertToOp>("convert");
+  convert.set_params(ConvertToOpParams{.output_type = output_type});
+  const auto sink =
+      graph.op<ExactImageSink>("sink",
+                               TensorRepresentation{.memory_kind = MemoryKind::kCudaDevice,
+                                                    .dtype = DLDataType{kDLFloat, 32U, 1U},
+                                                    .rank = 3U});
+  graph.add_flow(source->output, convert->input);
+  graph.add_flow(convert->output, sink->input);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
+
+  CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+  for (const char* path : {"source", "convert"}) {
+    options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+        .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+  }
+  return compile(graph, std::move(options));
+}
+
+// ConvertTo's output element type follows its output_type Parameter, so a float32 consumer is
+// proved by a float32 conversion and refuted by a uint8 one, at compile time.
+// REQ: COMPILE-115
+TEST(VisionPipeline, ConvertedElementTypeIsCheckedAgainstTheConsumer) {
+  const ExecutionPlan f32 = compile_converted_chain(VisionElementType::kF32);
+  EXPECT_TRUE(f32.ok()) << f32.json();
+  EXPECT_EQ(f32.json().find("PORT_CONTRACT_UNRESOLVED"), std::string::npos);
+  const TensorDtypeDerivationPlanRecord* derived =
+      f32.find_tensor_dtype_derivation("convert", "output");
+  ASSERT_NE(derived, nullptr);
+  EXPECT_EQ(derived->resolved_dtype.code, kDLFloat);
+  EXPECT_EQ(derived->resolved_dtype.bits, 32U);
+  EXPECT_EQ(derived->mapping.size(), 7U);
+
+  const ExecutionPlan u8 = compile_converted_chain(VisionElementType::kU8);
+  EXPECT_FALSE(u8.ok());
+  EXPECT_NE(u8.json().find("PHYSICAL_TENSOR_LAYOUT_MISMATCH"), std::string::npos) << u8.json();
+}
+
 // REQ: VISION-004
+// REQ: VISION-019
 TEST(VisionPipeline, CustomCropProcessesTwoChannelInput) {
   int device_count = 0;
   if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0 ||
@@ -557,6 +1103,10 @@ TEST(VisionPipeline, CustomCropProcessesTwoChannelInput) {
   graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
 
   CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
   options.deployment
       .bind_tensor_output_device(TensorOutputDevicePlacement{
           .operator_path = "source", .output_port = "output", .device = DeviceId{0}})
@@ -595,7 +1145,10 @@ TEST(VisionPipeline, CustomCropProcessesTwoChannelInput) {
   EXPECT_EQ(PipelineObservation::image.significant_bits, 7U);
   EXPECT_EQ(PipelineObservation::image.roi_offset_x, 11);
   EXPECT_EQ(PipelineObservation::image.roi_offset_y, 21);
-  EXPECT_TRUE(PipelineObservation::image.plane_layouts.empty());
+  ASSERT_EQ(PipelineObservation::image.plane_layouts.size(), 1U);
+  EXPECT_EQ(PipelineObservation::image.plane_layouts.front().offset_bytes(), 0U);
+  EXPECT_EQ(PipelineObservation::image.plane_layouts.front().row_stride_bytes(), 4U);
+  EXPECT_EQ(PipelineObservation::image.plane_layouts.front().size_bytes(), 8U);
 }
 
 constexpr DLDataType kS16{kDLInt, 16U, 1U};
@@ -928,6 +1481,10 @@ TEST(RemapOp, ExactMapSynchronizationCompilesToAlignedExactSelections) {
   graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
 
   CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
   for (const auto& [operator_path, output_port] :
        std::array<std::pair<const char*, const char*>, 5U>{{
            {"source", "image"},
@@ -1196,6 +1753,10 @@ TEST(RemapOp, LatestModeAdmitsANewerMapWhileReusingThePreviousMap) {
   graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
 
   CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
   for (const auto& [operator_path, output_port] :
        std::array<std::pair<const char*, const char*>, 3U>{{
            {"source", "image"},
@@ -1470,6 +2031,10 @@ TEST_P(VisionPipelineProvenance, ImagePayloadComposesAllOperatorsWithMatchingPix
   graph.partition("application").include_all();
 
   CompileOptions options;
+
+  options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
   for (const auto& [operator_path, output_port] :
        std::array<std::pair<const char*, const char*>, 14U>{{
            {"source", "image"},

@@ -85,22 +85,28 @@ class MultiProjectionSource final : public Operator<> {
  public:
   MultiProjectionSource(std::shared_ptr<ProjectionProbe> probe, int cuda_field,
                         bool transport = false, std::shared_ptr<std::atomic<bool>> gate = {},
-                        std::shared_ptr<std::atomic<std::uint64_t>> publication_limit = {})
+                        std::shared_ptr<std::atomic<std::uint64_t>> publication_limit = {},
+                        bool distinct_dtypes = false)
       : probe_(std::move(probe)),
         cuda_field_(cuda_field),
         transport_(transport),
         gate_(std::move(gate)),
-        publication_limit_(std::move(publication_limit)) {}
+        publication_limit_(std::move(publication_limit)),
+        distinct_dtypes_(distinct_dtypes) {}
 
   void setup(OperatorSpec& spec) override {
     auto& builder = spec.output(output, "output").max_emits_per_compute(1U);
     for (std::size_t i = 0; i < kFields.size(); ++i) {
+      auto field_representation = representation(
+          static_cast<int>(i) == cuda_field_ ? MemoryKind::kCudaDevice : MemoryKind::kHost);
+      if (distinct_dtypes_ && i == 0U)
+        field_representation.dtype = DLDataType{kDLFloat, 32U, 1U};
       builder.tensor_field(
           kFields[i],
           TensorOutputSpec{
-              .representation = representation(
-                  static_cast<int>(i) == cuda_field_ ? MemoryKind::kCudaDevice : MemoryKind::kHost),
-              .bounds = tensor_bounds(static_cast<std::uint64_t>(kSizes[i])),
+              .representation = field_representation,
+              .bounds = tensor_bounds(static_cast<std::uint64_t>(kSizes[i]) *
+                                      (distinct_dtypes_ && i == 0U ? 4U : 1U)),
               .storage = TensorOutputStorage::kRuntimePool,
               .transfer =
                   transport_ ? std::optional{TensorTransferPolicy{
@@ -126,7 +132,9 @@ class MultiProjectionSource final : public Operator<> {
     for (std::size_t i = 0; i < requests.size(); ++i) {
       requests[i] = {
           .field = kFields[i],
-          .tensor = {.shape = std::span{&kSizes[i], 1U}, .dtype = DLDataType{kDLUInt, 8U, 1U}}};
+          .tensor = {.shape = std::span{&kSizes[i], 1U},
+                     .dtype = distinct_dtypes_ && i == 0U ? DLDataType{kDLFloat, 32U, 1U}
+                                                          : DLDataType{kDLUInt, 8U, 1U}}};
     }
     auto loan = output.allocate_tensors(requests);
     if (!loan) {
@@ -172,19 +180,27 @@ class MultiProjectionSource final : public Operator<> {
   std::shared_ptr<std::atomic<bool>> gate_;
   std::shared_ptr<std::atomic<std::uint64_t>> publication_limit_;
   std::uint64_t emitted_{};
+  bool distinct_dtypes_{};
 };
 
 enum class Provider { kPassThrough, kLifecycle };
 
 class SingleProjectionSource final : public Operator<> {
  public:
-  SingleProjectionSource(std::shared_ptr<ProjectionProbe> probe, Provider provider)
-      : probe_(std::move(probe)), provider_(provider) {}
+  SingleProjectionSource(std::shared_ptr<ProjectionProbe> probe, Provider provider,
+                         bool strided = false)
+      : probe_(std::move(probe)), provider_(provider), strided_(strided) {}
   void setup(OperatorSpec& spec) override {
     auto& builder = spec.output(output, "output").max_emits_per_compute(1U);
+    auto layout = representation(MemoryKind::kHost);
+    if (strided_) {
+      layout.strides = TensorStridePolicy::kBoundedStrided;
+    }
+    constexpr std::array axes{TensorAxisBounds{.max_extent = 16U, .max_abs_stride_bytes = 2U}};
     builder.produces_tensor(TensorOutputSpec{
-        .representation = representation(MemoryKind::kHost),
-        .bounds = tensor_bounds(16U),
+        .representation = layout,
+        .bounds = strided_ ? TensorBounds{.max_rank = 1U, .max_byte_span = 31U, .axes = axes}
+                           : tensor_bounds(16U),
         .storage = provider_ == Provider::kLifecycle ? TensorOutputStorage::kRuntimePool
                                                      : TensorOutputStorage::kPassThrough,
     });
@@ -208,15 +224,28 @@ class SingleProjectionSource final : public Operator<> {
     }
     emitted_ = true;
     constexpr std::array<std::int64_t, 1U> shape{16};
+    constexpr std::array<std::int64_t, 1U> strides{2};
+    const auto byte_strides = strided_ ? TensorByteStridesView{TensorByteStridesSpan{strides}}
+                                       : TensorByteStridesView{std::nullopt};
+    const std::size_t storage_bytes = strided_ ? 31U : 16U;
+    const auto fill_storage = [&](void* pointer) {
+      auto* bytes = static_cast<std::uint8_t*>(pointer);
+      std::fill_n(bytes, storage_bytes, 0U);
+      const std::size_t stride = strided_ ? 2U : 1U;
+      for (std::size_t index = 0U; index < 16U; ++index) {
+        bytes[index * stride] = 2U;
+      }
+    };
     if (provider_ == Provider::kLifecycle) {
-      auto loan = output.allocate_tensor(shape);
+      auto loan = output.allocate_tensor(TensorLoanRequest{
+          .shape = shape, .dtype = DLDataType{kDLUInt, 8U, 1U}, .byte_strides = byte_strides});
       if (!loan) {
         return make_unexpected(std::move(loan).error());
       }
       auto written = loan->write_host_and_commit([&](const TensorOutputWriteGuard& writer) {
         const std::lock_guard lock(probe_->mutex);
         probe_->pointers[1] = writer.data();
-        std::memset(writer.data(), 2, 16U);
+        fill_storage(writer.data());
       });
       if (!written) {
         return written;
@@ -225,11 +254,11 @@ class SingleProjectionSource final : public Operator<> {
     }
     // Transfer flat byte storage to the Tensor callback, which reclaims it with delete[].
     // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays)
-    auto storage = std::make_unique<std::uint8_t[]>(16U);
-    std::fill_n(storage.get(), 16U, 2U);
+    auto storage = std::make_unique<std::uint8_t[]>(storage_bytes);
+    fill_storage(storage.get());
     auto tensor = make_tensor(shape,
                               DLDataType{kDLUInt, 8U, 1U},
-                              std::nullopt,
+                              byte_strides,
                               MemoryStorageType::kSystem,
                               storage.get(),
                               [probe = probe_](void* pointer) -> expected<void, Error> {
@@ -257,24 +286,33 @@ class SingleProjectionSource final : public Operator<> {
  private:
   std::shared_ptr<ProjectionProbe> probe_;
   Provider provider_;
+  bool strided_;
   bool emitted_{};
 };
 
 class ProjectionSink final : public Operator<> {
  public:
   ProjectionSink(std::shared_ptr<ProjectionProbe> probe, MemoryKind memory, std::uint32_t rank = 1U,
-                 bool rate_sized = false, std::shared_ptr<std::atomic<bool>> release = {})
+                 bool rate_sized = false, std::shared_ptr<std::atomic<bool>> release = {},
+                 std::optional<TensorStridePolicy> strides = std::nullopt)
       : probe_(std::move(probe)),
         memory_(memory),
         rank_(rank),
+        strides_(strides),
         rate_sized_(rate_sized),
         release_(std::move(release)) {}
   void setup(OperatorSpec& spec) override {
     auto layout = representation(memory_);
     layout.rank = rank_;
-    auto& builder = spec.input(input, "input")
-                        .accepts_projected_tensor()
-                        .expects_tensor(TensorInputSpec{.representation = layout});
+    layout.strides = strides_;
+    constexpr std::array axes{TensorAxisBounds{.max_extent = 16U, .max_abs_stride_bytes = 2U}};
+    const TensorInputSpec contract{
+        .representation = layout,
+        .bounds =
+            strides_ == TensorStridePolicy::kBoundedStrided
+                ? std::optional{TensorBounds{.max_rank = 1U, .max_byte_span = 31U, .axes = axes}}
+                : std::nullopt};
+    auto& builder = spec.input(input, "input").accepts_projected_tensor().expects_tensor(contract);
     if (!rate_sized_) {
       builder.queue_depth(1U);
     }
@@ -323,6 +361,7 @@ class ProjectionSink final : public Operator<> {
   std::shared_ptr<ProjectionProbe> probe_;
   MemoryKind memory_;
   std::uint32_t rank_;
+  std::optional<TensorStridePolicy> strides_;
   bool rate_sized_;
   std::shared_ptr<std::atomic<bool>> release_;
 };
@@ -419,7 +458,8 @@ void set_clock(Graph& graph) {
 }
 
 void verify_delivery(const ExecutionPlan& plan, const std::shared_ptr<ProjectionProbe>& probe,
-                     bool cuda, std::size_t pool_count, std::uint64_t encoding_allocations = 0U) {
+                     bool cuda, std::size_t pool_count, std::uint64_t encoding_allocations = 0U,
+                     std::optional<std::int64_t> byte_stride = std::nullopt) {
   ASSERT_TRUE(plan.ok()) << plan.json();
   auto control = std::make_shared<detail::RuntimeTensorOutputTestControl>();
   auto counters = std::make_shared<detail::RuntimePhaseCounters>();
@@ -441,6 +481,10 @@ void verify_delivery(const ExecutionPlan& plan, const std::shared_ptr<Projection
     const auto& sample = *received_sample;
     EXPECT_EQ(sample.data.data(), probe->pointers[1]);
     EXPECT_EQ(sample.metadata.byte_size, 16U);
+    if (byte_stride) {
+      EXPECT_EQ(sample.data.nbytes(), 16);
+      EXPECT_EQ(sample.data.strides(), std::vector<std::int64_t>{*byte_stride});
+    }
     EXPECT_EQ(sample.metadata.sequence, 1U);
     EXPECT_EQ(sample.metadata.capture_timestamp_ns, 1234);
     EXPECT_EQ(sample.metadata.source_clock_id, ClockId{1U});
@@ -451,11 +495,21 @@ void verify_delivery(const ExecutionPlan& plan, const std::shared_ptr<Projection
     EXPECT_EQ(sample.metadata.flags, SampleFlags::kDegraded);
     EXPECT_EQ(sample.metadata.payload_kind, PayloadKind::kDescriptorBacked);
     std::array<std::uint8_t, 16U> bytes{};
+    std::array<std::uint8_t, 31U> storage{};
+    const auto stride = static_cast<std::size_t>(byte_stride.value_or(1));
+    ASSERT_GT(stride, 0U);
+    const auto storage_bytes = 1U + (bytes.size() - 1U) * stride;
+    ASSERT_LE(storage_bytes, storage.size());
     if (cuda) {
-      EXPECT_EQ(cudaMemcpy(bytes.data(), sample.data.data(), bytes.size(), cudaMemcpyDeviceToHost),
-                cudaSuccess);
+      EXPECT_EQ(
+          cudaMemcpy(storage.data(), sample.data.data(), storage_bytes, cudaMemcpyDeviceToHost),
+          cudaSuccess);
     } else {
-      std::memcpy(bytes.data(), sample.data.data(), bytes.size());
+      std::memcpy(storage.data(), sample.data.data(), storage_bytes);
+    }
+    // Key assertion: validate logical elements across the addressed span, excluding padding.
+    for (std::size_t index = 0U; index < bytes.size(); ++index) {
+      bytes[index] = storage[index * stride];
     }
     EXPECT_TRUE(std::ranges::all_of(bytes, [](auto value) { return value == 2U; }));
     if (pool_count != 0U) {
@@ -484,6 +538,8 @@ void verify_delivery(const ExecutionPlan& plan, const std::shared_ptr<Projection
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(TensorProjection, EncodingScratchAllocatedOnlyForSchemaDelivery) {
   for (const bool projected : {false, true}) {
     SCOPED_TRACE(projected);
@@ -503,6 +559,8 @@ TEST(TensorProjection, EncodingScratchAllocatedOnlyForSchemaDelivery) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(TensorProjection, MultiFieldPreservesSelectedBackingMetadataAndRetirement) {
   // -1: host only; 0: unselected CUDA field; 1: selected CUDA field at nonzero index.
   for (const int cuda_field : {-1, 0, 1}) {
@@ -528,6 +586,8 @@ TEST(TensorProjection, MultiFieldPreservesSelectedBackingMetadataAndRetirement) 
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(TensorProjection, PassThroughAndLifecycleProvidersPreserveBackingAndRetirement) {
   for (const auto provider : {Provider::kPassThrough, Provider::kLifecycle}) {
     auto probe = std::make_shared<ProjectionProbe>();
@@ -638,6 +698,8 @@ TEST(TensorProjection, FanoutSelectsIndependentFieldsAndRetiresBacking) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(TensorProjection, RepeatedFanoutRetiresUnusedClaimsAcrossReplacementAndCancellation) {
   for (const bool cancel_with_pending : {false, true}) {
     SCOPED_TRACE(cancel_with_pending);
@@ -944,7 +1006,9 @@ TEST(TensorProjection, CrossProcessFanoutImportsCUDAOnlyForSelectedField) {
 #endif
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
 // REQ: COMPILE-001
+// REQ: GRAPH-051
 TEST(TensorProjection, QueuedDeliveryAdmitsFanoutAndForcedTransport) {
   for (const std::string_view route :
        {"fanout", "multi-fanout", "lifecycle-fanout", "mixed", "forced", "forced-drop-oldest"}) {
@@ -1025,6 +1089,34 @@ TEST(TensorProjection, QueuedDeliveryAdmitsFanoutAndForcedTransport) {
   }
 }
 
+// The selected Tensor addresses 31 bytes but carries 16 logical bytes in Graph metadata.
+// Force schema transport so the projection passes through the received-Tensor admission check.
+// REQ: GRAPH-048
+TEST(TensorProjection, QueuedBoundedStridedFieldPreservesLogicalByteCount) {
+  auto probe = std::make_shared<ProjectionProbe>();
+  Graph graph;
+  auto source = graph.op<SingleProjectionSource>("source", probe, Provider::kPassThrough, true);
+  auto sink = graph.op<ProjectionSink>("sink",
+                                       probe,
+                                       MemoryKind::kHost,
+                                       1U,
+                                       false,
+                                       std::shared_ptr<std::atomic<bool>>{},
+                                       TensorStridePolicy::kBoundedStrided);
+  graph.add_flow(source->output, sink->input);
+  set_clock(graph);
+  const auto plan = detail::compile_with_process_local_holomq(graph, {});
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto* state = detail::ExecutionPlanAccess::state(plan);
+  ASSERT_NE(state, nullptr);
+  ASSERT_EQ(state->process_local_channel_subscribers.size(), 1U);
+  EXPECT_TRUE(state->process_local_channel_subscribers.front().tensor_projection.has_value());
+  ASSERT_EQ(state->process_local_channel_services.size(), 1U);
+  EXPECT_EQ(state->process_local_channel_services.front().delivery_kind,
+            detail::ProcessLocalChannelDeliveryKind::kHoloMQ);
+  verify_delivery(plan, probe, false, 0U, 1U, 2);
+}
+
 // REQ: COMPILE-001
 TEST(TensorProjection, CrossProcessWithoutStagingReturnsInspectableRejectedPlan) {
   for (const bool multi : {false, true}) {
@@ -1063,7 +1155,9 @@ TEST(TensorProjection, CrossProcessWithoutStagingReturnsInspectableRejectedPlan)
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
 // REQ: COMPILE-001
+// REQ: GRAPH-051
 TEST(TensorProjection, QueuedFanoutRejectsOversizedSiblingWithoutThrowing) {
   for (const std::string_view route : {"control", "projection-first", "projection-last"}) {
     SCOPED_TRACE(route);
@@ -1145,7 +1239,9 @@ TEST(TensorProjection, QueuedFanoutRejectsOversizedSiblingWithoutThrowing) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
 // REQ: COMPILE-001
+// REQ: GRAPH-051
 TEST(TensorProjection, MixedLargeSchemaFanoutReturnsInspectableRejectedPlan) {
   for (const auto conversion : {MemoryConversionPolicy::kDefault,
                                 MemoryConversionPolicy::kRequire,
@@ -1262,6 +1358,8 @@ TEST(TensorProjection, MixedLargeSchemaFanoutReturnsInspectableRejectedPlan) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(TensorProjection, RejectedProjectionRemainsInspectableAndCannotRun) {
   auto probe = std::make_shared<ProjectionProbe>();
   Graph graph;
@@ -1295,6 +1393,8 @@ TEST(TensorProjection, RejectedProjectionRemainsInspectableAndCannotRun) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(TensorProjection, ProvidersRejectMismatchedConsumersAndExplicitConversion) {
   for (const auto provider : {Provider::kPassThrough, Provider::kLifecycle}) {
     for (const bool conversion : {false, true}) {
@@ -1321,6 +1421,107 @@ TEST(TensorProjection, ProvidersRejectMismatchedConsumersAndExplicitConversion) 
       })) << plan.json();
     }
   }
+}
+
+class DiscoverProjectionSink final : public Operator<> {
+ public:
+  DiscoverProjectionSink(std::shared_ptr<ProjectionProbe> probe, DLDataType dtype)
+      : probe_(std::move(probe)), dtype_(dtype) {}
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .accepts_projected_tensor()
+        .expects_tensor(
+            TensorInputSpec{.representation = {.memory_kind = MemoryKind::kHost, .rank = 1U}})
+        .lifecycle_tensor_requirement(LifecycleStage::kDiscover, TensorFact::kDtype);
+    spec.lifecycle().stage(LifecycleStage::kDiscover, &DiscoverProjectionSink::discover);
+  }
+  LifecycleStatus discover(LifecycleContext& context) noexcept {
+    return context.bind_tensor_requirement(input, TensorRepresentation{.dtype = dtype_})
+               ? LifecycleStatus::kOk
+               : LifecycleStatus::kFatalFailure;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(sample.error());
+    {
+      const std::lock_guard lock(probe_->mutex);
+      probe_->received = std::move(*sample);
+    }
+    probe_->cv.notify_all();
+    return {};
+  }
+  Input<Tensor> input;
+
+ private:
+  std::shared_ptr<ProjectionProbe> probe_;
+  DLDataType dtype_;
+};
+
+// REQ: COMPILE-121
+// REQ: LIFECYCLE-016
+TEST(TensorProjection, DiscoverBoundInputUsesTheSelectedFieldEvidence) {
+  for (const bool matches : {true, false}) {
+    const auto probe = std::make_shared<ProjectionProbe>();
+    Graph graph{"discover-selected-field"};
+    const auto source =
+        graph.op<MultiProjectionSource>("source",
+                                        probe,
+                                        -1,
+                                        false,
+                                        std::shared_ptr<std::atomic<bool>>{},
+                                        std::shared_ptr<std::atomic<std::uint64_t>>{},
+                                        true);
+    const auto sink = graph.op<DiscoverProjectionSink>(
+        "sink", probe, matches ? DLDataType{kDLUInt, 8U, 1U} : DLDataType{kDLFloat, 32U, 1U});
+    graph.add_flow(source->output.project(Fields::second), sink->input);
+    set_clock(graph);
+    const auto plan = compile(graph);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    auto session = run_async(plan);
+    bool delivered = false;
+    if (matches) {
+      std::unique_lock lock(probe->mutex);
+      delivered = probe->cv.wait_for(lock, 5s, [&] { return probe->received.has_value(); });
+    } else {
+      EXPECT_TRUE(session.wait_for(5s));
+    }
+    session.request_stop();
+    session.wait();
+    EXPECT_EQ(delivered, matches);
+    if (matches) {
+      EXPECT_EQ(session.termination(), RunTermination::kStopped);
+      EXPECT_TRUE(session.diagnostics().empty());
+    } else {
+      EXPECT_EQ(session.termination(), RunTermination::kFailed);
+      EXPECT_TRUE(std::ranges::any_of(session.diagnostics(), [](const auto& diagnostic) {
+        return diagnostic.token == "PORT_CONTRACT_BINDING_MISMATCH";
+      }));
+      EXPECT_FALSE(probe->received.has_value());
+    }
+  }
+}
+
+// REQ: COMPILE-121
+TEST(TensorProjection, DiscoverBoundProjectionRejectsCrossProcessPlacement) {
+  const auto probe = std::make_shared<ProjectionProbe>();
+  Graph graph{"discover-selected-field-cross-process"};
+  const auto source = graph.op<MultiProjectionSource>("source", probe, -1, true);
+  const auto sink = graph.op<DiscoverProjectionSink>("sink", probe, DLDataType{kDLUInt, 8U, 1U});
+  graph.add_flow(source->output.project(Fields::second), sink->input);
+  set_clock(graph);
+  const std::array producers{detail::GraphObjectSelector{.graph_path = "source"}};
+  const std::array consumers{detail::GraphObjectSelector{.graph_path = "sink"}};
+  detail::ProcessPlacementBinding placement;
+  placement.bind_process_role(
+      "producer", detail::ProcessPlacement{.members = producers, .launch_group = "producer"});
+  placement.bind_process_role(
+      "consumer", detail::ProcessPlacement{.members = consumers, .launch_group = "consumer"});
+  const auto plan = detail::compile_with_process_placement(graph, {}, std::move(placement));
+  EXPECT_FALSE(plan.ok());
+  EXPECT_TRUE(std::ranges::any_of(plan.diagnostics(), [](const auto& diagnostic) {
+    return diagnostic.token == "PORT_CONTRACT_LIFECYCLE_CROSS_PROCESS_UNSUPPORTED";
+  })) << plan.json();
 }
 
 }  // namespace

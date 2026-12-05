@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,11 +26,13 @@
 #include <holoscan/authoring/parameter_materializer.hpp>
 #include <holoscan/core/graph.hpp>
 #include <holoscan/vision/bayer_demosaic_op.hpp>
+#include <holoscan/vision/color_space_converter_op.hpp>
 #include <holoscan/vision/convert_to_op.hpp>
 #include <holoscan/vision/copy_make_border_op.hpp>
 #include <holoscan/vision/custom_crop_op.hpp>
 #include <holoscan/vision/non_maximum_suppression_op.hpp>
 #include <holoscan/vision/normalize_op.hpp>
+#include <holoscan/vision/pixel_format_converter_op.hpp>
 #include <holoscan/vision/reformat_op.hpp>
 #include <holoscan/vision/remap_op.hpp>
 #include <holoscan/vision/resize_op.hpp>
@@ -550,12 +553,13 @@ namespace holoscan::vision {
 namespace {
 
 template <typename Op>
-void expect_uninitialized_resources(std::string_view name) {
+void expect_uninitialized_resources(std::string_view name,
+                                    typename Op::Params params = typename Op::Params{}) {
   SCOPED_TRACE(name);
   Op op;
   holoscan::test::SyntheticOperatorFixture fixture{op};
   ASSERT_TRUE(fixture.declare_ports());
-  ASSERT_TRUE(fixture.bind_initial_params(typename Op::Params{}));
+  ASSERT_TRUE(fixture.bind_initial_params(std::move(params)));
   const auto result = fixture.invoke_once();
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error().code, ErrorCode::kNotReady);
@@ -572,6 +576,10 @@ TEST(VisionOperators, UninitializedImageResourcesHaveAccurateDiagnostics) {
   expect_uninitialized_resources<ReformatOp>("ReformatOp");
   expect_uninitialized_resources<RemapOp>("RemapOp");
   expect_uninitialized_resources<BayerDemosaicOp>("BayerDemosaicOp");
+  expect_uninitialized_resources<PixelFormatConverterOp>("PixelFormatConverterOp");
+  // The destination color space is required on load; the resources are still unprepared.
+  expect_uninitialized_resources<ColorSpaceConverterOp>(
+      "ColorSpaceConverterOp", {.output_color_space = schema::ColorSpace_SRGB});
 }
 
 template <typename Params>
@@ -1321,7 +1329,8 @@ const PortRecord* declared_port(const GraphView& view, std::string_view name) {
 // gtest assertion macros expand into branches; keep the input and output Tensor contract checks
 // for one graph together.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-void expect_image_tensor_contracts(const GraphView& view, std::uint32_t max_rank = 4U) {
+void expect_image_tensor_contracts(const GraphView& view, std::uint32_t max_rank = 4U,
+                                   std::optional<std::uint32_t> output_rank = std::nullopt) {
   // The graph canonicalizes the singular Image.data contract onto the port.
   const PortRecord* input = declared_port(view, "input");
   ASSERT_NE(input, nullptr);
@@ -1336,7 +1345,7 @@ void expect_image_tensor_contracts(const GraphView& view, std::uint32_t max_rank
   EXPECT_EQ(output->setup.tensor_contract->representation.strides,
             TensorStridePolicy::kContiguousOnly);
   EXPECT_FALSE(output->setup.tensor_contract->representation.dtype);
-  EXPECT_FALSE(output->setup.tensor_contract->representation.rank);
+  EXPECT_EQ(output->setup.tensor_contract->representation.rank, output_rank);
 }
 
 // REQ: VISION-003
@@ -1344,7 +1353,7 @@ TEST(VisionTensorContracts, ImageOperatorsBoundInputRankAndPromiseContiguousOutp
   {
     Graph graph{"vision-bayer-contract"};
     (void)graph.op<BayerDemosaicOp>("bayer");
-    expect_image_tensor_contracts(graph.view(), 3U);
+    expect_image_tensor_contracts(graph.view(), 3U, 3U);
   }
   {
     Graph graph{"vision-resize-contract"};
@@ -1389,6 +1398,102 @@ TEST(VisionTensorContracts, ImageOperatorsBoundInputRankAndPromiseContiguousOutp
   }
 }
 
+// Core rejects a producer whose rank bound exceeds the consumer's, so the converters admit the
+// scalar operators' bound on input while promising at most rank 3 on output.
+void expect_converter_tensor_contracts(const GraphView& view) {
+  const PortRecord* input = declared_port(view, "input");
+  ASSERT_NE(input, nullptr);
+  ASSERT_TRUE(input->setup.tensor_contract.has_value());
+  EXPECT_EQ(input->setup.tensor_contract->max_rank, detail::ImageTensorView::kMaxRank);
+  const PortRecord* output = declared_port(view, "output");
+  ASSERT_NE(output, nullptr);
+  ASSERT_TRUE(output->setup.tensor_contract.has_value());
+  EXPECT_EQ(output->setup.tensor_contract->max_rank, 3U);
+  EXPECT_EQ(output->setup.tensor_contract->representation.strides,
+            TensorStridePolicy::kContiguousOnly);
+}
+
+// REQ: VISION-003
+TEST(VisionTensorContracts, ConvertersAcceptEveryScalarImageOperatorOutput) {
+  {
+    Graph graph{"vision-pixel-converter-contract"};
+    (void)graph.op<PixelFormatConverterOp>("pixel");
+    expect_converter_tensor_contracts(graph.view());
+  }
+  {
+    Graph graph{"vision-color-converter-contract"};
+    (void)graph.op<ColorSpaceConverterOp>("color");
+    expect_converter_tensor_contracts(graph.view());
+  }
+  Graph graph{"vision-scalar-to-converter-edges"};
+  auto resize = graph.op<ResizeOp>("resize");
+  auto pixel = graph.op<PixelFormatConverterOp>("pixel");
+  auto normalize = graph.op<NormalizeOp>("normalize");
+  auto color = graph.op<ColorSpaceConverterOp>("color");
+  EXPECT_NO_THROW(graph.add_flow(resize->output, pixel->input));
+  EXPECT_NO_THROW(graph.add_flow(pixel->output, normalize->input));
+  EXPECT_NO_THROW(graph.add_flow(normalize->output, color->input));
+}
+
+// Setup keeps the complete Parameter-dependent envelope; compile selects the configured values.
+// An absent declaration preserves color space; a declaration proves the successful output.
+// REQ: VISION-019
+TEST(VisionTensorContracts, ConvertersDeclareParameterDerivedFields) {
+  const auto color_space_id = schema::ImageFields::color_space.field_id;
+  {
+    Graph graph{"vision-pixel-converter-fields"};
+    (void)graph.op<PixelFormatConverterOp>("pixel");
+    const GraphView view = graph.view();
+    const PortRecord* output = declared_port(view, "output");
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->setup.field_constraints.size(), 2U);
+    const auto& encoding = output->setup.field_constraints.front();
+    EXPECT_EQ(encoding.field_id, schema::ImageFields::encoding.field_id);
+    ASSERT_TRUE(encoding.parameter);
+    EXPECT_EQ(encoding.parameter->parameter_path, "output_format");
+    EXPECT_FALSE(encoding.parameter_projector.empty());
+    ASSERT_EQ(output->setup.preserved_fields.size(), 1U);
+    EXPECT_EQ(output->setup.preserved_fields.front().field_id, color_space_id);
+    EXPECT_TRUE(output->setup.preserved_fields.front().mappings.empty());
+    const auto& color_space = output->setup.field_constraints.back();
+    EXPECT_EQ(color_space.field_id, color_space_id);
+    ASSERT_TRUE(color_space.parameter);
+    EXPECT_EQ(color_space.parameter->parameter_path, "input_color_space");
+    EXPECT_FALSE(color_space.parameter_projector.empty());
+    EXPECT_EQ(color_space.parameter_fallback_input, "input");
+  }
+  Graph graph{"vision-color-converter-fields"};
+  (void)graph.op<ColorSpaceConverterOp>("color");
+  const GraphView view = graph.view();
+  const PortRecord* output = declared_port(view, "output");
+  ASSERT_NE(output, nullptr);
+  ASSERT_EQ(output->setup.preserved_fields.size(), 1U);
+  EXPECT_EQ(output->setup.preserved_fields.front().field_id,
+            schema::ImageFields::encoding.field_id);
+  EXPECT_TRUE(output->setup.preserved_fields.front().mappings.empty());
+  ASSERT_EQ(output->setup.field_constraints.size(), 2U);
+  const auto color_space = std::ranges::find(
+      output->setup.field_constraints, color_space_id, &SchemaFieldConstraintRecord::field_id);
+  ASSERT_NE(color_space, output->setup.field_constraints.end());
+  ASSERT_TRUE(color_space->parameter);
+  EXPECT_EQ(color_space->parameter->parameter_path, "output_color_space");
+  const auto encoding = std::ranges::find(output->setup.field_constraints,
+                                          schema::ImageFields::encoding.field_id,
+                                          &SchemaFieldConstraintRecord::field_id);
+  ASSERT_NE(encoding, output->setup.field_constraints.end());
+  ASSERT_TRUE(encoding->parameter);
+  EXPECT_EQ(encoding->parameter->parameter_path, "output_format");
+  std::uint64_t expected = 0;
+  for (const auto space : {schema::ColorSpace_SRGB,
+                           schema::ColorSpace_REC709,
+                           schema::ColorSpace_REC2020,
+                           schema::ColorSpace_REC2020_PQ,
+                           schema::ColorSpace_REC2020_HLG}) {
+    expected |= std::uint64_t{1} << space;
+  }
+  EXPECT_EQ(color_space->values, expected);
+}
+
 TEST(VisionTensorContracts, NmsDeclaresExactInputsAndContiguousMask) {
   Graph graph{"vision-nms-contract"};
   (void)graph.op<NonMaximumSuppressionOp>("nms");
@@ -1424,6 +1529,12 @@ TEST(VisionTensorContracts, NmsDeclaresExactInputsAndContiguousMask) {
             TensorStridePolicy::kContiguousOnly);
 }
 
+// REQ: VISION-019
+TEST(VisionOperators, PixelColorSpaceProofRequiresRecompilation) {
+  // Key assertion: changing a declaration that determines the compiled output needs a new plan.
+  expect_fields<PixelFormatConverterOpParams>({"input_color_space"}, ParamMutability::kRecompile);
+}
+
 // REQ: PARAM-003
 // REQ: VISION-011
 TEST(VisionOperators, CapacityDependenciesHaveStructuralMutability) {
@@ -1448,6 +1559,7 @@ TEST(VisionOperators, CapacityDependenciesHaveStructuralMutability) {
 }
 
 // REQ: VISION-011
+// REQ: VISION-017
 TEST(VisionOperators, ParameterSchemaVersionsMatchStructuralChanges) {
   // Key assertion: capacity and named-enum schema changes publish version 2.
   ASSERT_NE(param_schema_descriptor<BayerDemosaicOpParams>(), nullptr);
@@ -1469,6 +1581,12 @@ TEST(VisionOperators, ParameterSchemaVersionsMatchStructuralChanges) {
   EXPECT_EQ(param_schema_descriptor<ConvertToOpParams>()->version, 2U);
   ASSERT_NE(param_schema_descriptor<ReformatOpParams>(), nullptr);
   EXPECT_EQ(param_schema_descriptor<ReformatOpParams>()->version, 2U);
+
+  // The converters gained declared-input fields (and the color converter its SDR convention).
+  ASSERT_NE(param_schema_descriptor<PixelFormatConverterOpParams>(), nullptr);
+  EXPECT_EQ(param_schema_descriptor<PixelFormatConverterOpParams>()->version, 2U);
+  ASSERT_NE(param_schema_descriptor<ColorSpaceConverterOpParams>(), nullptr);
+  EXPECT_EQ(param_schema_descriptor<ColorSpaceConverterOpParams>()->version, 2U);
 }
 
 }  // namespace

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -117,6 +118,53 @@ TEST(SchemaIdentity, FamilyNameAndEpochOwnTheCompatibilityBoundary) {
   static_assert(default_identity.id != renamed_identity.id);
   EXPECT_NE(default_identity.id, epoch_identity.id);
   EXPECT_NE(default_identity.id, renamed_identity.id);
+}
+
+// REQ: SCHEMA-020
+TEST(SchemaIdentity, RuntimeOwnedNamesValidateMultibyteBoundariesAndMalformedSequences) {
+  // Key setup: Build owned names from boundary Unicode encodings and malformed byte sequences.
+  struct Case {
+    const char* description;
+    std::string_view suffix;
+    bool valid;
+  };
+  constexpr std::array cases{
+      Case{"first printable two-byte scalar", "\xC2\xA0", true},
+      Case{"C1 minimum", "\xC2\x80", false},
+      Case{"C1 control sequence introducer", "\xC2\x9B", false},
+      Case{"C1 maximum", "\xC2\x9F", false},
+      Case{"two-byte maximum", "\xDF\xBF", true},
+      Case{"three-byte minimum", "\xE0\xA0\x80", true},
+      Case{"before surrogates", "\xED\x9F\xBF", true},
+      Case{"after surrogates", "\xEE\x80\x80", true},
+      Case{"four-byte minimum", "\xF0\x90\x80\x80", true},
+      Case{"Unicode maximum", "\xF4\x8F\xBF\xBF", true},
+      Case{"truncated two-byte", "\xC2", false},
+      Case{"truncated three-byte", "\xE0\xA0", false},
+      Case{"truncated four-byte", "\xF0\x90\x80", false},
+      Case{"overlong two-byte", "\xC0\xAF", false},
+      Case{"overlong three-byte", "\xE0\x80\xAF", false},
+      Case{"overlong four-byte", "\xF0\x80\x80\xAF", false},
+      Case{"surrogate", "\xED\xA0\x80", false},
+      Case{"above Unicode maximum", "\xF4\x90\x80\x80", false},
+      Case{"invalid leader", "\xF5\x80\x80\x80", false},
+      Case{"unexpected continuation", "\x80", false},
+      Case{"invalid continuation", "\xE2(\xA1", false},
+      Case{"ASCII control", "\x1F", false},
+      Case{"ASCII delete", "\x7F", false},
+      Case{"embedded NUL", std::string_view{"A\0B", 3U}, false},
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.description);
+    std::string name = "holoscan.test.";
+    name.append(test_case.suffix);
+    auto identity = schema_identity<TestGeneratedRoot>();
+    identity.canonical_name = name;
+    identity.family_id = derive_schema_family_id(name, identity.compatibility_epoch);
+    // Key assertion: Name and complete-identity validation agree for every boundary case.
+    EXPECT_EQ(valid_schema_name(name), test_case.valid);
+    EXPECT_EQ(valid_schema_identity(identity), test_case.valid);
+  }
 }
 
 }  // namespace

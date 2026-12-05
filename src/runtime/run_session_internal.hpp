@@ -5,6 +5,10 @@
 
 #pragma once
 
+#include "runtime_gpu_resident_notification.hpp"
+#include "runtime_gpu_resident_status.hpp"
+#include "runtime_readiness_registry.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,6 +26,7 @@
 #include <vector>
 
 #include "../compiler/execution_plan_state.hpp"
+#include "../core/emit_attempt_internal.hpp"
 #include "../core/execution_context_internal.hpp"
 #include "dispatcher.hpp"
 #include "endpoint_clock_health_runtime.hpp"
@@ -38,10 +43,12 @@
 #include "runtime_diagnostic_sink.hpp"
 #include "runtime_direct_composite.hpp"
 #include "runtime_fixture_observation.hpp"
+#include "runtime_lifecycle_progress.hpp"
 #include "runtime_notification_source.hpp"
 #include "runtime_phase_counters.hpp"
 #include "runtime_rate_state.hpp"
 #include "runtime_tensor_resources.hpp"
+#include "session_terminal_observer.hpp"
 #include "source_wait.hpp"
 
 namespace holoscan::detail {
@@ -80,6 +87,8 @@ namespace holoscan::detail {
          completion_pending || input_terminal_pending;
 }
 
+class PhysicalReadinessBindingFactory;
+struct RunBindingState;
 class ActivationParameterBinding;
 class RunSessionState;
 class RuntimeCUDAGraphRegionResources;
@@ -91,7 +100,8 @@ struct CUDAGraphRuntimeRegionIdentity;
     const std::shared_ptr<const ExecutionPlanState>& retained,
     std::optional<ProcessGroupId> process_group,
     const std::shared_ptr<RuntimeTerminalParticipant>& terminal_participant,
-    const std::shared_ptr<RuntimeFixtureObservation>& observation = {});
+    const std::shared_ptr<RuntimeFixtureObservation>& observation = {},
+    std::unique_ptr<RunBindingState> bindings = {}, std::optional<Error> binding_error = {});
 
 [[nodiscard]] const void* current_run_owned_session() noexcept;
 
@@ -117,13 +127,15 @@ void set_run_owned_session(const void* owner) noexcept;
 void publish_runtime_terminal_summary(RunGenerationId run_generation,
                                       std::span<const Diagnostic> diagnostics,
                                       RuntimeTerminalSummarySink* sink,
-                                      DiagnosticSource fallback_source = {}) noexcept;
+                                      DiagnosticSource fallback_source = {},
+                                      const ExecutionGraphView& graph = {}) noexcept;
 
 void quarantine_run_execution_owners(std::unique_ptr<GraphExec> graph,
                                      std::unique_ptr<RuntimeTensorResources> tensors,
                                      std::shared_ptr<RuntimeChannelSession> channels,
                                      std::unique_ptr<RuntimeCUDAGraphRegionResources> cuda_graph,
-                                     std::unique_ptr<RuntimeCudaExecutionResources> cuda) noexcept;
+                                     std::unique_ptr<RuntimeCudaExecutionResources> cuda,
+                                     std::shared_ptr<RuntimeReadinessRegistry> readiness) noexcept;
 
 /// Return whether freshness admission must precede a distinct activation witness.
 [[nodiscard]] constexpr bool freshness_input_is_nontrigger_prerequisite(
@@ -237,6 +249,7 @@ class RunSessionState final {
     TimePoint source_decision_time{};
     TimePoint reference_time{};
     std::int64_t max_start_delay_budget_ns{};
+    bool work_turn{};
     ParameterUpdateCoordinator* parameter_updates{};
     OperatorRef self{};
     const ParameterGenerationPin* parameter_generation{};
@@ -294,6 +307,8 @@ class RunSessionState final {
   void initialize_after_progress_materialization();
 
   void fail_startup() noexcept;
+  [[nodiscard]] bool admit_run_bindings(std::unique_ptr<RunBindingState> bindings,
+                                        std::optional<Error> error);
 
   RunSessionState(std::shared_ptr<const ExecutionPlanState> plan, RunGenerationId run_generation,
                   ProcessGroupSelectionFailureTag);
@@ -309,6 +324,11 @@ class RunSessionState final {
 
   [[nodiscard]] static RunSessionState* shared_startup_failure() noexcept;
 
+  [[nodiscard]] std::shared_ptr<RuntimeLifecycleProgress> lifecycle_progress() const noexcept {
+    return lifecycle_progress_ && lifecycle_progress_->in_owner_process() ? lifecycle_progress_
+                                                                          : nullptr;
+  }
+
   void attach_terminal_participant(
       std::shared_ptr<RuntimeTerminalParticipant> participant) noexcept;
 
@@ -322,6 +342,9 @@ class RunSessionState final {
   void start() noexcept;
 
   [[nodiscard]] bool is_running() const noexcept;
+
+  [[nodiscard]] RunPartitionView partition(std::string_view authored_name) const;
+  [[nodiscard]] RunPartitionView partition(ExecutionPartitionId id) const;
 
   [[nodiscard]] RunTermination termination() const noexcept;
 
@@ -340,6 +363,9 @@ class RunSessionState final {
   [[nodiscard]] bool wait_for(std::chrono::nanoseconds timeout);
 
   [[nodiscard]] expected<void, Error> wait_admission() const noexcept;
+
+  [[nodiscard]] expected<void, Error> observe_terminal(
+      std::shared_ptr<RunSessionTerminalObserver> observer);
 
   [[nodiscard]] std::span<const Diagnostic> diagnostics() const noexcept;
 
@@ -364,6 +390,8 @@ class RunSessionState final {
   void signal_controller_wake(RuntimePhaseCounter counter) noexcept;
 
   void signal_channel_owner_progress(VertexId owner) noexcept;
+
+  void signal_owner_progress(RuntimeWakeState& wake) noexcept;
 
   void trace_phase(RuntimePhaseTracePoint point, std::size_t receiver_index, SourceId source,
                    std::uint64_t source_sequence) noexcept {
@@ -405,7 +433,15 @@ class RunSessionState final {
       const RuntimeCallbackIdentity& identity, std::string_view predicate_id = {},
       const RuntimeMaxStartDelayMissDiagnostic* max_start_delay = nullptr,
       ::holoscan::DiagnosticSeverity severity = ::holoscan::DiagnosticSeverity::kError,
-      DiagnosticOperation operation = DiagnosticOperation::kUnknown) noexcept;
+      DiagnosticOperation operation = DiagnosticOperation::kUnknown,
+      const DiagnosticCapture* terminal_capture = nullptr) noexcept;
+
+  /// Record a failed input-binding step on `owner`'s `input` port. A registered token at the start
+  /// of `cause`'s message, such as RUNTIME_CLOCK_BINDING_UNAVAILABLE, replaces `fallback`, and the
+  /// cause travels in the diagnostic detail.
+  void append_input_binding_failure(
+      VertexId owner, PortId input, std::string_view service, const Error* cause,
+      std::string_view fallback = "RUNTIME_PORT_BINDING_UNAVAILABLE") noexcept;
 
   /// With `stopped_publication`, a failed callback is recorded as the
   /// `RUNTIME_OPERATOR_PUBLICATION_STOPPED` warning instead of a callback failure (S2).
@@ -414,7 +450,7 @@ class RunSessionState final {
                                   const RuntimeCallbackIdentity& identity,
                                   bool stopped_publication = false) noexcept;
 
-  /// S2: whether a failed compute callback's error is publication pressure caused by an accepted
+  /// Whether a failed compute callback's error is publication pressure caused by an accepted
   /// stop. Requires positive evidence: the callback returned, unchanged, the error of a publication
   /// by this activation whose wait the stop cancelled. An expired budget, a publication fault
   /// unrelated to the cancellation, another publication's error in the same activation, any other
@@ -459,6 +495,13 @@ class RunSessionState final {
     std::shared_ptr<EndpointClockHealthRuntimeCoordinator> clock_health;
     std::shared_ptr<ExecutionLaneSet> lanes;
     std::shared_ptr<RuntimeChannelSession> channels;
+    struct NotificationWakeRoute {
+      RunSessionState* session{};
+      RuntimeWakeState* wake{};
+    };
+    // Fully populated before callback addresses escape. Declaration order closes/drains the
+    // registry before destroying these contexts; session-owned wake targets outlive this owner.
+    std::vector<NotificationWakeRoute> notification_wake_routes;
     std::shared_ptr<RuntimeNotificationSourceRegistry> notifications;
     std::vector<RuntimeChannelPortReplayRecord> channel_replay_ports;
     std::vector<std::uint8_t> channel_activation_owners;
@@ -474,12 +517,13 @@ class RunSessionState final {
     // Set when this round's poll loop abandoned a pass on a contended cache lock, so a readiness
     // change published earlier in the same round has not become a candidate yet.
     bool poll_incomplete_this_round{};
+    // Preserve poll completeness for diagnostics; only proven capacity skips may omit retry.
+    bool poll_retry_required_this_round{true};
     // Every source announces its progress and every clock deadline can be waited out on the
     // steady clock, so an idle owner may park until its next deadline.
     bool long_park_eligible{};
-    // Some input selector is tick-reconciled, so the owner publishes tick fences.
-    bool publishes_tick_fences{};
-    // The last park was a long park that ended at its cap; diagnostic only.
+    // The last long park ended at its cap. The owner uses this to probe masked catalog
+    // sources in ordinary sessions too; optional counters only observe that recovery.
     bool long_park_ended_at_cap{};
     // How many readiness events the poll loop ingested into the coordinator this round. Zero on a
     // losing round means the poll produced nothing to freeze; non-zero means it produced something
@@ -490,6 +534,130 @@ class RunSessionState final {
     struct CompletionReceiverState {
       std::size_t receiver{};
       std::size_t completion_index{};
+    };
+
+    enum class WorkPhase : std::uint8_t {
+      kIdle,
+      kPending,
+      kCapacityWait,
+      kFrozen,
+      kExecuting,
+      kFailed
+    };
+    struct ContinuationReceiverState {
+      std::size_t receiver{};
+      ClockId reference_clock{};
+      bool seed_on_start{};
+      SourceId notification_source{};
+      bool source_end_requested{};
+      bool source_end_closed{};
+      bool source_output_draining{};
+      WorkPhase phase{WorkPhase::kIdle};
+      ExecutionWorkBinding binding{};
+      WorkAction action{WorkAction::kNone};
+      TimePoint first_runnable{};
+      OperatorRef owner{};
+      Tag current_turn{};
+      std::uint64_t next_attempt{1U};
+      std::optional<CapacityWaitToken> blocked;
+      PortId waiting_output{};
+      std::optional<FrozenRuntimeCandidate> parked_turn;
+
+      [[nodiscard]] static ErrorCode validate_publication(void* opaque) noexcept {
+        auto& work = *static_cast<ContinuationReceiverState*>(opaque);
+        if (!work.binding.active || work.phase != WorkPhase::kExecuting) {
+          work.binding.failure_reason = WorkFailureReason::kInactive;
+          return ErrorCode::kInvalidArgument;
+        }
+        if (work.binding.action_error != ErrorCode::kSuccess)
+          return work.binding.action_error;
+        if (work.blocked) {
+          work.binding.failure_reason = WorkFailureReason::kPublicationAfterBlocked;
+          work.binding.failure_output = EmitAttemptAccess::output(*work.blocked);
+          work.binding.action_error = ErrorCode::kInvalidArgument;
+          return work.binding.action_error;
+        }
+        return ErrorCode::kSuccess;
+      }
+
+      [[nodiscard]] static expected<EmitAttempt, Error> record_blocked(
+          void* opaque, std::uint32_t output) noexcept {
+        auto& work = *static_cast<ContinuationReceiverState*>(opaque);
+        const auto authority = validate_publication(opaque);
+        if (authority != ErrorCode::kSuccess)
+          return make_unexpected(Error{authority});
+        if (work.action != WorkAction::kNone || output == 0U || !work.owner.run_bound() ||
+            !work.binding.origin.valid() || !work.current_turn.valid() ||
+            work.next_attempt == std::numeric_limits<std::uint64_t>::max()) {
+          work.binding.failure_reason = WorkFailureReason::kInvalidAttempt;
+          work.binding.failure_output = output;
+          work.binding.action_error = ErrorCode::kInvalidArgument;
+          return make_unexpected(Error{work.binding.action_error});
+        }
+        work.blocked = EmitAttemptAccess::token(
+            work.owner, work.binding.origin, work.current_turn, output, work.next_attempt++);
+        return EmitAttemptAccess::blocked(*work.blocked);
+      }
+
+      [[nodiscard]] static expected<void, Error> request_capacity(
+          void* opaque, const CapacityWaitToken& token) noexcept {
+        auto& work = *static_cast<ContinuationReceiverState*>(opaque);
+        if (!work.binding.active || work.phase != WorkPhase::kExecuting) {
+          work.binding.failure_reason = WorkFailureReason::kInactive;
+          return make_unexpected(Error{ErrorCode::kInvalidArgument});
+        }
+        if (work.binding.action_error != ErrorCode::kSuccess || !work.blocked ||
+            *work.blocked != token ||
+            (work.action != WorkAction::kNone && work.action != WorkAction::kWhenWritable)) {
+          if (work.binding.action_error == ErrorCode::kSuccess) {
+            work.binding.failure_reason = WorkFailureReason::kInvalidWaitToken;
+            work.binding.failure_output = EmitAttemptAccess::output(token);
+          }
+          work.binding.action_error = ErrorCode::kInvalidArgument;
+          return make_unexpected(Error{work.binding.action_error});
+        }
+        work.action = WorkAction::kWhenWritable;
+        work.waiting_output = PortId{EmitAttemptAccess::output(token)};
+        return {};
+      }
+
+      [[nodiscard]] static ErrorCode finish_action(void* opaque) noexcept {
+        auto& work = *static_cast<ContinuationReceiverState*>(opaque);
+        if (work.blocked && work.action != WorkAction::kWhenWritable) {
+          if (work.binding.action_error == ErrorCode::kSuccess) {
+            work.binding.failure_reason = WorkFailureReason::kBlockedWithoutWait;
+            work.binding.failure_output = EmitAttemptAccess::output(*work.blocked);
+          }
+          work.binding.action_error = ErrorCode::kInvalidArgument;
+        }
+        return work.binding.action_error;
+      }
+
+      [[nodiscard]] static expected<void, Error> request(void* opaque,
+                                                         WorkAction requested) noexcept {
+        auto& work = *static_cast<ContinuationReceiverState*>(opaque);
+        if (!work.binding.active || work.phase != WorkPhase::kExecuting) {
+          work.binding.failure_reason = WorkFailureReason::kInactive;
+          return make_unexpected(Error{ErrorCode::kInvalidArgument});
+        }
+        if (work.binding.action_error != ErrorCode::kSuccess || work.blocked ||
+            requested == WorkAction::kNone || requested == WorkAction::kWhenWritable ||
+            (requested == WorkAction::kSourceEndOfStream && !work.notification_source) ||
+            (work.action != WorkAction::kNone && work.action != requested)) {
+          if (work.binding.action_error == ErrorCode::kSuccess) {
+            work.binding.failure_reason =
+                requested == WorkAction::kSourceEndOfStream && !work.notification_source
+                    ? WorkFailureReason::kInputfulSourceEnd
+                    : WorkFailureReason::kConflictingAction;
+            if (work.blocked)
+              work.binding.failure_output = EmitAttemptAccess::output(*work.blocked);
+          }
+          work.binding.action_error = ErrorCode::kInvalidArgument;
+          return make_unexpected(Error{ErrorCode::kInvalidArgument});
+        }
+        work.action = requested;
+        return {};
+      }
     };
 
     struct InputTerminalDrainState {
@@ -666,6 +834,12 @@ class RunSessionState final {
     std::size_t expected_binding_count{};
     std::vector<std::unique_ptr<PortBinding>> notification_bindings;
     std::vector<std::unique_ptr<PortBinding>> bindings;
+    struct CreditControlBinding {
+      PortBinding* binding{};
+      PortBindingPollTarget target;
+      bool condition{};
+    };
+    std::vector<CreditControlBinding> credit_control_bindings;
     std::vector<FreshnessBindingSlot> freshness_bindings;
     // Present only when at least one binding owns a freshness selector. Each entry maps the
     // same-position binding to its cold recovery slot, avoiding a per-round linear lookup while
@@ -687,6 +861,107 @@ class RunSessionState final {
     // Sorted, partition-local ownership records keep per-dispatch and restart lookup bounded
     // without allocating global-operator-sized tables in every partition.
     std::vector<CompletionReceiverState> completion_receivers;
+    // Cold owner-local storage exists only for explicit continuation policies.
+    std::vector<ContinuationReceiverState> continuation_receivers;
+    struct CapacityBoundPollSkip {
+      std::size_t binding_index{};
+      SourceId source{};
+      std::uint64_t source_generation{};
+      std::size_t receiver{};
+      OperatorRef owner{};
+      Tag turn{};
+      PortId output{};
+    };
+    std::vector<CapacityBoundPollSkip> capacity_bound_poll_skips;
+    // Sorted, immutable owned receiver indices derived from complete admitted restart domains.
+    // Hot dispatch reads this local list instead of shared, concurrently updated claim records.
+    std::vector<std::size_t> work_admission_receivers;
+    [[nodiscard]] bool requires_work_admission(std::size_t receiver) const noexcept {
+      return std::binary_search(
+          work_admission_receivers.begin(), work_admission_receivers.end(), receiver);
+    }
+    std::vector<std::size_t> suspended_work_receivers;
+    // Restart gates alone suppress binding obligations; active work only suspends physical input.
+    std::vector<std::size_t> admission_park_receivers;
+    std::vector<std::size_t> physical_pending_park_receivers;
+    std::vector<RuntimeWorkCandidate> pending_work_candidates;
+
+    [[nodiscard]] ContinuationReceiverState* continuation(std::size_t receiver) noexcept {
+      const auto found = std::lower_bound(
+          continuation_receivers.begin(),
+          continuation_receivers.end(),
+          receiver,
+          [](const auto& item, std::size_t index) { return item.receiver < index; });
+      return found != continuation_receivers.end() && found->receiver == receiver ? &*found
+                                                                                  : nullptr;
+    }
+
+    void record_poll_retry() noexcept {
+      poll_incomplete_this_round = true;
+      poll_retry_required_this_round = true;
+    }
+
+    void record_credit_poll_skip(std::size_t binding_index) noexcept {
+      poll_incomplete_this_round = true;
+      if (poll_retry_required_this_round)
+        return;
+      if (continuation_receivers.empty()) {
+        poll_retry_required_this_round = true;
+        return;
+      }
+      const auto& binding = *bindings[binding_index];
+      const auto source = binding.source();
+      const auto receiver = coordinator->source_receiver(source);
+      auto* work = receiver ? continuation(*receiver) : nullptr;
+      if (work == nullptr || work->phase != WorkPhase::kCapacityWait || !work->owner.run_bound() ||
+          !work->current_turn.valid() || !work->waiting_output || binding.closed()) {
+        poll_retry_required_this_round = true;
+        return;
+      }
+      const auto generation = coordinator->source_generation(source);
+      const auto credit = coordinator->source_credit_remaining(source);
+      if (!generation || !credit || *credit != 0U) {
+        poll_retry_required_this_round = true;
+        return;
+      }
+      // The ordinary loop records each binding at most once, including the omitted global tail.
+      // Startup reserves the complete inventory; no scan or wait allocates this storage.
+      capacity_bound_poll_skips.push_back({binding_index,
+                                           source,
+                                           *generation,
+                                           *receiver,
+                                           work->owner,
+                                           work->current_turn,
+                                           work->waiting_output});
+    }
+
+    [[nodiscard]] bool poll_needs_retry() noexcept {
+      if (!poll_incomplete_this_round)
+        return false;
+      if (poll_retry_required_this_round || capacity_bound_poll_skips.empty())
+        return true;
+      for (const auto& skipped : capacity_bound_poll_skips) {
+        const auto& binding = *bindings[skipped.binding_index];
+        auto* work = continuation(skipped.receiver);
+        if (binding.source() != skipped.source || binding.closed() || work == nullptr ||
+            work->phase != WorkPhase::kCapacityWait || work->owner != skipped.owner ||
+            work->current_turn != skipped.turn || work->waiting_output != skipped.output)
+          return true;
+        const auto generation = coordinator->source_generation(skipped.source);
+        const auto credit = coordinator->source_credit_remaining(skipped.source);
+        if (!generation || *generation != skipped.source_generation || !credit || *credit != 0U)
+          return true;
+      }
+      return false;
+    }
+
+    [[nodiscard]] bool has_source_output_drain() const noexcept {
+      return std::any_of(
+          continuation_receivers.begin(), continuation_receivers.end(), [](const auto& work) {
+            return work.source_output_draining && !work.source_end_closed;
+          });
+    }
+
     std::vector<InputTerminalDrainState> input_terminal_receivers;
     // Runtime sweeps visit only admitted terminal work. A receiver occurs at most once in each
     // active list because insertion happens only on the corresponding open-to-active transition.
@@ -707,6 +982,16 @@ class RunSessionState final {
     bool inline_partition_execution{};
     bool partition_owner_execution{};
     bool owner_busy_poll{};
+    std::unique_ptr<RuntimeGPUResidentWakeRegistration> gpu_resident_terminal_wake;
+    std::vector<std::shared_ptr<PhysicalReadinessBindingFactory>> external_factories;
+#if defined(__linux__)
+    // Binding order remains stable across quiescent restart; only descriptor values change.
+    std::vector<std::size_t> external_wait_binding_indices;
+    std::vector<pollfd> external_wait;
+    std::vector<NativeReadinessWaitIdentity> external_wait_identities;
+    bool external_wait_coverage{};
+    RuntimeExternalWaitObserver* external_wait_observer{};  // Borrowed from the retained plan.
+#endif
 
     [[nodiscard]] bool uses_inline_invoke() const noexcept;
   };
@@ -747,7 +1032,6 @@ class RunSessionState final {
     kCompleted = 0,
     kNoFire,
     kStopped,
-    kRestarted,
     kFailed,
   };
 
@@ -760,7 +1044,6 @@ class RunSessionState final {
     bool callback_completed{};
     bool activation_retired{};
     bool activation_cut_completed{};
-    bool direct_continuation_clock_failed{};
   };
 
   /// Borrow the worker-owned startup graph and resources through lifecycle materialization.
@@ -809,6 +1092,11 @@ class RunSessionState final {
   [[nodiscard]] bool stop_lanes(ExecutionLaneSet* lanes) noexcept;
 
   void teardown_startup_runtime(ReadySharedResources& shared) noexcept;
+  [[nodiscard]] bool install_callback_registrations(
+      RuntimeNotificationSourceRegistry* notifications, std::span<const VertexId> owners = {},
+      LifecycleTransitionPhase phase = LifecycleTransitionPhase::kStartupForward) noexcept;
+  void append_callback_failure(VertexId owner, SourceId source, ErrorCode code,
+                               std::string_view message, LifecycleTransitionPhase phase) noexcept;
 
   [[nodiscard]] expected<std::optional<RuntimePredicateEvaluatorEngine>, Error>
   initialize_predicate(const RuntimeOperatorInstance& instance,
@@ -821,6 +1109,10 @@ class RunSessionState final {
 
   [[nodiscard]] std::optional<RuntimeNotificationSourceDescriptor> resolve_notification_descriptor(
       GraphExec& exec, const RuntimePortBindingRequest& request) noexcept;
+
+  [[nodiscard]] bool bind_production_notification(
+      RuntimeNotificationSourceRegistry& registry,
+      const RuntimeNotificationSourceDescriptor& descriptor, ReadyRunState& state);
 
   // Bind production notifications before Arm so lifecycle callbacks can acquire sender authority.
   // One registry owns every participating partition; posts remain not-ready until the complete
@@ -963,13 +1255,21 @@ class RunSessionState final {
 
   // Form the bounded activation snapshot, health disposition, and retirement obligations in one
   // pass so dispatch never observes a partially frozen candidate set.
+  template <bool CooperativeWork>
   [[nodiscard]] bool freeze_ready_candidates(
       GraphExec& exec, ReadyRunState& state,
       std::optional<std::uint32_t> current_execution_lane = std::nullopt);
 
+  [[nodiscard]] bool observe_credit_controls(GraphExec& exec, ReadyRunState& state,
+                                             std::optional<std::uint32_t> current_execution_lane);
+
   // Report a failed readiness poll as Runtime work on the owning Operator's inputs.
+  [[nodiscard]] bool defer_callback_terminal_failure(SourceId source,
+                                                     ReadinessErrorOrigin origin) const noexcept;
   void append_readiness_poll_diagnostic(const GraphExec& exec, ReadyRunState& state,
-                                        const PortBinding& binding, const Error& error) noexcept;
+                                        const PortBinding& binding, const Error& error,
+                                        ReadinessErrorOrigin origin,
+                                        std::string_view service = "readiness_poll") noexcept;
 
   enum class CausalFrontierDisposition : std::uint8_t {
     kAccepted,
@@ -997,7 +1297,7 @@ class RunSessionState final {
   [[nodiscard]] expected<bool, Error> restart_scope_uses_channels(
       const ReadyRunState& aggregate) const noexcept;
 
-  [[nodiscard]] bool fence_runtime_restart_state(ReadyRunState& state) noexcept;
+  [[nodiscard]] bool retire_restart_frozen_candidates(ReadyRunState& state) noexcept;
 
   [[nodiscard]] bool fence_runtime_restart(GraphExec& exec, std::span<ReadyRunState> states,
                                            std::span<const OperatorInstanceId> members,
@@ -1121,12 +1421,28 @@ class RunSessionState final {
       ActivationParameterBinding& parameter_binding, bool callback_succeeded,
       bool completed_selection, std::size_t completion_index) noexcept;
 
+  // Report a failed Tensor-access preparation on `instance`. A CUDA Graph ingress mismatch names
+  // its region and captured ingress port; any other failure keeps the registered token at the start
+  // of `error`'s message, or RUNTIME_PORT_BINDING_UNAVAILABLE, with `error` in the detail.
+  void append_tensor_access_failure(const RuntimeOperatorInstance& instance,
+                                    const Error& error) noexcept;
+
+  // Report a direct continuation that failed after its compute callback succeeded.
+  void append_direct_continuation_failure(const RuntimeOperatorInstance& instance,
+                                          const ComputeLaneInvocation& invocation,
+                                          const RuntimeCallbackIdentity& identity) noexcept;
+
   [[nodiscard]] expected<bool, Error> advance_owner_output_drain(
       ReadyRunState& state, const RuntimeOperatorInstance& instance) noexcept;
+
+  [[nodiscard]] bool advance_source_end_closures(GraphExec& exec, ReadyRunState& state) noexcept;
 
   [[nodiscard]] bool advance_completion_closures(GraphExec& exec, ReadyRunState& state) noexcept;
 
   [[nodiscard]] expected<void, Error> release_terminal_selector_history(ReadyRunState& state,
+                                                                        VertexId owner) noexcept;
+
+  [[nodiscard]] expected<bool, Error> advance_terminal_input_generation(ReadyRunState& state,
                                                                         VertexId owner) noexcept;
 
   [[nodiscard]] bool advance_input_terminal_drains(GraphExec& exec, ReadyRunState& state) noexcept;
@@ -1155,14 +1471,16 @@ class RunSessionState final {
 
   // Keep selection, policy gating, callback invocation, and exact credit retirement adjacent so a
   // terminal path cannot skip one part of the activation transaction.
-  template <bool Observed>
+  template <bool Observed, bool CooperativeWork>
   [[nodiscard]] RunTermination dispatch_ready_impl(GraphExec& exec, ReadyRunState& state) noexcept;
 
   template <bool TracksTerminalWork>
   [[nodiscard]] bool all_sources_closed(GraphExec& exec, const ReadyRunState& state) const noexcept;
 
   [[nodiscard]] bool wake_wait_failed(const RuntimeWakeState& wake) noexcept;
-  void publish_tick_fences(ReadyRunState& state) noexcept;
+  [[nodiscard]] static bool wait_for_owner_wake(
+      ReadyRunState& state, RuntimeWakeState& wake,
+      std::chrono::steady_clock::time_point deadline) noexcept;
   [[nodiscard]] bool wait_for_source_progress(GraphExec& exec, ReadyRunState& state) noexcept;
   [[nodiscard]] bool sources_closed_without_failure(const ReadyRunState& state) noexcept;
   [[nodiscard]] std::chrono::nanoseconds owner_park_cap() const noexcept;
@@ -1172,7 +1490,7 @@ class RunSessionState final {
   // completion rules nor input-terminal drains.
   // Observation is likewise selected once before entering this loop, so each batch calls its
   // dispatch specialization directly without a recurring observer branch or indirect call.
-  template <bool TracksTerminalWork, bool Observed>
+  template <bool TracksTerminalWork, bool Observed, bool CooperativeWork>
   [[nodiscard]] RunTermination run_shared_owner(GraphExec& exec, ReadyRunState& ready) noexcept;
 
   struct PartitionOwnerGroup {
@@ -1188,11 +1506,11 @@ class RunSessionState final {
   };
 
   // The owner loop serializes lifecycle, readiness, activation, and termination transitions.
-  template <bool TracksTerminalWork>
+  template <bool TracksTerminalWork, bool CooperativeWork>
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   [[nodiscard]] RunTermination run_partition_owner(PartitionOwnerContext& context) noexcept;
 
-  template <bool TracksTerminalWork>
+  template <bool TracksTerminalWork, bool CooperativeWork>
   [[nodiscard]] static expected<void, Error> invoke_partition_owner(void* opaque) noexcept;
 
   struct PendingStartupRateCandidate {
@@ -1225,6 +1543,7 @@ class RunSessionState final {
 
   void finish(RunTermination outcome) noexcept;
 
+  void initialize_failed_gpu_resident_status();
   void finish_staged_start_failure() noexcept;
 
   void finish_after_terminal_participant(RunTermination outcome) noexcept;
@@ -1232,12 +1551,18 @@ class RunSessionState final {
   std::shared_ptr<const ExecutionPlanState> plan_;
   RunGenerationId run_generation_{};
   ProcessGroupId process_group_{};
+  std::shared_ptr<GPUResidentRunState> gpu_resident_status_;
+  std::shared_ptr<RuntimeLifecycleProgress> lifecycle_progress_;
   std::shared_ptr<LifecycleControlState> lifecycle_control_;
   std::unique_ptr<GraphExec> graph_exec_;
   std::unique_ptr<RuntimeRateState> rate_state_;
   std::unique_ptr<ParameterUpdateCoordinator> retained_parameter_updates_;
   std::unique_ptr<RuntimeCudaExecutionResources> cuda_execution_resources_;
   std::unique_ptr<RuntimeCUDAGraphRegionResources> cuda_graph_region_resources_;
+  // The guard covers only publication and mapped stop stores. Cleanup withdraws the target
+  // before releasing graph owners; no CUDA call or wait runs while holding this guard.
+  std::mutex gpu_resident_stop_mutex_;
+  RuntimeCUDAGraphRegionResources* gpu_resident_stop_target_{};
   std::unique_ptr<RuntimeTensorResources> tensor_resources_;
   std::shared_ptr<RuntimeChannelSession> channel_session_;
   std::shared_ptr<RuntimeTerminalParticipant> terminal_participant_;
@@ -1287,6 +1612,12 @@ class RunSessionState final {
   // The destructor body releases or quarantines channels first; each observed channel also owns
   // this observation, independently preserving the OutputState lifetime dependency.
   std::shared_ptr<RuntimeFixtureObservation> fixture_observation_;
+  // Only cold registration and terminal publication touch this language-adapter subscription.
+  // Appended here to preserve the recurring-path member layout above.
+  std::shared_ptr<RunSessionTerminalObserver> terminal_observer_;
+  bool terminal_observer_registered_{};
+  std::unique_ptr<RunBindingState> run_bindings_;
+  std::shared_ptr<RuntimeReadinessRegistry> readiness_registry_;
 };
 
 }  // namespace holoscan::detail

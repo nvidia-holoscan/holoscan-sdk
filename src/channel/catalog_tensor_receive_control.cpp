@@ -29,6 +29,7 @@
 #include "../holomq/buffer_pool/stream_lifetime_access.hpp"
 #include "../holomq/buffer_pool/sync/stream_release.hpp"
 #include "channel_common.hpp"
+#include "core/domain/dlpack_metadata_cache.hpp"
 #include "core/domain/tensor_access.hpp"
 #include "core/domain/tensor_layout_validation.hpp"
 #include "holomq_tensor.hpp"
@@ -445,6 +446,7 @@ expected<Tensor, Error> CatalogTensorReceiveControl::materialize(
   tensor.shape = context.dl_shape.empty() ? nullptr : context.dl_shape.data();
   tensor.strides = context.dl_strides.empty() ? nullptr : context.dl_strides.data();
   tensor.byte_offset = 0U;
+  detail::cache_implicit_dlpack_strides(context);
 
   Tensor result = slot.template_tensor;
   slot.memory_reference->arm();

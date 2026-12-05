@@ -66,6 +66,11 @@ void RuntimeInputSelectionState::CacheReplacementTransaction::commit() noexcept 
 
 namespace {
 
+void mark_operation_error_origin(ReadinessErrorOrigin* error_origin) noexcept {
+  if (error_origin != nullptr)
+    *error_origin = ReadinessErrorOrigin::kOperation;
+}
+
 [[nodiscard]] constexpr std::uint8_t candidate_kind_order(RuntimeEventKind kind) noexcept {
   // The class order is part of local deterministic candidate formation. It is
   // independent of adapter polling order; plan source order and source
@@ -85,6 +90,7 @@ namespace {
     case RuntimeEventKind::kDoorbell:
       return 5U;
     case RuntimeEventKind::kSpin:
+    case RuntimeEventKind::kCondition:
       return 6U;
     case RuntimeEventKind::kFiniteSourceComplete:
     case RuntimeEventKind::kSourceError:
@@ -145,6 +151,7 @@ namespace {
     case TemporalRecordTriggerKind::kNotified:
     case TemporalRecordTriggerKind::kDoorbell:
     case TemporalRecordTriggerKind::kSpin:
+    case TemporalRecordTriggerKind::kCondition:
       return MaxStartDelaySourceCoordinateKind::kReadinessWitness;
     case TemporalRecordTriggerKind::kAligned:
       return MaxStartDelaySourceCoordinateKind::kAlignedHighOrClosureProof;
@@ -1467,6 +1474,18 @@ expected<MaxStartDelayGateResult, Error> evaluate_runtime_max_start_delay(
   };
 }
 
+expected<MaxStartDelayGateResult, Error> evaluate_runtime_work_start_delay(
+    const RuntimeMaxStartDelayBindingRecord& binding, TimePoint first_runnable,
+    TimePoint dispatch_reference_time, std::chrono::nanoseconds budget) noexcept {
+  if (!valid_max_start_delay_binding_shape(binding) ||
+      first_runnable.clock_id != binding.reference_clock ||
+      dispatch_reference_time.clock_id != binding.reference_clock) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  return evaluate_max_start_delay_gate(
+      first_runnable, budget, dispatch_reference_time, binding.max_start_delay->action);
+}
+
 ActivationStatus merge_max_start_delay_activation_status(
     ActivationStatus current, const MaxStartDelayGateResult& max_start_delay) noexcept {
   if (max_start_delay.disposition == MaxStartDelayGateDisposition::kInvokeNominal &&
@@ -1493,7 +1512,7 @@ expected<void, Error> BoundedEventPortBinding::push(RuntimeEvent event) noexcept
 }
 
 expected<std::size_t, Error> BoundedEventPortBinding::drain(
-    std::span<RuntimeEvent> destination) noexcept {
+    std::span<RuntimeEvent> destination, detail::ReadinessErrorOrigin*) noexcept {
   const std::size_t count = std::min(size_, destination.size());
   for (std::size_t index = 0U; index < count; ++index) {
     destination[index] = std::move(storage_[head_]);
@@ -1708,21 +1727,25 @@ expected<void, Error> RuntimeCandidateCoordinator::accept_event(RuntimeEvent eve
   return {};
 }
 
-expected<std::size_t, Error> RuntimeCandidateCoordinator::ingest(PortBinding& binding) noexcept {
+expected<std::size_t, Error> RuntimeCandidateCoordinator::ingest(
+    PortBinding& binding, ReadinessErrorOrigin* error_origin) noexcept {
   const SourceId source = binding.source();
   if (source) {
     auto credit = source_credit_remaining(source);
     if (!credit) {
+      mark_operation_error_origin(error_origin);
       return make_unexpected(std::move(credit).error());
     }
-    return ingest(binding, source, *credit);
+    return ingest(binding, source, *credit, error_origin);
   }
-  return ingest(binding, {}, max_outstanding_ - outstanding_count_);
+  return ingest(binding, {}, max_outstanding_ - outstanding_count_, error_origin);
 }
 
 expected<std::size_t, Error> RuntimeCandidateCoordinator::ingest(
-    PortBinding& binding, SourceId source, std::size_t source_credit) noexcept {
+    PortBinding& binding, SourceId source, std::size_t source_credit,
+    ReadinessErrorOrigin* error_origin) noexcept {
   if (outstanding_count_ == max_outstanding_) {
+    mark_operation_error_origin(error_origin);
     return make_unexpected(Error{ErrorCode::kBackpressured});
   }
   const std::size_t available = std::min(max_outstanding_ - outstanding_count_, source_credit);
@@ -1730,11 +1753,13 @@ expected<std::size_t, Error> RuntimeCandidateCoordinator::ingest(
   while (drained_count < available) {
     // Drain one event at a time so a malformed or terminal event cannot cause
     // later events from the same removed prefix to disappear unprocessed.
-    auto drained = binding.drain(std::span<RuntimeEvent>{ingress_scratch_}.first(1U));
+    mark_operation_error_origin(error_origin);
+    auto drained = binding.drain(std::span<RuntimeEvent>{ingress_scratch_}.first(1U), error_origin);
     if (!drained) {
       return make_unexpected(std::move(drained.error()));
     }
     if (*drained > 1U) {
+      mark_operation_error_origin(error_origin);
       return make_unexpected(Error{ErrorCode::kProtocolError});
     }
     if (*drained == 0U) {
@@ -1742,10 +1767,12 @@ expected<std::size_t, Error> RuntimeCandidateCoordinator::ingest(
     }
     ++drained_count;
     if (source && ingress_scratch_.front().source != source) {
+      mark_operation_error_origin(error_origin);
       return make_unexpected(Error{ErrorCode::kProtocolError});
     }
     auto accepted = accept_event(ingress_scratch_.front());
     if (!accepted) {
+      mark_operation_error_origin(error_origin);
       return make_unexpected(std::move(accepted.error()));
     }
   }
@@ -1879,11 +1906,13 @@ expected<FrozenRuntimeCandidate, Error> RuntimeCandidateCoordinator::freeze_next
 // Constraint filtering and deterministic tag ordering form one atomic candidate selection pass.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 expected<FrozenRuntimeCandidate, Error> RuntimeCandidateCoordinator::freeze_next_constrained(
-    const std::span<const RuntimeCandidateInputFence> input_fences) noexcept {
-  if (input_fences.empty()) {
+    const std::span<const RuntimeCandidateInputFence> input_fences,
+    const std::span<const std::size_t> suspended_receivers,
+    const std::span<const RuntimeWorkCandidate> work) noexcept {
+  if (input_fences.empty() && suspended_receivers.empty() && work.empty()) {
     return freeze_next();
   }
-  if (pending_.empty()) {
+  if (pending_.empty() && work.empty()) {
     return make_unexpected(Error{ErrorCode::kNotReady});
   }
   constexpr std::size_t kNoCandidate = std::numeric_limits<std::size_t>::max();
@@ -1926,7 +1955,12 @@ expected<FrozenRuntimeCandidate, Error> RuntimeCandidateCoordinator::freeze_next
     if (pending.source_slot >= sources_.size()) {
       return make_unexpected(Error{ErrorCode::kProtocolError});
     }
-    const VertexId owner = sources_[pending.source_slot].binding.vertex;
+    const auto& source = sources_[pending.source_slot].binding;
+    if (std::find(suspended_receivers.begin(), suspended_receivers.end(), source.receiver_index) !=
+        suspended_receivers.end()) {
+      continue;
+    }
+    const VertexId owner = source.vertex;
     bool owner_fenced = false;
     for (std::size_t fence_index = 0U; fence_index < input_fences.size(); ++fence_index) {
       const RuntimeCandidateInputFence& fence = input_fences[fence_index];
@@ -1954,6 +1988,17 @@ expected<FrozenRuntimeCandidate, Error> RuntimeCandidateCoordinator::freeze_next
       consider(head_index);
     }
   }
+  const auto first_work =
+      std::min_element(work.begin(), work.end(), [](const auto& lhs, const auto& rhs) {
+        return std::tuple{lhs.first_runnable.timestamp_ns, lhs.receiver} <
+               std::tuple{rhs.first_runnable.timestamp_ns, rhs.receiver};
+      });
+  if (first_work != work.end() &&
+      (selected_index == kNoCandidate ||
+       first_work->first_runnable.timestamp_ns <
+           pending_[selected_index].event.reference_time.timestamp_ns)) {
+    return freeze_work_turn(*first_work);
+  }
   if (selected_index == kNoCandidate) {
     return make_unexpected(Error{ErrorCode::kNotReady});
   }
@@ -1969,6 +2014,64 @@ expected<FrozenRuntimeCandidate, Error> RuntimeCandidateCoordinator::freeze_next
     microstep = last_microstep_ + 1U;
   }
   return freeze_eligible_pending(selected_index, TagTime{logical_ns, microstep, 0U});
+}
+
+expected<FrozenRuntimeCandidate, Error> RuntimeCandidateCoordinator::freeze_work_turn(
+    const RuntimeWorkCandidate work) noexcept {
+  const auto source = std::find_if(sources_.begin(), sources_.end(), [&](const auto& source) {
+    return source.binding.receiver_index == work.receiver;
+  });
+  if (source == sources_.end() || work.receiver >= tags_.size() ||
+      tags_[work.receiver] == nullptr || !work.first_runnable.valid() ||
+      work.first_runnable.clock_id != source->binding.reference_clock) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  if (work.parked != nullptr) {
+    const auto& parked = *work.parked;
+    if (!parked.work_turn || parked.source_retired || !parked.candidate.tag.valid() ||
+        parked.candidate.receiver_index != work.receiver ||
+        parked.witness.reference_time != work.first_runnable ||
+        parked.witness.source_decision_time != work.first_runnable ||
+        parked.candidate.ready.vertex != source->binding.vertex)
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    // The suppressed candidate already retired. Its retained evidence identifies the same work
+    // item, but a new scheduling attempt needs a fresh Tag and current monotonic TagTime.
+  }
+  std::int64_t logical_ns = work.first_runnable.timestamp_ns;
+  std::uint32_t microstep = 0U;
+  if (tag_time_initialized_ && logical_ns <= last_logical_ns_) {
+    if (last_microstep_ == std::numeric_limits<std::uint32_t>::max()) {
+      return make_unexpected(Error{ErrorCode::kResourceExhausted});
+    }
+    logical_ns = last_logical_ns_;
+    microstep = last_microstep_ + 1U;
+  }
+  auto tag = tags_[work.receiver]->reserve_candidate();
+  if (!tag)
+    return make_unexpected(std::move(tag.error()));
+  const auto& placement = source->binding;
+  FrozenRuntimeCandidate result{
+      .witness = {.source_decision_time = work.first_runnable,
+                  .reference_time = work.first_runnable},
+      .candidate = {.ready = {.partition = placement.partition,
+                              .execution_lane = placement.execution_lane,
+                              .vertex = placement.vertex,
+                              .tag_time = TagTime{logical_ns, microstep, 0U},
+                              .plan_vertex_order = placement.plan_vertex_order,
+                              .stable_candidate_tie = placement.stable_candidate_tie,
+                              .active = true},
+                    .tag = *tag,
+                    .receiver_index = work.receiver},
+      .source_slot = std::numeric_limits<std::size_t>::max(),
+      .work_turn = true,
+  };
+  last_logical_ns_ = logical_ns;
+  last_microstep_ = microstep;
+  tag_time_initialized_ = true;
+  if (phase_counters_ != nullptr) {
+    phase_counters_->increment(RuntimePhaseCounter::kCandidateTagTimeReservations);
+  }
+  return result;
 }
 
 expected<FrozenRuntimeCandidate, Error> RuntimeCandidateCoordinator::freeze_causal_next(

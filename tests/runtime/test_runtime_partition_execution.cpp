@@ -1809,6 +1809,7 @@ TEST(ChannelPartitionPlanParityTest, InputEachExecutesThroughChannelBinding) {
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST_P(ChannelSupportThreadModeTest, AcceptedAffinityAppliesBeforePrivateObservationAndWork) {
   const ScopedPartitionEnvironment absent{std::nullopt};
   const bool force_holomq = GetParam() != ProcessLocalTestDeliveryMode::kDirectRetained;
@@ -1862,6 +1863,7 @@ TEST_P(ChannelSupportThreadModeTest, AcceptedAffinityAppliesBeforePrivateObserva
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST(ChannelSupportThreadPlacement, MultiCpuAllowedSetAppliesWholeToControllerAndPump) {
 #if defined(__linux__)
   const ScopedPartitionEnvironment absent{std::nullopt};
@@ -1906,6 +1908,7 @@ TEST(ChannelSupportThreadPlacement, MultiCpuAllowedSetAppliesWholeToControllerAn
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST(ChannelSupportThreadPlacement, ControllerOnlyAffinityPreservesUnboundWorkerMask) {
 #if defined(__linux__)
   const ScopedPartitionEnvironment absent{std::nullopt};
@@ -1944,6 +1947,7 @@ TEST(ChannelSupportThreadPlacement, ControllerOnlyAffinityPreservesUnboundWorker
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST(ChannelSupportThreadPlacement,
      ProductionPlacementFailureStopsBeforeObserverAndOrdinaryCompute) {
 #if defined(__linux__)
@@ -2007,6 +2011,7 @@ TEST(ChannelSupportThreadPlacement,
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST(ChannelSupportThreadPlacement, ReplacementPumpFailureRetainsPlacementContext) {
 #if defined(__linux__)
   const auto compiling_thread = detail::LinuxThreadController::snapshot();
@@ -2055,6 +2060,7 @@ TEST(ChannelSupportThreadPlacement, ReplacementPumpFailureRetainsPlacementContex
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST(ChannelSupportThreadPlacement, PumpSetupAllocationFailureIsContainedBeforeCompute) {
 #if (defined(__cpp_exceptions) || defined(_CPPUNWIND)) && defined(__linux__)
   const auto compiling_thread = detail::LinuxThreadController::snapshot();
@@ -2089,6 +2095,7 @@ TEST(ChannelSupportThreadPlacement, PumpSetupAllocationFailureIsContainedBeforeC
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST(ChannelSupportThreadPlacement, RejectsMalformedFrozenRecordsBeforeCallbacks) {
 #if defined(__linux__)
   const auto compiling_thread = detail::LinuxThreadController::snapshot();
@@ -2123,6 +2130,7 @@ TEST(ChannelSupportThreadPlacement, RejectsMalformedFrozenRecordsBeforeCallbacks
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST(ChannelSupportThreadPlacement, RejectsFrozenInlineControllerAffinityConflictBeforeCallbacks) {
 #if defined(__linux__)
   const auto compiling_thread = detail::LinuxThreadController::snapshot();

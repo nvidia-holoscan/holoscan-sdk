@@ -28,10 +28,11 @@ Usage (from holoscan-sdk repo root):
   python3 docs/scripts/build_holoscan_docs.py --skip-fern-check
   python3 docs/scripts/build_holoscan_docs.py --skip-link-check
   python3 docs/scripts/build_holoscan_docs.py --publish --skip-library-mdx
-  python3 docs/scripts/build_holoscan_docs.py --publish-preview --preview-id my-branch --force
-  python3 docs/scripts/build_holoscan_docs.py --publish-preview \
+  python3 docs/scripts/build_holoscan_docs.py --with-library-mdx \
+    --publish-preview --preview-id my-branch --force
+  python3 docs/scripts/build_holoscan_docs.py --with-library-mdx --publish-preview \
     --preview-id my-branch --preview-url-file /tmp/fern-preview-url --force
-  python3 docs/scripts/build_holoscan_docs.py --delete-preview-id my-branch \
+  python3 docs/scripts/build_holoscan_docs.py --with-library-mdx --delete-preview-id my-branch \
     --publish-preview --preview-id main --force
   python3 /path/to/build_holoscan_docs.py \
     --repository-checkout /path/to/release-checkout \
@@ -98,7 +99,7 @@ CHECK_SOURCE_LINKS = SCRIPTS / "render_source_links.py"
 DOCKERFILE = DOCS_ROOT / "Dockerfile"
 BUILD_CONTEXT_PREFIX = ""
 
-FERN_API_VERSION = "5.89.3"
+FERN_API_VERSION = "5.168.0"
 EXTERNAL_FERN_DIR_MOUNT = Path("/mnt/fern_dir")
 EXTERNAL_PREVIEW_URL_FILE_MOUNT = Path("/mnt/fern_preview_url")
 PREVIEW_URL_FILE = ".fern-preview-url"
@@ -141,11 +142,15 @@ USAGE_EXAMPLES = r"""pipeline phases:
 
   Library API output selection:
 
-    neither flag          automatic: generate when Fern auth is detected,
-                          otherwise reuse an existing local output tree
+    neither flag          reuse an existing local output tree; local validation
+                          and preview omit API sections when no tree exists
     --with-library-mdx    generate fresh output from the selected checkout's
                           local library input
-    --skip-library-mdx    reuse the existing local output tree
+    --skip-library-mdx    reuse the existing local output tree; overrides
+                          --with-library-mdx
+
+  API generation uses Docker without Fern login. Credentials do not select
+  whether generation runs; remote preview, publication, and deletion need auth.
 
   docs.yml configures the local C++ source and a transient Python source tree
   projected from the selected checkout's public facade stubs. Fern parses them
@@ -204,6 +209,22 @@ def _configure_repository_checkout(checkout: Path) -> None:
     DOCS_ROOT = _find_docs_root(REPO)
     SOURCE = DOCS_ROOT
     DOCKERFILE = DOCS_ROOT / "Dockerfile"
+
+
+def _check_example_listings(*, verbose: bool) -> None:
+    """Check staging-copy listings against the selected checkout's example sources."""
+    _run(
+        [
+            sys.executable,
+            str(SCRIPTS / "check_example_listings.py"),
+            "--docs-root",
+            str(SOURCE),
+            "--sdk-root",
+            str(_find_docs_root(REPO).parent),
+        ],
+        indent_output=True,
+        show_command=verbose,
+    )
 
 
 def _configure_docs_root(docs_root: Path) -> None:
@@ -736,23 +757,19 @@ def _fern_auth_token() -> str | None:
     return None
 
 
-def _resolve_with_library_mdx(explicit: str | None) -> bool:
-    if explicit == "1":
-        return True
-    if explicit == "0":
-        return False
-    return _fern_auth_token() is not None
-
-
 def _fern_assets_ok(fern_dir: Path) -> bool:
     dist = fern_dir / "dist"
     return (dist / "output.css").is_file() and (dist / "output.js").is_file()
 
 
+def _is_preview_delete_only(args: argparse.Namespace) -> bool:
+    """Return whether the run only deletes a remote preview and publishes nothing."""
+    return bool(args.delete_preview_id) and not args.publish_preview
+
+
 def _should_check_doc_links(args: argparse.Namespace) -> bool:
     """Check links except for a standalone remote-preview deletion."""
-    delete_only = args.delete_preview_id and not args.publish_preview
-    return not args.skip_link_check and not delete_only
+    return not args.skip_link_check and not _is_preview_delete_only(args)
 
 
 def _strip_marked_block(
@@ -1004,7 +1021,7 @@ def run_pipeline(args: argparse.Namespace, *, source_link_docs_root: Path | None
         except ValueError as exc:
             print(f"error: unable to prepare Python API input: {exc}", file=sys.stderr)
             return 2
-    if args.publish and not library_api_present:
+    if (args.publish or args.publish_preview) and not library_api_present:
         missing_api_docs = [
             str(path)
             for path, present in (
@@ -1013,8 +1030,9 @@ def run_pipeline(args: argparse.Namespace, *, source_link_docs_root: Path | None
             )
             if not present
         ]
+        action = "production publication" if args.publish else "remote preview publication"
         print(
-            "error: production publication requires non-empty generated C++ and "
+            f"error: {action} requires non-empty generated C++ and "
             f"Python API MDX trees; missing: {', '.join(missing_api_docs)}. "
             "Run with --with-library-mdx first.",
             file=sys.stderr,
@@ -1038,6 +1056,11 @@ def run_pipeline(args: argparse.Namespace, *, source_link_docs_root: Path | None
         if args.publish and args.skip_library_mdx:
             fix_command.append("--check")
         _run(fix_command, indent_output=True, show_command=args.verbose)
+
+    # Deleting a published preview publishes nothing, so local listing drift
+    # must not block the cleanup.
+    if not _is_preview_delete_only(args):
+        _check_example_listings(verbose=args.verbose)
 
     if _should_check_doc_links(args):
         if not CHECK_SOURCE_LINKS.is_file():
@@ -1118,6 +1141,11 @@ def run_pipeline(args: argparse.Namespace, *, source_link_docs_root: Path | None
             return 1
         _print_section(action)
         if args.publish:
+            if args.with_library_mdx:
+                # Keep local Fern validation inside the same temporary module
+                # assembly as generation and production publication.
+                if (rc := _run_local_fern_action(args, fern_dir=fern_dir)) != 0:
+                    return rc
             _print_detail(f"Working directory: {fern_dir}")
             _print_detail("Running: fern generate --docs")
             _publish_production(
@@ -1395,7 +1423,7 @@ def _container_docker_options(*, image: str, with_library_mdx: bool) -> list[str
 
 
 def _selected_modules(args: argparse.Namespace) -> dict[str, ModuleSource]:
-    """Normalize generic local selections and the existing Camera CLI aliases."""
+    """Normalize local checkouts and opt-in module fetch selections."""
     targets = getattr(args, "module_source_targets", {})
     selected = {
         name: ModuleSource(path=path, source_links=targets.get(name))
@@ -1407,6 +1435,12 @@ def _selected_modules(args: argparse.Namespace) -> dict[str, ModuleSource]:
             revision=getattr(args, "camera_ref", None),
             repository=getattr(args, "camera_repository", None),
             source_links=targets.get("camera"),
+        )
+    if getattr(args, "with_multimedia_docs", False):
+        selected["multimedia"] = ModuleSource(
+            revision=args.multimedia_ref,
+            repository=args.multimedia_repository,
+            source_links=targets.get("multimedia"),
         )
     return selected
 
@@ -1495,14 +1529,11 @@ def _run_in_docker(args: argparse.Namespace) -> int:
             docker_mounts.append(f"{module_source}:{container_source}:ro")
             pipeline_args.extend(["--module-source", f"{name}={container_source}"])
         else:
-            # Camera's existing fetch aliases remain public CLI compatibility.
-            # Future modules can use the generic local-checkout interface after
-            # their CI or dependency fetch has resolved the requested source.
-            pipeline_args.append("--with-camera-docs")
+            pipeline_args.append(f"--with-{name}-docs")
             if source.revision:
-                pipeline_args.extend(["--camera-ref", source.revision])
+                pipeline_args.extend([f"--{name}-ref", source.revision])
             if source.repository:
-                pipeline_args.extend(["--camera-repository", source.repository])
+                pipeline_args.extend([f"--{name}-repository", source.repository])
     if args.source_ref:
         pipeline_args.extend(["--source-ref", args.source_ref])
     if container_preview_url_file is not None:
@@ -1624,6 +1655,16 @@ def main() -> int:
         help="Include a registered module checkout; repeat to combine modules.",
     )
     parser.add_argument(
+        "--with-multimedia-docs", action="store_true",
+        help="Fetch Multimedia documentation; requires --multimedia-repository and --multimedia-ref.",
+    )
+    parser.add_argument(
+        "--multimedia-ref", help="Multimedia Git revision; implies --with-multimedia-docs.",
+    )
+    parser.add_argument(
+        "--multimedia-repository", help="Multimedia Git repository; implies --with-multimedia-docs.",
+    )
+    parser.add_argument(
         "--with-camera-docs", action="store_true",
         help="Fetch Camera sources and include their Fern pages (requires docs/fern/index.yml).",
     )
@@ -1659,7 +1700,8 @@ def main() -> int:
         action="store_true",
         help=(
             "Generate fresh C++ and Python API MDX in the selected local "
-            "fern/generated tree using the configured library inputs."
+            "fern/generated tree using Docker without Fern login. "
+            "The default reuses existing API output."
         ),
     )
     parser.add_argument(
@@ -1667,7 +1709,8 @@ def main() -> int:
         action="store_true",
         help=(
             "Reuse the existing local fern/generated API MDX trees. "
-            "The trees remain included in Fern output. Production publication "
+            "Overrides --with-library-mdx. The trees remain included in Fern output. "
+            "Production publication "
             "requires them to be non-empty and fully post-processed."
         ),
     )
@@ -1786,8 +1829,6 @@ def main() -> int:
 
     if args.skip_library_mdx:
         args.with_library_mdx = False
-    elif not args.with_library_mdx:
-        args.with_library_mdx = _resolve_with_library_mdx(None)
 
     args.module_sources = {}
     args.module_source_targets = {}
@@ -1845,6 +1886,14 @@ def main() -> int:
     )
     if "camera" in args.module_sources and args.with_camera_docs:
         parser.error("Camera aliases cannot be combined with a Camera module source")
+    args.with_multimedia_docs = bool(
+        args.with_multimedia_docs or args.multimedia_ref or args.multimedia_repository
+    )
+    if args.with_multimedia_docs:
+        if not args.multimedia_ref or not args.multimedia_repository:
+            parser.error("Multimedia fetching requires --multimedia-repository and --multimedia-ref")
+        if "multimedia" in args.module_sources:
+            parser.error("Multimedia fetching cannot be combined with a Multimedia module source")
     try:
         explicit_targets = {}
         for field, selections in (

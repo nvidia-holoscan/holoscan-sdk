@@ -97,14 +97,16 @@ cross-partition controlled-clock tests are outside this initial profile.
 
 ## Python
 
+<!-- holoscan-version-sync:begin -->
 Install `holoscan-core-cu13`, which includes `holoscan.testing`. For a build
-published as `5.0.0` (replace it with your build's exact version), install pytest
+published as `5.1.0` (replace it with your build's exact version), install pytest
 and run from this example directory:
 
 ```bash
-python -m pip install "holoscan-core-cu13==5.0.0" pytest
+python -m pip install "holoscan-core-cu13==5.1.0" pytest
 python -m pytest python
 ```
+<!-- holoscan-version-sync:end -->
 
 - `python/test_operator_testing.py`: the basic scalar Params workflow and
   explicit timestamps, including output timestamp assertions.

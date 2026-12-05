@@ -33,7 +33,7 @@
 #include <utility>
 #include <vector>
 
-#include <unistd.h>
+#include "../../support/host_unique_test_name.hpp"
 
 namespace {
 
@@ -41,11 +41,16 @@ struct FixedPayload {
   std::uint64_t sequence{0};
 };
 
-std::atomic<std::uint64_t> g_topic_counter{0};
-
 [[nodiscard]] std::string make_unique_topic() {
-  return "holomq_byte_slice_test_" + std::to_string(static_cast<long>(::getpid())) + "_" +
-         std::to_string(g_topic_counter.fetch_add(1U));
+  return holoscan::test::make_host_unique_test_name("holomq_byte_slice_test");
+}
+
+[[nodiscard]] auto make_context() {
+#if defined(_WIN32)
+  return holomq::ContextBuilder().with_vmm_fd_export(false).create();
+#else
+  return holomq::ContextBuilder().create();
+#endif
 }
 
 [[nodiscard]] holomq::PubSubServiceOptions slice_service(const std::uint64_t capacity,
@@ -137,7 +142,7 @@ void fill_frame(const std::span<std::byte> frame) {
 
 }  // namespace
 
-#define REQUIRE_CONTEXT(var) ASSERT_OPTIONAL(var, holomq::ContextBuilder().create())
+#define REQUIRE_CONTEXT(var) ASSERT_OPTIONAL(var, make_context())
 
 // A frame of any length up to the capacity arrives with exactly its published bytes, aligned for
 // the widest scalar a frame header can hold.

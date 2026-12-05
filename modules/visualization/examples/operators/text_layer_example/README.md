@@ -41,14 +41,14 @@ and never backpressures the source. The CUDA tensor pool (`source/frame`) is pla
 ## Build and run
 
 The example is built with the visualization module when `HOLOSCAN_BUILD_EXAMPLES` is on (in the
-SDK build that also requires `HOLOSCAN_BUILD_VISUALIZATION`). From the repository root, inside the
+SDK build that also requires `HOLOSCAN_BUILD_VISUALIZATION`). From the SDK root, inside the
 build container:
 
 ```sh
-./public/run launch . --run-cmd "cmake --build build-x86_64 --target text_layer_example -j"
-./public/run launch . --run-cmd "./build-x86_64/modules/visualization/examples/operators/text_layer_example/cpp/text_layer_example --seconds 20"
+./run launch --run-cmd "cmake --build . --target text_layer_example -j"
+./run launch --run-cmd "./modules/visualization/examples/operators/text_layer_example/cpp/text_layer_example --seconds 20"
 # Direct scanout to a display no compositor owns (DRM name from holoviz_direct_display --list)
-./public/run launch . --run-cmd "./build-x86_64/modules/visualization/examples/operators/text_layer_example/cpp/text_layer_example --display DP-3 --seconds 20"
+./run launch --run-cmd "./modules/visualization/examples/operators/text_layer_example/cpp/text_layer_example --display DP-3 --seconds 20"
 ```
 
 Options (identical to `gray_scale_example`):
@@ -68,7 +68,7 @@ Options (identical to `gray_scale_example`):
   (window-system name, e.g. `DP-2`; default: the primary monitor). ESC closes it, and the sink
   pins plain FIFO presentation. With a MONITOR the example exports
   `__GL_SYNC_DISPLAY_DEVICE=MONITOR` before the graph runs unless it is already set. See
-  "Fullscreen windows and G-Sync/VRR" in the [module README](../../../README.md). Mutually
+  "Fullscreen windows and G-Sync/VRR" in the [module developer guide](../../../DEVELOPER.md). Mutually
   exclusive with `--display`.
 - `--display [NAME]` present directly to a display no compositor owns
   (`ExclusiveDisplaySinkDesc`: no window system in the path, lowest latency). `NAME` is a
@@ -76,7 +76,7 @@ Options (identical to `gray_scale_example`):
   first free display. Linux only, and no display server may own the GPU: stop the display manager
   (`sudo systemctl stop gdm`) and run from a TTY. The process needs `/dev/dri` access
   (`video`/`render` groups; `./run launch` adds both). See "Exclusive display
-  (direct-to-display, DRM)" in the [module README](../../../README.md) and the
+  (direct-to-display, DRM)" in the [module developer guide](../../../DEVELOPER.md) and the
   [direct_display README](../../core/direct_display/README.md).
 - `--hz HZ` video-mode refresh rate to request with `--fullscreen` or `--display`; same
   validation as `N`. A fullscreen window keeps the monitor's current mode when it is omitted;

@@ -323,8 +323,8 @@ class PublisherBuilder {
       if (!detail::is_valid_byte_slice_pool_geometry(
               service_options_,
               options_.effective_max_loaned_samples(service_options_),
-              std::max(subscribers,
-                       static_cast<std::uint64_t>(options_.expected_recipient_count)))) {
+              (std::max)(subscribers,
+                         static_cast<std::uint64_t>(options_.expected_recipient_count)))) {
         HOLOMQ_LOG_ERROR(
             "PublisherBuilder::create failed: byte-slice pool geometry exceeds its limit");
         return make_unexpected(Error{ErrorCode::kInvalidArgument,

@@ -24,6 +24,7 @@
 #include <holoscan/core/operator.hpp>
 #include <holoscan/schema/sdk_schemas.hpp>  // NOLINT(misc-include-cleaner)
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
+#include <holoscan/time/manual_clock.hpp>
 #include <holoscan/time/realtime_clock.hpp>
 
 #include "compiler/compile_internal.hpp"
@@ -32,6 +33,7 @@
 #include "compiler/runtime_package_capabilities.hpp"
 #include "core/operator_spec_compiler_access.hpp"
 #include "core/source_id_internal.hpp"
+#include "runtime/clock_tick_retention.hpp"
 #include "runtime/graph_exec.hpp"
 #include "runtime/runtime_callback_context.hpp"
 #include "runtime/runtime_channel_binding.hpp"
@@ -91,8 +93,9 @@ class BudgetTensorSource final : public Operator<> {
 };
 
 enum class Selector : std::uint8_t {
-  kDrainAll,  ///< One activation selects every pending sample; the cache equals the depth.
-  kOnEach,    ///< One sample per activation and no cache.
+  kDrainAll,       ///< One activation selects every pending sample; the cache equals the depth.
+  kOnEach,         ///< One sample per activation and no cache.
+  kClockDrainAll,  ///< Clocked side input, with the additional tick survivor obligation.
 };
 
 template <Selector Kind>
@@ -106,7 +109,9 @@ class BudgetTensorSink final : public Operator<> {
   }
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    if constexpr (Kind == Selector::kDrainAll) {
+    if constexpr (Kind == Selector::kClockDrainAll) {
+      result.trigger(OnClock{.period = 1s}).input(input, DrainAll{});
+    } else if constexpr (Kind == Selector::kDrainAll) {
       result.trigger(OnAnyInput{}).input(input, DrainAll{});
     } else {
       result.trigger(OnEach{input});
@@ -157,7 +162,9 @@ class BudgetImageSink final : public Operator<> {
   }
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    if constexpr (Kind == Selector::kDrainAll) {
+    if constexpr (Kind == Selector::kClockDrainAll) {
+      result.trigger(OnClock{.period = 1s}).input(input, DrainAll{});
+    } else if constexpr (Kind == Selector::kDrainAll) {
       result.trigger(OnAnyInput{}).input(input, DrainAll{});
     } else {
       result.trigger(OnEach{input});
@@ -320,9 +327,13 @@ struct PoolHarness {
     } else if (tensor_payload) {
       if (selector == Selector::kDrainAll) {
         connect<BudgetTensorSource, BudgetTensorSink<Selector::kDrainAll>>(graph, connection);
+      } else if (selector == Selector::kClockDrainAll) {
+        connect<BudgetTensorSource, BudgetTensorSink<Selector::kClockDrainAll>>(graph, connection);
       } else {
         connect<BudgetTensorSource, BudgetTensorSink<Selector::kOnEach>>(graph, connection);
       }
+    } else if (selector == Selector::kClockDrainAll) {
+      connect<BudgetImageSource, BudgetImageSink<Selector::kClockDrainAll>>(graph, connection);
     } else if (selector == Selector::kDrainAll) {
       connect<BudgetImageSource, BudgetImageSink<Selector::kDrainAll>>(graph, connection);
     } else {
@@ -332,7 +343,9 @@ struct PoolHarness {
     const ExecutionPlan compiled = [&] {
       switch (delivery) {
         case Delivery::kHoloMQ:
-          return compile_with_process_local_holomq(graph, CompileOptions{});
+          // The harness receives explicitly. Clocked host inputs otherwise qualify for
+          // delivery inside emit(), which would consume the transport head before this probe.
+          return compile_with_process_local_pump_delivery(graph, CompileOptions{}, true);
         case Delivery::kCrossProcess:
           return compile_with_process_placement(
               graph, CompileOptions{}, split_source_sink_placement());
@@ -342,7 +355,7 @@ struct PoolHarness {
               CompileOptions{},
               RuntimeCompileEvidenceView{
                   .package_capabilities = runtime_package_capability_view(),
-                  .force_holomq_process_local_fanout = holomq_fanout,
+                  .process_local_delivery = {.force_holomq_fanout = holomq_fanout},
               },
               mixed_locality_placement());
         case Delivery::kDirect:
@@ -662,7 +675,7 @@ struct PoolHarness {
         .port = remote_sink ? remote_input : sink_input,
         .selection = {InputState::kSelected, SelectionReason::kNone},
         .samples = records,
-        .batch = selector_ == Selector::kDrainAll,
+        .batch = selector_ != Selector::kOnEach,
         .destructive = true,
     }};
     if (auto prepared = target.prepare_activation(owner.vertex, 1U, selection); !prepared) {
@@ -752,7 +765,8 @@ void expect_worst_case_fits(PoolHarness& harness, const std::uint32_t staged,
                             const std::uint32_t queued, const std::uint32_t expected_live) {
   std::uint64_t value = 0U;
   for (std::uint32_t index = 0U; index < kDepth; ++index) {
-    ASSERT_TRUE(harness.publish(++value, true));
+    const auto published = harness.publish(++value, true);
+    ASSERT_TRUE(published) << runtime_error_message(published.error()) << "; " << harness.budget();
   }
   auto pinned = harness.take_events(kDepth);
   ASSERT_TRUE(pinned) << runtime_error_message(pinned.error());
@@ -953,8 +967,8 @@ TEST(TensorPoolBudget, DirectDropOldestSplitIngressReachesItsWorstCase) {
 TEST(TensorPoolBudget, DirectTickFencedDrainAllKeepsItsExtraSurvivorAndProducerLoan) {
   for (const auto payload : {Payload::kTensor, Payload::kPooledImage}) {
     PoolHarness harness;
-    ASSERT_NO_FATAL_FAILURE(
-        harness.build(Delivery::kDirect, QueuePolicy::kDropOldest, Selector::kDrainAll, payload));
+    ASSERT_NO_FATAL_FAILURE(harness.build(
+        Delivery::kDirect, QueuePolicy::kDropOldest, Selector::kClockDrainAll, payload));
     auto enabled = harness.session->enable_tick_reconciled_staging(harness.sink_input);
     ASSERT_TRUE(enabled);
     ASSERT_TRUE(*enabled);
@@ -963,15 +977,70 @@ TEST(TensorPoolBudget, DirectTickFencedDrainAllKeepsItsExtraSurvivorAndProducerL
   }
 }
 
-// Check the cold admission boundary independently of any conservative cache overlap in the
-// compiler's pool. Both the exact materialized live set and its one-slot-short neighbor matter.
+// The protected survivor coexists with transported staging, a full queue, and the producer loan.
 // REQ: CHAN-131
 // REQ: TENSOR-STORAGE-016
-TEST(TensorPoolBudget, DirectTickFencedDrainAllRejectsOneSlotBelowItsObligation) {
+TEST(TensorPoolBudget, HoloMQTickFencedDrainAllKeepsItsExtraSurvivorAndProducerLoan) {
+  for (const auto payload : {Payload::kTensor, Payload::kPooledImage}) {
+    PoolHarness harness;
+    ASSERT_NO_FATAL_FAILURE(harness.build(
+        Delivery::kHoloMQ, QueuePolicy::kDropOldest, Selector::kClockDrainAll, payload));
+    auto enabled = harness.session->enable_tick_reconciled_staging(harness.sink_input);
+    ASSERT_TRUE(enabled);
+    ASSERT_TRUE(*enabled);
+    ASSERT_NO_FATAL_FAILURE(expect_worst_case_fits(harness, kDepth + 1U, kDepth, 3U * kDepth + 2U));
+    harness.shutdown();
+  }
+}
+
+// REQ: CHAN-131
+// REQ: TENSOR-STORAGE-016
+TEST(TensorPoolBudget, CoalescedTickSurvivorsLeaveTheProducerLoanFree) {
+  for (const auto delivery : {Delivery::kDirect, Delivery::kHoloMQ}) {
+    for (const auto payload : {Payload::kTensor, Payload::kPooledImage}) {
+      PoolHarness harness;
+      ASSERT_NO_FATAL_FAILURE(
+          harness.build(delivery, QueuePolicy::kDropOldest, Selector::kClockDrainAll, payload));
+      auto enabled = harness.session->enable_tick_reconciled_staging(harness.sink_input);
+      ASSERT_TRUE(enabled);
+      ASSERT_TRUE(*enabled);
+      ClockRegistryBuilder clocks;
+      const auto key = ClockKey::named("holoscan.test.coalesced-pool-clock");
+      ASSERT_TRUE(clocks.add_clock(key,
+                                   std::make_shared<ManualClock>(0),
+                                   ClockCapabilityOptions{.can_read_now = true, .steady = true}));
+      ASSERT_TRUE(clocks.set_default(key));
+      auto registry = clocks.build();
+      ASSERT_TRUE(registry);
+      auto clock = registry->resolve(key);
+      ASSERT_TRUE(clock);
+      auto retained = ClockRegistry::retain(*clock);
+      ASSERT_TRUE(retained);
+      auto retention =
+          std::make_shared<ClockTickRetention>(*retained, TimePoint{0, clock->id()}, 1s);
+      ASSERT_TRUE(harness.session->bind_clock_tick_retention(harness.sink_input, retention));
+      // Rate publication must not reduce a coalescing clock back to one protected survivor.
+      ASSERT_TRUE(harness.session->prepare_rate_candidate_active_depth(
+          harness.state->process_local_channel_subscribers.front().edge, kDepth));
+      ASSERT_TRUE(harness.session->commit_rate_candidate_active_depths());
+      if (delivery == Delivery::kDirect) {
+        ASSERT_NO_FATAL_FAILURE(expect_worst_case_fits(harness, 0U, kDepth + 2U, 2U * kDepth + 3U));
+      } else {
+        ASSERT_NO_FATAL_FAILURE(
+            expect_worst_case_fits(harness, kDepth + 2U, kDepth, 3U * kDepth + 3U));
+      }
+      harness.shutdown();
+    }
+  }
+}
+
+// Check the cold admission boundary independently of any conservative cache overlap in the
+// compiler's pool. Both the exact materialized live set and its one-slot-short neighbor matter.
+void expect_tick_fenced_pool_admission(const Delivery delivery) {
   for (const auto payload : {Payload::kTensor, Payload::kPooledImage}) {
     PoolHarness harness;
     ASSERT_NO_FATAL_FAILURE(
-        harness.build(Delivery::kDirect, QueuePolicy::kDropOldest, Selector::kDrainAll, payload));
+        harness.build(delivery, QueuePolicy::kDropOldest, Selector::kClockDrainAll, payload));
     harness.shutdown();
     harness.sink_binding.reset();
     harness.session.reset();
@@ -981,8 +1050,12 @@ TEST(TensorPoolBudget, DirectTickFencedDrainAllRejectsOneSlotBelowItsObligation)
     ASSERT_EQ(exact->process_local_channel_subscribers.size(), 1U);
     const auto& subscriber = exact->process_local_channel_subscribers.front();
     const auto typed = std::max(subscriber.requested_queue_depth, subscriber.cache_capacity);
-    // Typed slots, unread ingress, refill reservation, and the protected tick survivor.
-    std::uint32_t required = typed + subscriber.requested_queue_depth + 2U;
+    // Typed slots, unread ingress, refill reservation, and both protected clock survivors.
+    std::uint32_t required = typed + subscriber.requested_queue_depth + 3U;
+    if (delivery == Delivery::kHoloMQ) {
+      // The transport queue, independently retained endpoint head, and vacant receive slot.
+      required += subscriber.requested_queue_depth + 2U;
+    }
     for (const auto& contributor : exact->pool_capacity_contributors) {
       if (contributor.pool_id == allocation.pool_id &&
           (contributor.contributor_id.ends_with(".producer") ||
@@ -1008,6 +1081,18 @@ TEST(TensorPoolBudget, DirectTickFencedDrainAllRejectsOneSlotBelowItsObligation)
     EXPECT_TRUE(rejected.error().message.starts_with("PROFILE_MATERIALIZATION_FAILED"))
         << rejected.error().message;
   }
+}
+
+// REQ: CHAN-131
+// REQ: TENSOR-STORAGE-016
+TEST(TensorPoolBudget, DirectTickFencedDrainAllRejectsOneSlotBelowItsObligation) {
+  ASSERT_NO_FATAL_FAILURE(expect_tick_fenced_pool_admission(Delivery::kDirect));
+}
+
+// REQ: CHAN-131
+// REQ: TENSOR-STORAGE-016
+TEST(TensorPoolBudget, HoloMQTickFencedDrainAllRejectsOneSlotBelowItsObligation) {
+  ASSERT_NO_FATAL_FAILURE(expect_tick_fenced_pool_admission(Delivery::kHoloMQ));
 }
 
 // Without a cache, a blocking HoloMQ subscriber holds one selected sample, one more typed sample,

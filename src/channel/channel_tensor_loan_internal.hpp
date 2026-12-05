@@ -16,6 +16,8 @@
 #include <holoscan/channel/tensor_endpoints.hpp>
 #include <holoscan/channel/tensor_loan.hpp>
 
+#include "channel_tensor_publisher_maintenance.hpp"
+
 namespace holoscan::channel_internal {
 
 enum class ForeignTensorDisposition : std::uint8_t {
@@ -84,11 +86,36 @@ struct TensorPublisherOps {
   void (*fail_next_readiness_registration_for_test)(void*) noexcept;
   void (*corrupt_next_free_slot_for_test)(void*) noexcept;
   std::size_t (*preallocated_copy_event_count_for_test)(const void*) noexcept;
+  TensorPublisherMaintenance (*maintenance)(void*) noexcept;
 };
 
 /// Construct source-private facades without exporting their control-state representation.
 class TensorPublishLoanAccess {
  public:
+  /// Select addressed-span descriptor metadata for a catalog publisher during construction.
+  static void use_catalog_span_metadata(ManualTensorPublisher& publisher) noexcept;
+  [[nodiscard]] static TensorPublisherMaintenance maintenance(
+      ManualTensorPublisher& publisher) noexcept;
+
+  [[nodiscard]] static TensorPublisherMaintenance maintenance(
+      ChannelPublisher<Tensor>& publisher) noexcept {
+    return publisher.state_ != nullptr && publisher.ops_ != nullptr &&
+                   publisher.ops_->maintenance != nullptr
+               ? publisher.ops_->maintenance(publisher.state_)
+               : TensorPublisherMaintenance{};
+  }
+
+  // Runtime closes admission while retaining the control borrowed by its maintenance inventory.
+  // The facade is destroyed only after maintenance joins; standalone close() still consumes it.
+  [[nodiscard]] static expected<void, Error> close_stream(
+      ChannelPublisher<Tensor>& publisher) noexcept {
+    if (publisher.state_ == nullptr || publisher.ops_ == nullptr ||
+        publisher.ops_->close == nullptr) {
+      return make_unexpected(Error{ErrorCode::kClosed});
+    }
+    return publisher.ops_->close(publisher.state_);
+  }
+
   struct TakenLoan {
     void* state{};
     const TensorPublishLoanOps* ops{};

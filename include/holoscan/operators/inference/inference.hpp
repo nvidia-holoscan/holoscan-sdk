@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace YAML {
@@ -268,16 +269,25 @@ HOLOSCAN_PARAM_SCHEMA(
 /// be rejected by the compiler (`kDuplicateName`, since the same tensor name would otherwise back
 /// both an input and an output port on this operator).
 ///
+/// ==Lifecycle==
+///
+/// The Discover callback loads every model and binds each output port's element type and rank, and,
+/// unless `dynamic_input_dims` is set, its byte span, from the loaded model (see
+/// LifecycleContext::bind_tensor_facts()). Each output is sized at setup for at most rank 8 and
+/// 256 MiB; a model output outside that envelope fails startup before allocation. Connections
+/// that need those facts are proved when Discover completes. The Release callback frees the
+/// models, except while a restart that does not rerun Discover tears the operator down.
+///
 /// ==Dispatch selection and the fallback ladder==
 ///
-/// start() auto-selects the fastest safe dispatch path for the configuration (see
+/// Discover auto-selects the fastest safe dispatch path for the configuration (see
 /// fast_path_eligibility.hpp for the seven DispatchKind values and the eligibility rule) and then
 /// runs it through the fallback ladder in fallback_ladder.hpp
 /// (`inference_eligibility::resolve_dispatch_with_fallback()`). The ladder degrades one documented
 /// rung at a time — green-context isolation -> mutex-based capture protection -> parallel without
 /// CUDA graphs ->
 /// sequential fast path -> single-model fast path -> kStandard — until it reaches a configuration
-/// that is guaranteed to run. **start() never refuses to start because of a dispatch/capture
+/// that is guaranteed to run. **Discover never fails because of a dispatch/capture
 /// configuration**, and no degradation is silent: each rung emits an INFO or WARN block of the form
 ///
 /// ```
@@ -295,6 +305,11 @@ HOLOSCAN_PARAM_SCHEMA(
 /// fallback triggers, what causes them, and how to avoid each one.
 class HOLOSCAN_OP_INFERENCE_EXPORT InferenceOp : public holoscan::Operator<InferenceOpParams> {
  public:
+  /// @brief Return the provider-owned identity for this exact concrete Operator.
+  /// @return Process-lifetime token while the Inference operator provider remains loaded.
+  [[nodiscard]] static const void* graph_operator_type_token(
+      std::type_identity<InferenceOp>) noexcept;
+
   InferenceOp() = delete;
 
   /// @brief Construct InferenceOp with its final `InferenceOpParams` already bound.
@@ -305,7 +320,6 @@ class HOLOSCAN_OP_INFERENCE_EXPORT InferenceOp : public holoscan::Operator<Infer
 
   void setup(OperatorSpec& spec) override;
   void start() override;
-  void stop() override;
   [[nodiscard]] expected<void, Error> compute(ExecutionContext& context) override;
 
   /// @brief Trigger only once every configured input tensor has an aligned head sample.
@@ -331,6 +345,17 @@ class HOLOSCAN_OP_INFERENCE_EXPORT InferenceOp : public holoscan::Operator<Infer
   }
 
  private:
+  /// Load every model and bind each output port's Tensor facts.
+  LifecycleStatus discover(LifecycleContext& context) noexcept;
+  /// Free the models unless a restart that keeps Discover's work tears the operator down.
+  LifecycleStatus release(LifecycleContext& context) noexcept;
+  /// Build the inference context for `config`; throws on failure.
+  void load_models(const InferenceOpParams& config);
+  /// Bind each output port's element type, rank, and byte span from the loaded models.
+  [[nodiscard]] expected<void, Error> bind_output_facts(LifecycleContext& context,
+                                                        const InferenceOpParams& config);
+  void release_models() noexcept;
+
   /// Pointer to inference context.
   std::unique_ptr<holoscan::inference::InferContext> holoscan_infer_context_;
 
@@ -357,28 +382,30 @@ class HOLOSCAN_OP_INFERENCE_EXPORT InferenceOp : public holoscan::Operator<Infer
   std::map<std::string, Output<Tensor>*> output_port_map_;
 
   bool validate_tensor_dimensions_ = true;
+  // Whether the current forward suffix acquired the models during Discover.
+  bool models_created_in_transition_ = false;
 
   /// @brief Cached single-model name used by the single-model fast paths (kFast / kDynFast).
   std::string fast_single_model_name_;
 
-  /// @brief Dispatch kind auto-selected in start() from the operator's configuration. See
+  /// @brief Dispatch kind auto-selected in Discover from the operator's configuration. See
   /// fast_path_eligibility.hpp for the selection rule.
   inference_eligibility::DispatchKind dispatch_kind_ =
       inference_eligibility::DispatchKind::kStandard;
 
   /// @brief Streams leased from `cuda_stream_pool` for the lifetime of the operator. Pre-sized in
-  /// start() to `n_streams_needed` (1 for kFast, N for kParFast/kDynParFast) and slotted into by
+  /// Discover to `n_streams_needed` (1 for kFast, N for kParFast/kDynParFast) and slotted into by
   /// index from `allocate_cuda_stream`'s callback (see inference.cpp). HoloInfer may invoke that
   /// callback from multiple threads for kParFast/kDynParFast, so slots are claimed via
   /// `stream_lease_idx_` rather than via `push_back`, which would race concurrent callers.
   /// Each slot is `std::optional` because `StreamLease` cannot be safely default-constructed —
   /// a default-constructed lease has no owning pool and its destructor would trip on release.
-  /// Leases are returned to the pool in stop()/destruction.
+  /// Leases are returned to the pool when the models are released.
   std::vector<std::optional<holoscan::CudaStreamPool::StreamLease>> stream_leases_;
 
   /// @brief Next free index into `stream_leases_`, claimed with `fetch_add` by the
   /// `allocate_cuda_stream` callback so concurrent HoloInfer-side callers each get a distinct,
-  /// non-overlapping slot without a lock (see M1 in inference.cpp::start()).
+  /// non-overlapping slot without a lock (see load_models() in inference.cpp).
   std::atomic<size_t> stream_lease_idx_{0};
 };
 

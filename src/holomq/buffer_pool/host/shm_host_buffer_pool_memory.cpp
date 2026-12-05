@@ -9,10 +9,6 @@
 #include <string>
 #include <utility>
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 namespace holomq {
 
 std::string ShmHostBufferPoolMemory::shm_name(const std::uint64_t owner_pid,

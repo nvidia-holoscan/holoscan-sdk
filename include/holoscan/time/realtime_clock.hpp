@@ -50,7 +50,7 @@ class HOLOSCAN_CORE_EXPORT RealtimeClock final : public Clock {
   };
 
   RealtimeClock();
-  HOLOSCAN_CORE_EXPORT explicit RealtimeClock(Config config);
+  explicit RealtimeClock(Config config);
 
   [[nodiscard]] double time() const override;
   [[nodiscard]] int64_t timestamp() const override;

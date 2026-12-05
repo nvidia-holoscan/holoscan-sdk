@@ -33,6 +33,7 @@
 #include "runtime_package_capability.hpp"
 #include "runtime_rate_state.hpp"
 #include "runtime_replay_mismatch.hpp"
+#include "runtime_tensor_fact_state.hpp"
 
 #include <nvtx3/nvToolsExt.h>
 #include <nvtx3/nvtx3.hpp>
@@ -41,8 +42,11 @@ namespace holoscan::detail {
 
 class RuntimeLifecycleExecutor;
 class RuntimeNotificationSourceRegistry;
+class RuntimeReadinessRegistry;
+class RuntimeLifecycleProgress;
 class ExecutionLaneSet;
 class CUDAGraphRegionOperator;
+class RuntimeGPUResidentGraph;
 struct LifecycleRestartExecutionOutcome;
 struct LifecycleRestartExecutionRequest;
 struct RuntimeLifecycleFailure;
@@ -58,6 +62,7 @@ struct RuntimeOperatorInstance {
   // Retain the verified replay declaration because advanced lifecycle member
   // trampolines are process-local and cannot enter the immutable plan.
   std::unique_ptr<OperatorSpec> replay_spec;
+  ConditionBinding condition_binding;  // Verified cold descriptor from this exact replay.
   std::unique_ptr<TagAllocator> tags;
   // Cold-bound immutable plan records keep activation dispatch from rescanning plan vectors.
   const TemporalTriggerPlanRecord* temporal_trigger{};
@@ -71,6 +76,7 @@ struct RuntimeOperatorInstance {
   // Bound only on the region source. Capture still invokes `op`; steady-state dispatch invokes
   // this fused operator, which launches the executable CUDA Graph.
   CUDAGraphRegionOperator* fused_cuda_graph_operator{};
+  RuntimeGPUResidentGraph* gpu_resident_graph{};  // Borrowed from the session's graph resources.
   // The plan's canonical percent-encoded rendered path grammar.
   std::string_view canonical_operator_path{};
   PinnedParameterHeader static_parameter_header{};
@@ -165,7 +171,9 @@ class GraphExec {
   [[nodiscard]] expected<void, Error> initialize_lifecycle(
       RunGenerationId run_generation, const std::atomic_bool* cancellation, ExecutionLaneSet* lanes,
       RuntimeNotificationSourceRegistry* notifications = nullptr, RuntimeRateState* rates = nullptr,
-      RuntimeRateMaterializationBinding rate_materialization = {});
+      RuntimeRateMaterializationBinding rate_materialization = {},
+      std::shared_ptr<RuntimeReadinessRegistry> readiness = {},
+      std::shared_ptr<RuntimeLifecycleProgress> progress = {});
   [[nodiscard]] expected<void, Error> set_lifecycle_notifications(
       RuntimeNotificationSourceRegistry* notifications) noexcept;
   [[nodiscard]] bool lifecycle_startup() noexcept;
@@ -173,6 +181,10 @@ class GraphExec {
       const LifecycleRestartExecutionRequest& request) noexcept;
   [[nodiscard]] bool lifecycle_shutdown() noexcept;
   [[nodiscard]] std::string_view lifecycle_failure_token() const noexcept;
+  /// Return the Tensor contracts bound during a lifecycle stage, published once startup's barrier
+  /// closed; empty when no local port binds Tensor facts.
+  [[nodiscard]] std::span<const RuntimeBoundTensorContract> lifecycle_bound_tensor_contracts()
+      const noexcept;
   [[nodiscard]] const Error& lifecycle_failure_error() const noexcept;
   [[nodiscard]] VertexId lifecycle_failure_vertex() const noexcept;
   [[nodiscard]] std::span<const RuntimeLifecycleFailure> lifecycle_failures() const noexcept;
@@ -192,6 +204,10 @@ class GraphExec {
 
   std::shared_ptr<const ExecutionPlanState> plan_;
   ProcessGroupId process_group_{};
+  std::shared_ptr<RuntimeLifecycleProgress> lifecycle_progress_;
+  // Retain attachment owners even if uncertain device work quarantines this reconstructed graph.
+  // Declared before Operators so it also outlives their destruction in a retained owner closure.
+  std::shared_ptr<RuntimeReadinessRegistry> readiness_;
   std::vector<RuntimeOperatorInstance> operators_;
   std::vector<std::size_t> receiver_by_vertex_;
   std::vector<std::size_t> receiver_by_operator_id_;

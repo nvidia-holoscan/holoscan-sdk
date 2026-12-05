@@ -14,7 +14,7 @@
 
 #include <dlpack/dlpack.h>
 
-#include <holoscan/holoscan_core_export.h>
+#include <holoscan/operators/tensor_preprocessor/holoscan_op_tensor_preprocessor_export.h>
 
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/errors.hpp>
@@ -56,7 +56,7 @@ struct TensorInputPlane {
  * shape/dtype/layout an inference model expects. Runs entirely on the GPU against the
  * Holoscan CUDA stream using NVIDIA Performance Primitives (NPP).
  */
-struct TensorPreprocessorOpParams {
+struct HOLOSCAN_OP_TENSOR_PREPROCESSOR_EXPORT TensorPreprocessorOpParams {
   /// Name of the single declared input port.
   std::string input_port_name{"in"};
   /// Name of the single declared `Output<Tensor>` port.
@@ -171,7 +171,7 @@ struct TensorPreprocessorOpParams {
  * device memory kind (`kCudaDevice` / `kCudaManaged`) is supported for both input and output;
  * requesting a host-side output raises an error.
  */
-class HOLOSCAN_CORE_EXPORT TensorPreprocessorOp
+class HOLOSCAN_OP_TENSOR_PREPROCESSOR_EXPORT TensorPreprocessorOp
     : public holoscan::Operator<TensorPreprocessorOpParams> {
  public:
   TensorPreprocessorOp() = default;

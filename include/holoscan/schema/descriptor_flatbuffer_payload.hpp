@@ -655,6 +655,20 @@ namespace detail {
 /// moved to holoscan::sensor_io, for reasons that had nothing to do with layout.
 struct DescriptorPayloadLayoutProbe;
 
+}  // namespace detail
+
+/// @brief Complete the layout probe's current schema-identity binding.
+///
+/// The payload's static identity initializer is deferred by GCC, but MSVC instantiates it while
+/// completing the class for the layout traits below. Give the internal probe just that identity;
+/// it is never serialized and does not declare a real generated schema.
+template <>
+struct FlatBufferSchemaBinding<detail::DescriptorPayloadLayoutProbe> {
+  static constexpr SchemaIdentity identity{};
+};
+
+namespace detail {
+
 using DescriptorPayloadLayoutProbePayload =
     DescriptorFlatBufferPayload<DescriptorPayloadLayoutProbe, 2048>;
 

@@ -1,12 +1,81 @@
 <Anchor id="additional_setup" />
 
-In addition to the required steps to [install the Holoscan SDK](/holoscan/sdk-user-guide/setup/sdk-installation), the steps below will help you achieve peak performance:
+These optional tips cover networking, GPU selection, display, and platform tuning.
+Holoscan SDK 5's supported platforms have changed from previous versions. Start
+with the [tested platforms and prerequisites](/holoscan/sdk-user-guide/setup/sdk-installation#tested-platforms)
+for your SDK release, then choose the topics required by your hardware and application.
 
-- [Enabling GPUDirect RDMA](/holoscan/sdk-user-guide/setup/additional-setup/gpudirect-rdma)
+## Enabling RDMA on the ConnectX SmartNIC
+
+GPUDirect RDMA transfers data between a compatible networking device and GPU
+memory. Its prerequisites depend on the GPU, network adapter, driver, operating
+system, and application. See the
+[RDMA technology overview](/holoscan/sdk-user-guide/introduction/relevant-technologies#rivermax-and-gpudirect-rdma)
+for background.
+
+Select the network driver and firmware supported by your adapter and operating
+system from the [NVIDIA networking documentation](https://docs.nvidia.com/networking/).
+Use the matching platform guide for PCIe configuration, link mode, interface
+addressing, and RDMA over Converged Ethernet (RoCE) configuration. For IGX,
+use the [IGX platform documentation](https://docs.nvidia.com/igx/)
+for your device and installed OS release.
+
+Confirm adapter-to-adapter RDMA operation with the diagnostics supplied by
+your networking stack before adding GPU memory transfers. SDK platform support
+alone does not verify a particular adapter, firmware, or network topology.
+
+<Anchor id="enable-gpudirect-rdma" />
+
+## Enabling GPUDirect RDMA
+
+Follow the [GPUDirect RDMA documentation](https://docs.nvidia.com/cuda/gpudirect-rdma/)
+and your platform's guidance to select the required GPU driver, kernel
+interfaces, and supported PCIe topology. Integrated and discrete GPUs can have
+different requirements. Use instructions for your device and installed software release.
+
+Validate transfers to GPU memory on the actual deployment configuration with
+the networking stack's supported diagnostic tools. Host-memory RDMA success
+alone does not validate GPUDirect RDMA.
+
+## Testing with Rivermax
+
+If your application uses [NVIDIA Rivermax](https://developer.nvidia.com/networking/rivermax),
+check its supported hardware, software, and licensing requirements separately.
+Use the examples and build instructions in the
+[Rivermax Dev Kit](https://github.com/NVIDIA/rivermax-dev-kit)
+that match your installed Rivermax version.
+
+## Using integrated and discrete GPUs
+
+Holoscan SDK 5.x uses one CUDA 13 software stack for integrated and discrete
+GPUs. Follow [SDK installation](/holoscan/sdk-user-guide/setup/sdk-installation)
+for the current container and packages.
+
+For a system with both GPU types, use the platform documentation that matches
+your device and installed OS release. Confirm its GPU compute, display, and
+device-access requirements before choosing how your application uses each GPU.
+A platform's available GPUs do not imply that every operator or display
+configuration can use both.
+
+<Anchor id="igx-sw-10" />
+<Anchor id="holopack-12" />
+
+For older systems running IGX SW 1.0 or HoloPack 1.2, use the
+[Holoscan SDK 4.6 dual-GPU guide](https://docs.nvidia.com/holoscan/sdk-user-guide/4-6/setup/additional-setup/use-i-gpu-with-d-gpu)
+with the matching SDK and platform software.
+
+## More setup topics
+
 - [Enable G-SYNC](/holoscan/sdk-user-guide/setup/additional-setup/gsync)
 - [Disable variable backlight](/holoscan/sdk-user-guide/setup/additional-setup/variable-backlight)
 - [Enable exclusive display](/holoscan/sdk-user-guide/setup/additional-setup/exclusive-display)
-- [Use iGPU with dGPU](/holoscan/sdk-user-guide/setup/additional-setup/igpu-dgpu)
 - [Optimizing JetPack](/holoscan/sdk-user-guide/setup/additional-setup/jetpack)
 - [Installing PyTorch](/holoscan/sdk-user-guide/setup/additional-setup/pytorch)
 - [Yocto on Jetson](/holoscan/sdk-user-guide/yocto)
+
+## Recording platform-specific results
+
+When recording a hardware-specific test or tutorial, include its test date,
+SDK and OS versions, GPU and network-adapter models, driver and firmware
+versions, application revision, commands, and observed results. Those results
+apply to that configuration; they do not establish support for untested systems.

@@ -40,7 +40,11 @@ namespace {
 
 // NetworkOptions is in the TRT-internal header; exposed via the test include path
 // (modules/inference/src/infer/trt is added to HOLOINFER_TEST's include dirs).
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <filesystem>
@@ -49,6 +53,16 @@ namespace {
 #include <utils.hpp>
 
 namespace HoloInfer = holoscan::inference;
+
+namespace {
+auto current_process_id() noexcept {
+#if defined(_WIN32)
+  return ::_getpid();
+#else
+  return ::getpid();
+#endif
+}
+}  // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1 + 2  Field defaults
@@ -247,7 +261,7 @@ TEST(GreenContextBuildTest, EngineBuiltWithinGreenContextPartition) {
   const std::string src_onnx = "modules/inference/tests/test_models/identity_model.onnx";
   const std::filesystem::path unique_dir =
       std::filesystem::temp_directory_path() /
-      ("holoinfer_gc_build_" + std::to_string(::getpid()) + "_" +
+      ("holoinfer_gc_build_" + std::to_string(current_process_id()) + "_" +
        std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
   std::filesystem::create_directories(unique_dir);
   const std::filesystem::path onnx_copy = unique_dir / "identity_model.onnx";

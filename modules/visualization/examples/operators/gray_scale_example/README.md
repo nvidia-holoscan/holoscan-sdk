@@ -40,21 +40,21 @@ view `uint8 {H, W, 2}`. Row pitch comes from `Tensor::strides()[0]` (bytes). Val
 ### C++
 
 The example is built with the visualization module when `HOLOSCAN_BUILD_EXAMPLES` is on (in the
-SDK build that also requires `HOLOSCAN_BUILD_VISUALIZATION`). From the repository root, inside the
+SDK build that also requires `HOLOSCAN_BUILD_VISUALIZATION`). From the SDK root, inside the
 build container:
 
 ```sh
-./public/run launch . --run-cmd "cmake --build build-x86_64 --target gray_scale_example -j"
-./public/run launch . --run-cmd "./build-x86_64/modules/visualization/examples/operators/gray_scale_example/cpp/gray_scale_example --seconds 20"
+./run launch --run-cmd "cmake --build . --target gray_scale_example -j"
+./run launch --run-cmd "./modules/visualization/examples/operators/gray_scale_example/cpp/gray_scale_example --seconds 20"
 # Direct scanout to a display no compositor owns (DRM name from holoviz_direct_display --list)
-./public/run launch . --run-cmd "./build-x86_64/modules/visualization/examples/operators/gray_scale_example/cpp/gray_scale_example --display DP-3 --seconds 20"
+./run launch --run-cmd "./modules/visualization/examples/operators/gray_scale_example/cpp/gray_scale_example --display DP-3 --seconds 20"
 ```
 
 ### Python
 
 The Python port needs the SDK build with `HOLOSCAN_BUILD_PYTHON=ON`, which places the `holoscan`
-and `holoscan_visualization` packages under `build-x86_64/python/lib`. It takes the same options as
-the C++ binary except `--device`: its frames live in a host tensor pool, so there is no CUDA pool to
+and `holoscan_visualization` packages under the build directory's `python/lib`. It takes the same
+options as the C++ binary except `--device`: its frames live in a host tensor pool, so there is no CUDA pool to
 place. Exit codes match the C++ binary: a completed `--seconds` run exits 0, while Ctrl-C (or
 SIGTERM) stops the graph cooperatively and exits nonzero.
 
@@ -96,7 +96,7 @@ directory) yourself. In the installed tree the script lives at
   `__GL_SYNC_DISPLAY_DEVICE=MONITOR` before the graph runs unless it is already set, so the
   NVIDIA X11 driver paces presents on that monitor rather than the primary output. See
   "Fullscreen windows and G-Sync/VRR" in the
-  [module README](../../../README.md) for the conditions under which the window runs at variable
+  [module developer guide](../../../DEVELOPER.md) for the conditions under which the window runs at variable
   refresh. Mutually exclusive with `--display`.
 - `--display [NAME]` present directly to a display no compositor owns
   (`ExclusiveDisplaySinkDesc`: no window system in the path, lowest latency). `NAME` is a
@@ -106,7 +106,7 @@ directory) yourself. In the installed tree the script lives at
   no display server may own the GPU: stop the display manager (`sudo systemctl stop gdm`) and run
   from a TTY. The process needs `/dev/dri` access (`video`/`render` groups; `./run launch` adds
   both). See "Exclusive display (direct-to-display, DRM)" in the
-  [module README](../../../README.md) and the
+  [module developer guide](../../../DEVELOPER.md) and the
   [direct_display README](../../core/direct_display/README.md).
 - `--hz HZ` video-mode refresh rate to request with `--fullscreen` or `--display`; same
   validation as `N`. The two modes default differently when it is omitted: a fullscreen window
@@ -114,10 +114,12 @@ directory) yourself. In the installed tree the script lives at
   resolution and its fastest refresh at that resolution (a modeset may occur even without
   `--hz`).
 
-The rendering run needs a display and therefore has no CTest entry; the
-`EXAMPLE_GRAY_SCALE_ARGS.*` (C++) and `EXAMPLE_GRAY_SCALE_PYTHON_ARGS.*` (Python) CTest entries
-only check that malformed arguments are rejected with the same diagnostics. Expected final output
-line of either variant:
+The C++ rendering run needs a display and has no CTest entry. The Python port has a bounded
+`EXAMPLE_GRAY_SCALE_PYTHON.window` CTest that runs the real graph for one second at 10 fps when a
+window route is available; it is reported as skipped only for the renderer's explicit
+missing-window-route diagnostic. The `EXAMPLE_GRAY_SCALE_ARGS.*` (C++) and
+`EXAMPLE_GRAY_SCALE_PYTHON_ARGS.*` (Python) entries check malformed arguments. Expected final output
+line of either successful variant:
 
 ```text
 gray_scale_example complete

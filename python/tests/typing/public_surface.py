@@ -1,10 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Positive ty checks for the installed, provider-neutral public surface."""
+"""Positive ty checks for the installed public surface."""
 
+from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any, Never, assert_type
+
+import numpy as np
 
 import holoscan as hs
 from holoscan import channel, clocks, payload, sensor_io, topics
@@ -131,6 +134,17 @@ async def check_channel_aio_types(
     assert_type(await channel.aio.Publisher(publisher).emit(1, timeout=1.0), int)
 
 
+# REQ: PY-API-041
+async def check_session_async_types(session: hs.RunSession) -> None:
+    # REQ: PY-API-043
+    assert_type(session.is_joined, bool)
+    assert_type(await session.wait_async(), bool)
+    assert_type(await session.wait_async(timeout=0.25), bool)
+    async with session as owned:
+        assert_type(owned, hs.RunSession)
+        assert_type(owned.termination, hs.RunTermination)
+
+
 def check_sensor_io_types(sample: hs.Sample[int]) -> None:
     tracker = sensor_io.SequenceTracker()
     assert_type(tracker.observe(1), sensor_io.SequenceObservation)
@@ -146,3 +160,117 @@ def borrowed_schema_forwarding(output: hs.OperatorPort, selected: hs.SelectedSam
     """Type-check borrowed ordinary-schema forwarding and metadata overrides."""
     output.forward(selected)
     output.forward(selected, options=hs.EmitOptions(frame_id=42))
+
+
+# REQ: OPERATOR-076
+assert_type(
+    hs.tensor.OutputSpec.bounded_shape(
+        (2, 3), dtype=np.dtype(np.float32), memory_kind=hs.tensor.MemoryKind.HOST
+    ),
+    hs.tensor.OutputSpec,
+)
+
+
+# REQ: PY-OP-022
+def preservation_constructor_surface() -> None:
+    """Both Output overloads accept the native list and tuple preservation forms."""
+    preserve = hs.Preserve("frames", hs.tensor.TensorFact.DTYPE)
+    assert_type(hs.Output("scores", hs.Tensor, preserves=preserve), hs.Output)
+    assert_type(hs.Output(hs.Tensor, preserves=preserve), hs.Output)
+    assert_type(hs.Output("scores", hs.Tensor, preserves=[preserve]), hs.Output)
+    assert_type(hs.Output(hs.Tensor, preserves=[preserve]), hs.Output)
+    assert_type(hs.Output("scores", hs.Tensor, preserves=(preserve,)), hs.Output)
+    assert_type(hs.Output(hs.Tensor, preserves=(preserve,)), hs.Output)
+
+
+# REQ: PY-OP-022
+def immutable_port_facet_surface(port: hs.OperatorPort) -> None:
+    """Iterable facets, keyword-only maps, snapshots and mutable dtype conversion are typed."""
+    frames = hs.Input(Image, field_values={"encoding": iter([ImageEncoding.RGB8])})
+    preserve = hs.Preserve(frames, fields=(name for name in ["encoding"]))
+    output = hs.Output(Image, preserves=(entry for entry in [preserve]))
+    assert_type(output.preserves, tuple[hs.Preserve, ...] | None)
+    assert_type(frames.field_values, Mapping[str, object] | None)
+    assert_type(output.field_values, Mapping[str, object] | None)
+    assert_type(preserve.fields, Mapping[str, object] | hs.FieldSelection)
+    all_fields = hs.Preserve(frames, fields=hs.ALL_FIELDS)
+    assert_type(all_fields.fields, Mapping[str, object] | hs.FieldSelection)
+    assert_type(hs.ALL_FIELDS, hs.FieldSelection)
+    assert_type(
+        preserve.axis_layouts,
+        Mapping[hs.tensor.TensorAxisLayout, hs.tensor.TensorAxisLayout] | None,
+    )
+    port.preserves(
+        port, axis_layouts={hs.tensor.TensorAxisLayout.HWC: hs.tensor.TensorAxisLayout.CHW}
+    )
+    spec = hs.tensor.OutputSpec(ranks=[3, 4], dtypes=["uint8", "uint16"])
+    assert_type(spec.ranks, tuple[int, ...])
+    assert_type(spec.dtypes, tuple[hs.tensor.DLDataType, ...])
+    representation = hs.tensor.TensorRepresentation()
+    representation.dtype = "uint8"
+    representation.dtype = None
+
+
+def external_readiness_selection(op: hs.Operator) -> hs.SourceSelector:
+    return hs.select_source(op, "ready", source_type=hs.ReadableSource)
+
+
+# REQ: PY-API-040
+def native_resource_factory_surface(spec: hs.OperatorSpec, resource_type: type[object]) -> None:
+    """Type-check explicit native recipe selection and preserved manual declaration."""
+    factory = hs.ResourceFactory(resource_type=resource_type)
+    slot = hs.ResourceSlot("device", resource_type=resource_type)
+    assert_type(factory, hs.ResourceFactory)
+    assert_type(spec.resource(slot, supply=hs.BindingSupply.OPERATOR, factory=factory), None)
+    assert_type(spec.resource(slot), None)
+
+
+# REQ: PY-API-047
+def native_notification_sender_surface(
+    context: hs.lifecycle.LifecycleContext, source: hs.NotificationSource
+) -> None:
+    """Type-check the lifecycle-acquired Core capability and counted post result."""
+    sender = context.notification_sender(source)
+    assert_type(sender, hs.NotificationSender)
+    assert_type(sender.post(), None)
+
+
+class _ResourceOwner:
+    """Type-only stand-in for a provider's registered native class."""
+
+
+# REQ: PY-API-049
+def resource_types(
+    context: hs.lifecycle.LifecycleContext,
+    operator: hs.Operator,
+    spec: hs.OperatorSpec,
+    bindings: hs.RunBindings,
+    slot: hs.ResourceSlot[_ResourceOwner],
+    selected: hs.ResourceSelector[_ResourceOwner],
+    owner: _ResourceOwner,
+) -> None:
+    assert_type(context.resource(slot), _ResourceOwner | None)
+    assert_type(
+        hs.select_resource(operator, "resource", resource_type=_ResourceOwner),
+        hs.ResourceSelector[_ResourceOwner],
+    )
+    assert_type(
+        hs.ResourceSlot("resource", resource_type=_ResourceOwner), hs.ResourceSlot[_ResourceOwner]
+    )
+    spec.resource(slot)
+    hs.bind_resource(bindings, selected, owner)
+    hs.readiness.bind_resource_fd(bindings, selected, owner)
+
+
+class _DerivedResourceOwner(_ResourceOwner):
+    """A normal subtype value may be passed to a selector of the declared base type."""
+
+
+# REQ: PY-API-049
+def subtype_resource_owner(
+    bindings: hs.RunBindings,
+    selected: hs.ResourceSelector[_ResourceOwner],
+    owner: _DerivedResourceOwner,
+) -> None:
+    hs.bind_resource(bindings, selected, owner)
+    hs.readiness.bind_resource_fd(bindings, selected, owner)

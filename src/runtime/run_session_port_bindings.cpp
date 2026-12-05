@@ -37,7 +37,7 @@ class TestDirectPortBinding final : public PortBinding {
   }
 
   [[nodiscard]] expected<std::size_t, Error> drain(
-      const std::span<RuntimeEvent> destination) noexcept override {
+      const std::span<RuntimeEvent> destination, detail::ReadinessErrorOrigin*) noexcept override {
     if (!pending_ || destination.empty()) {
       return 0U;
     }
@@ -107,7 +107,7 @@ class TestDirectPortBinding final : public PortBinding {
   SourceId source_{};
   PortId port_{};
   TimePoint coordinate_{};
-  RuntimeEventKind kind_{RuntimeEventKind::kSpin};
+  RuntimeEventKind kind_{RuntimeEventKind::kCondition};
   std::uint64_t source_generation_{};
   std::uint64_t next_sequence_{};
   std::uint64_t outstanding_sequence_{};
@@ -150,7 +150,7 @@ expected<std::unique_ptr<ClockTriggerPortBinding>, Error> ClockTriggerPortBindin
 }
 
 expected<std::size_t, Error> ClockTriggerPortBinding::drain(
-    const std::span<RuntimeEvent> destination) noexcept {
+    const std::span<RuntimeEvent> destination, detail::ReadinessErrorOrigin*) noexcept {
   if (closed_) {
     return 0U;
   }
@@ -158,6 +158,11 @@ expected<std::size_t, Error> ClockTriggerPortBinding::drain(
     return make_unexpected(*terminal_error_);
   }
   if (destination.empty()) {
+    return 0U;
+  }
+  auto retention_lock =
+      tick_retention_ ? tick_retention_->lock_clock() : ClockTickRetention::ExclusiveLock{};
+  if (tick_retention_ && tick_retention_->pinned_locked()) {
     return 0U;
   }
   auto now = clock_.now();
@@ -194,7 +199,41 @@ expected<std::size_t, Error> ClockTriggerPortBinding::drain(
   } else {
     next_wake_ = TimePoint{scheduled_time.timestamp_ns + period_.count(), clock_.id()};
   }
+  if (tick_retention_) {
+    tick_retention_->pin_locked(scheduled_time, next_wake_);
+  }
   return 1U;
+}
+
+expected<void, Error> ClockTriggerPortBinding::retire(std::uint64_t) noexcept {
+  // The source has one credit, returned only here after compute (or a skipped activation), so
+  // no newer witness can be pinned before this retirement. Releasing without comparing its
+  // source sequence therefore cannot release a later activation's pin.
+  // A missing input can suppress this witness before Channel preparation takes any claims.
+  // Source retirement must release that pin too, so the next clock firing can be drained.
+  if (tick_retention_) {
+    tick_retention_->release();
+  }
+  return {};
+}
+
+expected<std::shared_ptr<ClockTickRetention>, Error>
+ClockTriggerPortBinding::enable_tick_retention() {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+#endif
+    if (!tick_retention_) {
+      if (!next_wake_) {
+        return make_unexpected(Error{ErrorCode::kNotReady});
+      }
+      tick_retention_ = std::make_shared<ClockTickRetention>(clock_, *next_wake_, period_);
+    }
+    return tick_retention_;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  } catch (...) {
+    return make_unexpected(Error{ErrorCode::kResourceExhausted});
+  }
+#endif
 }
 
 expected<std::optional<TimePoint>, Error> ClockTriggerPortBinding::next_reference() const noexcept {
@@ -210,6 +249,11 @@ expected<TimePoint, Error> ClockTriggerPortBinding::restart_phase() const noexce
 }
 
 std::uint64_t ClockTriggerPortBinding::publish_restart(const TimePoint phase) noexcept {
+  auto retention_lock =
+      tick_retention_ ? tick_retention_->lock_clock() : ClockTickRetention::ExclusiveLock{};
+  if (tick_retention_) {
+    tick_retention_->restart_locked(phase);
+  }
   ++request_.source_generation;
   source_sequence_ = 0U;
   schedule_ = CoalescingClockSchedule{phase, period_};
@@ -234,7 +278,9 @@ ClockTriggerPortBinding::ClockTriggerPortBinding(RuntimePortBindingRequest reque
 expected<std::unique_ptr<PortBinding>, Error> TestDirectPortBindingFactory::bind(
     const RuntimePortBindingRequest& request, const TimePoint start_coordinate) noexcept {
   if (witness_count_ == 0U || request.plan_generation == 0U || request.run_generation == 0U ||
-      request.kind != RuntimeEventKind::kSpin || !request.source || !request.source_clock.valid() ||
+      (request.kind != RuntimeEventKind::kSpin && request.kind != RuntimeEventKind::kCondition &&
+       request.kind != RuntimeEventKind::kReadable) ||
+      !request.source || !request.source_clock.valid() ||
       request.source_clock != request.reference_clock ||
       request.source_to_reference_conversion_id != 0U || request.capacity == 0U ||
       request.source_generation == 0U || start_coordinate.clock_id != request.reference_clock ||

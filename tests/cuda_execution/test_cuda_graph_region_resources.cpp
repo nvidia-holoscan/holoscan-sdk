@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -24,6 +25,7 @@
 #include "runtime/runtime_cuda_execution_diagnostic.hpp"
 #include "runtime/runtime_cuda_execution_resources.hpp"
 #include "runtime/runtime_cuda_graph_region_resources.hpp"
+#include "runtime/scoped_cuda_device.hpp"
 
 namespace holoscan::detail {
 namespace {
@@ -121,6 +123,58 @@ class CUDAGraphRegionNativeTest : public testing::Test {
   cudaStream_t stream_{};
   std::uint32_t* device_data_{};
 };
+
+// REQ: RUNTIME-113
+// REQ: RUNTIME-112
+TEST_F(CUDAGraphRegionNativeTest, DeviceSelectionFailurePreservesNativeAPIAndStatus) {
+  int before{};
+  ASSERT_EQ(cudaGetDevice(&before), cudaSuccess);
+  {
+    const ScopedCudaDevice selected{DeviceId{device_count_}};
+    EXPECT_FALSE(selected.active());
+    EXPECT_EQ(selected.status(), cudaErrorInvalidDevice);
+    EXPECT_STREQ(selected.api(), "cudaSetDevice");
+    const auto mapped = selected.error();
+    EXPECT_EQ(mapped.code, ErrorCode::kFailure);
+    EXPECT_NE(mapped.message.find("cudaSetDevice"), std::string::npos);
+    EXPECT_NE(mapped.message.find("cudaErrorInvalidDevice"), std::string::npos);
+  }
+  int after{};
+  ASSERT_EQ(cudaGetDevice(&after), cudaSuccess);
+  EXPECT_EQ(after, before);
+  static_cast<void>(cudaGetLastError());  // Handled non-sticky failure must not poison later tests.
+}
+
+// REQ: RUNTIME-110
+TEST_F(CUDAGraphRegionNativeTest, TerminalDeviceSelectionFailureRetainsNativeEvidence) {
+  for (const auto point : {RuntimeCudaExecutionFailurePoint::kCUDAGraphQuiesceDeviceSelect,
+                           RuntimeCudaExecutionFailurePoint::kCUDAGraphShutdownDeviceSelect}) {
+    auto execution_plan = plan();
+    auto runtime_operators = operators();
+    auto control = std::make_shared<RuntimeCudaExecutionTestControl>(point);
+    auto resources = RuntimeCUDAGraphRegionResources::create(
+        execution_plan, runtime_operators, {}, ProcessGroupId{1U}, {}, nullptr, control);
+    ASSERT_TRUE(resources);
+    ASSERT_TRUE((*resources)->capture_all(device_data_, &capture_memset));
+    ASSERT_TRUE((*resources)->launch(VertexId{1U}));
+    RuntimeCudaExecutionDiagnostic diagnostic;
+    const auto result = point == RuntimeCudaExecutionFailurePoint::kCUDAGraphQuiesceDeviceSelect
+                            ? (*resources)->quiesce(&diagnostic)
+                            : (*resources)->shutdown(&diagnostic);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::kFailure);
+    EXPECT_NE(result.error().message.find("cudaSetDevice"), std::string::npos);
+    EXPECT_NE(result.error().message.find("cudaErrorInvalidDevice"), std::string::npos);
+    EXPECT_EQ(diagnostic.operation, "cuda_graph_device_selection");
+    EXPECT_EQ(diagnostic.driver_result, static_cast<std::int32_t>(cudaErrorInvalidDevice));
+    EXPECT_TRUE(RuntimeCUDAGraphRegionResourcesTestAccess::owns_captured_handles(**resources,
+                                                                                 VertexId{1U}));
+    EXPECT_TRUE((*resources)->shutdown());
+    EXPECT_FALSE(RuntimeCUDAGraphRegionResourcesTestAccess::owns_captured_handles(**resources,
+                                                                                  VertexId{1U}));
+    static_cast<void>(cudaGetLastError());
+  }
+}
 
 // REQ: RUNTIME-059
 // REQ: COMPILE-089

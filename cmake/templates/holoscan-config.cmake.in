@@ -72,6 +72,32 @@ macro(_holoscan_load_experimental_params_web_tuner_component)
   endif()
 endmacro()
 
+# Concrete readiness adapters are independently installed and never required by Core alone.
+macro(_holoscan_load_essential_component)
+  if(TARGET holoscan::essential)
+    set(holoscan_essential_FOUND TRUE)
+  elseif(TARGET holoscan::core AND
+         EXISTS "${CMAKE_CURRENT_LIST_DIR}/holoscan-essential-targets.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/holoscan-essential-targets.cmake")
+    set(holoscan_essential_FOUND TRUE)
+  else()
+    set(holoscan_essential_FOUND FALSE)
+  endif()
+endmacro()
+
+macro(_holoscan_load_rdma_readiness_component)
+  set(holoscan_RDMA_WITH_IBVERBS @HOLOSCAN_RDMA_WITH_IBVERBS@)
+  if(TARGET holoscan::rdma_readiness)
+    set(holoscan_rdma_readiness_FOUND TRUE)
+  elseif(TARGET holoscan::core AND
+         EXISTS "${CMAKE_CURRENT_LIST_DIR}/holoscan-rdma-readiness-targets.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/holoscan-rdma-readiness-targets.cmake")
+    set(holoscan_rdma_readiness_FOUND TRUE)
+  else()
+    set(holoscan_rdma_readiness_FOUND FALSE)
+  endif()
+endmacro()
+
 # Operator test support is opt-in and can be omitted from a production installation.
 macro(_holoscan_load_testing_component)
   if(TARGET holoscan::testing)
@@ -131,9 +157,6 @@ macro(_holoscan_load_vision_component)
          EXISTS "${CMAKE_CURRENT_LIST_DIR}/holoscan-vision-targets.cmake")
     if(NOT @BUILD_SHARED_LIBS@)
       include(CMakeFindDependencyMacro)
-      # CV-CUDA's configuration consumes nvcv_types without discovering it.
-      find_dependency(nvcv_types
-        @HOLOSCAN_VISION_CVCUDA_VERSION_MIN@...<@HOLOSCAN_VISION_CVCUDA_VERSION_MAX@ CONFIG)
       find_dependency(cvcuda
         @HOLOSCAN_VISION_CVCUDA_VERSION_MIN@...<@HOLOSCAN_VISION_CVCUDA_VERSION_MAX@ CONFIG)
     endif()
@@ -158,7 +181,9 @@ macro(_holoscan_load_visualization_component)
   elseif(TARGET holoscan::core AND TARGET holoscan::sensor_io AND
          EXISTS "${CMAKE_CURRENT_LIST_DIR}/holoscan-visualization-targets.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/holoscan-visualization-targets.cmake")
-    if(TARGET holoscan::visualization::op_holoviz)
+    # The umbrella links every operator library the module exports, so its presence (the targets
+    # file already fails on a missing imported file) reports the whole component.
+    if(TARGET holoscan::visualization)
       set(holoscan_visualization_FOUND TRUE)
       # The component ships its build-time shader compilation helper beside this file, so a
       # downstream project can generate the same embedded-SPIR-V headers the library uses.
@@ -225,7 +250,50 @@ endif()
 # the caller's component list while it imports the Core graph, then resolve the exact requested
 # optional dependency closure below and run the component check once, at this front door.
 # Resolve the imported transport target before the Core export set references it.
+# Discover CUDA and its package locations before RAPIDS loads Core dependencies.
 include(CMakeFindDependencyMacro)
+find_dependency(CUDAToolkit)
+
+# CUDA ships the CCCL (and CUB/Thrust/libcudacxx) CMake package configs in a
+# layout-dependent location: the per-target directory (<target>/lib/cmake/cccl),
+# the toolkit root lib dir (<root>/lib64/cmake/cccl), or the detected library
+# dir. CMake does not auto-search lib64 when CMAKE_LIBRARY_ARCHITECTURE is set,
+# so prepend the cmake directory that actually contains cccl/ directly. This lets
+# installed consumers (and MatX's find_dependency(CCCL)) resolve CCCLConfig.cmake
+# regardless of the CUDA toolkit on-disk layout.
+set(_holoscan_cccl_cmake_dirs)
+set(_holoscan_cccl_existing_prefix FALSE)
+foreach(_holoscan_cccl_cmake_dir
+    "${CUDAToolkit_TARGET_DIR}/lib/cmake"
+    "${CUDAToolkit_TARGET_DIR}/lib64/cmake"
+    "${CUDAToolkit_LIBRARY_DIR}/cmake"
+    "${CUDAToolkit_LIBRARY_ROOT}/lib64/cmake"
+    "${CUDAToolkit_LIBRARY_ROOT}/lib/cmake")
+  if(IS_DIRECTORY "${_holoscan_cccl_cmake_dir}/cccl")
+    if(_holoscan_cccl_cmake_dir IN_LIST CMAKE_PREFIX_PATH)
+      set(_holoscan_cccl_existing_prefix TRUE)
+    else()
+      list(APPEND _holoscan_cccl_cmake_dirs "${_holoscan_cccl_cmake_dir}")
+    endif()
+  endif()
+endforeach()
+list(REMOVE_DUPLICATES _holoscan_cccl_cmake_dirs)
+# Keep explicit caller ordering when a selected-toolkit candidate is already
+# listed. Otherwise preserve the current preference for the selected toolkit.
+if(_holoscan_cccl_existing_prefix)
+  list(APPEND CMAKE_PREFIX_PATH ${_holoscan_cccl_cmake_dirs})
+else()
+  list(PREPEND CMAKE_PREFIX_PATH ${_holoscan_cccl_cmake_dirs})
+endif()
+unset(_holoscan_cccl_cmake_dir)
+unset(_holoscan_cccl_cmake_dirs)
+unset(_holoscan_cccl_existing_prefix)
+
+# RAPIDS can retry a versioned component lookup without a version. Enforce Core's minimum first.
+# A holoscan_DIR-only consumer must also discover CCCL shipped in the same SDK prefix.
+find_dependency(CCCL @CCCL_REQUESTED_VERSION@ CONFIG COMPONENTS Thrust CUB libcudacxx
+  HINTS "${_holoscan_frontdoor_install_prefix}")
+
 # Package roots also apply to transitive find_dependency calls (unlike HINTS). Keep the
 # override local, including the early return taken by find_dependency on failure.
 function(_holoscan_find_transport_dependency)
@@ -263,7 +331,7 @@ unset(_holoscan_caller_transport_root)
 unset(_holoscan_caller_transport_root_defined)
 set(holoscan_FIND_COMPONENTS "${_holoscan_requested_components}")
 find_dependency(Flatbuffers "@Flatbuffers_VERSION@" EXACT CONFIG
-  HINTS "${_holoscan_frontdoor_install_prefix}/@HOLOSCAN_THIRD_PARTY_INSTALL_LIB_DIR@/cmake/flatbuffers")
+  HINTS "${CMAKE_CURRENT_LIST_DIR}/third_party/flatbuffers")
 
 
 set(_holoscan_schema_dir
@@ -313,6 +381,12 @@ endif()
 # An unqualified aggregate find exposes every optional target that was packaged. An explicit find
 # exposes only the requested target and its declared dependency closure.
 if(NOT _holoscan_requested_components)
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/holoscan-essential-targets.cmake")
+    _holoscan_load_essential_component()
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/holoscan-rdma-readiness-targets.cmake")
+    _holoscan_load_rdma_readiness_component()
+  endif()
   if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/holoscan-experimental-params-web-tuner-targets.cmake")
     _holoscan_load_experimental_params_web_tuner_component()
   endif()
@@ -336,6 +410,10 @@ else()
       _holoscan_load_config_io_component()
     elseif(_holoscan_component STREQUAL "experimental_params_web_tuner")
       _holoscan_load_experimental_params_web_tuner_component()
+    elseif(_holoscan_component STREQUAL "essential")
+      _holoscan_load_essential_component()
+    elseif(_holoscan_component STREQUAL "rdma_readiness")
+      _holoscan_load_rdma_readiness_component()
     elseif(_holoscan_component STREQUAL "testing")
       _holoscan_load_testing_component()
     elseif(_holoscan_component STREQUAL "inference")
@@ -362,3 +440,5 @@ unset(_holoscan_load_vision_component)
 unset(_holoscan_load_visualization_component)
 
 unset(_holoscan_load_testing_component)
+unset(_holoscan_load_essential_component)
+unset(_holoscan_load_rdma_readiness_component)

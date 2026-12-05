@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -16,6 +17,7 @@
 
 #include "core/diagnostic_reporting.hpp"
 #include "endpoint_clock_health_runtime.hpp"
+#include "runtime_callback_context.hpp"
 #include "runtime_channel_binding.hpp"
 #include "runtime_channel_session_impl.hpp"
 
@@ -28,10 +30,13 @@ static_assert(std::is_trivially_copyable_v<RuntimeChannelDirectContinuationRecei
 void RuntimeChannelSession::Impl::cancel() noexcept {
   cancel_requested_.store(true, std::memory_order_release);
   closed_.store(true, std::memory_order_release);
+  publisher_maintenance_stop_.store(true, std::memory_order_release);
+  publisher_maintenance_wake_.notify_one();
 }
 
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::join() noexcept {
   cancel();
+  quiesce_publisher_maintenance();
   if (pump_thread_.joinable()) {
     if (pump_thread_.get_id() == std::this_thread::get_id()) {
       return make_unexpected(Error{ErrorCode::kFailure});
@@ -40,6 +45,203 @@ void RuntimeChannelSession::Impl::cancel() noexcept {
   }
   armed_.store(false, std::memory_order_release);
   return status();
+}
+
+void RuntimeChannelSession::Impl::quiesce_publisher_maintenance() noexcept {
+  if (publisher_maintenance_wait_test_control_ != nullptr) {
+    publisher_maintenance_wait_test_control_->joining_stop(
+        publisher_maintenance_wait_test_control_->state, false);
+  }
+  {
+    // Serialize even after cancel(): a worker may have captured false before cancellation and
+    // still hold this mutex on its way into the condition-variable wait.
+    const std::lock_guard lock{publisher_maintenance_wait_mutex_};
+    publisher_maintenance_stop_.store(true, std::memory_order_release);
+    if (publisher_maintenance_wait_test_control_ != nullptr) {
+      publisher_maintenance_wait_test_control_->joining_stop(
+          publisher_maintenance_wait_test_control_->state, true);
+    }
+  }
+  publisher_maintenance_wake_.notify_one();
+  if (publisher_maintenance_thread_.joinable()) {
+    // Blocking session ingress from a maintenance finalizer is rejected by its callback context.
+    // Only the owning controller/destructor reaches this physical join boundary.
+    publisher_maintenance_thread_.join();
+  }
+}
+
+void RuntimeChannelSession::quiesce_publisher_maintenance() noexcept {
+  if (impl_) {
+    impl_->quiesce_publisher_maintenance();
+  }
+}
+
+void RuntimeChannelSession::Impl::freeze_publisher_maintenance_inventory() {
+  publisher_maintenance_inventory_.clear();
+  publisher_maintenance_devices_.clear();
+  publisher_maintenance_needs_cuda_ = false;
+  const auto cuda_device = [](const MemoryKind kind, const DeviceId device) {
+    return kind == MemoryKind::kCudaDevice || kind == MemoryKind::kCudaManaged ||
+                   kind == MemoryKind::kPinnedHost
+               ? device
+               : DeviceId{};
+  };
+  for (const auto& output : outputs_) {
+    const auto eligible = [](const auto& endpoints) {
+      return std::ranges::any_of(endpoints, [](const auto& endpoint) {
+        return endpoint.publisher.maintenance() != nullptr;
+      });
+    };
+    if (!eligible(output->tensor_endpoints) && !eligible(output->catalog_tensor_endpoints) &&
+        !eligible(output->tensor_schema_endpoints)) {
+      continue;
+    }
+    DeviceId selected = cuda_device(output->tensor_memory_kind, output->tensor_device);
+    const auto retain_device = [&](const DeviceId device) {
+      if (device.valid()) {
+        publisher_maintenance_devices_.push_back(device);
+        if (!selected.valid()) {
+          selected = device;
+        }
+      }
+    };
+    retain_device(selected);
+    for (const auto& field : output->tensor_fields) {
+      retain_device(cuda_device(field.memory_kind, field.device));
+    }
+    const auto retain_publishers = [&](const auto& endpoints) {
+      for (const auto& endpoint : endpoints) {
+        if (auto* maintenance = endpoint.publisher.maintenance()) {
+          publisher_maintenance_inventory_.push_back({maintenance, selected});
+          publisher_maintenance_needs_cuda_ |= maintenance->needs_cuda_context();
+        }
+      }
+    };
+    retain_publishers(output->tensor_endpoints);
+    retain_publishers(output->catalog_tensor_endpoints);
+    retain_publishers(output->tensor_schema_endpoints);
+  }
+  std::ranges::sort(publisher_maintenance_devices_, {}, &DeviceId::value);
+  const auto duplicate = std::ranges::unique(publisher_maintenance_devices_);
+  publisher_maintenance_devices_.erase(duplicate.begin(), duplicate.end());
+  publisher_maintenance_needs_cuda_ |= !publisher_maintenance_devices_.empty();
+}
+
+expected<void, Error> RuntimeChannelSession::Impl::arm_publisher_maintenance() noexcept {
+  try {
+    freeze_publisher_maintenance_inventory();
+    if (publisher_maintenance_inventory_.empty()) {
+      return {};
+    }
+    publisher_maintenance_stop_.store(false, std::memory_order_release);
+    if (phase_counters_ != nullptr) {
+      publisher_maintenance_thread_ =
+          std::thread{[this] { publisher_maintenance_with_thread_usage(); }};
+    } else {
+      publisher_maintenance_thread_ = std::thread{[this] { publisher_maintenance(); }};
+    }
+    publisher_maintenance_startup_.acquire();
+    auto started = status();
+    if (!started) {
+      quiesce_publisher_maintenance();
+    }
+    return started;
+  } catch (...) {
+    quiesce_publisher_maintenance();
+    return make_unexpected(Error{ErrorCode::kResourceExhausted});
+  }
+}
+
+bool RuntimeChannelSession::Impl::attempt_publisher_maintenance(
+    RuntimePublisherMaintenance& publisher, const DeviceId selected,
+    CudaDeviceCursor* const device) noexcept {
+  if (device != nullptr && !device->select(selected)) {
+    fail(ErrorCode::kNotSupported);
+    return false;
+  }
+  // Final owners can run arbitrary Python/C++ callbacks or wait for CUDA completion. Retain
+  // the native retirement context and reject blocking session ingress/self-join from them.
+  const RuntimeCallbackContextScope callback_scope{RuntimeCallbackContext::kTransportMaintenance};
+  const TensorConsumerScope tensor_scope{TensorConsumerScope::Mode::kRetirementOnly};
+  count_phase(phase_counters_, RuntimePhaseCounter::kPublisherMaintenanceAttempts);
+  auto attempted = publisher.try_reclaim();
+  if (device != nullptr && !device->restore_after_callback()) {
+    fail(ErrorCode::kNotSupported);
+    return false;
+  }
+  if (attempted && !*attempted) {
+    count_phase(phase_counters_, RuntimePhaseCounter::kPublisherMaintenanceBusy);
+  }
+  if (!attempted && attempted.error().code != ErrorCode::kResourceExhausted &&
+      attempted.error().code != ErrorCode::kNotReady &&
+      attempted.error().code != ErrorCode::kBackpressured) {
+    fail(attempted.error());
+    return false;
+  }
+  return true;
+}
+
+void RuntimeChannelSession::Impl::publisher_maintenance() noexcept {
+  if (!enter_channel_support_thread(true)) {
+    publisher_maintenance_startup_.release();
+    return;
+  }
+  std::optional<CudaDeviceCursor> device;
+  if (publisher_maintenance_needs_cuda_) {
+    device.emplace();
+    bool initialized = device->active();
+    for (const DeviceId selected : publisher_maintenance_devices_) {
+      initialized = initialized && device->initialize(selected);
+    }
+    if (!initialized || (publisher_maintenance_devices_.empty() && !device->initialize())) {
+      fail(ErrorCode::kNotSupported);
+      publisher_maintenance_startup_.release();
+      return;
+    }
+  }
+  publisher_maintenance_startup_.release();
+  auto* const device_cursor = device ? &*device : nullptr;
+  constexpr auto cadence = std::chrono::milliseconds{10};
+  constexpr std::size_t endpoint_budget = 8U;
+  std::size_t cursor = 0U;
+  auto due = std::chrono::steady_clock::now() + cadence;
+  while (!publisher_maintenance_stop_.load(std::memory_order_acquire)) {
+    {
+      std::unique_lock lock{publisher_maintenance_wait_mutex_};
+      publisher_maintenance_wake_.wait_until(lock, due, [this] {
+        const bool stopped = publisher_maintenance_stop_.load(std::memory_order_acquire);
+        if (publisher_maintenance_wait_test_control_ != nullptr) {
+          publisher_maintenance_wait_test_control_->predicate(
+              publisher_maintenance_wait_test_control_->state, stopped);
+        }
+        return stopped;
+      });
+    }
+    if (publisher_maintenance_stop_.load(std::memory_order_acquire)) {
+      break;
+    }
+    count_phase(phase_counters_, RuntimePhaseCounter::kPublisherMaintenanceTurns);
+    const auto attempts = std::min(endpoint_budget, publisher_maintenance_inventory_.size());
+    for (std::size_t index = 0U; index < attempts; ++index) {
+      if (publisher_maintenance_stop_.load(std::memory_order_acquire)) {
+        break;
+      }
+      const auto& endpoint = publisher_maintenance_inventory_[cursor];
+      cursor = (cursor + 1U) % publisher_maintenance_inventory_.size();
+      if (!attempt_publisher_maintenance(*endpoint.publisher, endpoint.device, device_cursor)) {
+        return;
+      }
+    }
+    // Schedule from completion: continuous transport readiness and slow callbacks cannot produce
+    // a catch-up burst. A busy endpoint still advances the cursor for a later fair turn.
+    due = std::chrono::steady_clock::now() + cadence;
+  }
+}
+
+void RuntimeChannelSession::Impl::publisher_maintenance_with_thread_usage() noexcept {
+  const RuntimeThreadUsageScope usage{phase_counters_,
+                                      RuntimeThreadUsageRole::kPublisherMaintenance};
+  publisher_maintenance();
 }
 
 void RuntimeChannelSession::Impl::reset_sample_slot(SampleSlot& slot,
@@ -82,7 +284,7 @@ RuntimeChannelSession::~RuntimeChannelSession() = default;
 
 expected<void, Error> RuntimeChannelSession::bind_clock_health(
     EndpointClockHealthRuntimeCoordinator& coordinator, std::mutex& serialization_mutex) noexcept {
-  if (!impl_ || impl_->armed_.load(std::memory_order_acquire) || impl_->pump_thread_.joinable()) {
+  if (!impl_ || impl_->armed_.load(std::memory_order_acquire) || impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   if (impl_->clock_health_serialization_mutex_ != nullptr) {
@@ -117,7 +319,7 @@ expected<void, Error> RuntimeChannelSession::bind_clock_health(
 }
 
 expected<void, Error> RuntimeChannelSession::bind_publish_clock(ClockRef clock) noexcept {
-  if (!impl_ || impl_->armed_.load(std::memory_order_acquire) || impl_->pump_thread_.joinable()) {
+  if (!impl_ || impl_->armed_.load(std::memory_order_acquire) || impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   if (impl_->publish_clock_.id().valid()) {
@@ -182,6 +384,36 @@ bool RuntimeChannelSession::restore_output_binding(const PortId output) noexcept
   return true;
 }
 
+expected<void, Error> RuntimeChannelSession::bind_lifecycle_tensor_contracts(
+    std::span<const RuntimeBoundTensorContract> contracts) noexcept {
+  if (impl_ == nullptr || impl_->armed_.load(std::memory_order_acquire)) {
+    return make_unexpected(Error{ErrorCode::kLifecycleRunState, "RUNTIME_LIFECYCLE_PLAN_INVALID"});
+  }
+  try {
+    for (const RuntimeBoundTensorContract& bound : contracts) {
+      if (bound.direction == PortDirection::kOutput) {
+        if (Impl::OutputState* const output = impl_->find_output(bound.port);
+            output != nullptr && output->tensor_contract.has_value()) {
+          output->tensor_contract = bound.contract;
+        }
+        continue;
+      }
+      for (const auto& subscriber : impl_->subscribers_) {
+        if (subscriber->target != bound.port) {
+          continue;
+        }
+        const std::scoped_lock lock{subscriber->mutex};
+        if (subscriber->pass_through_tensor_contract.has_value()) {
+          subscriber->pass_through_tensor_contract = bound.contract;
+        }
+      }
+    }
+  } catch (const std::bad_alloc&) {
+    return make_unexpected(Error{ErrorCode::kResourceExhausted, "RUNTIME_LIFECYCLE_PLAN_INVALID"});
+  }
+  return {};
+}
+
 bool RuntimeChannelSession::require_fixed_tensor(const PortId input, const void* address,
                                                  std::span<const std::uint64_t> shape) noexcept {
   if (impl_ == nullptr || !input || address == nullptr) {
@@ -239,7 +471,7 @@ expected<void, RuntimeFixtureObservationBindingFailure>
 RuntimeChannelSession::observe_fixture_publications(
     std::shared_ptr<RuntimeFixtureObservation> observation) noexcept {
   if (!impl_ || observation == nullptr || impl_->fixture_observation_ != nullptr ||
-      impl_->armed_.load(std::memory_order_acquire) || impl_->pump_thread_.joinable() ||
+      impl_->armed_.load(std::memory_order_acquire) || impl_->support_thread_joinable() ||
       impl_->closed_.load(std::memory_order_acquire)) {
     return make_unexpected(
         RuntimeFixtureObservationBindingFailure{.code = ErrorCode::kInvalidArgument});
@@ -272,6 +504,13 @@ expected<void, Error> RuntimeChannelSession::join() noexcept {
 expected<void, Error> RuntimeChannelSession::status() const noexcept {
   return impl_ ? impl_->status()
                : expected<void, Error>{make_unexpected(Error{ErrorCode::kClosed})};
+}
+
+const DiagnosticCapture* RuntimeChannelSession::terminal_failure_capture() const noexcept {
+  if (!impl_ || impl_->terminal_error_.load(std::memory_order_acquire) == ErrorCode::kSuccess) {
+    return nullptr;
+  }
+  return &impl_->terminal_failure_capture_;
 }
 
 std::optional<StructuralDiagnosticId> RuntimeChannelSession::terminal_diagnostic() const noexcept {

@@ -17,6 +17,10 @@ The benchmark covers:
 - catalog Tensor `loan_tensor()` immediately after one publish/receive/retire
   cycle with fixed active work and configured slot capacities 1, 8, 64, or
   1024 (`BM_CatalogTensorLoanAfterPublicationByCapacity`);
+- catalog Tensor device publication from a caller-owned CUDA writer stream
+  (`BM_CatalogTensorDevicePublish`): loan commit and emit, `emit_copy` from a
+  device source, and the full cycle through consumer synchronization and slot
+  reuse;
 - device-backed 1:1 and fanout-to-2 blocking variants
   (`BM_ChannelTensor_*_DeviceBlocking`) that carry real `kDevice` Tensors
   allocated from a `BlockMemoryPool`; these skip when no CUDA device is present;
@@ -54,6 +58,28 @@ retirement and times only the following `loan_tensor()` call. Exactly one loan
 is active regardless of configured capacity. This makes the row sensitive to a
 reintroduced full-pool free-slot scan without conflating capacity with useful
 concurrency.
+
+### Catalog device publication scope
+
+`BM_CatalogTensorDevicePublish` publishes a 64-byte device Tensor through a
+two-slot catalog endpoint to one same-process subscriber. The producer writes
+on a stream it owns, the way an application does. Every iteration runs the
+same cycle: acquire a slot, write or stage the bytes, publish, receive,
+synchronize a consumer stream, drop the sample, and poll the publisher. Each
+row times one part of that cycle:
+
+- `kCommitEmit` times `commit()` and `emit()` of a device loan;
+- `kEmitCopy` times `emit_copy()` of a device source Tensor;
+- `kRoundTrip` times the whole cycle, including any wait for a free slot.
+
+The `reuse_polls_per_iteration` counter reports how many extra publisher
+polls each iteration needed before a slot was free. A nonzero value means slot
+retirement lags behind the consumer.
+
+Do not pin the whole process to kernel-isolated CPUs for these rows. HoloMQ
+moves its buffer release worker off isolated CPUs, and if the process allows
+no other CPU, the worker shares one with the polling benchmark thread and
+slot reuse slows by orders of magnitude.
 
 ### Sidecar-store stage scope
 

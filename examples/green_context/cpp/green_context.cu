@@ -53,7 +53,7 @@ constexpr holoscan::TensorInputSpec kDeviceByteFrameInput{
                        .dtype = kByteDtype,
                        .rank = 1U},
 };
-constexpr holoscan::TensorOutputSpec kDeviceByteFrameOutput{
+const holoscan::TensorOutputSpec kDeviceByteFrameOutput{
     .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice,
                        .dtype = kByteDtype,
                        .rank = 1U},

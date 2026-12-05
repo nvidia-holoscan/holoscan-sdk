@@ -11,11 +11,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <holoscan/core/condition.hpp>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -78,12 +80,16 @@ class BenchmarkClock final : public holoscan::Clock {
 class BenchmarkOperator final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_});
+    result.trigger(holoscan::OnCondition{
+        spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -93,20 +99,26 @@ class BenchmarkOperator final : public holoscan::Operator<> {
   }
 
  private:
-  holoscan::SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 template <std::size_t QueryCount>
 class BenchmarkFixedRateQueryOperator final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.output(output_, "output").nominal_rate(holoscan::Rate::hz(60U));
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_});
+    result.trigger(holoscan::OnCondition{
+        spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -128,7 +140,9 @@ class BenchmarkFixedRateQueryOperator final : public holoscan::Operator<> {
   }
 
  private:
-  holoscan::SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   holoscan::Output<std::uint32_t> output_;
 };
 
@@ -138,13 +152,17 @@ class BenchmarkComputeCallCompletionOperator final : public holoscan::Operator<>
       : completion_limit_(completion_limit) {}
 
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.spin_source(spin_, "compute-call-completion").capacity(1U);
+    spin_ = holoscan::condition(
+        "compute-call-completion",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.output(output_, "output");
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_});
+    result.trigger(holoscan::OnCondition{
+        spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     if (completion_limit_) {
       result.complete_after(holoscan::ComputeCalls{.limit = *completion_limit_});
     }
@@ -160,7 +178,9 @@ class BenchmarkComputeCallCompletionOperator final : public holoscan::Operator<>
 
  private:
   std::optional<std::uint64_t> completion_limit_;
-  holoscan::SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 class BenchmarkCompletionChannelSource final : public holoscan::Operator<> {
@@ -168,13 +188,18 @@ class BenchmarkCompletionChannelSource final : public holoscan::Operator<> {
   explicit BenchmarkCompletionChannelSource(std::uint64_t limit) : limit_(limit) {}
 
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.spin_source(spin_, "compute-call-completion").capacity(1U);
+    spin_ = holoscan::condition(
+        "compute-call-completion",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.output(output, "output").max_emits_per_compute(1U);
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_})
+    result
+        .trigger(holoscan::OnCondition{
+            spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_})
         .complete_after(holoscan::ComputeCalls{.limit = limit_});
     return result;
   }
@@ -188,7 +213,9 @@ class BenchmarkCompletionChannelSource final : public holoscan::Operator<> {
 
  private:
   std::uint64_t limit_{};
-  holoscan::SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 class BenchmarkCompletionChannelSink final : public holoscan::Operator<> {
@@ -219,13 +246,18 @@ class BenchmarkCompletionChannelSink final : public holoscan::Operator<> {
 class BenchmarkMixedCompletionBurstSource final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.spin_source(spin_, "mixed-completion-burst").capacity(1U);
+    spin_ = holoscan::condition(
+        "mixed-completion-burst",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.output(output, "output").max_emits_per_compute(kMixedCompletionUnruledCallbackCount);
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_})
+    result
+        .trigger(holoscan::OnCondition{
+            spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_})
         .complete_after(holoscan::ComputeCalls{.limit = 1U});
     return result;
   }
@@ -246,7 +278,9 @@ class BenchmarkMixedCompletionBurstSource final : public holoscan::Operator<> {
   holoscan::Output<std::uint32_t> output;
 
  private:
-  holoscan::SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 class BenchmarkMixedCompletionUnruledSink final : public holoscan::Operator<> {
@@ -287,12 +321,16 @@ HOLOSCAN_PARAM_SCHEMA(BenchmarkParams,
 class BenchmarkParameterOperator final : public holoscan::Operator<BenchmarkParams> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_});
+    result.trigger(holoscan::OnCondition{
+        spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -304,14 +342,19 @@ class BenchmarkParameterOperator final : public holoscan::Operator<BenchmarkPara
   }
 
  private:
-  holoscan::SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 template <std::uint32_t kBurstCapacity>
 class BenchmarkTensorOperator final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.output(output_, "output")
         .max_emits_per_compute(kBurstCapacity)
         .produces_tensor(holoscan::TensorOutputSpec{
@@ -327,7 +370,8 @@ class BenchmarkTensorOperator final : public holoscan::Operator<> {
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_});
+    result.trigger(holoscan::OnCondition{
+        spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -353,7 +397,9 @@ class BenchmarkTensorOperator final : public holoscan::Operator<> {
   }
 
  private:
-  holoscan::SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   holoscan::Output<holoscan::Tensor> output_;
 };
 
@@ -417,6 +463,7 @@ class BenchmarkTensorOperator final : public holoscan::Operator<> {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: SYSTEM-005
 void BM_DispatcherReadySetCycle(benchmark::State& state) {
   const auto candidate_count = static_cast<std::size_t>(state.range(0));
@@ -456,6 +503,7 @@ void BM_DispatcherReadySetCycle(benchmark::State& state) {
 // Measure the deterministic candidate lifecycle separately from Dispatcher and lane work.
 // REQ: RUNTIME-002
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // The benchmark keeps setup and the measured candidate lifecycle visibly paired.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void BM_RuntimeCandidateBatchCycle(benchmark::State& state) {
@@ -555,6 +603,7 @@ void apply_candidate_freeze_args(benchmark::Benchmark* benchmark) {
 // refill run while timing is paused, and both modes freeze the same source, sequence, and pending
 // index.
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-043
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void BM_RuntimeCandidateFreezeSelection(benchmark::State& state, CandidateFreezeMode mode) {
@@ -724,6 +773,7 @@ void BM_RuntimeCandidateFreezeSelection(benchmark::State& state, CandidateFreeze
 // Measure the bounded activation metadata copy independently of scheduling and Channel ownership.
 // REQ: RUNTIME-002
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 void BM_ActivationSelectionCycle(benchmark::State& state) {
   constexpr holoscan::ClockId kReferenceClock{23U};
   const auto selection_count = static_cast<std::size_t>(state.range(0));
@@ -799,6 +849,7 @@ void BM_ActivationSelectionCycle(benchmark::State& state) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 void BM_PhysicalReadinessNotificationCycle(benchmark::State& state) {
   constexpr holoscan::ClockId kReferenceClock{17U};
   const holoscan::detail::PhysicalReadinessBindingDescriptor descriptor{
@@ -843,8 +894,8 @@ void BM_PhysicalReadinessNotificationCycle(benchmark::State& state) {
       state.SkipWithError("failed to publish physical readiness notification");
       return;
     }
-    auto drained =
-        (*binding)->drain(std::span<holoscan::detail::RuntimeEvent>{&event, std::size_t{1U}});
+    auto drained = (*binding)->drain(
+        std::span<holoscan::detail::RuntimeEvent>{&event, std::size_t{1U}}, nullptr);
     if (!drained || *drained != 1U) {
       state.SkipWithError("failed to drain physical readiness notification");
       return;
@@ -879,13 +930,14 @@ struct ControllerActivationInvocation {
 // Compose the transport-free controller transaction in the same order used by RunSession.
 // REQ: RUNTIME-002
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-011
 // The benchmark intentionally spells out the complete measured activation transaction.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void BM_ControllerActivationTransaction(benchmark::State& state) {
   constexpr holoscan::ClockId kReferenceClock{23U};
   const holoscan::detail::RuntimeSourceBindingRecord source{
-      .candidate_kind = holoscan::detail::RuntimeEventKind::kSpin,
+      .candidate_kind = holoscan::detail::RuntimeEventKind::kCondition,
       .source = holoscan::detail::make_source_id(1U),
       .source_clock = kReferenceClock,
       .reference_clock = kReferenceClock,
@@ -1385,6 +1437,7 @@ void BM_ExecutionLaneDispatchAfterIdle(benchmark::State& state,
 
 // REQ: RUNTIME-004
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 template <typename OperatorT>
 [[nodiscard]] holoscan::ExecutionPlan make_direct_run_plan(const char* graph_name,
                                                            std::uint32_t activation_count = 1U) {
@@ -1458,6 +1511,7 @@ template <typename OperatorT>
 
 // REQ: RUNTIME-004
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-047
 // REQ: RUNTIME-049
 enum class DirectSessionSignalMode : std::uint8_t {
@@ -1596,6 +1650,7 @@ void BM_RunSessionOneDirectActivationRuntimeMutableNoUpdate(benchmark::State& st
 
 // REQ: RUNTIME-004
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 void BM_RunSessionSteadyDirectActivations(benchmark::State& state) {
   run_direct_session_benchmark(state,
                                "runtime-steady-dispatcher-benchmark",

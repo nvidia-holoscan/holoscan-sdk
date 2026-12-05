@@ -10,6 +10,7 @@
 
 #include "../../src/channel/catalog_inline_payload_contract.hpp"
 #include "../../src/channel/channel_catalog_binding.hpp"
+#include "../../src/channel/channel_inline_payload_test_access.hpp"
 #include "../../src/channel/endpoint_catalog_state.hpp"
 #include "../../src/channel/pod_codec.hpp"
 #include "../common/allocation_counter.hpp"
@@ -30,6 +31,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 using namespace holoscan::channel_test;  // NOLINT(build/namespaces)
 
@@ -119,34 +121,136 @@ constexpr std::uint64_t kMaximumSchemaCapacity =
     holoscan::channel_internal::kMaximumCatalogDataFrameBytes -
     holoscan::channel_internal::kCatalogDataAttributionBytes - holoscan::kSchemaEnvelopeHeaderSize;
 
-// REQ: PY-CHANNEL-001
-TEST(CatalogChannelTest, NameBasedOwningSchemaUsesTheBoundedGeneratedCodec) {
+// Own the persistent receive scratch and exercise both public materialization forms.
+// Representative test: MalformedLengthCannotDecodeRetainedScratchAndNextFrameRecovers.
+class OwningSchemaFrameTest : public testing::TestWithParam<bool> {};
+
+// REQ: CHAN-138
+// REQ: SCHEMA-007
+TEST_P(OwningSchemaFrameTest, MalformedLengthCannotDecodeRetainedScratchAndNextFrameRecovers) {
+  // Key setup: seed scratch, then reuse the seed's first four root-offset bytes. Without the
+  // actual-length check those bytes would decode the complete previous value from stale scratch.
+  using Payload = holoscan::schema::StringT;
+  constexpr auto kCapacity = holoscan::generated_schema_max_serialized_size_v<Payload>;
   auto runtime = holoscan::ChannelRuntime::create();
-  ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
-  const std::string channel_name = make_unique_channel_name();
-  holoscan::ChannelOptions options{};
-  options.enable_event_wake = true;
+  ASSERT_TRUE(runtime);
+  const auto channel_name = make_unique_channel_name();
+  auto raw = holoscan::channel_internal::InlinePayloadTestAccess::create_publisher(
+      *runtime, channel_name, kCapacity, {});
+  auto subscriber = runtime->create_subscriber<Payload>(channel_name);
+  ASSERT_TRUE(raw);
+  ASSERT_TRUE(subscriber);
+  ASSERT_TRUE(wait_until([&] { return (*raw)->update_connections() && (*raw)->has_subscribers(); },
+                         std::chrono::seconds{2}));
+  std::array<std::byte, kCapacity> encoded{};
+  Payload value;
+  value.data = "recognizable retained schema round-0";
+  auto size = holoscan::schema_package<Payload>().encode(value, encoded);
+  ASSERT_TRUE(size);
+  ASSERT_GT(*size, 4U);
+  auto bytes = std::span<const std::byte>{encoded}.first(*size);
+  holoscan::SampleMetadata metadata{.byte_size = *size,
+                                    .payload_kind = holoscan::PayloadKind::kSerializedBytes};
+  const auto receive_value = [&]() -> holoscan::expected<Payload, holoscan::Error> {
+    if (!GetParam())
+      return subscriber->receive();
+    auto sample = subscriber->receive_sample();
+    if (!sample)
+      return holoscan::make_unexpected(std::move(sample).error());
+    return std::move(sample->data);
+  };
+  ASSERT_TRUE((*raw)->emit(bytes, metadata));
+  auto seeded = receive_value();
+  ASSERT_TRUE(seeded);
+  EXPECT_EQ(seeded->data, value.data);
 
-  auto publisher = runtime->create_publisher<holoscan::schema::StringT>(channel_name, options);
-  auto subscriber = runtime->create_subscriber<holoscan::schema::StringT>(channel_name, options);
-  ASSERT_TRUE(publisher) << holoscan::runtime_error_message(publisher.error());
-  ASSERT_TRUE(subscriber) << holoscan::runtime_error_message(subscriber.error());
-  ASSERT_TRUE(wait_for_subscribers(*publisher, std::chrono::seconds{2}));
+  // Empty data frames reject inside the transport before reaching this facade. Exercise its
+  // defensive zero-byte guard directly; the live zero-claim case below uses four written bytes.
+  auto empty_frame = holoscan::channel_internal::admitted_schema_frame(
+      holoscan::channel_internal::InlinePayloadReceiveResult{}, kCapacity);
+  ASSERT_FALSE(empty_frame);
+  EXPECT_EQ(empty_frame.error().code, holoscan::ErrorCode::kProtocolError);
+  EXPECT_EQ(empty_frame.error().message, "received schema byte size is zero");
+  const std::array<std::uint64_t, 3U> claims{*size, 0U, kCapacity + 1U};
+  constexpr std::array<std::string_view, 3U> errors{
+      "received schema claimed length disagrees with received frame length",
+      "received schema byte size is zero",
+      "received schema byte size exceeds its package bound"};
+  for (std::size_t round = 0U; round < claims.size(); ++round) {
+    SCOPED_TRACE(claims[round]);
+    metadata.byte_size = claims[round];
+    // The oversize claim is defensive: transport cannot write beyond the scratch capacity.
+    ASSERT_TRUE((*raw)->emit(bytes.first(4U), metadata));
+    auto malformed = receive_value();
+    ASSERT_FALSE(malformed) << "short frame decoded stale schema scratch";
+    EXPECT_EQ(malformed.error().code, holoscan::ErrorCode::kProtocolError);
+    EXPECT_EQ(malformed.error().message, errors[round]);
+    value.data = "recognizable retained schema round-" + std::to_string(round + 1U);
+    size = holoscan::schema_package<Payload>().encode(value, encoded);
+    ASSERT_TRUE(size);
+    bytes = std::span<const std::byte>{encoded}.first(*size);
+    metadata.byte_size = *size;
+    ASSERT_TRUE((*raw)->emit(bytes, metadata));
+    auto recovered = receive_value();
+    ASSERT_TRUE(recovered) << holoscan::runtime_error_message(recovered.error());
+    // Key assertion: reject the exact malformed length, consume it once, and expose only the
+    // next distinct value; no duplicated or skipped delivery remains hidden in the queue.
+    EXPECT_EQ(recovered->data, value.data);
+    auto empty = subscriber->has_samples();
+    ASSERT_TRUE(empty);
+    EXPECT_FALSE(*empty);
+  }
+}
 
-  holoscan::schema::StringT sent;
-  sent.data = "name-based schema";
-  const auto emitted = publisher->emit(std::move(sent));
-  ASSERT_TRUE(emitted) << holoscan::runtime_error_message(emitted.error());
-  auto received = subscriber->wait_and_receive_sample(std::chrono::steady_clock::now() +
-                                                      std::chrono::seconds{2});
+INSTANTIATE_TEST_SUITE_P(ValueAndSample, OwningSchemaFrameTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Sample" : "Value";
+                         });
 
-  ASSERT_TRUE(received) << holoscan::runtime_error_message(received.error());
-  EXPECT_EQ(received->data.data, "name-based schema");
-  ASSERT_TRUE(publisher->close());
-  const auto closed = subscriber->wait_and_receive_sample(std::chrono::steady_clock::now() +
-                                                          std::chrono::seconds{2});
-  ASSERT_FALSE(closed);
-  EXPECT_EQ(closed.error().code, holoscan::ErrorCode::kClosed);
+// REQ: SCHEMA-007
+// REQ: CHAN-142
+TEST(CatalogChannelTest, NameBasedOwningSchemaUsesTheBoundedGeneratedCodec) {
+  // Key setup: independently exercise ordinary receive and waiting receive at EOS.
+  for (const bool wait_for_eos : {false, true}) {
+    SCOPED_TRACE(wait_for_eos);
+    auto runtime = holoscan::ChannelRuntime::create();
+    ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
+    const std::string channel_name = make_unique_channel_name();
+    holoscan::ChannelOptions options{};
+    options.enable_event_wake = true;
+
+    auto publisher = runtime->create_publisher<holoscan::schema::StringT>(channel_name, options);
+    auto subscriber = runtime->create_subscriber<holoscan::schema::StringT>(channel_name, options);
+    ASSERT_TRUE(publisher) << holoscan::runtime_error_message(publisher.error());
+    ASSERT_TRUE(subscriber) << holoscan::runtime_error_message(subscriber.error());
+    ASSERT_TRUE(wait_for_subscribers(*publisher, std::chrono::seconds{2}));
+
+    holoscan::schema::StringT sent;
+    sent.data = "name-based schema";
+    const auto emitted = publisher->emit(std::move(sent));
+    ASSERT_TRUE(emitted) << holoscan::runtime_error_message(emitted.error());
+    auto received = subscriber->wait_and_receive_sample(std::chrono::steady_clock::now() +
+                                                        std::chrono::seconds{2});
+
+    ASSERT_TRUE(received) << holoscan::runtime_error_message(received.error());
+    EXPECT_EQ(received->data.data, "name-based schema");
+    ASSERT_TRUE(publisher->close());
+    // Key assertion: both receive forms distinguish EOS from an empty queue and latch closure.
+    if (wait_for_eos) {
+      const auto closed = subscriber->wait_and_receive_sample(std::chrono::steady_clock::now() +
+                                                              std::chrono::seconds{2});
+      ASSERT_FALSE(closed);
+      EXPECT_EQ(closed.error().code, holoscan::ErrorCode::kClosed);
+    } else {
+      const auto closed = subscriber->receive();
+      ASSERT_FALSE(closed);
+      EXPECT_EQ(closed.error().code, holoscan::ErrorCode::kClosed);
+    }
+    auto still_closed =
+        subscriber->wait_for_sample(std::chrono::steady_clock::now() + std::chrono::seconds{2});
+    ASSERT_FALSE(still_closed);
+    EXPECT_EQ(still_closed.error().code, holoscan::ErrorCode::kClosed);
+  }
 }
 
 // REQ: CHAN-068
@@ -2456,6 +2560,49 @@ TEST(CatalogChannelTest, MovedFromCatalogClientsReportClosed) {
   EXPECT_TRUE(active_subscriber.has_publishers());
 }
 
+// REQ: CHAN-136
+// A catalog schema close publishes one sequenced EOS after data and rejects a repeated close.
+TEST(CatalogChannelTest, SchemaCloseEmitsSingleEndOfStreamAfterData) {
+  using namespace std::chrono_literals;
+  using Payload = holoscan::schema::StringT;
+  const auto name = unique_endpoint_name();
+  auto catalog = build_catalog<Payload>(holoscan::TopicDirection::kImport, name);
+  ASSERT_TRUE(catalog);
+  auto endpoint = catalog->endpoint(name);
+  ASSERT_TRUE(endpoint);
+  auto external = holoscan::ChannelRuntime::create();
+  auto graph = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(external);
+  ASSERT_TRUE(graph);
+  auto publisher = external->create_publisher<Payload>(*endpoint);
+  ASSERT_TRUE(publisher);
+  constexpr std::size_t kPayloadCapacity =
+      holoscan::generated_schema_max_serialized_size_v<Payload>;
+  auto receiver =
+      CatalogChannelBindingAccess::create_payload_subscriber(*graph, *endpoint, kPayloadCapacity);
+  ASSERT_TRUE(receiver);
+  ASSERT_TRUE(wait_for_catalog_subscribers(*publisher, **receiver, 2s));
+  Payload value;
+  value.data = "schema close retry";
+  ASSERT_TRUE(publisher->emit(value));
+  std::vector<std::byte> bytes(kPayloadCapacity);
+  auto data = CatalogChannelBindingAccess::receive_next(**receiver, bytes);
+  ASSERT_TRUE(data);
+  ASSERT_EQ(data->kind, holoscan::channel_internal::CatalogReceivedOperationKind::kData);
+  EXPECT_EQ(data->metadata.sequence, 1U);
+  ASSERT_TRUE(publisher->close());
+  auto eos = CatalogChannelBindingAccess::receive_next(**receiver, bytes);
+  ASSERT_TRUE(eos);
+  ASSERT_EQ(eos->kind, holoscan::channel_internal::CatalogReceivedOperationKind::kEndOfStream);
+  EXPECT_EQ(eos->metadata.sequence, 2U);
+  auto repeated = publisher->close();
+  ASSERT_FALSE(repeated);
+  EXPECT_EQ(repeated.error().code, holoscan::ErrorCode::kClosed);
+  auto drained = CatalogChannelBindingAccess::receive_next(**receiver, bytes);
+  ASSERT_TRUE(drained);
+  EXPECT_EQ(drained->kind, holoscan::channel_internal::CatalogReceivedOperationKind::kNone);
+}
+
 }  // namespace
 
 // A monitored catalog endpoint applies at most one private operation per receive, so a clock
@@ -2584,4 +2731,116 @@ TEST(CatalogChannelTest, CatalogWaitHonoursAnExpiredDeadlineOnTheReadinessPath) 
   auto staged = receive_erased_until<std::uint32_t>(**receiver, 2s);
   ASSERT_TRUE(staged) << holoscan::runtime_error_message(staged.error());
   EXPECT_EQ(staged->data, 17U) << "the expired call must not have consumed the sample";
+}
+
+// REQ: CHAN-138
+// REQ: SCHEMA-007
+TEST(CatalogChannelTest, CatalogOwningSchemaRejectsTruncatedRetainedScratch) {
+  using Payload = holoscan::schema::StringT;
+  constexpr auto kCapacity = holoscan::generated_schema_max_serialized_size_v<Payload>;
+  for (const bool sample_form : {false, true}) {
+    SCOPED_TRACE(sample_form);
+    // Key setup: seed both the catalog staging buffer and owning facade scratch, then keep the
+    // valid envelope and root offset while submitting only four serialized bytes. The envelope
+    // still agrees with the metadata claim, so only the actual received-length guard can reject.
+    //   catalog publisher --[full seed, truncated frame]--> owning subscriber
+    const auto name = unique_endpoint_name();
+    auto catalog = build_catalog<Payload>(holoscan::TopicDirection::kExport, name);
+    ASSERT_TRUE(catalog);
+    auto endpoint = catalog->endpoint(name);
+    ASSERT_TRUE(endpoint);
+    auto runtime = holoscan::ChannelRuntime::create();
+    ASSERT_TRUE(runtime);
+    auto subscriber = runtime->create_subscriber<Payload>(*endpoint);
+    auto publisher =
+        CatalogChannelBindingAccess::create_payload_publisher(*runtime, *endpoint, kCapacity);
+    ASSERT_TRUE(subscriber);
+    ASSERT_TRUE(publisher);
+    ASSERT_TRUE(wait_until(
+        [&] {
+          return (*publisher)->update_connections() && subscriber->refresh_connections() &&
+                 (*publisher)->has_subscribers() && subscriber->has_publishers();
+        },
+        std::chrono::seconds{2}));
+    Payload value;
+    value.data = "catalog scratch must not supply bytes missing from the current frame";
+    std::array<std::byte, kCapacity> encoded{};
+    auto size = holoscan::schema_package<Payload>().encode(value, encoded);
+    ASSERT_TRUE(size);
+    ASSERT_GT(*size, 4U);
+    const auto bytes = std::span<const std::byte>{encoded}.first(*size);
+    const holoscan::SampleMetadata metadata{
+        .byte_size = *size, .payload_kind = holoscan::PayloadKind::kSerializedBytes};
+    const auto receive_value = [&]() -> holoscan::expected<Payload, holoscan::Error> {
+      if (!sample_form)
+        return subscriber->receive();
+      auto sample = subscriber->receive_sample();
+      if (!sample)
+        return holoscan::make_unexpected(std::move(sample).error());
+      return std::move(sample->data);
+    };
+    ASSERT_TRUE((*publisher)->emit(bytes, metadata));
+    auto seeded = receive_value();
+    ASSERT_TRUE(seeded);
+    EXPECT_EQ(seeded->data, value.data);
+    ASSERT_TRUE(CatalogChannelBindingTestAccess::corrupt_next_schema_publication(
+        **publisher, holoscan::channel_internal::CatalogSchemaFrameCorruption::kTruncatedPayload));
+    ASSERT_TRUE((*publisher)->emit(bytes, metadata));
+    auto rejected = receive_value();
+    // Key assertion: the separate catalog envelope path rejects before a verifier or owning
+    // materializer can read the retained tail. The malformed pending head remains rejected.
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, holoscan::ErrorCode::kProtocolError);
+    EXPECT_EQ(rejected.error().message, "ENDPOINT_SCHEMA_PAYLOAD_SIZE_INVALID");
+    auto repeated = receive_value();
+    ASSERT_FALSE(repeated);
+    EXPECT_EQ(repeated.error().code, holoscan::ErrorCode::kProtocolError);
+    EXPECT_EQ(repeated.error().message, "ENDPOINT_SCHEMA_PAYLOAD_SIZE_INVALID");
+  }
+}
+
+// REQ: COMPILE-074
+// REQ: COMPILE-104
+// REQ: EXTERNAL-001
+TEST(CatalogChannelTest, EditedPeerPolicyChangesAttachmentWithoutMutatingOriginalCatalog) {
+  // Key setup: edit only the publisher's attachment policy; keep the original receiver view.
+  //   publisher[required] --no peer--> timeout
+  //   publisher[optional] --uint32--> receiver[original catalog]
+  using namespace std::chrono_literals;
+  const auto endpoint_name = unique_endpoint_name();
+  holoscan::TopicOptions required;
+  required.attach.peer = holoscan::PeerRequirement::kRequired;
+  required.attach.max_wait = 2ms;
+  auto original =
+      build_catalog<std::uint32_t>(holoscan::TopicDirection::kImport, endpoint_name, required);
+  ASSERT_TRUE(original);
+  const auto original_json = original->json();
+  auto draft = original->edit();
+  auto optional = required;
+  optional.attach.peer = holoscan::PeerRequirement::kOptional;
+  ASSERT_TRUE(draft.set_topic_options(endpoint_name, optional));
+  auto edited = std::move(draft).build();
+  ASSERT_TRUE(edited);
+  auto runtime = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  // With no receiver, the original policy still requires a peer. The edited policy admits
+  // attachment and can exchange data when the receiver subsequently joins the same service.
+  auto no_peer = runtime->create_publisher<std::uint32_t>(*original, endpoint_name);
+  ASSERT_FALSE(no_peer);
+  EXPECT_EQ(no_peer.error().code, holoscan::ErrorCode::kTimeout);
+  auto publisher = runtime->create_publisher<std::uint32_t>(*edited, endpoint_name);
+  ASSERT_TRUE(publisher) << holoscan::runtime_error_message(publisher.error());
+  auto endpoint = original->endpoint(endpoint_name);
+  ASSERT_TRUE(endpoint);
+  auto receiver =
+      CatalogChannelBindingAccess::create_subscriber<std::uint32_t>(*runtime, *endpoint);
+  ASSERT_TRUE(receiver);
+  ASSERT_TRUE(wait_for_catalog_subscribers(*publisher, **receiver, 2s));
+  auto sent = publisher->emit(42U);
+  ASSERT_TRUE(sent);
+  auto received = receive_erased_until<std::uint32_t>(**receiver, 2s);
+  ASSERT_TRUE(received) << holoscan::runtime_error_message(received.error());
+  EXPECT_EQ(received->data, 42U);
+  // Key assertion: attach policy is endpoint-local; both views still bind to one service.
+  EXPECT_EQ(original->json(), original_json);
 }

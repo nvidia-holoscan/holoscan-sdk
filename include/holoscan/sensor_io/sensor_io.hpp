@@ -19,10 +19,19 @@
 /// the downstream half of the same concern: an acquisition operator's careful capture timestamp is
 /// worth nothing if the first transform after it publishes a fresh metadata record and drops it.
 ///
+/// \ref holoscan::sensor_io::HealthMonitor covers what the fixed metadata record has no room for.
+/// `SampleMetadata` can flag a sample as degraded but cannot say how much was lost to degrade it,
+/// so the monitor accumulates that count and the few others in the same position. Publishing that
+/// record is a separate opt-in: `diagnostics_schema.hpp` converts it to the FlatBuffers table a
+/// vendor's own schema can include alongside its receiver-specific fields. It is not pulled in
+/// here because the generated code carries a build dependency the rest of this header set does
+/// not, and most operators track health without ever emitting it.
+///
 /// An operator keeps deriving from \ref holoscan::Operator, keeps declaring its own ports, and
 /// keeps writing its own `compute()`. Nothing here takes over those responsibilities.
 
 #include <holoscan/sensor_io/clock_discipline.hpp>
+#include <holoscan/sensor_io/diagnostics.hpp>
 #include <holoscan/sensor_io/lifecycle_guards.hpp>
 #include <holoscan/sensor_io/provenance.hpp>
 #include <holoscan/sensor_io/sequence_tracker.hpp>

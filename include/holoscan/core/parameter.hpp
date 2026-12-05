@@ -310,7 +310,7 @@ constexpr void cancel_scale_factor(std::uint64_t& numerator, std::uint64_t& deno
   const std::uint64_t magnitude = negative ? std::uint64_t{} - static_cast<std::uint64_t>(value)
                                            : static_cast<std::uint64_t>(value);
   const std::uint64_t positive_limit =
-      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+      static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
   const std::uint64_t limit = negative ? positive_limit + 1U : positive_limit;
   std::uint64_t scaled{};
   if (!scale_magnitude_exact(
@@ -318,7 +318,7 @@ constexpr void cancel_scale_factor(std::uint64_t& numerator, std::uint64_t& deno
     return false;
   }
   if (negative && scaled == positive_limit + 1U) {
-    output = std::numeric_limits<std::int64_t>::min();
+    output = (std::numeric_limits<std::int64_t>::min)();
   } else {
     output = negative ? -static_cast<std::int64_t>(scaled) : static_cast<std::int64_t>(scaled);
   }
@@ -373,13 +373,13 @@ template <typename Integer>
   static_assert(kFixedParameterInteger<Integer>);
   if constexpr (std::is_signed_v<Integer>) {
     if constexpr (sizeof(Integer) > sizeof(std::int64_t)) {
-      if (value < std::numeric_limits<std::int64_t>::min() ||
-          value > std::numeric_limits<std::int64_t>::max()) {
+      if (value < (std::numeric_limits<std::int64_t>::min)() ||
+          value > (std::numeric_limits<std::int64_t>::max)()) {
         return false;
       }
     }
   } else if (static_cast<std::uint64_t>(value) >
-             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+             static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
     return false;
   }
   output = static_cast<std::int64_t>(value);
@@ -390,12 +390,12 @@ template <typename Integer>
 [[nodiscard]] constexpr bool i64_to_integer(std::int64_t value, Integer& output) noexcept {
   static_assert(kFixedParameterInteger<Integer>);
   if constexpr (std::is_signed_v<Integer>) {
-    if (value < static_cast<std::int64_t>(std::numeric_limits<Integer>::min()) ||
-        value > static_cast<std::int64_t>(std::numeric_limits<Integer>::max())) {
+    if (value < static_cast<std::int64_t>((std::numeric_limits<Integer>::min)()) ||
+        value > static_cast<std::int64_t>((std::numeric_limits<Integer>::max)())) {
       return false;
     }
   } else if (value < 0 || static_cast<std::uint64_t>(value) >
-                              static_cast<std::uint64_t>(std::numeric_limits<Integer>::max())) {
+                              static_cast<std::uint64_t>((std::numeric_limits<Integer>::max)())) {
     return false;
   }
   output = static_cast<Integer>(value);
@@ -539,13 +539,13 @@ struct ParamScalarValue {
         using Unsigned = std::make_unsigned_t<Base>;
         if (kind != expected || bit_width != sizeof(Base) * 8U ||
             (sizeof(Unsigned) < sizeof(raw_bits) &&
-             raw_bits > static_cast<std::uint64_t>(std::numeric_limits<Unsigned>::max()))) {
+             raw_bits > static_cast<std::uint64_t>((std::numeric_limits<Unsigned>::max)()))) {
           return false;
         }
         decoded = std::bit_cast<Base>(static_cast<Unsigned>(raw_bits));
       } else if constexpr (std::same_as<Base, float>) {
         if (kind != ParamScalarKind::kFloatingPoint || bit_width != 32 ||
-            raw_bits > std::numeric_limits<std::uint32_t>::max()) {
+            raw_bits > (std::numeric_limits<std::uint32_t>::max)()) {
           return false;
         }
         decoded = std::bit_cast<float>(static_cast<std::uint32_t>(raw_bits));

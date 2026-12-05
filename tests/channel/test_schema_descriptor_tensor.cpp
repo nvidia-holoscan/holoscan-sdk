@@ -4,6 +4,7 @@
  */
 
 #include <holomq/byte_slice.hpp>
+#include <holomq/context_builder.hpp>
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/errors.hpp>
 #include <holoscan/memory/block_memory_pool.hpp>
@@ -19,6 +20,7 @@
 #include "../../src/channel/channel_common.hpp"
 #include "../../src/channel/channel_payload_frame.hpp"
 #include "../../src/channel/channel_payload_limits.hpp"
+#include "../../src/channel/channel_tensor_schema_payload.hpp"
 #include "../../src/channel/channel_tensor_test_access.hpp"
 #include "../../src/channel/holomq_tensor.hpp"
 #include "../../src/channel/payload_descriptor_wire.hpp"
@@ -35,6 +37,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -42,6 +45,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -52,10 +56,14 @@
 #include <vector>
 
 #if HOLOMQ_HAS_NATIVE_DESCRIPTOR_READINESS
+#if !defined(_WIN32)
 #include <poll.h>
 #endif
+#endif
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "channel_holomq_test_support.hpp"
 #include "channel_test_support.hpp"
@@ -64,6 +72,7 @@
 #include "header_generated.h"
 #include "image_generated.h"
 #include "tensor_generated.h"
+#include "tensor_triplet_schema_traits.hpp"  // NOLINT(misc-include-cleaner)
 #include "time_generated.h"
 
 #include "schema_test_types.hpp"
@@ -707,7 +716,7 @@ void expect_generic_tensor_dtype_round_trip(const DLDataType dtype) {
       .payload_kind = holoscan::ChannelPayloadKind::kLocalBufferDescriptor,
       .flags = 0U,
       .expected_recipient_count = 1U,
-      .process_id = static_cast<std::uint64_t>(::getpid()),
+      .process_id = static_cast<std::uint64_t>(holoscan::test::subprocess::process_id()),
       .sidecar_token = 0x7000U + sequence,
       .generation = 0x9000U + sequence,
       .schema_id = holoscan::schema_identity<holoscan::schema::Tensor>().family_id,
@@ -874,6 +883,49 @@ TEST(ChannelSchemaPayloadTest, PayloadDescriptorWireEncodingZerosNonSemanticByte
   }
 }
 
+// REQ: EXTERNAL-012
+TEST(ChannelSchemaPayloadTest, FieldDescriptorBoundsTheAddressedSpanSeparatelyFromLogicalBytes) {
+  // Key setup: a 2x2 uint8 field descriptor carries four logical bytes. Its row stride of three
+  // addresses five bytes while each axis stays within its own bound. A conforming catalog
+  // publisher rejects this layout first, so the subscriber's check is exercised directly.
+  holoscan::channel_internal::TensorSchemaStagingOptions contract{
+      .max_byte_span = 4U,
+      .dtype = DLDataType{kDLUInt, 8U, 1U},
+      .rank = 2U,
+      .axes = {{.max_extent = 2U, .max_abs_stride_bytes = 3U},
+               {.max_extent = 2U, .max_abs_stride_bytes = 1U}},
+      .strides = holoscan::TensorStridePolicy::kBoundedStrided,
+      .memory_kind = holoscan::MemoryKind::kHost,
+  };
+  holoscan::TensorViewMetadata padded{
+      .rank = 2U,
+      .dtype = DLDataType{kDLUInt, 8U, 1U},
+      .device = DLDevice{kDLCPU, 0},
+      .has_explicit_byte_strides = true,
+      .byte_size = 4U,
+      .shape = {2, 2},
+      .byte_strides = {3, 1},
+  };
+  const holoscan::PayloadDescriptor descriptor{.byte_size = 4U};
+  auto rejected = holoscan::channel_internal::validate_tensor_schema_field_descriptor(
+      padded, descriptor, contract);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, holoscan::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(rejected.error().message,
+            "Tensor schema descriptor addressed span exceeds its immutable field max_byte_span");
+
+  // Key assertion: the addressed span decides. A five-byte limit admits the padded layout, and
+  // the compact layout of the same four logical bytes fits the four-byte limit.
+  contract.max_byte_span = 5U;
+  EXPECT_TRUE(holoscan::channel_internal::validate_tensor_schema_field_descriptor(
+      padded, descriptor, contract));
+  contract.max_byte_span = 4U;
+  holoscan::TensorViewMetadata compact = padded;
+  compact.byte_strides = {2, 1};
+  EXPECT_TRUE(holoscan::channel_internal::validate_tensor_schema_field_descriptor(
+      compact, descriptor, contract));
+}
+
 // A manual Tensor schema publisher frames the payload aggregate as one inline typed sample. The
 // declared frame size must equal the payload type so a standalone client subscribing with the plain
 // typed facade admits it instead of rejecting it as a short same-bucket frame.
@@ -957,27 +1009,13 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesDescriptorBackedImageFlatBufferT
   ASSERT_TRUE(payload) << holoscan::runtime_error_message(payload.error());
   const DescriptorBackedImagePayload payload_value = std::move(payload).value();
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_NAME", channel_name.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_MODE", "descriptor", 1));
-    ::execl(child_exe, "channel_schema_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup = ChildProcessCleanup::spawn(child_exe,
+                                                  {{"HOLOSCAN_CHANNEL_SCHEMA_NAME", channel_name},
+                                                   {"HOLOSCAN_CHANNEL_SCHEMA_MODE", "descriptor"}},
+                                                  "HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD",
+                                                  "HOLOSCAN_CHANNEL_SCHEMA_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -992,16 +1030,16 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesDescriptorBackedImageFlatBufferT
   std::uint8_t ready_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ready_code, sizeof(ready_code)));
   if (ready_code != 1U) {
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    FAIL() << "child failed before subscriber-ready handshake; exit=" << WEXITSTATUS(status)
+    ASSERT_TRUE(status.exited);
+    FAIL() << "child failed before subscriber-ready handshake; exit=" << status.exit_code
            << " validation code " << static_cast<unsigned>(ready_code);
   }
 
   std::string last_emit_error;
   bool child_exited_early = false;
-  int child_status = 0;
+  holoscan::channel_test::ProcessStatus child_status{};
   std::uint8_t early_child_code = 0xffU;
   const bool delivered = wait_until(
       [&publisher,
@@ -1020,7 +1058,7 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesDescriptorBackedImageFlatBufferT
         if (!published && published.error().code != holoscan::ErrorCode::kNotReady) {
           last_emit_error = holoscan::runtime_error_message(published.error());
         }
-        const pid_t waited = ::waitpid(child, &child_status, WNOHANG);
+        const auto waited = child_cleanup.poll(&child_status);
         if (waited == child) {
           child_exited_early = true;
           static_cast<void>(
@@ -1032,8 +1070,8 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesDescriptorBackedImageFlatBufferT
       std::chrono::seconds(5));
   if (child_exited_early) {
     child_cleanup.close_result();
-    ASSERT_TRUE(WIFEXITED(child_status));
-    FAIL() << "child exited before parent published; exit=" << WEXITSTATUS(child_status)
+    ASSERT_TRUE(child_status.exited);
+    FAIL() << "child exited before parent published; exit=" << child_status.exit_code
            << " validation code " << static_cast<unsigned>(early_child_code);
   }
   ASSERT_TRUE(delivered) << "failed to publish descriptor-backed Image schema payload to child: "
@@ -1043,10 +1081,10 @@ TEST(ChannelSchemaPayloadTest, BlockingPublishesDescriptorBackedImageFlatBufferT
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 }
@@ -1273,6 +1311,7 @@ TEST(ChannelSchemaPayloadTest, ImageMetadataRejectsInferredByteSizeOverflow) {
 // descriptor metadata without materializing tensor bytes into the FlatBuffer. This inline-wrapper
 // test intentionally uses a fabricated descriptor; materializing Tensor receive uses the dedicated
 // tensor-schema endpoint tests below.
+// REQ: CHAN-032
 TEST(ChannelSchemaPayloadTest,
      DescriptorBackedImageCarriesTensorDescriptorWithoutMaterializingData) {
   auto runtime = holoscan::ChannelRuntime::create();
@@ -1341,6 +1380,7 @@ TEST(ChannelSchemaPayloadTest,
 // Verifies descriptor-backed schema wrappers preserve the production PayloadDescriptor shape,
 // including the cross-process opaque-reference arm. This generic inline wrapper only copies the
 // descriptor; the private cross-process materializer validates and imports its transport carrier.
+// REQ: CHAN-032
 TEST(ChannelSchemaPayloadTest, DescriptorBackedImagePreservesBufferHandlePayloadDescriptor) {
   const holoscan::Tensor tensor = make_strided_cpu_tensor_3x2();
   const auto metadata = make_image_metadata_bytes(tensor, "buffer_handle_camera", 667000);
@@ -1368,6 +1408,7 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImagePreservesBufferHandlePayload
 
 // Verifies descriptor-backed schema payload construction rejects descriptors that cannot safely
 // identify external tensor data.
+// REQ: CHAN-032
 TEST(ChannelSchemaPayloadTest, DescriptorBackedImageRejectsInvalidTensorDescriptor) {
   const holoscan::Tensor tensor = make_strided_cpu_tensor_3x2();
   const holoscan::schema::ImageMetadataOptions metadata_options{
@@ -1395,7 +1436,8 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageRejectsInvalidTensorDescript
   EXPECT_EQ(wrong_kind_payload.error().code, holoscan::ErrorCode::kCodecError);
 
   auto wrong_process = make_tensor_data_descriptor(tensor, 24U);
-  wrong_process.process_id = static_cast<std::uint64_t>(::getpid()) + 1U;
+  wrong_process.process_id =
+      static_cast<std::uint64_t>(holoscan::test::subprocess::process_id()) + 1U;
   auto wrong_process_payload = DescriptorBackedImagePayload::copy_from(
       metadata_bytes, holoscan::payload_descriptor_from_descriptor(wrong_process));
   // The installed schema wrapper performs only portable structural checks. The private sidecar
@@ -2259,6 +2301,7 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedTensorSchemaFanoutKeepsTensorAliv
 
 // Verifies descriptor-backed Image metadata can be paired with a real HoloMQ BufferHandle and
 // received as a read-only Tensor without resolving a same-process sidecar record.
+// REQ: CHAN-052
 TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleMaterializesImportedTensor) {
   constexpr std::uint64_t kUnboundAuthoringGeneration = 37U;
   holoscan::test::skip_without_cuda_device();
@@ -2413,7 +2456,11 @@ TEST(ChannelSchemaPayloadTest,
 
 // Verifies normal Image BufferHandle publication preserves asynchronous producer readiness through
 // materialization and defers pool reuse until explicit consumer-stream work completes.
+// REQ: CHAN-056
 TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleOrdersProducerAndConsumerStreams) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows device-pool buffer import requires native VMM handle exchange";
+#else
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
   ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
@@ -2523,6 +2570,7 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleOrdersProducerAn
   EXPECT_TRUE(
       wait_until([&fixture, &reused]() { return try_acquire_buffer(fixture->pool, reused); },
                  std::chrono::seconds(2)));
+#endif  // defined(_WIN32)
 }
 
 // REQ: CHAN-126
@@ -3024,6 +3072,148 @@ TEST(ChannelSchemaPayloadTest, DeviceStagingPoolTeardownWaitsForPendingBorrowedS
   teardown.get();
 }
 
+using StagingCompletionTestCase =
+    holoscan::channel_internal::TensorPublisherTestAccess::StagingCompletionTestCase;
+
+// Exercises the actual staging pool for DeviceStagingSlotWaitsForExportGenerationAfterCopyCompletes
+// and its failure-cleanup controls; the gate isolates export readiness after the payload copy.
+void exercise_device_staging_retirement(const StagingCompletionTestCase test_case) {
+  holoscan::test::skip_without_cuda_device();
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  holoscan::test::UniqueCudaStream stream;
+  ASSERT_EQ(holoscan::test::create_non_blocking_cuda_stream(stream), cudaSuccess);
+
+  auto source_pool = std::make_shared<holoscan::BlockMemoryPool>(
+      holoscan::MemoryStorageType::kDevice, kHoloMQSchemaTensorBufferBytes, 1U, 0);
+  ASSERT_TRUE(source_pool->initialize_pool());
+  const std::array<std::int64_t, 1U> shape{
+      static_cast<std::int64_t>(kHoloMQSchemaTensorBufferBytes)};
+  auto source = holoscan::make_tensor(shape,
+                                      DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U},
+                                      std::nullopt,
+                                      holoscan::MemoryStorageType::kDevice,
+                                      source_pool,
+                                      stream.get());
+  ASSERT_TRUE(source) << holoscan::runtime_error_message(source.error());
+  auto data = source->mutable_data();
+  ASSERT_TRUE(data) << holoscan::runtime_error_message(data.error());
+  ASSERT_EQ(cudaMemsetAsync(*data, 0x49, kHoloMQSchemaTensorBufferBytes, stream.get()),
+            cudaSuccess);
+  ASSERT_TRUE(source->set_readiness_stream(stream.get()));
+
+  struct Gate {
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool entered{};
+    bool released{};
+    bool expired{};
+
+    static void CUDART_CB wait(void* state) {
+      auto& gate = *static_cast<Gate*>(state);
+      std::unique_lock lock(gate.mutex);
+      gate.entered = true;
+      gate.condition.notify_all();
+      if (!gate.condition.wait_for(
+              lock, std::chrono::seconds{2}, [&gate] { return gate.released; })) {
+        gate.expired = true;
+      }
+    }
+
+    static bool hold_after_copy(void* state, cudaStream_t copy_stream) noexcept {
+      auto& gate = *static_cast<Gate*>(state);
+      if (cudaStreamSynchronize(copy_stream) != cudaSuccess ||
+          cudaLaunchHostFunc(copy_stream, &Gate::wait, state) != cudaSuccess) {
+        return false;
+      }
+      std::unique_lock lock(gate.mutex);
+      return gate.condition.wait_for(
+          lock, std::chrono::seconds{2}, [&gate] { return gate.entered; });
+    }
+
+    static void release(void* state) noexcept {
+      auto& gate = *static_cast<Gate*>(state);
+      const std::lock_guard lock(gate.mutex);
+      gate.released = true;
+      gate.condition.notify_all();
+    }
+
+    ~Gate() { release(this); }
+  };
+  const auto gate = std::make_shared<Gate>();
+
+  auto runtime = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
+  const holoscan::channel_internal::TensorSchemaStagingOptions options{
+      .max_byte_span = kHoloMQSchemaTensorBufferBytes,
+      .slot_count = 1U,
+      .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U},
+      .rank = 1U,
+      .memory_kind = holoscan::MemoryKind::kCudaDevice,
+      .device = holoscan::DeviceId{0},
+      .foreign_emit_policy = holoscan::InterfaceTensorEmitPolicy::kCopyIfNeeded,
+  };
+  // Key setup: the real pool copies first, then a native gate holds only subsequent export work.
+  const auto observed =
+      holoscan::channel_internal::TensorPublisherTestAccess::probe_device_staging_retirement(
+          *runtime,
+          std::move(*source),
+          options,
+          stream.get(),
+          {gate, &Gate::hold_after_copy, &Gate::release},
+          test_case);
+  ASSERT_TRUE(observed) << holoscan::runtime_error_message(observed.error());
+  {
+    const std::lock_guard lock(gate->mutex);
+    EXPECT_TRUE(gate->entered);
+    EXPECT_FALSE(gate->expired);
+  }
+  // Key assertion: real completion permits reuse; pending or unproven work retains the slot.
+  EXPECT_TRUE(observed->reused_after_completion);
+  if (test_case == StagingCompletionTestCase::kProvenCompletion) {
+    EXPECT_TRUE(observed->reused_before_completion);
+    EXPECT_FALSE(observed->held_error.has_value());
+    EXPECT_FALSE(observed->quarantined);
+  } else {
+    // Only the generation write remains pending, or cleanup could not prove completion.
+    EXPECT_FALSE(observed->reused_before_completion);
+    EXPECT_EQ(observed->held_error, holoscan::ErrorCode::kBackpressured);
+  }
+  if (test_case != StagingCompletionTestCase::kExportReadiness) {
+    if (test_case != StagingCompletionTestCase::kProvenCompletion) {
+      // Key assertion: unproven cleanup preserves both the source and the complete pool claim.
+      EXPECT_TRUE(observed->quarantined);
+      EXPECT_TRUE(observed->source_retained);
+      EXPECT_TRUE(observed->claim_retained);
+    }
+    EXPECT_EQ(source_pool->stats().available, 1U);
+  }
+}
+
+// A completed copy does not prove completion of the later export-generation write.
+// REQ: CHAN-181
+TEST(ChannelSchemaPayloadTest, DeviceStagingSlotWaitsForExportGenerationAfterCopyCompletes) {
+  exercise_device_staging_retirement(StagingCompletionTestCase::kExportReadiness);
+}
+
+// Injected cleanup-result coverage, not a CUDA driver-error injection. The same transition must
+// retain the source before native export registration and after a generation write was queued.
+// REQ: CHAN-181
+TEST(ChannelSchemaPayloadTest, DeviceStagingCompletionFailureRetainsSourceAndClaim) {
+  for (const auto test_case : {StagingCompletionTestCase::kUnprovenBeforeExport,
+                               StagingCompletionTestCase::kUnprovenAfterExport}) {
+    SCOPED_TRACE(static_cast<int>(test_case));
+    exercise_device_staging_retirement(test_case);
+  }
+}
+
+// Proven fallback completion permits both the source and staging claim to be released.
+//
+// REQ: CHAN-181
+TEST(ChannelSchemaPayloadTest, DeviceStagingCompletionCleanupReleasesSourceAndClaim) {
+  exercise_device_staging_retirement(StagingCompletionTestCase::kProvenCompletion);
+}
+
 // Pinned-host schema staging only accepts pinned-host source values and completes synchronously;
 // a CUDA service stream would be unused and indicates a misrouted Runtime binding.
 // REQ: CHAN-126
@@ -3415,7 +3605,11 @@ TEST(ChannelSchemaPayloadTest, MultiTensorPublisherRejectsDuplicateDescriptorOff
 // Verifies relaying a descriptor-backed Image preserves both its metadata and the original
 // producer fence. The downstream Tensor must wait for S0 on S1 and keep the source pool slot
 // unavailable until S1's consumer work completes.
+// REQ: CHAN-057
 TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleRelayPreservesStreamOrdering) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows device-pool buffer import requires native VMM handle exchange";
+#else
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
   ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
@@ -3577,12 +3771,14 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleRelayPreservesSt
   EXPECT_TRUE(
       wait_until([&fixture, &reused]() { return try_acquire_buffer(fixture->pool, reused); },
                  std::chrono::seconds(2)));
+#endif  // defined(_WIN32)
 }
 
 // Verifies the descriptor-backed Image BufferHandle path across a real process boundary: the
 // parent publishes metadata plus a HoloMQ BufferHandle and an exec'd child process receives through
 // ChannelTensorSchemaSubscriber, imports the buffer, and verifies the materialized read-only
 // Tensor.
+// REQ: CHAN-052
 TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleMaterializesImportedTensorInChild) {
   const char* const child_exe = HOLOSCAN_CHANNEL_SCHEMA_INTERPROCESS_CHILD_EXE;
   ASSERT_NE(child_exe[0], '\0') << "HOLOSCAN_CHANNEL_SCHEMA_INTERPROCESS_CHILD_EXE not configured";
@@ -3590,32 +3786,16 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleMaterializesImpo
   const auto options = make_options(holoscan::ChannelQueuePolicy::kBlocking);
   const std::string channel_name = make_unique_channel_name();
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    const std::string expected_bytes = std::to_string(kHoloMQSchemaTensorBufferBytes);
-    const std::string expected_seed = std::to_string(kHoloMQSchemaTensorPatternSeed);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_NAME", channel_name.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_MODE", "image", 1));
-    static_cast<void>(
-        ::setenv("HOLOSCAN_CHANNEL_SCHEMA_EXPECTED_BYTES", expected_bytes.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_SCHEMA_EXPECTED_SEED", expected_seed.c_str(), 1));
-    ::execl(child_exe, "channel_schema_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup = ChildProcessCleanup::spawn(
+      child_exe,
+      {{"HOLOSCAN_CHANNEL_SCHEMA_NAME", channel_name},
+       {"HOLOSCAN_CHANNEL_SCHEMA_MODE", "image"},
+       {"HOLOSCAN_CHANNEL_SCHEMA_EXPECTED_BYTES", std::to_string(kHoloMQSchemaTensorBufferBytes)},
+       {"HOLOSCAN_CHANNEL_SCHEMA_EXPECTED_SEED", std::to_string(kHoloMQSchemaTensorPatternSeed)}},
+      "HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD",
+      "HOLOSCAN_CHANNEL_SCHEMA_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   holoscan::test::skip_without_cuda_device();
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -3668,16 +3848,16 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleMaterializesImpo
   std::uint8_t ready_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ready_code, sizeof(ready_code)));
   if (ready_code != 1U) {
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    FAIL() << "child failed before subscriber-ready handshake; exit=" << WEXITSTATUS(status)
+    ASSERT_TRUE(status.exited);
+    FAIL() << "child failed before subscriber-ready handshake; exit=" << status.exit_code
            << " validation code " << static_cast<unsigned>(ready_code);
   }
 
   std::string last_emit_error;
   bool child_exited_early = false;
-  int child_status = 0;
+  holoscan::channel_test::ProcessStatus child_status{};
   std::uint8_t early_child_code = 0xffU;
   const bool delivered = wait_until(
       [&publisher,
@@ -3696,7 +3876,7 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleMaterializesImpo
         if (!published && published.error().code != holoscan::ErrorCode::kNotReady) {
           last_emit_error = holoscan::runtime_error_message(published.error());
         }
-        const pid_t waited = ::waitpid(child, &child_status, WNOHANG);
+        const auto waited = child_cleanup.poll(&child_status);
         if (waited == child) {
           child_exited_early = true;
           static_cast<void>(
@@ -3708,8 +3888,8 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleMaterializesImpo
       std::chrono::seconds(5));
   if (child_exited_early) {
     child_cleanup.close_result();
-    ASSERT_TRUE(WIFEXITED(child_status));
-    FAIL() << "child exited before parent published; exit=" << WEXITSTATUS(child_status)
+    ASSERT_TRUE(child_status.exited);
+    FAIL() << "child exited before parent published; exit=" << child_status.exit_code
            << " validation code " << static_cast<unsigned>(early_child_code);
   }
   ASSERT_TRUE(delivered) << "failed to publish descriptor-backed Image payload to child: "
@@ -3719,10 +3899,10 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleMaterializesImpo
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
 
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 
@@ -3733,6 +3913,7 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleMaterializesImpo
 // Verifies descriptor-backed Image buffer-handle materialization rejects malformed schema
 // metadata or descriptors before exposing an imported Tensor to runtime code.
 // REQ: PY-CHANNEL-008
+// REQ: CHAN-052
 TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleRejectsInvalidMaterialization) {
   if (!holoscan::test::has_cuda_device()) {
     GTEST_SKIP() << "HoloMQ pinned-host imports require CUDA";
@@ -3920,6 +4101,15 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleRejectsInvalidMa
     EXPECT_EQ(data[4], 44U);
   }
 
+#if defined(_WIN32)
+  // Windows device pools are unsupported; check admission rejection instead of CUDA ordinals.
+  auto unsupported_context = holomq::ContextBuilder().with_vmm_fd_export(false).create();
+  ASSERT_TRUE(unsupported_context) << unsupported_context.error().message;
+  auto unsupported_pool = unsupported_context->create_device_buffer_pool(
+      kHoloMQSchemaTensorBufferBytes, kHoloMQSchemaTensorBufferCount);
+  ASSERT_FALSE(unsupported_pool);
+  EXPECT_EQ(unsupported_pool.error().code, holomq::ErrorCode::kNotSupported);
+#else
   auto device_fixture = make_holomq_device_pool_fixture();
   ASSERT_NE(device_fixture, nullptr);
   auto device_buffer_or = device_fixture->pool.acquire();
@@ -3941,6 +4131,7 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedImageBufferHandleRejectsInvalidMa
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access): guarded by ASSERT_TRUE above.
       descriptor_for_handle(kHoloMQSchemaTensorBufferBytes, *device_handle),
       holoscan::ErrorCode::kInvalidArgument);
+#endif  // defined(_WIN32)
 }
 
 // Verifies descriptor-backed drop-oldest delivery releases the oldest sidecar record and retains
@@ -4300,6 +4491,7 @@ TEST(ChannelSchemaPayloadTest, MalformedTerminalEnvelopeDoesNotLatchEndOfStream)
 
 // Verifies the materializing receive path fails closed when descriptor-backed schema metadata
 // carries a descriptor that does not resolve through this channel's TensorSidecarStore.
+// REQ: CHAN-038
 TEST(ChannelSchemaPayloadTest, DescriptorBackedTensorSchemaRejectsUnresolvableDescriptors) {
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -4342,7 +4534,8 @@ TEST(ChannelSchemaPayloadTest, DescriptorBackedTensorSchemaRejectsUnresolvableDe
 
   auto wrong_process = base_payload.value();
   ASSERT_NE(wrong_process.descriptor_at(0U), nullptr);
-  wrong_process.descriptor_at(0U)->local.process_id = static_cast<std::uint64_t>(::getpid()) + 1U;
+  wrong_process.descriptor_at(0U)->local.process_id =
+      static_cast<std::uint64_t>(holoscan::test::subprocess::process_id()) + 1U;
   emit_and_expect_receive_error(wrong_process, holoscan::ErrorCode::kReceiveError);
 
   auto empty_token = base_payload.value();
@@ -4683,3 +4876,463 @@ TEST(ChannelSchemaPayloadTest, WaitAndReceiveWakesOnDescriptorBackedTensorWithou
   ASSERT_FALSE(ready);
   EXPECT_EQ(ready.error().code, holoscan::ErrorCode::kTimeout);
 }
+
+namespace {
+
+using TripletPayload =
+    holoscan::schema::DescriptorFlatBufferPayloadFor<holoscan::test::channel::TensorTriplet>;
+using TripletEnvelope = holoscan::channel_internal::TensorSchemaRuntimeEnvelope<TripletPayload>;
+static_assert(TripletPayload::max_tensors == 3U);
+
+// Build valid canonical metadata for three equal host fields without retaining their backing.
+// Used by: FailedBundleReleasesExactlyTheUnacquiredClaimsAndRecovers and reservation rollback
+// tests.
+std::vector<std::byte> triplet_metadata() {
+  flatbuffers::FlatBufferBuilder builder;
+  const auto shape = builder.CreateVector(std::vector<std::int64_t>{2, 3});
+  const holoscan::schema::DLDataType dtype{holoscan::schema::DLDataTypeCode_kDLUInt, 8U, 1U};
+  const holoscan::schema::DLDevice device{holoscan::schema::DLDeviceType_kDLCPU, 0};
+  const auto strides = builder.CreateVector(std::vector<std::int64_t>{3, 1});
+  const auto tensor =
+      holoscan::schema::CreateTensor(builder, 0, shape, &dtype, &device, 2U, strides);
+  holoscan::test::channel::FinishTensorTripletBuffer(
+      builder, holoscan::test::channel::CreateTensorTriplet(builder, tensor, tensor, tensor));
+  const auto* first = reinterpret_cast<const std::byte*>(builder.GetBufferPointer());
+  return {first, first + builder.GetSize()};
+}
+
+// Locate the real sidecar descriptors in the runtime envelope without fabricated field storage.
+// Used by: triplet receive, terminal-sequence, and partial-reservation recovery tests.
+constexpr auto triplet_descriptor_offsets() {
+  constexpr auto first = offsetof(TripletEnvelope, payload) + offsetof(TripletPayload, descriptor) +
+                         offsetof(TripletPayload::descriptor_carriage_type, descriptors);
+  return std::array{first,
+                    first + sizeof(holoscan::PayloadDescriptor),
+                    first + 2U * sizeof(holoscan::PayloadDescriptor)};
+}
+
+// Forward to real bounded transport; change only the selected receive boundary.
+// Representative test: FailedBundleReleasesExactlyTheUnacquiredClaimsAndRecovers.
+class FaultingTripletSubscriber final
+    : public holoscan::channel_internal::TensorSchemaPayloadSubscriber {
+ public:
+  enum class Fault {
+    kNone,
+    kSecondField,
+    kAggregateBytes,
+    kEnvelopeVersion,
+    kZeroSequence,
+    kSchemaMetadata
+  };
+  explicit FaultingTripletSubscriber(
+      std::unique_ptr<holoscan::channel_internal::TensorSchemaPayloadSubscriber> inner)
+      : inner_(std::move(inner)) {
+    released.reserve(3U);
+  }
+  holoscan::expected<bool, holoscan::Error> has_samples() const override {
+    return inner_->has_samples();
+  }
+  bool has_publishers() const noexcept override { return inner_->has_publishers(); }
+  bool event_wake_enabled() const noexcept override { return inner_->event_wake_enabled(); }
+  void* wait_context_runtime() noexcept override { return inner_->wait_context_runtime(); }
+  holoscan::expected<std::uint64_t, holoscan::Error> attach_wait_set(void* set) override {
+    return inner_->attach_wait_set(set);
+  }
+  holoscan::expected<void, holoscan::Error> close_local_endpoint() noexcept override {
+    return inner_->close_local_endpoint();
+  }
+  holoscan::expected<holoscan::channel_internal::TensorSchemaPayloadReceiveGuard, holoscan::Error>
+  receive_payload(std::span<std::byte> bytes) override {
+    auto received = inner_->receive_payload(bytes);
+    if (!received)
+      return holoscan::make_unexpected(std::move(received).error());
+    std::memcpy(&last, bytes.data(), sizeof(last));
+    // Poison failures above every future valid sequence. An eager facade sequence commit would
+    // then reject the valid recovery frame even after all backing has been reclaimed.
+    if (fault != Fault::kNone)
+      last.metadata.sequence = std::numeric_limits<std::uint64_t>::max();
+    if (fault == Fault::kAggregateBytes)
+      --last.metadata.byte_size;
+    if (fault == Fault::kEnvelopeVersion)
+      ++last.metadata.version.major;
+    if (fault == Fault::kZeroSequence)
+      last.metadata.sequence = 0U;
+    if (fault == Fault::kSchemaMetadata) {
+      // Corrupt only FlatBuffer metadata; retain every real sidecar token for cleanup.
+      std::fill_n(last.payload.metadata.begin(), last.payload.metadata_size, std::byte{0xFF});
+    }
+    std::memcpy(bytes.data(), &last, sizeof(last));
+    acquired = 0U;
+    released.clear();
+    return received;
+  }
+  holoscan::expected<holoscan::Tensor, holoscan::Error> acquire_tensor(
+      const holoscan::PayloadDescriptor& descriptor) override {
+    if (fault == Fault::kSecondField && acquired == 1U)
+      return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kNotFound});
+    auto tensor = inner_->acquire_tensor(descriptor);
+    if (tensor)
+      ++acquired;
+    return tensor;
+  }
+  holoscan::expected<holoscan::Tensor, holoscan::Error> import_buffer_handle_tensor(
+      const holoscan::PayloadDescriptor& descriptor, const holoscan::TensorViewMetadata& metadata,
+      std::uint32_t index) override {
+    return inner_->import_buffer_handle_tensor(descriptor, metadata, index);
+  }
+  holoscan::expected<void, holoscan::Error> validate_field_descriptor(
+      std::uint32_t index, const holoscan::TensorViewMetadata& metadata,
+      const holoscan::PayloadDescriptor& descriptor) const noexcept override {
+    return inner_->validate_field_descriptor(index, metadata, descriptor);
+  }
+  void release_recipient_claim(const holoscan::PayloadDescriptor& descriptor) noexcept override {
+    released.push_back(descriptor.local.token);
+    inner_->release_recipient_claim(descriptor);
+  }
+  void release_payload_loan() noexcept override { inner_->release_payload_loan(); }
+  Fault fault{Fault::kNone};
+  TripletEnvelope last{};
+  std::uint32_t acquired{};
+  std::vector<std::uint64_t> released;
+
+ private:
+  std::unique_ptr<holoscan::channel_internal::TensorSchemaPayloadSubscriber> inner_;
+};
+
+// Supply catalog-style sequencing over real manual transport and inject persistent terminal errors.
+// Representative test: SequenceProposalFailureReturnsEveryReservedFieldAndRemainsTerminal.
+class SequenceRejectingTripletPublisher final
+    : public holoscan::channel_internal::TensorSchemaPayloadPublisher {
+ public:
+  explicit SequenceRejectingTripletPublisher(
+      std::unique_ptr<holoscan::channel_internal::TensorSchemaPayloadPublisher> inner)
+      : inner_(std::move(inner)) {}
+  holoscan::expected<holoscan::channel_internal::TensorSchemaPayloadReservation, holoscan::Error>
+  reserve_tensors(std::span<const holoscan::Tensor> tensors, bool direct) override {
+    return inner_->reserve_tensors(tensors, direct);
+  }
+  holoscan::expected<std::uint32_t, holoscan::Error> publish_payload(
+      std::span<const std::byte> bytes,
+      holoscan::channel_internal::TensorSchemaPayloadReservation reservation,
+      holoscan::SampleMetadata metadata) override {
+    ++published;
+    auto sent = inner_->publish_payload(bytes, std::move(reservation), metadata);
+    if (sent)
+      ++sequence_;
+    return sent;
+  }
+  holoscan::expected<std::uint64_t, holoscan::Error> next_operation_sequence()
+      const noexcept override {
+    ++proposal_calls;
+    if (reject)
+      return holoscan::make_unexpected(holoscan::Error{rejection_code});
+    return sequence_;
+  }
+  void release_tensor(
+      holoscan::channel_internal::TensorSchemaPayloadReservation reservation) noexcept override {
+    ++released;
+    inner_->release_tensor(std::move(reservation));
+  }
+  holoscan::expected<void, holoscan::Error> update_connections() noexcept override {
+    return inner_->update_connections();
+  }
+  bool has_subscribers() const noexcept override { return inner_->has_subscribers(); }
+  holoscan::expected<holoscan::MemoryBuffer::Options, holoscan::Error> tensor_memory_options()
+      const override {
+    return inner_->tensor_memory_options();
+  }
+  // The real manual transport carries the envelope; this adapter supplies its sequence authority.
+  bool reject{true};
+  holoscan::ErrorCode rejection_code{holoscan::ErrorCode::kResourceExhausted};
+  mutable std::uint32_t proposal_calls{};
+  std::uint32_t released{}, published{};
+
+ private:
+  std::uint64_t sequence_{1U};
+  std::unique_ptr<holoscan::channel_internal::TensorSchemaPayloadPublisher> inner_;
+};
+
+// Select one failed admission/acquisition stage over real bounded triplet transport.
+// Representative test: FailedBundleReleasesExactlyTheUnacquiredClaimsAndRecovers.
+class TripletReceiveRecoveryTest : public testing::TestWithParam<FaultingTripletSubscriber::Fault> {
+};
+
+// REQ: CHAN-177
+// REQ: EXTERNAL-010
+TEST_P(TripletReceiveRecoveryTest, FailedBundleReleasesExactlyTheUnacquiredClaimsAndRecovers) {
+  // Key setup: reject before acquisition or at field two using one-slot real sidecar transport.
+  //   facade --> sequencer[enabled] --> manual sidecar --> faulting subscriber --> facade
+  auto runtime = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto options = make_options(holoscan::ChannelQueuePolicy::kBlocking);
+  options.max_subscriber_queue_depth = options.subscriber_queue_depth = 1U;
+  options.max_subscriber_borrowed_samples = options.max_borrowed_samples = 1U;
+  const auto channel = make_unique_channel_name();
+  const auto offsets = triplet_descriptor_offsets();
+  auto raw_publisher =
+      holoscan::detail::RuntimeChannelBindingAccess::create_tensor_schema_publisher(
+          *runtime, channel, sizeof(TripletEnvelope), offsets, options);
+  auto raw_subscriber =
+      holoscan::detail::RuntimeChannelBindingAccess::create_tensor_schema_subscriber(
+          *runtime, channel, sizeof(TripletEnvelope), 3U, options);
+  ASSERT_TRUE(raw_publisher);
+  ASSERT_TRUE(raw_subscriber);
+  auto injected = std::make_unique<FaultingTripletSubscriber>(std::move(*raw_subscriber));
+  auto* probe = injected.get();
+  probe->fault = GetParam();
+  auto subscriber =
+      holoscan::detail::RuntimeChannelBindingAccess::bind_tensor_schema_subscriber<TripletPayload>(
+          std::move(injected), true);
+  auto sequenced = std::make_unique<SequenceRejectingTripletPublisher>(std::move(*raw_publisher));
+  sequenced->reject = false;
+  auto publisher =
+      holoscan::detail::RuntimeChannelBindingAccess::bind_tensor_schema_publisher<TripletPayload>(
+          std::move(sequenced), true);
+  ASSERT_TRUE(
+      wait_until([&] { return publisher.update_connections() && publisher.has_subscribers(); },
+                 std::chrono::seconds{2}));
+  const auto metadata = triplet_metadata();
+  auto destroyed = std::make_shared<std::atomic<int>>(0);
+  // Four failed bundles exceed the finite queue/import inventory without leaking any backing.
+  for (int round = 0; round < 4; ++round) {
+    std::array<void*, 3U> data{};
+    {
+      const std::array tensors{make_counting_tensor(destroyed, &data[0], 11U),
+                               make_counting_tensor(destroyed, &data[1], 22U),
+                               make_counting_tensor(destroyed, &data[2], 33U)};
+      auto sent = publisher.emit(metadata, tensors);
+      ASSERT_TRUE(sent) << holoscan::runtime_error_message(sent.error());
+      ASSERT_EQ(*sent, 1U);
+    }
+    auto failed = subscriber.receive_tensors();
+    ASSERT_FALSE(failed);
+    const bool partial = GetParam() == FaultingTripletSubscriber::Fault::kSecondField;
+    const auto expected_error =
+        GetParam() == FaultingTripletSubscriber::Fault::kSchemaMetadata
+            ? holoscan::ErrorCode::kCodecError
+            : (partial ? holoscan::ErrorCode::kNotFound : holoscan::ErrorCode::kProtocolError);
+    EXPECT_EQ(failed.error().code, expected_error);
+    // Key assertion: acquired owners drop normally; each remaining exact claim releases once,
+    // and no partial sample or poisoned sequence survives to prevent bounded recovery.
+    EXPECT_EQ(probe->acquired, partial ? 1U : 0U);
+    ASSERT_EQ(probe->released.size(), partial ? 2U : 3U);
+    const std::size_t first = partial ? 1U : 0U;
+    for (std::size_t index = first; index < 3U; ++index)
+      EXPECT_EQ(probe->released[index - first],
+                probe->last.payload.descriptor_at(index)->local.token);
+    EXPECT_EQ(destroyed->load(), 3 * (round + 1));
+  }
+  probe->fault = FaultingTripletSubscriber::Fault::kNone;
+  std::array<void*, 3U> data{};
+  {
+    const std::array tensors{make_counting_tensor(destroyed, &data[0], 41U),
+                             make_counting_tensor(destroyed, &data[1], 42U),
+                             make_counting_tensor(destroyed, &data[2], 43U)};
+    ASSERT_TRUE(publisher.emit(metadata, tensors));
+  }
+  {
+    auto recovered = subscriber.receive_tensors();
+    ASSERT_TRUE(recovered) << holoscan::runtime_error_message(recovered.error());
+    EXPECT_EQ(recovered->sample_metadata.sequence, 5U);
+    for (std::size_t index = 0U; index < 3U; ++index) {
+      EXPECT_EQ(recovered->tensors[index].data(), data[index]);
+      EXPECT_EQ(static_cast<const std::uint8_t*>(recovered->tensors[index].data())[0], 41U + index);
+    }
+  }
+  EXPECT_EQ(destroyed->load(), 15);
+}
+INSTANTIATE_TEST_SUITE_P(PartialAndEnvelope, TripletReceiveRecoveryTest,
+                         testing::Values(FaultingTripletSubscriber::Fault::kSecondField,
+                                         FaultingTripletSubscriber::Fault::kAggregateBytes,
+                                         FaultingTripletSubscriber::Fault::kEnvelopeVersion,
+                                         FaultingTripletSubscriber::Fault::kZeroSequence,
+                                         FaultingTripletSubscriber::Fault::kSchemaMetadata),
+                         [](const testing::TestParamInfo<FaultingTripletSubscriber::Fault>& info) {
+                           switch (info.param) {
+                             case FaultingTripletSubscriber::Fault::kSecondField:
+                               return "SecondField";
+                             case FaultingTripletSubscriber::Fault::kAggregateBytes:
+                               return "AggregateBytes";
+                             case FaultingTripletSubscriber::Fault::kEnvelopeVersion:
+                               return "EnvelopeVersion";
+                             case FaultingTripletSubscriber::Fault::kZeroSequence:
+                               return "ZeroSequence";
+                             case FaultingTripletSubscriber::Fault::kSchemaMetadata:
+                               return "SchemaMetadata";
+                             case FaultingTripletSubscriber::Fault::kNone:
+                               return "None";
+                           }
+                           return "Unknown";
+                         });
+
+// Persistent errors are the categories the real catalog sequencer can produce.
+// Representative test: SequenceProposalFailureReturnsEveryReservedFieldAndRemainsTerminal.
+class SequenceProposalTerminalTest : public testing::TestWithParam<holoscan::ErrorCode> {};
+
+// REQ: CHAN-108
+// REQ: CHAN-178
+TEST_P(SequenceProposalTerminalTest,
+       SequenceProposalFailureReturnsEveryReservedFieldAndRemainsTerminal) {
+  // Key setup: reserve three real sidecar fields before rejecting operation-sequence authority.
+  //   facade --> sequencer[closed/exhausted] --> manual sidecar; subscriber observes no data
+  auto runtime = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto options = make_options(holoscan::ChannelQueuePolicy::kBlocking);
+  options.max_subscriber_queue_depth = options.subscriber_queue_depth = 1U;
+  const auto channel = make_unique_channel_name();
+  const auto offsets = triplet_descriptor_offsets();
+  auto raw_publisher =
+      holoscan::detail::RuntimeChannelBindingAccess::create_tensor_schema_publisher(
+          *runtime, channel, sizeof(TripletEnvelope), offsets, options);
+  auto raw_subscriber =
+      holoscan::detail::RuntimeChannelBindingAccess::create_tensor_schema_subscriber(
+          *runtime, channel, sizeof(TripletEnvelope), 3U, options);
+  ASSERT_TRUE(raw_publisher);
+  ASSERT_TRUE(raw_subscriber);
+  auto injected = std::make_unique<SequenceRejectingTripletPublisher>(std::move(*raw_publisher));
+  auto* probe = injected.get();
+  probe->rejection_code = GetParam();
+  auto publisher =
+      holoscan::detail::RuntimeChannelBindingAccess::bind_tensor_schema_publisher<TripletPayload>(
+          std::move(injected), true);
+  auto subscriber =
+      holoscan::detail::RuntimeChannelBindingAccess::bind_tensor_schema_subscriber<TripletPayload>(
+          std::move(*raw_subscriber), true);
+  ASSERT_TRUE(
+      wait_until([&] { return publisher.update_connections() && publisher.has_subscribers(); },
+                 std::chrono::seconds{2}));
+  const auto metadata = triplet_metadata();
+  auto destroyed = std::make_shared<std::atomic<int>>(0);
+  for (int round = 0; round < 4; ++round) {
+    std::array<void*, 3U> data{};
+    {
+      const std::array tensors{make_counting_tensor(destroyed, &data[0], 11U),
+                               make_counting_tensor(destroyed, &data[1], 22U),
+                               make_counting_tensor(destroyed, &data[2], 33U)};
+      auto failed = publisher.emit(metadata, tensors);
+      ASSERT_FALSE(failed);
+      EXPECT_EQ(failed.error().code, GetParam());
+    }
+    EXPECT_EQ(probe->published, 0U);
+    EXPECT_EQ(probe->released, static_cast<std::uint32_t>(round + 1));
+    EXPECT_EQ(destroyed->load(), 3 * (round + 1));
+    auto empty = subscriber.has_samples();
+    ASSERT_TRUE(empty);
+    EXPECT_FALSE(*empty);
+  }
+  // Key assertion: cleanup returns every reservation before the original terminal error is
+  // reported. Retrying cannot turn a closed or exhausted backend into a successful publication.
+  {
+    std::array<void*, 3U> data{};
+    const std::array tensors{make_counting_tensor(destroyed, &data[0], 51U),
+                             make_counting_tensor(destroyed, &data[1], 52U),
+                             make_counting_tensor(destroyed, &data[2], 53U)};
+    auto terminal = publisher.emit(metadata, tensors);
+    ASSERT_FALSE(terminal);
+    EXPECT_EQ(terminal.error().code, GetParam());
+  }
+  EXPECT_EQ(probe->proposal_calls, 5U);
+  EXPECT_EQ(probe->published, 0U);
+  EXPECT_EQ(probe->released, 5U);
+  EXPECT_EQ(destroyed->load(), 15);
+  auto empty = subscriber.has_samples();
+  ASSERT_TRUE(empty);
+  EXPECT_FALSE(*empty);
+}
+INSTANTIATE_TEST_SUITE_P(ClosedAndExhausted, SequenceProposalTerminalTest,
+                         testing::Values(holoscan::ErrorCode::kClosed,
+                                         holoscan::ErrorCode::kResourceExhausted),
+                         [](const testing::TestParamInfo<holoscan::ErrorCode>& info) {
+                           return info.param == holoscan::ErrorCode::kClosed ? "Closed"
+                                                                             : "Exhausted";
+                         });
+
+// REQ: CHAN-178
+// REQ: EXTERNAL-010
+TEST(ChannelSchemaPayloadTest, PartialLocalReservationReturnsEarlierFieldsBeforeCapacityRecovery) {
+  auto runtime = holoscan::ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto options = make_options(holoscan::ChannelQueuePolicy::kBlocking);
+  options.max_subscriber_queue_depth = options.subscriber_queue_depth = 1U;
+  const auto channel = make_unique_channel_name();
+  const auto offsets = triplet_descriptor_offsets();
+  auto raw_publisher =
+      holoscan::detail::RuntimeChannelBindingAccess::create_tensor_schema_publisher(
+          *runtime, channel, sizeof(TripletEnvelope), offsets, options);
+  auto raw_subscriber =
+      holoscan::detail::RuntimeChannelBindingAccess::create_tensor_schema_subscriber(
+          *runtime, channel, sizeof(TripletEnvelope), 3U, options);
+  ASSERT_TRUE(raw_publisher);
+  ASSERT_TRUE(raw_subscriber);
+  auto* reservations = raw_publisher->get();
+  auto sequenced = std::make_unique<SequenceRejectingTripletPublisher>(std::move(*raw_publisher));
+  auto* probe = sequenced.get();
+  probe->reject = false;
+  auto publisher =
+      holoscan::detail::RuntimeChannelBindingAccess::bind_tensor_schema_publisher<TripletPayload>(
+          std::move(sequenced), true);
+  auto subscriber =
+      holoscan::detail::RuntimeChannelBindingAccess::bind_tensor_schema_subscriber<TripletPayload>(
+          std::move(*raw_subscriber), true);
+  ASSERT_TRUE(
+      wait_until([&] { return publisher.update_connections() && publisher.has_subscribers(); },
+                 std::chrono::seconds{2}));
+  // Key setup: real capacity is (queued 1 + materializing 1 + staging 1) * 3 fields = 9.
+  // Eight one-field reservations leave exactly one record: field zero succeeds, field one fails.
+  //   held[8 records] + facade[reserve 0, fail 1] --> sidecar[9 records] --> subscriber
+  std::array<holoscan::channel_internal::TensorSchemaPayloadReservation, 8U> held{};
+  auto held_destroyed = std::make_shared<std::atomic<int>>(0);
+  for (auto& retained : held) {
+    void* data{};
+    const std::array tensor{make_counting_tensor(held_destroyed, &data, 7U)};
+    auto reserved = reservations->reserve_tensors(tensor, true);
+    ASSERT_TRUE(reserved) << holoscan::runtime_error_message(reserved.error());
+    retained = std::move(*reserved);
+  }
+  auto destroyed = std::make_shared<std::atomic<int>>(0);
+  const auto metadata = triplet_metadata();
+  for (int round = 0; round < 4; ++round) {
+    {
+      std::array<void*, 3U> data{};
+      const std::array tensors{make_counting_tensor(destroyed, &data[0], 11U),
+                               make_counting_tensor(destroyed, &data[1], 22U),
+                               make_counting_tensor(destroyed, &data[2], 33U)};
+      auto failed = publisher.emit(metadata, tensors);
+      ASSERT_FALSE(failed);
+      EXPECT_EQ(failed.error().code, holoscan::ErrorCode::kResourceExhausted);
+      EXPECT_EQ(failed.error().message, "Tensor sidecar store is full");
+    }
+    // Key assertion: the earlier field is released before failure returns, and no sequence
+    // proposal or transport submission occurs. Repetition cannot silently leak the last record.
+    EXPECT_EQ(destroyed->load(), 3 * (round + 1));
+    EXPECT_EQ(held_destroyed->load(), 0);
+    EXPECT_EQ(probe->proposal_calls, 0U);
+    EXPECT_EQ(probe->published, 0U);
+    auto empty = subscriber.has_samples();
+    ASSERT_TRUE(empty);
+    EXPECT_FALSE(*empty);
+  }
+  for (auto& retained : held)
+    reservations->release_tensor(std::move(retained));
+  EXPECT_EQ(held_destroyed->load(), 8);
+  std::array<void*, 3U> data{};
+  {
+    const std::array tensors{make_counting_tensor(destroyed, &data[0], 61U),
+                             make_counting_tensor(destroyed, &data[1], 62U),
+                             make_counting_tensor(destroyed, &data[2], 63U)};
+    ASSERT_TRUE(publisher.emit(metadata, tensors));
+  }
+  {
+    auto recovered = subscriber.receive_tensors();
+    ASSERT_TRUE(recovered) << holoscan::runtime_error_message(recovered.error());
+    EXPECT_EQ(probe->proposal_calls, 1U);
+    EXPECT_EQ(recovered->sample_metadata.sequence, 1U);
+    for (std::size_t index = 0U; index < data.size(); ++index) {
+      EXPECT_EQ(recovered->tensors[index].data(), data[index]);
+      EXPECT_EQ(static_cast<const std::uint8_t*>(recovered->tensors[index].data())[0], 61U + index);
+    }
+  }
+  EXPECT_EQ(destroyed->load(), 15);
+}
+
+}  // namespace

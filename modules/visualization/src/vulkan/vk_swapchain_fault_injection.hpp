@@ -60,10 +60,28 @@ struct SwapchainFaultInjection {
   /// makes an image-count-changing recreation deterministic — the driver may still return
   /// the same total count, so tests must read back image_count() rather than assume.
   uint32_t bump_next_recreate_image_count = 0;
+  /// While set, every recreate() sees the surface report no fixed extent (currentExtent =
+  /// 0xFFFFFFFF), as on Wayland: the automatic recovery inside acquire()/present() then fails
+  /// with kOutOfDate, and only an explicit resize() with the window's framebuffer extent
+  /// recreates the swapchain. Sticky until cleared. Pair it with skip_next_acquire_with_result
+  /// to model a Wayland swapchain the driver reports out of date.
+  bool force_unknown_surface_extent = false;
+  /// Skip the next vkAcquireNextImageKHR call entirely and use this VkResult instead (0 = off).
+  /// Nothing was acquired, so the semaphores and images are genuinely untouched; with
+  /// kVkErrorOutOfDate it runs acquire()'s own out-of-date recovery.
+  int32_t skip_next_acquire_with_result = 0;
+  /// Fail the next N automatic recoveries (inside acquire()/present()) with kBackpressured
+  /// before they drain anything, as when the recovery drain times out: the swapchain is left
+  /// as it was, and a present() that triggered the recovery has already consumed its frame.
+  uint32_t backpressure_next_auto_resize = 0;
   /// After the next real vkGetSwapchainTimingPropertiesEXT, replace its VkResult with this
   /// value (0 = off). The query genuinely ran; only the result interpretation changes — the
   /// honest model for VK_NOT_READY, which a driver returns on its own schedule.
   int32_t override_next_timing_properties_result = 0;
+  /// While set, every present-fence retirement wait (in destroy() and resize()) returns
+  /// kBackpressured without waiting, as when the presentation engine never releases a queued
+  /// present. Nothing is destroyed, so the swapchain stays intact. Sticky until cleared.
+  bool backpressure_present_fence_waits = false;
 };
 
 /// Numeric VkResult twins so tests need no Vulkan headers.

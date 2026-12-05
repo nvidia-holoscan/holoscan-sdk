@@ -5,12 +5,16 @@
 
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 #include "run_session_internal.hpp"
 
+#include <vector>
+
 #include "compiler/execution_plan_lookup.hpp"
 #include "core/diagnostic_reporting.hpp"
+#include "runtime_gpu_resident_graph.hpp"
 #include "runtime_test_controls.hpp"
 
 namespace holoscan::detail {
@@ -39,6 +43,16 @@ namespace holoscan::detail {
   }
   return true;
 }
+
+namespace {
+
+// The Runtime service named by freshness-reconcile diagnostics, which run between activations
+// rather than inside an Operator callback.
+constexpr std::string_view kFreshnessReconcile = "freshness_reconcile";
+// The Runtime service named when a frozen witness cannot be ingested into its input selector.
+constexpr std::string_view kInputIngest = "input_ingest";
+
+}  // namespace
 
 // The reserve, evict, promote, and retry sequence is one hot ownership-transfer transaction.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -101,7 +115,7 @@ namespace holoscan::detail {
       std::int64_t promoted_capture_ns = 0;
       if (!synchronize_temporal_payload_claims(
               state, slot, &promoted, &reservation, &promoted_capture_ns)) {
-        append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+        append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, nullptr);
         return false;
       }
       // The release is only half the trade. If it promoted nothing, the successor this eviction
@@ -111,7 +125,7 @@ namespace holoscan::detail {
       slot.freshness_promoted_this_round = promoted != 0U;
       slot.freshness_promoted_capture_ns = promoted_capture_ns;
       if (promoted != 1U) {
-        append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+        append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, nullptr);
         return false;
       }
       if (slot.nontrigger_prerequisite || slot.drop_oldest_drain) {
@@ -125,7 +139,7 @@ namespace holoscan::detail {
       // Channel and selector ownership now agree on the promoted successor. Only after that
       // irreversible commit may the auxiliary process-local retry propagate an error.
       if (auto retried = state.channels->retry_after_freshness_handoff(); !retried) {
-        append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+        append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, &retried.error());
         return false;
       }
       --refill_credit;
@@ -157,7 +171,7 @@ namespace holoscan::detail {
     // port cannot depend on new traffic to revisit already-staged work.
     auto recovered = state.channels->recover_abandoned_freshness_reservation(slot.input);
     if (!recovered) {
-      append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+      append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, &recovered.error());
       return false;
     }
     if (!*recovered) {
@@ -173,7 +187,7 @@ namespace holoscan::detail {
       // The preallocated scratch cannot hold what the selector retains. This is the same
       // failure synchronize_temporal_payload_claims treats as terminal, so it fails the same
       // way here rather than being indistinguishable from an idle selector.
-      append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+      append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, &claims.error());
       return false;
     }
     // Zero retained records means the ordinary ingest path will admit the staged sample without
@@ -211,13 +225,13 @@ namespace holoscan::detail {
                                                                         : clock->next_wake();
     };
     const auto reuse_retained = reuse_retained_record();
-    std::optional<TimePoint> reuse_cache_witness;
+    std::optional<TimePoint> eviction_witness;
     if (reuse_retained && !slot.upcoming_clock_freshness &&
         (selector != InputSelectorKind::kLatestWithin ||
          slot.selector.plan().cache_capacity != 1U || slot.selector.retained_count() == 0U)) {
       auto staged = state.channels->staged_reuse_replacement_candidate(slot.input, *reuse_retained);
       if (!staged) {
-        append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+        append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, &staged.error());
         return false;
       }
       if (staged->has_value()) {
@@ -226,7 +240,8 @@ namespace holoscan::detail {
         if (!witness_reference && slot.witness_port) {
           auto observed = state.channels->input_terminal_observed(slot.witness_port);
           if (!observed) {
-            append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+            append_input_binding_failure(
+                slot.owner, slot.witness_port, kFreshnessReconcile, &observed.error());
             return false;
           }
           trigger_terminal = *observed;
@@ -260,7 +275,7 @@ namespace holoscan::detail {
                                      slot.channel_payload_claims.end(),
                                      *reuse_retained);
         if (prior == slot.channel_payload_claims.end()) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, nullptr);
           return false;
         }
         auto selector_reservation = slot.selector.reserve_reuse_replacement(*reuse_retained);
@@ -275,7 +290,8 @@ namespace holoscan::detail {
             count_phase(RuntimePhaseCounter::kTemporalRetentionDeclinedEvictionRefused);
             continue;
           }
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(
+              slot.owner, slot.input, kFreshnessReconcile, &replaced.error());
           return false;
         }
         selector_reservation->commit();
@@ -293,7 +309,8 @@ namespace holoscan::detail {
         // agree. Only after that commit may the auxiliary process-local retry propagate an
         // error; otherwise reservation rollback would restore metadata for the replaced payload.
         if (auto retried = state.channels->retry_after_freshness_handoff(); !retried) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(
+              slot.owner, slot.input, kFreshnessReconcile, &retried.error());
           return false;
         }
         --refill_credit;
@@ -308,7 +325,8 @@ namespace holoscan::detail {
       auto refill_candidate =
           state.channels->has_freshness_refill_candidate(slot.input, *reuse_retained, false);
       if (!refill_candidate) {
-        append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+        append_input_binding_failure(
+            slot.owner, slot.input, kFreshnessReconcile, &refill_candidate.error());
         return false;
       }
       if (*refill_candidate) {
@@ -317,7 +335,8 @@ namespace holoscan::detail {
         if (!witness_reference && slot.witness_port) {
           auto observed = state.channels->input_terminal_observed(slot.witness_port);
           if (!observed) {
-            append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+            append_input_binding_failure(
+                slot.owner, slot.witness_port, kFreshnessReconcile, &observed.error());
             return false;
           }
           trigger_terminal = *observed;
@@ -352,7 +371,8 @@ namespace holoscan::detail {
         auto reservation = state.channels->reserve_freshness_refill(
             slot.input, *reuse_retained, witness_reference, selection_mode);
         if (!reservation) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(
+              slot.owner, slot.input, kFreshnessReconcile, &reservation.error());
           return false;
         }
         if (!reservation->has_value()) {
@@ -383,11 +403,11 @@ namespace holoscan::detail {
         std::int64_t promoted_capture_ns = 0;
         if (!synchronize_temporal_payload_claims(
                 state, slot, &promoted, &**reservation, &promoted_capture_ns)) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, nullptr);
           return false;
         }
         if (promoted != 1U) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, nullptr);
           return false;
         }
         selector_reservation->commit();
@@ -407,7 +427,8 @@ namespace holoscan::detail {
         // otherwise the selector reservation destructor would restore metadata for a payload
         // that Channel already replaced.
         if (auto retried = state.channels->retry_after_freshness_handoff(); !retried) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(
+              slot.owner, slot.input, kFreshnessReconcile, &retried.error());
           return false;
         }
         --refill_credit;
@@ -448,7 +469,7 @@ namespace holoscan::detail {
         slot.selector.plan().cache_capacity == 1U) {
       auto staged = state.channels->staged_reuse_replacement_candidate(slot.input, retained);
       if (!staged) {
-        append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+        append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, &staged.error());
         return false;
       }
       if (staged->has_value()) {
@@ -461,7 +482,7 @@ namespace holoscan::detail {
         const auto prior = std::find(
             slot.channel_payload_claims.begin(), slot.channel_payload_claims.end(), retained);
         if (prior == slot.channel_payload_claims.end()) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(slot.owner, slot.input, kFreshnessReconcile, nullptr);
           return false;
         }
         auto selector_reservation = slot.selector.reserve_cache_replacement(retained);
@@ -476,7 +497,8 @@ namespace holoscan::detail {
             count_phase(RuntimePhaseCounter::kTemporalRetentionDeclinedEvictionRefused);
             continue;
           }
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(
+              slot.owner, slot.input, kFreshnessReconcile, &replaced.error());
           return false;
         }
         selector_reservation->commit();
@@ -491,7 +513,8 @@ namespace holoscan::detail {
         }
         slot.channel_payload_claims.erase(prior);
         if (auto retried = state.channels->retry_after_freshness_handoff(); !retried) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+          append_input_binding_failure(
+              slot.owner, slot.input, kFreshnessReconcile, &retried.error());
           return false;
         }
         --refill_credit;
@@ -503,17 +526,25 @@ namespace holoscan::detail {
     auto refill_candidate = state.channels->has_freshness_refill_candidate(
         slot.input, retained, slot.drop_oldest_drain);
     if (!refill_candidate) {
-      append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", slot.owner);
+      append_input_binding_failure(
+          slot.owner, slot.input, kFreshnessReconcile, &refill_candidate.error());
       return false;
     }
     if (!*refill_candidate) {
       count_phase(RuntimePhaseCounter::kTemporalRetentionDeclinedNotSuperseded);
       continue;
     }
-    if (reuse_retained && selector == InputSelectorKind::kLatestWithin &&
-        slot.selector.plan().cache_capacity == 1U && slot.selector.retained_count() != 0U) {
-      reuse_cache_witness = relevant_witness();
-      if (!reuse_cache_witness) {
+    // A clock-fenced drain must choose its finite refill cut for the actual firing, never for
+    // a speculative earlier floor. Otherwise a delayed prefix can outlive that floor and hide
+    // newer survivors from a later coalesced firing. Resolve only after finding a replacement;
+    // idle selectors and the other freshness paths pay no additional witness lookup.
+    if (slot.tick_fenced ||
+        (reuse_retained && selector == InputSelectorKind::kLatestWithin &&
+         slot.selector.plan().cache_capacity == 1U && slot.selector.retained_count() != 0U)) {
+      eviction_witness = relevant_witness();
+      if (!eviction_witness) {
+        // This counter also includes a tick-fenced drain waiting for its witness, before any
+        // above-floor comparison is possible. It is a declined attempt, not evidence of queue loss.
         count_phase(RuntimePhaseCounter::kTemporalRetentionDeclinedAboveFloor);
         continue;
       }
@@ -521,7 +552,7 @@ namespace holoscan::detail {
     // Computed at most once per round, and only for a selector that has already earned an
     // possible eviction. Hoisting it above the loop would read every clock on every dispatch
     // iteration even when no selector retains a payload, which is the common case.
-    if (!reuse_cache_witness && !floor_known) {
+    if (!eviction_witness && !floor_known) {
       if (!witness_reference_floor(state, floor)) {
         slot.freshness_gate_inert_this_round = false;
         // A clock that cannot be read leaves the round's witnesses unbounded. Declining costs a
@@ -533,10 +564,9 @@ namespace holoscan::detail {
       count_phase(floor ? RuntimePhaseCounter::kTemporalRetentionFloorResolved
                         : RuntimePhaseCounter::kTemporalRetentionFloorAbsent);
     }
-    const std::optional<TimePoint>& eviction_floor =
-        reuse_cache_witness ? reuse_cache_witness : floor;
+    const std::optional<TimePoint>& eviction_floor = eviction_witness ? eviction_witness : floor;
     // No floor means no witness is possible this round as seen from here, so the gate does not
-    // apply. A selector with a reuse fallback instead uses its exact relevant witness above.
+    // apply. Tick-fenced drains and reuse fallbacks use their exact relevant witness above.
     slot.freshness_gate_inert_this_round = !eviction_floor.has_value();
     // Reserve the record this eviction will admit, before releasing anything. Qualifying here
     // and admitting whatever staging holds by the time the promotion runs is unsound however
@@ -586,9 +616,12 @@ namespace holoscan::detail {
     auto reservation = state.channels->reserve_freshness_refill(
         slot.input, retained, eviction_floor, selection_mode, capture_absent_clock);
     if (!reservation) {
-      append_diagnostic(
-          reference_read.failed ? "RUNTIME_CLOCK_READ_FAILED" : "RUNTIME_PORT_BINDING_UNAVAILABLE",
-          slot.owner);
+      append_input_binding_failure(
+          slot.owner,
+          slot.input,
+          kFreshnessReconcile,
+          &reservation.error(),
+          reference_read.failed ? "RUNTIME_CLOCK_READ_FAILED" : "RUNTIME_PORT_BINDING_UNAVAILABLE");
       return false;
     }
     if (!reservation->has_value()) {
@@ -850,7 +883,7 @@ namespace holoscan::detail {
               return slot.owner == selector.owner;
             });
         if (aligned == state.aligned_selectors.end()) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", selector.owner);
+          append_input_binding_failure(selector.owner, selector.input, kInputIngest, nullptr);
           return false;
         }
         selector.end_of_stream_decision_pending =
@@ -860,7 +893,7 @@ namespace holoscan::detail {
                         [&](const PortId input) { return aligned->selector.queued(input) != 0U; });
         if (!aligned->selector.close_end_of_stream(selector.input,
                                                    candidate.witness.reference_time)) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", selector.owner);
+          append_input_binding_failure(selector.owner, selector.input, kInputIngest, nullptr);
           return false;
         }
       } else {
@@ -868,7 +901,7 @@ namespace holoscan::detail {
             selector.selector.plan().selector == InputSelectorKind::kBracketedWindow &&
             selector.selector.pending_window_count() != 0U;
         if (!selector.selector.close_end_of_stream()) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", selector.owner);
+          append_input_binding_failure(selector.owner, selector.input, kInputIngest, nullptr);
           return false;
         }
         selector.end_of_stream_decision_pending =
@@ -953,7 +986,7 @@ namespace holoscan::detail {
                            state.aligned_selectors.end(),
                            [&](const auto& slot) { return slot.owner == selector.owner; });
           if (aligned == state.aligned_selectors.end() || !aligned->selector.reset()) {
-            append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", selector.owner);
+            append_input_binding_failure(selector.owner, selector.input, kInputIngest, nullptr);
             return false;
           }
           for (auto& member : state.input_selectors) {
@@ -967,7 +1000,7 @@ namespace holoscan::detail {
             }
           }
         } else if (!selector.selector.reset()) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", selector.owner);
+          append_input_binding_failure(selector.owner, selector.input, kInputIngest, nullptr);
           return false;
         } else {
           selector.end_of_stream_received = false;
@@ -1048,7 +1081,7 @@ namespace holoscan::detail {
       selector.producer_epoch = sample.producer_epoch;
       consumed = true;
       if (!synchronize_temporal_payload_claims(state, selector.owner)) {
-        append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", selector.owner);
+        append_input_binding_failure(selector.owner, selector.input, kInputIngest, nullptr);
         return false;
       }
     }
@@ -1063,11 +1096,12 @@ namespace holoscan::detail {
       if (!selector.end_of_stream_received) {
         auto advanced = selector.selector.push_anchor(sample);
         if (!advanced) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", selector.owner);
+          append_input_binding_failure(
+              selector.owner, selector.input, kInputIngest, &advanced.error());
           return false;
         }
         if (!synchronize_temporal_payload_claims(state, selector.owner)) {
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", selector.owner);
+          append_input_binding_failure(selector.owner, selector.input, kInputIngest, nullptr);
           return false;
         }
       }
@@ -1091,7 +1125,12 @@ namespace holoscan::detail {
     const std::array unretained{sample};
     auto released = state.channels->retire_samples(candidate.witness.port, unretained);
     if (!released) {
-      append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE");
+      const std::size_t receiver = candidate.candidate.receiver_index;
+      append_input_binding_failure(
+          receiver < exec.operators().size() ? exec.operators()[receiver].vertex : VertexId{},
+          candidate.witness.port,
+          kInputIngest,
+          &released.error());
       return false;
     }
     candidate.trigger_pin_sample = sample;
@@ -1153,43 +1192,154 @@ namespace holoscan::detail {
   return input_arrival_can_activate(*trigger, instance.predicate_trigger, candidate.witness.port);
 }
 
+bool RunSessionState::defer_callback_terminal_failure(SourceId source,
+                                                      ReadinessErrorOrigin origin) const noexcept {
+  if (origin != ReadinessErrorOrigin::kTerminalFailure)
+    return false;
+  const auto row = std::ranges::find(plan_->readiness, source, &ReadinessPlanRecord::source_id);
+  return row != plan_->readiness.end() && row->binding.family == ReadinessBindingFamily::kCallback;
+}
+
 void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, ReadyRunState& state,
                                                        const PortBinding& binding,
-                                                       const Error& error) noexcept {
+                                                       const Error& error,
+                                                       ReadinessErrorOrigin origin,
+                                                       std::string_view service) noexcept {
+  if (defer_callback_terminal_failure(binding.source(), origin))
+    return;
   const auto terminal_diagnostic =
       state.channels != nullptr ? state.channels->terminal_diagnostic() : std::nullopt;
   VertexId vertex{};
+  bool gpu_resident_failure{};
   if (terminal_diagnostic) {
     vertex = state.channels->terminal_owner();
   } else {
     const auto receiver = state.coordinator->source_receiver(binding.source());
-    vertex = receiver && *receiver < exec.operators().size() ? exec.operators()[*receiver].vertex
-                                                             : VertexId{};
+    if (receiver && *receiver < exec.operators().size()) {
+      const auto& instance = exec.operators()[*receiver];
+      gpu_resident_failure = instance.gpu_resident_graph != nullptr;
+      // Sticky CUDA failures can originate on any stream in the context. This binding is an
+      // observation point, not evidence that its source operator caused the failure.
+      if (!instance.gpu_resident_graph || !instance.gpu_resident_graph->context_error_observed()) {
+        vertex = instance.vertex;
+      }
+    }
   }
-  const std::string_view fallback = channel_terminal_token(terminal_diagnostic);
+  const std::string_view fallback = gpu_resident_failure
+                                        ? "CUDA_GRAPH_GPU_RESIDENT_EXECUTION_FAILED"
+                                        : channel_terminal_token(terminal_diagnostic);
   const std::string_view token =
       terminal_diagnostic ? fallback : registered_token_or(error.message, fallback);
-  // The poll ran before any Operator callback; name the Runtime service that failed so the
-  // report is not mistaken for a compute failure on the owning Operator.
-  append_callback_diagnostic(token,
-                             vertex,
-                             "readiness_poll",
-                             error,
-                             RuntimeCallbackIdentity{.source = binding.source()},
-                             {},
-                             nullptr,
-                             ::holoscan::DiagnosticSeverity::kError,
-                             DiagnosticOperation::kRuntime);
+  // Name the Runtime poll or ingress service so this is not mistaken for an Operator compute
+  // failure. Callback terminal projections are audited after their active producers drain.
+  append_callback_diagnostic(
+      token,
+      vertex,
+      service,
+      error,
+      RuntimeCallbackIdentity{.source = binding.source()},
+      {},
+      nullptr,
+      ::holoscan::DiagnosticSeverity::kError,
+      DiagnosticOperation::kRuntime,
+      state.channels != nullptr ? state.channels->terminal_failure_capture() : nullptr);
+}
+
+namespace {
+struct CreditControlInvocation {
+  PortBinding* binding{};
+  TimePoint observed_at{};
+  bool condition{};
+  ReadinessErrorOrigin error_origin{ReadinessErrorOrigin::kOperation};
+};
+expected<void, Error> invoke_credit_control(void* state) noexcept {
+  auto& task = *static_cast<CreditControlInvocation*>(state);
+  return task.condition ? task.binding->poll(task.observed_at, &task.error_origin)
+                        : task.binding->poll_health(&task.error_origin);
+}
+}  // namespace
+
+// Data-credit admission controls destructive retrieval. Native health and due rising-Condition
+// rearm remain observable on the same owner without consuming another witness credit.
+[[nodiscard]] bool RunSessionState::observe_credit_controls(
+    GraphExec& exec, ReadyRunState& state, std::optional<std::uint32_t> current_execution_lane) {
+  const auto outstanding = state.coordinator->outstanding_count();
+  if (outstanding == 0U)
+    return true;
+  const bool globally_full = outstanding == state.coordinator->max_outstanding();
+  for (const auto& slot : state.credit_control_bindings) {
+    auto& binding = *slot.binding;
+    if (!globally_full) {
+      const auto credit = state.coordinator->source_credit_remaining(binding.source());
+      if (!credit) {
+        append_readiness_poll_diagnostic(
+            exec, state, binding, credit.error(), ReadinessErrorOrigin::kOperation);
+        static_cast<void>(cancel_ready_sources(state));
+        return false;
+      }
+      if (*credit != 0U)
+        continue;
+    }
+    if (current_execution_lane && *current_execution_lane != slot.target.execution_lane) {
+      append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH");
+      static_cast<void>(cancel_ready_sources(state));
+      return false;
+    }
+    CreditControlInvocation invocation{.binding = &binding, .condition = slot.condition};
+    auto visit_counter = RuntimePhaseCounter::kHeldCreditNativeHealthVisits;
+    if (slot.condition) {
+      const auto now = exec.now(slot.target.reference_clock);
+      if (!now || now->clock_id != slot.target.reference_clock) {
+        append_diagnostic("RUNTIME_CLOCK_READ_FAILED");
+        static_cast<void>(cancel_ready_sources(state));
+        return false;
+      }
+      invocation.observed_at = *now;
+      visit_counter = RuntimePhaseCounter::kHeldCreditConditionPollVisits;
+    }
+    expected<void, Error> observed;
+    count_phase(visit_counter);
+    if (current_execution_lane) {
+      observed = invoke_credit_control(&invocation);
+    } else {
+      count_phase(RuntimePhaseCounter::kReadinessPollDispatches);
+      observed = state.lanes->dispatch(
+          slot.target.execution_lane,
+          ExecutionLaneTask{.context = &invocation,
+                            .invoke = invoke_credit_control,
+                            .callback_context = RuntimeCallbackContext::kDispatcher});
+    }
+    if (!observed) {
+      append_readiness_poll_diagnostic(
+          exec, state, binding, observed.error(), invocation.error_origin);
+      static_cast<void>(cancel_ready_sources(state));
+      return false;
+    }
+  }
+  return true;
 }
 
 // Form the bounded activation snapshot, health disposition, and retirement obligations in one
 // pass so dispatch never observes a partially frozen candidate set.
+template <bool CooperativeWork>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] bool RunSessionState::freeze_ready_candidates(
     GraphExec& exec, ReadyRunState& state, std::optional<std::uint32_t> current_execution_lane) {
+#if defined(__linux__)
+  // One completed wait covers only this scan, including scans that return or stop early.
+  // Continuous unrelated work must never extend one old negative FD observation indefinitely.
+  const bool native_wait_covered = std::exchange(state.external_wait_coverage, false);
+  std::size_t native_wait_slot = 0U;
+#endif
+  state.poll_retry_required_this_round = true;
+  if constexpr (CooperativeWork) {
+    state.capacity_bound_poll_skips.clear();
+  }
   if (!exec.has_process_local_callback_owners()) {
     return true;
   }
+  // This prelude, the frozen-candidate record and the dispatcher freeze below are duplicated in
+  // freeze_causal_successor(); keep them in step. Shared helpers added calls to every activation.
   if (std::any_of(state.selection.frozen_candidates.begin(),
                   state.selection.frozen_candidates.end(),
                   [](const auto& candidate) { return !candidate.source_retired; })) {
@@ -1216,15 +1366,28 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
                                  state.channels->terminal_owner(),
                                  {},
                                  channel_status.error(),
-                                 {});
+                                 {},
+                                 {},
+                                 nullptr,
+                                 ::holoscan::DiagnosticSeverity::kError,
+                                 DiagnosticOperation::kRuntime,
+                                 state.channels->terminal_failure_capture());
       return false;
     }
+  }
+  if (!state.credit_control_bindings.empty() &&
+      !observe_credit_controls(exec, state, current_execution_lane))
+    return false;
+  if (CooperativeWork && !state.continuation_receivers.empty() &&
+      plan_->executable_factories.test_continuation_scan_control != nullptr) {
+    plan_->executable_factories.test_continuation_scan_control->before_scan();
   }
   std::size_t ingested_count = 0U;
   // Rewritten every round before any structural refusal, so diagnostics formed later in this
   // dispatcher iteration describe only the current attempt.
   state.freshness_reconciled_this_round = false;
   state.poll_incomplete_this_round = false;
+  state.poll_retry_required_this_round = false;
   for (auto& slot : state.input_selectors) {
     slot.freshness_evicted_this_round = false;
     slot.freshness_promoted_this_round = false;
@@ -1237,6 +1400,20 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
   }
   for (std::size_t binding_index = 0U; binding_index < state.bindings.size(); ++binding_index) {
     auto& binding = state.bindings[binding_index];
+    bool native_descriptor = false;
+    bool covered_negative = false;
+#if defined(__linux__)
+    if (native_wait_slot < state.external_wait_binding_indices.size() &&
+        state.external_wait_binding_indices[native_wait_slot] == binding_index) {
+      native_descriptor = true;
+      if (native_wait_covered) {
+        covered_negative = state.external_wait_identities[native_wait_slot].covers_negative(
+            binding->native_wait_identity(), state.external_wait[native_wait_slot + 1U].revents);
+      }
+      ++native_wait_slot;
+    }
+#endif
+
     // The coordinator bound is the sum of all source-local bounds. Once it is full, every
     // source already has its admitted prefix represented, so polling another binding can only
     // expose a successor that must remain behind that prefix. Freeze the deterministic minimum
@@ -1247,7 +1424,16 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
       // Both skips leave the successor unpolled, so they are the two ways an eviction can be
       // correct in its ordering argument and still cost the activation.
       count_phase(RuntimePhaseCounter::kReadinessPollSkippedByCoordinatorBound);
-      state.poll_incomplete_this_round = true;
+      if (!CooperativeWork || state.continuation_receivers.empty() ||
+          state.poll_retry_required_this_round) {
+        state.record_poll_retry();
+      } else {
+        for (std::size_t skipped = binding_index; skipped < state.bindings.size(); ++skipped) {
+          state.record_credit_poll_skip(skipped);
+          if (state.poll_retry_required_this_round)
+            break;
+        }
+      }
       break;
     }
     // A different source may leave room in the global bound while this binding's complete
@@ -1262,7 +1448,11 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
     }
     if (*source_credit == 0U) {
       count_phase(RuntimePhaseCounter::kReadinessPollSkippedBySourceCredit);
-      state.poll_incomplete_this_round = true;
+      if constexpr (CooperativeWork) {
+        state.record_credit_poll_skip(binding_index);
+      } else {
+        state.record_poll_retry();
+      }
       continue;
     }
     ReadyRunState::FreshnessBindingSlot* freshness = nullptr;
@@ -1286,12 +1476,29 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
         count_phase(RuntimePhaseCounter::kDirectContinuationPollElisions);
       }
     }
+    if (state.long_park_ended_at_cap) {
+      binding->probe_stalled_progress();
+    }
     const std::optional<PortBindingPollTarget> target =
         direct_continuation_poll_elided ? std::nullopt : binding->poll_target();
     if (!target) {
       count_phase(RuntimePhaseCounter::kReadinessPollSkippedByNoTarget);
     }
-    if (target) {
+    if (target && covered_negative) {
+      // Eliding native observation does not elide asynchronous failure or drain/ingest below.
+      const auto status = binding->terminal_status();
+      if (!status) {
+        append_readiness_poll_diagnostic(
+            exec, state, *binding, status.error(), ReadinessErrorOrigin::kTerminalFailure);
+        static_cast<void>(cancel_ready_sources(state));
+        return false;
+      }
+      count_phase(RuntimePhaseCounter::kNativeReadinessObservationElisions);
+    }
+    if (target && !covered_negative) {
+      if (native_descriptor) {
+        count_phase(RuntimePhaseCounter::kNativeReadinessObservations);
+      }
       auto observed_at = exec.now(target->reference_clock);
       if (!observed_at || observed_at->clock_id != target->reference_clock) {
         append_diagnostic("RUNTIME_CLOCK_READ_FAILED");
@@ -1303,6 +1510,7 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
         TimePoint observed_at{};
         bool after_contention{};
         bool blocking{};
+        ReadinessErrorOrigin error_origin{ReadinessErrorOrigin::kOperation};
       } invocation{.binding = binding.get(), .observed_at = *observed_at};
       if (current_execution_lane && *current_execution_lane != target->execution_lane) {
         append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH");
@@ -1310,12 +1518,14 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
         return false;
       }
       const auto invoke_poll = [&]() noexcept -> expected<void, Error> {
+        invocation.error_origin = ReadinessErrorOrigin::kOperation;
         if (current_execution_lane) {
           if (invocation.blocking) {
-            return binding->poll_blocking(*observed_at);
+            return binding->poll_blocking(*observed_at, &invocation.error_origin);
           }
-          return invocation.after_contention ? binding->poll_after_contention(*observed_at)
-                                             : binding->poll(*observed_at);
+          return invocation.after_contention
+                     ? binding->poll_after_contention(*observed_at, &invocation.error_origin)
+                     : binding->poll(*observed_at, &invocation.error_origin);
         }
         count_phase(RuntimePhaseCounter::kReadinessPollDispatches);
         return state.lanes->dispatch(
@@ -1325,11 +1535,12 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
                 .invoke = [](void* state) noexcept -> expected<void, Error> {
                   auto& task = *static_cast<PollInvocation*>(state);
                   if (task.blocking) {
-                    return task.binding->poll_blocking(task.observed_at);
+                    return task.binding->poll_blocking(task.observed_at, &task.error_origin);
                   }
                   return task.after_contention
-                             ? task.binding->poll_after_contention(task.observed_at)
-                             : task.binding->poll(task.observed_at);
+                             ? task.binding->poll_after_contention(task.observed_at,
+                                                                   &task.error_origin)
+                             : task.binding->poll(task.observed_at, &task.error_origin);
                 },
                 .callback_context = RuntimeCallbackContext::kDispatcher,
             });
@@ -1356,19 +1567,20 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
         polled = invoke_poll();
       }
       if (!polled) {
-        append_readiness_poll_diagnostic(exec, state, *binding, polled.error());
+        append_readiness_poll_diagnostic(
+            exec, state, *binding, polled.error(), invocation.error_origin);
         static_cast<void>(cancel_ready_sources(state));
         return false;
       }
       if (freshness != nullptr) {
         freshness->ordinary_poll_incomplete_this_round = binding->last_poll_incomplete();
         freshness_poll_complete = !freshness->ordinary_poll_incomplete_this_round;
-        state.poll_incomplete_this_round =
-            state.poll_incomplete_this_round || !freshness_poll_complete;
+        if (!freshness_poll_complete)
+          state.record_poll_retry();
       } else if (contention_retry_eligible && binding->last_poll_incomplete()) {
         // An ordinary binding that stayed incomplete after the contention retry still owns a
         // dirty revision; record the round so a missed selection is classified as unpolled.
-        state.poll_incomplete_this_round = true;
+        state.record_poll_retry();
       }
       if (!current_execution_lane) {
         trace_phase(RuntimePhaseTracePoint::kReadinessPollReturned,
@@ -1380,8 +1592,16 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
     if (!target && freshness != nullptr) {
       freshness_poll_complete = true;
     }
-    auto ingested = state.coordinator->ingest(*binding, binding->source(), *source_credit);
-    if (!ingested || ingested_count > std::numeric_limits<std::size_t>::max() - *ingested) {
+    auto ingest_origin = ReadinessErrorOrigin::kOperation;
+    auto ingested =
+        state.coordinator->ingest(*binding, binding->source(), *source_credit, &ingest_origin);
+    if (!ingested) {
+      append_readiness_poll_diagnostic(
+          exec, state, *binding, ingested.error(), ingest_origin, "readiness_ingress");
+      static_cast<void>(cancel_ready_sources(state));
+      return false;
+    }
+    if (ingested_count > std::numeric_limits<std::size_t>::max() - *ingested) {
       append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
       static_cast<void>(cancel_ready_sources(state));
       return false;
@@ -1459,7 +1679,7 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
       // absent target like every other incomplete pass instead of converting one missed
       // activation into a failed run.
       count_phase(RuntimePhaseCounter::kReadinessPollSkippedByNoTarget);
-      state.poll_incomplete_this_round = true;
+      state.record_poll_retry();
       continue;
     }
     auto observed_at = exec.now(target->reference_clock);
@@ -1471,6 +1691,7 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
     struct BlockingPollInvocation {
       PortBinding* binding{};
       TimePoint observed_at{};
+      ReadinessErrorOrigin error_origin{ReadinessErrorOrigin::kOperation};
     } invocation{.binding = &binding, .observed_at = *observed_at};
     if (!current_execution_lane) {
       count_phase(RuntimePhaseCounter::kReadinessPollDispatches);
@@ -1482,21 +1703,22 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
         static_cast<void>(cancel_ready_sources(state));
         return false;
       }
-      polled = binding.poll_blocking(*observed_at);
+      polled = binding.poll_blocking(*observed_at, &invocation.error_origin);
     } else {
-      polled =
-          state.lanes->dispatch(target->execution_lane,
-                                ExecutionLaneTask{
-                                    .context = &invocation,
-                                    .invoke = [](void* state) noexcept -> expected<void, Error> {
-                                      auto& task = *static_cast<BlockingPollInvocation*>(state);
-                                      return task.binding->poll_blocking(task.observed_at);
-                                    },
-                                    .callback_context = RuntimeCallbackContext::kDispatcher,
-                                });
+      polled = state.lanes->dispatch(
+          target->execution_lane,
+          ExecutionLaneTask{
+              .context = &invocation,
+              .invoke = [](void* state) noexcept -> expected<void, Error> {
+                auto& task = *static_cast<BlockingPollInvocation*>(state);
+                return task.binding->poll_blocking(task.observed_at, &task.error_origin);
+              },
+              .callback_context = RuntimeCallbackContext::kDispatcher,
+          });
     }
     if (!polled) {
-      append_readiness_poll_diagnostic(exec, state, binding, polled.error());
+      append_readiness_poll_diagnostic(
+          exec, state, binding, polled.error(), invocation.error_origin);
       static_cast<void>(cancel_ready_sources(state));
       return false;
     }
@@ -1510,7 +1732,7 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
       // poll_blocking() waits for subscriber cache locks, but whole-owner polling can still
       // decline on a contended external-import transport lock or an in-progress typed ingress.
       // The promoted successor remains published and is observed by the next dispatch round.
-      state.poll_incomplete_this_round = true;
+      state.record_poll_retry();
       continue;
     }
 
@@ -1520,8 +1742,16 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
       static_cast<void>(cancel_ready_sources(state));
       return false;
     }
-    auto ingested = state.coordinator->ingest(binding, binding.source(), *recovery_credit);
-    if (!ingested || *ingested < recovered_count ||
+    auto ingest_origin = ReadinessErrorOrigin::kOperation;
+    auto ingested =
+        state.coordinator->ingest(binding, binding.source(), *recovery_credit, &ingest_origin);
+    if (!ingested) {
+      append_readiness_poll_diagnostic(
+          exec, state, binding, ingested.error(), ingest_origin, "readiness_ingress");
+      static_cast<void>(cancel_ready_sources(state));
+      return false;
+    }
+    if (*ingested < recovered_count ||
         ingested_count > std::numeric_limits<std::size_t>::max() - *ingested) {
       append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
       static_cast<void>(cancel_ready_sources(state));
@@ -1551,21 +1781,132 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
       }
       state.freshness_input_fences.push_back(
           RuntimeCandidateInputFence{slot.owner, slot.readiness_source, slot.input});
-      state.poll_incomplete_this_round = true;
+      state.record_poll_retry();
     }
   };
   if (state.freshness_reconciled_this_round || !state.freshness_input_fences.empty()) {
     rebuild_freshness_input_fences();
   }
+  // Ordinary plans have no cooperative admission state; mixed owners retain this full path.
+  if constexpr (CooperativeWork) {
+    state.suspended_work_receivers.clear();
+    state.pending_work_candidates.clear();
+    for (auto& work : state.continuation_receivers) {
+      if (work.phase != ReadyRunState::WorkPhase::kIdle) {
+        state.suspended_work_receivers.push_back(work.receiver);
+      }
+      if ((work.phase == ReadyRunState::WorkPhase::kCapacityWait ||
+           work.phase == ReadyRunState::WorkPhase::kPending) &&
+          work.waiting_output.value() != 0U) {
+        bool publication_stopped = false;
+        auto writable =
+            state.channels == nullptr
+                ? expected<bool, Error>{make_unexpected(Error{ErrorCode::kInvalidArgument})}
+                : state.channels->cooperative_output_writable(work.waiting_output,
+                                                              &publication_stopped);
+        if (!writable) {
+          // No candidate has been frozen in this round. Let the owner observe its accepted Stop;
+          // returning failure here would turn a normal capacity-wait cancellation into an error.
+          if (publication_stopped)
+            return true;
+          const RuntimeDiagnosticDetail detail{.present = true,
+                                               .error = std::move(writable).error(),
+                                               .operation = DiagnosticOperation::kRuntime};
+          append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE",
+                            exec.operators()[work.receiver].vertex,
+                            "continuation_capacity_recheck",
+                            &detail);
+          return false;
+        }
+        if (!*writable) {
+          // Re-parking the same pending turn preserves its first eligibility timestamp.
+          work.phase = ReadyRunState::WorkPhase::kCapacityWait;
+          continue;
+        }
+        if (!work.first_runnable.valid()) {
+          auto runnable = exec.now(work.reference_clock);
+          if (!runnable) {
+            append_diagnostic("RUNTIME_CLOCK_READ_FAILED");
+            return false;
+          }
+          work.first_runnable = *runnable;
+        }
+        work.phase = ReadyRunState::WorkPhase::kPending;
+      }
+      if (work.phase == ReadyRunState::WorkPhase::kPending) {
+        if (!work.first_runnable.valid()) {
+          append_diagnostic("RUNTIME_CLOCK_BINDING_UNAVAILABLE");
+          return false;
+        }
+        state.pending_work_candidates.push_back(
+            {work.receiver, work.first_runnable, work.parked_turn ? &*work.parked_turn : nullptr});
+      }
+    }
+  }
   bool freeze_failed = false;
   // Candidate retirement, freshness fencing, and diagnostics share this ordered activation loop.
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   const auto freeze_one_eligible = [&]() -> bool {
-    while (state.coordinator->pending_count() != 0U) {
+    // Default admission and queued cuts use the same authority as selecting new work.
+    // No user callback, readiness polling or wait runs while this short lock is held.
+    struct NoWorkAdmissionLock {
+      [[nodiscard]] bool owns_lock() const noexcept { return false; }
+      void unlock() noexcept {}
+    };
+    using AdmissionLock =
+        std::conditional_t<CooperativeWork, std::unique_lock<std::mutex>, NoWorkAdmissionLock>;
+    static_assert(CooperativeWork || std::is_trivially_destructible_v<AdmissionLock>);
+    [[maybe_unused]] AdmissionLock admission = [&]() -> AdmissionLock {
+      if constexpr (CooperativeWork) {
+        return state.work_admission_receivers.empty() ? AdmissionLock{}
+                                                      : lifecycle_control_->lock_work_admission();
+      } else {
+        return {};
+      }
+    }();
+    struct RestoreAdmissionScratch {
+      std::vector<std::size_t>& receivers;
+      std::size_t count;
+      ~RestoreAdmissionScratch() { receivers.resize(count); }
+    };
+    struct NoAdmissionScratch {};
+    using AdmissionScratch =
+        std::conditional_t<CooperativeWork, RestoreAdmissionScratch, NoAdmissionScratch>;
+    static_assert(CooperativeWork || std::is_trivially_destructible_v<AdmissionScratch>);
+    [[maybe_unused]] const AdmissionScratch restore_admission = [&]() -> AdmissionScratch {
+      if constexpr (CooperativeWork) {
+        return {state.suspended_work_receivers, state.suspended_work_receivers.size()};
+      } else {
+        return {};
+      }
+    }();
+    if constexpr (CooperativeWork) {
+      if (admission.owns_lock()) {
+        for (const auto receiver : state.work_admission_receivers) {
+          if (lifecycle_control_->work_blocked_locked(exec.operators()[receiver].vertex) &&
+              std::find(state.suspended_work_receivers.begin(),
+                        state.suspended_work_receivers.end(),
+                        receiver) == state.suspended_work_receivers.end()) {
+            state.suspended_work_receivers.push_back(receiver);
+          }
+        }
+      }
+    }
+    while (state.coordinator->pending_count() != 0U ||
+           (CooperativeWork && !state.pending_work_candidates.empty())) {
       const bool constrained = !state.freshness_input_fences.empty();
+      const bool work_gated = CooperativeWork && (!state.suspended_work_receivers.empty() ||
+                                                  !state.pending_work_candidates.empty());
       auto candidate =
-          constrained ? state.coordinator->freeze_next_constrained(state.freshness_input_fences)
-                      : state.coordinator->freeze_next();
+          constrained || work_gated
+              ? state.coordinator->freeze_next_constrained(
+                    state.freshness_input_fences,
+                    CooperativeWork ? std::span<const std::size_t>{state.suspended_work_receivers}
+                                    : std::span<const std::size_t>{},
+                    CooperativeWork
+                        ? std::span<const RuntimeWorkCandidate>{state.pending_work_candidates}
+                        : std::span<const RuntimeWorkCandidate>{})
+              : state.coordinator->freeze_next();
       if (!candidate) {
         // An ordinary EOS can also wait behind an accepted, still-frozen predecessor.
         if (candidate.error().code == ErrorCode::kNotReady) {
@@ -1586,7 +1927,16 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
         freeze_failed = true;
         return false;
       }
-      if (!constrained) {
+      const bool is_work_turn = CooperativeWork && candidate->work_turn;
+      if (is_work_turn) {
+        auto* work = state.continuation(candidate->candidate.receiver_index);
+        if (work == nullptr || work->phase != ReadyRunState::WorkPhase::kPending) {
+          append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH");
+          freeze_failed = true;
+          return false;
+        }
+        work->phase = ReadyRunState::WorkPhase::kFrozen;
+      } else if (!constrained) {
         if (!ingest_channel_candidate(exec, state, *candidate)) {
           freeze_failed = true;
           return false;
@@ -1660,7 +2010,7 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
           rebuild_freshness_input_fences();
         }
       }
-      if (!channel_candidate_is_eligible(exec, state, *candidate)) {
+      if (!is_work_turn && !channel_candidate_is_eligible(exec, state, *candidate)) {
         auto retired = retire_frozen_source(state, *candidate);
         if (!retired) {
           append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
@@ -1668,6 +2018,25 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
           return false;
         }
         continue;
+      }
+      // Health-suppressed candidates consume/retire only their source witness. They never
+      // dispatch, so they must not acquire the work claim released by callback retirement.
+      if constexpr (CooperativeWork) {
+        if (!is_work_turn &&
+            candidate->candidate.clock_health_disposition !=
+                EndpointClockHealthDisposition::kSkip &&
+            admission.owns_lock() &&
+            state.requires_work_admission(candidate->candidate.receiver_index) &&
+            !lifecycle_control_->claim_work_locked(
+                exec.operators()[candidate->candidate.receiver_index].vertex)) {
+          append_diagnostic("RUNTIME_LIFECYCLE_CALLBACK_FAILED",
+                            exec.operators()[candidate->candidate.receiver_index].vertex,
+                            "continuation_work_admission");
+          freeze_failed = true;
+          return false;
+        }
+        if (admission.owns_lock())
+          admission.unlock();
       }
       // Serial-baseline dispatch exposes exactly the selector state established by this
       // witness. Leaving later accepted events in the coordinator prevents a successor or
@@ -1704,7 +2073,7 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
     if (!enqueue_due_window_timeouts(exec, state)) {
       freeze_failed = true;
     } else {
-      bool late_ingested_any = false;
+      bool late_freshness_witness_requires_rescan = false;
       for (auto& binding : state.bindings) {
         if (state.coordinator->outstanding_count() == state.coordinator->max_outstanding()) {
           break;
@@ -1718,29 +2087,36 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
         if (*source_credit == 0U) {
           continue;
         }
-        auto ingested = state.coordinator->ingest(*binding, binding->source(), *source_credit);
+        auto ingest_origin = ReadinessErrorOrigin::kOperation;
+        auto ingested =
+            state.coordinator->ingest(*binding, binding->source(), *source_credit, &ingest_origin);
         if (!ingested) {
-          append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
+          append_readiness_poll_diagnostic(
+              exec, state, *binding, ingested.error(), ingest_origin, "readiness_ingress");
           freeze_failed = true;
           break;
         }
-        late_ingested_any = late_ingested_any || *ingested != 0U;
+        if (*ingested != 0U) {
+          late_freshness_witness_requires_rescan =
+              late_freshness_witness_requires_rescan ||
+              std::any_of(
+                  state.input_selectors.begin(),
+                  state.input_selectors.end(),
+                  [&](const auto& slot) {
+                    return slot.witness_source == binding->source() && slot.freshness_reconcile &&
+                           (slot.tick_fenced || (slot.selector.plan().missing ==
+                                                     TemporalRecordMissingKind::kReuseLast &&
+                                                 slot.nontrigger_prerequisite)) &&
+                           selector_witness_reference(
+                               state, slot.owner, slot.witness_source, slot.witness_port)
+                               .has_value();
+                  });
+        }
       }
-      const bool late_reuse_witness_requires_rescan =
-          !freeze_failed && late_ingested_any &&
-          std::any_of(
-              state.input_selectors.begin(), state.input_selectors.end(), [&](const auto& slot) {
-                return slot.freshness_reconcile &&
-                       slot.selector.plan().missing == TemporalRecordMissingKind::kReuseLast &&
-                       slot.nontrigger_prerequisite &&
-                       selector_witness_reference(
-                           state, slot.owner, slot.witness_source, slot.witness_port)
-                           .has_value();
-              });
-      if (late_reuse_witness_requires_rescan) {
+      if (!freeze_failed && late_freshness_witness_requires_rescan) {
         // This witness arrived after the ordinary Channel poll and freshness reconciliation.
         // Preserve its exact coordinator record and finite credit so the next bounded round can
-        // rerun both phases before evaluating ReuseLast state.
+        // rerun both phases before selecting its retained input state.
         return true;
       }
       candidate_ready = !freeze_failed && freeze_one_eligible();
@@ -1861,6 +2237,7 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
   // The cold chain proof binds the sole successor source. Keep the common
   // health/terminal prelude, then ingest that exact binding instead of
   // rescanning every partition source and validating the receipt twice.
+  // Duplicates freeze_ready_candidates()'s prelude; this path already holds a Channel session.
   if (std::ranges::any_of(state.selection.frozen_candidates,
                           [](const auto& candidate) { return !candidate.source_retired; })) {
     append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
@@ -1885,7 +2262,12 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
                                state.channels->terminal_owner(),
                                {},
                                channel_status.error(),
-                               {});
+                               {},
+                               {},
+                               nullptr,
+                               ::holoscan::DiagnosticSeverity::kError,
+                               DiagnosticOperation::kRuntime,
+                               state.channels->terminal_failure_capture());
     return CausalFrontierDisposition::kFailed;
   }
   const auto source_credit = state.coordinator->source_credit_remaining(receipt.readiness_source);
@@ -1896,6 +2278,19 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
     static_cast<void>(cancel_ready_sources(state));
     return CausalFrontierDisposition::kFailed;
   }
+  const auto& control = plan_->executable_factories.test_direct_continuation_control;
+  auto ingest_origin = ReadinessErrorOrigin::kOperation;
+  const auto ingested =
+      control != nullptr && control->consume_causal_ingest_deferral()
+          ? expected<std::size_t, Error>{std::size_t{0U}}
+          : state.coordinator->ingest(
+                *successor_binding, receipt.readiness_source, *source_credit, &ingest_origin);
+  if (ingested && *ingested == 0U) {
+    // A binding may hold its witness back, as a CUDA graph region does while its fixed output
+    // slot awaits downstream retirement. Nothing was drained, so leave the receipt intact for the
+    // ordinary READY-set path, whose bounded source wait rescans once the binding releases it.
+    return fallback();
+  }
   // Consume the receipt before freeze_causal_next() because that operation assumes exclusive
   // authority over the sole pending event. Ingress is destructive: any failure below is terminal,
   // and cancel_ready_sources() retires coordinator credit rather than attempting an ordinary
@@ -1903,9 +2298,17 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
   state.direct_chain.continuation_receipt.reset();
   count_phase(RuntimePhaseCounter::kDirectContinuationReceiptsAccepted);
   count_phase(RuntimePhaseCounter::kDirectContinuationPollElisions);
-  const auto ingested =
-      state.coordinator->ingest(*successor_binding, receipt.readiness_source, *source_credit);
-  if (!ingested || *ingested != 1U) {
+  if (!ingested) {
+    append_readiness_poll_diagnostic(exec,
+                                     state,
+                                     *successor_binding,
+                                     ingested.error(),
+                                     ingest_origin,
+                                     "partition_causal_frontier_ingress");
+    static_cast<void>(cancel_ready_sources(state));
+    return CausalFrontierDisposition::kFailed;
+  }
+  if (*ingested != 1U) {
     append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH",
                       exec.operators()[successor_receiver].vertex,
                       "partition_causal_frontier_ingress");
@@ -1959,14 +2362,14 @@ void RunSessionState::append_readiness_poll_diagnostic(const GraphExec& exec, Re
               state.selection.frozen_candidates.back().candidate.receiver_index,
               state.selection.frozen_candidates.back().witness.source,
               state.selection.frozen_candidates.back().witness.source_sequence);
-  {
-    const RuntimeCallbackContextScope callback_scope{RuntimeCallbackContext::kDispatcher};
-    auto frozen = state.dispatcher->freeze(state.selection.candidates);
-    if (!frozen) {
-      static_cast<void>(cancel_ready_sources(state));
-      append_diagnostic("READY_POLICY_PLAN_INVALID");
-      return CausalFrontierDisposition::kFailed;
-    }
+  // As in freeze_ready_candidates, the dispatcher context also covers the health-suppressed
+  // retirements below: releasing a source can drop the last reference to a payload, and any
+  // destructor it runs must see the restricted context.
+  const RuntimeCallbackContextScope callback_scope{RuntimeCallbackContext::kDispatcher};
+  if (auto frozen = state.dispatcher->freeze(state.selection.candidates); !frozen) {
+    static_cast<void>(cancel_ready_sources(state));
+    append_diagnostic("READY_POLICY_PLAN_INVALID");
+    return CausalFrontierDisposition::kFailed;
   }
   for (auto& frozen : state.selection.frozen_candidates) {
     if (frozen.candidate.clock_health_disposition == EndpointClockHealthDisposition::kSkip &&
@@ -2070,7 +2473,12 @@ RunSessionState::input_terminal_receiver_state(const ReadyRunState& state,
   for (std::size_t index = 0U; index < *canceled; ++index) {
     const RuntimeEvent& event = state.restart.events[index];
     PortBinding* const binding = physical_binding_for(state, event.source);
-    if (binding != nullptr && !binding->retire(event.source_sequence)) {
+    if (binding == nullptr) {
+      continue;
+    }
+    if (auto retired = binding->retire(event.source_sequence); !retired) {
+      if (readiness_registry_)
+        readiness_registry_->latch_retirement_failure(event.source, retired.error());
       return false;
     }
   }
@@ -2099,6 +2507,10 @@ RunSessionState::input_terminal_receiver_state(const ReadyRunState& state,
       return false;
     }
     progress.limit_reached = true;
+    const auto* instance = graph_exec_ ? graph_exec_->operator_by_id(progress.owner.id) : nullptr;
+    if (instance && instance->gpu_resident_graph && gpu_resident_status_) {
+      gpu_resident_status_->close_partition(instance->partition);
+    }
     phase = OperatorCompletionPhase::kClosing;
     state.active_completion_receivers.push_back(completion);
   }
@@ -2111,6 +2523,11 @@ template <bool HandlesTerminal>
   if (candidate.source_retired) {
     return make_unexpected(Error{ErrorCode::kStaleEndpoint});
   }
+  if (candidate.work_turn) {
+    // This fresh activation never owned a physical input/notification witness.
+    candidate.source_retired = true;
+    return {};
+  }
   auto retired = state.coordinator->retire(candidate);
   if (!retired) {
     return make_unexpected(std::move(retired.error()));
@@ -2119,19 +2536,18 @@ template <bool HandlesTerminal>
   // double retirement even if the binding reports a terminal failure.
   candidate.source_retired = true;
   PortBinding* const binding = physical_binding_for(state, candidate.witness.source);
-  if constexpr (!HandlesTerminal) {
-    return binding == nullptr ? expected<void, Error>{}
-                              : binding->retire(candidate.witness.source_sequence);
-  }
-  if (candidate.witness.kind != RuntimeEventKind::kInputEndOfStream) {
-    return binding == nullptr ? expected<void, Error>{}
-                              : binding->retire(candidate.witness.source_sequence);
-  }
   auto physical_retired = binding == nullptr ? expected<void, Error>{}
                                              : binding->retire(candidate.witness.source_sequence);
   if (!physical_retired) {
+    if (readiness_registry_)
+      readiness_registry_->latch_retirement_failure(candidate.witness.source,
+                                                    physical_retired.error());
     return physical_retired;
   }
+  if constexpr (!HandlesTerminal)
+    return {};
+  if (candidate.witness.kind != RuntimeEventKind::kInputEndOfStream)
+    return {};
   ReadyRunState::InputTerminalDrainState* const terminal =
       input_terminal_receiver_state(state, candidate.candidate.receiver_index);
   if (terminal == nullptr || terminal->phase != InputTerminalDrainPhase::kOpen) {
@@ -2285,6 +2701,42 @@ template <bool HandlesTerminal>
   return true;
 }
 
+[[nodiscard]] bool RunSessionState::advance_source_end_closures(GraphExec& exec,
+                                                                ReadyRunState& state) noexcept {
+  for (auto& work : state.continuation_receivers) {
+    if (!work.source_end_requested || work.source_end_closed ||
+        work.phase != ReadyRunState::WorkPhase::kIdle)
+      continue;
+    if (work.receiver >= exec.operators().size() || state.notifications == nullptr) {
+      append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH");
+      return false;
+    }
+    const auto& instance = exec.operators()[work.receiver];
+    auto prefix =
+        state.notifications->notifications_drained(instance.vertex, work.notification_source);
+    if (!prefix) {
+      append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex);
+      return false;
+    }
+    if (!*prefix)
+      continue;
+    work.source_output_draining = true;
+    auto outputs = advance_owner_output_drain(state, instance);
+    if (!outputs) {
+      append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex);
+      return false;
+    }
+    if (!*outputs)
+      continue;
+    // There is no physical prefix or persistent job left to cancel. Only now retire the
+    // readiness binding, after ordered EOS and Tensor/output settlement have succeeded.
+    if (!cancel_completion_receiver(state, work.receiver))
+      return false;
+    work.source_end_closed = true;
+  }
+  return true;
+}
+
 [[nodiscard]] bool RunSessionState::advance_completion_closures(GraphExec& exec,
                                                                 ReadyRunState& state) noexcept {
   if (state.active_completion_receivers.empty()) {
@@ -2321,6 +2773,31 @@ template <bool HandlesTerminal>
   return true;
 }
 
+[[nodiscard]] expected<bool, Error> RunSessionState::advance_terminal_input_generation(
+    ReadyRunState& state, VertexId owner) noexcept {
+  auto cut = state.channels->flush_process_local_activation_cut(
+      RuntimeChannelActivationCutOrigin::kTerminal);
+  if (!cut) {
+    const ErrorCode code = cut.error().code;
+    if (code == ErrorCode::kNotReady || code == ErrorCode::kBackpressured) {
+      return false;
+    }
+    append_diagnostic(
+        "RUNTIME_READINESS_BINDING_UNAVAILABLE", owner, "terminal_input_activation_cut");
+    return make_unexpected(std::move(cut).error());
+  }
+  auto selector_history_released = release_terminal_selector_history(state, owner);
+  if (!selector_history_released) {
+    append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", owner, "terminal_selector_history");
+    return make_unexpected(std::move(selector_history_released).error());
+  }
+  auto drained = state.channels->retire_terminal_input_generation(owner);
+  if (!drained) {
+    append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", owner, "terminal_input_generation");
+  }
+  return drained;
+}
+
 [[nodiscard]] bool RunSessionState::advance_input_terminal_drains(GraphExec& exec,
                                                                   ReadyRunState& state) noexcept {
   if (state.active_input_terminal_receivers.empty()) {
@@ -2339,30 +2816,14 @@ template <bool HandlesTerminal>
       append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH");
       return false;
     }
+    const auto* work = state.continuation(receiver);
+    if (work != nullptr && work->phase != ReadyRunState::WorkPhase::kIdle) {
+      state.active_input_terminal_receivers[pending_count++] = receiver;
+      continue;
+    }
     const RuntimeOperatorInstance& instance = exec.operators()[receiver];
-    auto cut = state.channels->flush_process_local_activation_cut(
-        RuntimeChannelActivationCutOrigin::kTerminal);
-    if (!cut) {
-      const ErrorCode code = cut.error().code;
-      if (code == ErrorCode::kNotReady || code == ErrorCode::kBackpressured) {
-        state.active_input_terminal_receivers[pending_count++] = receiver;
-        continue;
-      }
-      append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE",
-                        instance.vertex,
-                        "terminal_input_activation_cut");
-      return false;
-    }
-    auto selector_history_released = release_terminal_selector_history(state, instance.vertex);
-    if (!selector_history_released) {
-      append_diagnostic(
-          "RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex, "terminal_selector_history");
-      return false;
-    }
-    auto drained = state.channels->retire_terminal_input_generation(instance.vertex);
+    auto drained = advance_terminal_input_generation(state, instance.vertex);
     if (!drained) {
-      append_diagnostic(
-          "RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex, "terminal_input_generation");
       return false;
     }
     if (!*drained) {
@@ -2395,5 +2856,11 @@ template <bool HandlesTerminal>
 
 template expected<void, Error> RunSessionState::retire_frozen_source_impl<true>(
     ReadyRunState& state, FrozenRuntimeCandidate& candidate) noexcept;
+
+// Owner loops select the immutable session-wide capability before dispatch begins.
+template bool RunSessionState::freeze_ready_candidates<false>(GraphExec&, ReadyRunState&,
+                                                              std::optional<std::uint32_t>);
+template bool RunSessionState::freeze_ready_candidates<true>(GraphExec&, ReadyRunState&,
+                                                             std::optional<std::uint32_t>);
 
 }  // namespace holoscan::detail

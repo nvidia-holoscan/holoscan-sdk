@@ -496,6 +496,12 @@ still reports `kRetired`. `clock_selection("left")` returns Runtime's actual
 selection state and reason. Terminal input handling may affect that reason;
 the harness does not invent a stale/future classification from output absence.
 
+Controlled-clock observation requires `OnClock`, which cannot opt into cooperative
+continuation. Use ordinary `emit` in this mode. A `try_emit` attempt returns
+`kNotSupported` with `RUNTIME_TRY_EMIT_UNSUPPORTED`, the operator and output identities,
+and that remedy; it does not publish a value. Ordinary fixture runs follow the normal
+[continuation contract](/holoscan/sdk-user-guide/advanced/cooperative-continuation).
+
 The fixture owns a shared SyntheticClock initially frozen at zero. The real
 startup tick still occurs; a capture timestamp does not advance that clock.
 The controlled run then advances once to the requested exact period boundary. Captures
@@ -739,6 +745,11 @@ a skip; native admission and execution failures remain failures.
 
 ## Whole-graph clock tests
 
+Use `CompileOptions{.require_explicit_clock = true}` (Python
+`hs.CompileOptions(require_explicit_clock=True)`) to make a forgotten clock
+fail compilation instead of selecting the Standard root real-time default.
+This policy validates authoring; it does not advance a controlled clock.
+
 For whole-graph scenarios, bind a shared `SyntheticClock` with
 `graph.bind_shared_clock` and `graph.set_default_clock`, then compile and use
 `holoscan::run_async(plan)`. Advance time from one controlling thread. Runtime
@@ -883,11 +894,13 @@ builds omit this component; release wheels include it.
 The private Core/testing bridge still rejects incompatible build identities at
 import. This guard does not provide a stable C++ plugin ABI.
 
-For a build published as `5.0.0` (replace it with your build's exact version):
+{/* holoscan-version-sync:begin */}
+For a build published as `5.1.0` (replace it with your build's exact version):
 
 ```bash
-python -m pip install "holoscan-core-cu13==5.0.0" pytest
+python -m pip install "holoscan-core-cu13==5.1.0" pytest
 ```
+{/* holoscan-version-sync:end */}
 
 `pytest` is a test dependency; CPU fixture tests do not import optional GPU
 Python packages. Native CUDA library dependencies still follow the SDK installation

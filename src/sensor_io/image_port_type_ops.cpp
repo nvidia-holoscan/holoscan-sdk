@@ -62,6 +62,8 @@ void reset_image_sample(void* storage) noexcept {
   sample.data.plane_layouts.clear();
   sample.data.exposure_time_ns = 0;
   sample.data.gain = 0.0F;
+  sample.data.color_range = schema::ColorRange_UNSPECIFIED;
+  sample.data.chroma_location = schema::ChromaLocation_UNSPECIFIED;
   if (sample.data.header) {
     sample.data.header->frame_id.clear();
     sample.data.header->capture_timestamp_ns = 0;
@@ -132,6 +134,8 @@ void reset_image_sample(void* storage) noexcept {
   sample.data.roi_offset_y = image.roi_offset_y();
   sample.data.exposure_time_ns = image.exposure_time_ns();
   sample.data.gain = image.gain();
+  sample.data.color_range = image.color_range();
+  sample.data.chroma_location = image.chroma_location();
   // Copied element by element rather than through assign(): a FlatBuffers vector of structs
   // iterates as pointers into the wire buffer, so the elements have to be dereferenced into the
   // sample rather than assigned from the range.

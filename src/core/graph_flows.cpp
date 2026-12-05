@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -35,8 +36,10 @@
 #include "graph_mutation_rollback.hpp"
 #include "graph_state.hpp"
 #include "plan_record_contracts.hpp"
+#include "schema_field_comparison.hpp"
 #include "tensor_contract_comparison.hpp"
 #include "tensor_contract_resolution_internal.hpp"
+#include "tensor_port_evidence.hpp"
 
 namespace holoscan::detail {
 
@@ -269,12 +272,13 @@ namespace {
   if (mismatches.size() > 16U) {
     message += "; additional mismatches omitted [truncated]";
   }
+  if (token == "GRAPH_FIELD_EDGE_CONFLICT") {
+    message += schema_field_narrowing_remedy(
+        effective_field_constraints(source.record.setup, source.record.graph_override),
+        target.record.setup.field_constraints,
+        endpoint(source));
+  }
   return Error{ErrorCode::kIncompatible, std::move(message)};
-}
-
-template <typename T>
-[[nodiscard]] const T* optional_value_pointer(const std::optional<T>& value) noexcept {
-  return value.has_value() ? &value.value() : nullptr;
 }
 
 [[nodiscard]] bool declares_tensor_semantics(const PortStorage& port) noexcept {
@@ -285,25 +289,21 @@ template <typename T>
 [[nodiscard]] bool tensor_field_layouts_compatible(const PortStorage& source,
                                                    const PortStorage& target,
                                                    TensorMismatches& mismatches) {
-  const auto& source_fields = source.record.setup.tensor_fields;
   const auto& target_fields = target.record.setup.tensor_fields;
   bool compatible = true;
   for (const auto& target_field : target_fields) {
     const auto source_field =
-        std::find_if(source_fields.begin(), source_fields.end(), [&](const auto& candidate) {
-          return candidate.field_id == target_field.field_id &&
-                 candidate.tensor_index == target_field.tensor_index;
-        });
-    if (source_field == source_fields.end()) {
-      continue;
-    }
+        tensor_output_evidence(source.record, target_field.field_id, target_field.tensor_index);
     const auto first = mismatches.size();
-    const bool layout = compare_tensor_layouts(
-        source_field->tensor_layout, target_field.tensor_layout, &mismatches);
-    const bool bounds = compare_tensor_bounds(optional_value_pointer(source_field->tensor_contract),
-                                              optional_value_pointer(target_field.tensor_contract),
-                                              &mismatches);
-    compatible = compatible && layout && bounds;
+    auto coverage = evaluate_tensor_coverage(
+        tensor_contract_facts(source_field.contract, source_field.layout),
+        tensor_contract_facts(target_field.tensor_contract, target_field.tensor_layout));
+    if (coverage.outcome == TensorCoverageOutcome::kIncompatible) {
+      compatible = false;
+      mismatches.insert(mismatches.end(),
+                        std::make_move_iterator(coverage.incompatible.begin()),
+                        std::make_move_iterator(coverage.incompatible.end()));
+    }
     for (std::size_t index = first; index < mismatches.size(); ++index) {
       mismatches[index].field = fmt::format("field[{}].tensor[{}].{}",
                                             target_field.field_id,
@@ -354,17 +354,23 @@ void append_tensor_payload_mismatches(const PayloadOptionsRecord& producer,
 [[nodiscard]] expected<PayloadOptionsRecord, Error> effective_tensor_payload(
     const GraphState& state, const PortStorage& source, const PortStorage& target,
     std::optional<PayloadOptionsRecord> source_override = std::nullopt) {
+  // Composition rejects only known conflicts. Compilation reports missing producer evidence after
+  // Parameter derivation, so that result never depends on the order in which edges were added.
+  // The facts borrow the contract's alternatives, so the contract outlives them.
   const auto source_contract = effective_tensor_contract(source);
-  const auto target_contract = effective_tensor_contract(target);
+  const auto source_layout = effective_tensor_layout(source);
+  auto evidence = tensor_contract_facts(source_contract, source_layout);
+  if (evidence) {
+    // A fact bound at Discover is only bounded by the declaration until then.
+    evidence->pending = source.record.setup.lifecycle_tensor_facts;
+  }
+  auto coverage = evaluate_tensor_coverage(
+      evidence,
+      tensor_contract_facts(effective_tensor_contract(target), effective_tensor_layout(target)));
   TensorMismatches mismatches;
-  const bool layout = compare_tensor_layouts(
-      effective_tensor_layout(source), effective_tensor_layout(target), &mismatches);
-  const bool bounds = compare_tensor_bounds(source_contract ? &*source_contract : nullptr,
-                                            target_contract ? &*target_contract : nullptr,
-                                            &mismatches);
-  if (!layout || !bounds) {
-    return make_unexpected(
-        connection_error(state, source, target, "GRAPH_TENSOR_LAYOUT_EDGE_CONFLICT", mismatches));
+  if (coverage.outcome == TensorCoverageOutcome::kIncompatible) {
+    return make_unexpected(connection_error(
+        state, source, target, "GRAPH_TENSOR_LAYOUT_EDGE_CONFLICT", coverage.incompatible));
   }
   if (!tensor_field_layouts_compatible(source, target, mismatches)) {
     return make_unexpected(connection_error(
@@ -649,6 +655,16 @@ expected<FlowRegistration, Error> graph_add_flow(
   }
   if (creates_directed_cycle(*state, source_port->record.owner, target_port->record.owner)) {
     return make_unexpected(graph_error(ErrorCode::kIncompatible, "GRAPH_DIRECT_CYCLE"));
+  }
+  // As for Tensor facts, composition rejects only a known uncovered field value; compilation
+  // reports a field the producer promises nothing for.
+  if (const auto fields =
+          evaluate_field_coverage(effective_field_constraints(source_port->record.setup,
+                                                              source_port->record.graph_override),
+                                  target_port->record.setup.field_constraints);
+      fields.outcome == TensorCoverageOutcome::kIncompatible) {
+    return make_unexpected(connection_error(
+        *state, *source_port, *target_port, "GRAPH_FIELD_EDGE_CONFLICT", fields.incompatible));
   }
   std::optional<PayloadOptionsRecord> effective_payload;
   if (declares_tensor_semantics(*source_port) || declares_tensor_semantics(*target_port)) {
@@ -1026,6 +1042,145 @@ expected<void, Error> graph_configure_output_history(const std::shared_ptr<Graph
       });
 }
 
+// An application override is a trusted claim about the producer, so it may only refine what the
+// operator declares: fill facts setup leaves unstated and narrow facts it states, never contradict
+// or widen them. Unstated override facts keep the setup's, and each fact the override supplies is
+// marked as an application assertion.
+[[nodiscard]] expected<TensorContractRecord, Error> refine_output_contract(
+    const std::optional<TensorContractRecord>& setup, TensorContractRecord override_contract) {
+  constexpr auto kAsserted = TensorContractValueOrigin::kApplicationAssertion;
+  auto& merged = override_contract;
+  auto& origins = merged.origins;
+  const auto assert_fact = [&](const bool stated, TensorContractValueOrigin& origin) {
+    if (stated) {
+      origin = kAsserted;
+    }
+  };
+  const auto stated_in_form = [&](auto member) {
+    return std::ranges::any_of(merged.alternatives, [&](const auto& form) {
+      return (form.representation.*member).has_value();
+    });
+  };
+  assert_fact(merged.representation.memory_kind.has_value() ||
+                  stated_in_form(&TensorRepresentation::memory_kind),
+              origins.memory_kind);
+  assert_fact(merged.representation.dtype.has_value() || !merged.alternatives.empty(),
+              origins.dtype);
+  assert_fact(merged.representation.rank.has_value() || !merged.alternatives.empty(), origins.rank);
+  assert_fact(
+      merged.representation.strides.has_value() || stated_in_form(&TensorRepresentation::strides),
+      origins.strides);
+  assert_fact(merged.representation.axis_layout.has_value() ||
+                  stated_in_form(&TensorRepresentation::axis_layout),
+              origins.axis_layout);
+  assert_fact(origins.max_rank == TensorContractValueOrigin::kAuthored, origins.max_rank);
+  assert_fact(origins.max_byte_span == TensorContractValueOrigin::kAuthored, origins.max_byte_span);
+  if (!setup) {
+    return std::move(merged);
+  }
+  const auto conflict = [](const TensorMismatches& mismatches) {
+    std::string message{
+        "GRAPH_TENSOR_OVERRIDE_CONFLICT: an output override may only fill or narrow "
+        "the operator's declared Tensor facts"};
+    for (const auto& mismatch : mismatches) {
+      message += fmt::format("; {}: override={}, declared={}",
+                             diagnostic_display_text(mismatch.field),
+                             diagnostic_display_text(mismatch.provided),
+                             diagnostic_display_text(mismatch.required));
+    }
+    return make_unexpected(graph_error(ErrorCode::kIncompatible, std::move(message)));
+  };
+  // Bounds the application claims, before the setup fills what the override leaves unstated.
+  const auto claimed_max_rank = merged.max_rank;
+  const auto claimed_max_byte_span = merged.max_byte_span;
+  const auto claimed_axes = merged.axes;
+  const auto fill = [](auto& value,
+                       TensorContractValueOrigin& origin,
+                       const auto& fallback,
+                       const TensorContractValueOrigin fallback_origin) {
+    if (!value && fallback) {
+      value = fallback;
+      origin = fallback_origin;
+    }
+  };
+  if (merged.alternatives.empty()) {
+    fill(merged.representation.memory_kind,
+         origins.memory_kind,
+         setup->representation.memory_kind,
+         setup->origins.memory_kind);
+    fill(merged.representation.dtype,
+         origins.dtype,
+         setup->representation.dtype,
+         setup->origins.dtype);
+    fill(merged.representation.rank, origins.rank, setup->representation.rank, setup->origins.rank);
+    fill(merged.representation.strides,
+         origins.strides,
+         setup->representation.strides,
+         setup->origins.strides);
+    fill(merged.representation.axis_layout,
+         origins.axis_layout,
+         setup->representation.axis_layout,
+         setup->origins.axis_layout);
+  }
+  fill(merged.max_rank, origins.max_rank, setup->max_rank, setup->origins.max_rank);
+  fill(merged.max_byte_span,
+       origins.max_byte_span,
+       setup->max_byte_span,
+       setup->origins.max_byte_span);
+  if (merged.axes.empty()) {
+    merged.axes = setup->axes;
+  }
+  if (merged.alternatives.empty() && !setup->alternatives.empty()) {
+    // A claimed bound must not exceed the largest the family declares; once applied to each form
+    // a widening bound would otherwise vanish silently.
+    TensorMismatches widened;
+    const auto widens = [&](const char* field, const auto& claimed, const auto& declared) {
+      if (claimed && declared && *claimed > *declared) {
+        tensor_mismatch(&widened, field, *claimed, *declared);
+      }
+    };
+    widens("max_rank", claimed_max_rank, setup->max_rank);
+    widens("max_byte_span", claimed_max_byte_span, setup->max_byte_span);
+    for (std::size_t axis = 0U; axis < std::min(claimed_axes.size(), setup->axes.size()); ++axis) {
+      const auto& claimed = claimed_axes[axis];
+      const auto& declared = setup->axes[axis];
+      if (claimed.max_extent > declared.max_extent) {
+        tensor_mismatch(&widened,
+                        fmt::format("axes[{}].max_extent", axis).c_str(),
+                        claimed.max_extent,
+                        declared.max_extent);
+      }
+      if (declared.max_abs_stride_bytes != 0U &&
+          (claimed.max_abs_stride_bytes == 0U ||
+           claimed.max_abs_stride_bytes > declared.max_abs_stride_bytes)) {
+        tensor_mismatch(&widened,
+                        fmt::format("axes[{}].max_abs_stride_bytes", axis).c_str(),
+                        claimed.max_abs_stride_bytes,
+                        declared.max_abs_stride_bytes);
+      }
+    }
+    if (!widened.empty()) {
+      return conflict(widened);
+    }
+    merged.alternatives = setup->alternatives;
+    narrow_tensor_alternatives(merged.alternatives, merged.representation);
+    bound_tensor_alternatives(
+        merged.alternatives, claimed_max_rank, claimed_max_byte_span, claimed_axes);
+    if (merged.alternatives.empty()) {
+      return make_unexpected(
+          graph_error(ErrorCode::kIncompatible, "GRAPH_TENSOR_OVERRIDE_CONFLICT"));
+    }
+    set_tensor_contract_forms(merged, std::move(merged.alternatives));
+  }
+  // The merged claim must lie inside what the operator declared.
+  const auto coverage =
+      evaluate_tensor_coverage(tensor_contract_facts(merged), tensor_contract_facts(*setup));
+  if (coverage.outcome != TensorCoverageOutcome::kSatisfied) {
+    return conflict(coverage.mismatches());
+  }
+  return std::move(merged);
+}
+
 [[nodiscard]] expected<TensorContractRecord, Error> select_output_tensor_spec(
     const PortStorage& port, const TensorOutputSpec& spec,
     expected<TensorContractRecord, Error> normalized,
@@ -1035,7 +1190,8 @@ expected<void, Error> graph_configure_output_history(const std::shared_ptr<Graph
                   port.record.setup.tensor_fields.end(),
                   [](const auto& field) {
                     return field.tensor_byte_span_expression.has_value() ||
-                           field.tensor_memory_kind_expression.has_value();
+                           field.tensor_memory_kind_expression.has_value() ||
+                           field.tensor_dtype_expression.has_value();
                   });
   if (field_scoped_derivation) {
     return make_unexpected(
@@ -1043,10 +1199,19 @@ expected<void, Error> graph_configure_output_history(const std::shared_ptr<Graph
   }
   const bool derived_byte_span = port.record.setup.tensor_byte_span_expression.has_value();
   const bool derived_memory_kind = port.record.setup.tensor_memory_kind_expression.has_value();
-  const bool derived_output = derived_byte_span || derived_memory_kind;
+  const bool derived_dtype = port.record.setup.tensor_dtype_expression.has_value();
+  const bool derived_output = derived_byte_span || derived_memory_kind || derived_dtype;
   if (derived_memory_kind && spec.representation.memory_kind) {
     return make_unexpected(
         graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_MEMORY_KIND_SOURCE_CONFLICT"));
+  }
+  const bool states_dtype = spec.representation.dtype.has_value() ||
+                            std::ranges::any_of(spec.alternatives, [](const auto& form) {
+                              return form.representation.dtype.has_value() || !form.dtypes.empty();
+                            });
+  if (derived_dtype && states_dtype) {
+    return make_unexpected(
+        graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_DTYPE_SOURCE_CONFLICT"));
   }
   if (derived_byte_span && spec.storage == TensorOutputStorage::kPassThrough) {
     if (!derived_refinement) {
@@ -1057,7 +1222,8 @@ expected<void, Error> graph_configure_output_history(const std::shared_ptr<Graph
     return make_unexpected(std::move(normalized.error()));
   }
   if (!derived_output) {
-    return std::move(normalized.value());
+    return refine_output_contract(tensor_output_setup_evidence(port.record).contract,
+                                  std::move(normalized.value()));
   }
 
   const auto& setup_contract = port.record.setup.tensor_contract;
@@ -1066,6 +1232,8 @@ expected<void, Error> graph_configure_output_history(const std::shared_ptr<Graph
   const bool compatible_refinement =
       normalized->storage == TensorOutputStorage::kPassThrough && !spec.bounds && setup_contract &&
       effective &&
+      ((setup_contract->alternatives.empty() && normalized->alternatives.empty()) ||
+       !effective->alternatives.empty()) &&
       tensor_layouts_compatible(std::optional{setup_contract->representation},
                                 std::optional{effective->representation}) &&
       (!effective->max_rank || !setup_contract->max_rank ||
@@ -1159,6 +1327,77 @@ expected<void, Error> graph_configure_output_tensor_spec(const std::shared_ptr<G
   return {};
 }
 
+expected<void, Error> graph_configure_output_field(const std::shared_ptr<GraphState>& state,
+                                                   GraphPortId id, const void* handle_identity,
+                                                   const AuthoredSchemaFieldConstraint& field) {
+  auto prepared = state->prepare_mutation();
+  if (!prepared)
+    return prepared;
+  const std::lock_guard lock(state->mutex_);
+  PortStorage* port = find_port(*state, id);
+  if (port == nullptr || port->handle_identity.get() != handle_identity ||
+      port->record.direction != PortDirection::kOutput) {
+    return make_unexpected(graph_error(ErrorCode::kInvalidArgument, "GRAPH_OUTPUT_CONFIG_INVALID"));
+  }
+  // Shared libraries may have separate tokens for the same ODR-conforming schema type.
+  // Compare type_info values, as native port resolution does, never diagnostic names.
+  const bool same_schema = field.schema_type_token == port->local_type_token ||
+                           (field.schema_type_info != nullptr && port->local_type_info != nullptr &&
+                            *field.schema_type_info == *port->local_type_info);
+  if (!field.valid || !same_schema) {
+    return make_unexpected(
+        graph_error(ErrorCode::kInvalidArgument, "GRAPH_FIELD_CONSTRAINT_INVALID"));
+  }
+  // A claim may narrow the operator's promise, never add a value to it.
+  SchemaFieldConstraintRecord asserted = field.record;
+  asserted.origin = TensorContractValueOrigin::kApplicationAssertion;
+  const auto& declared = port->record.setup.field_constraints;
+  const auto promised =
+      std::ranges::find(declared, asserted.field_id, &SchemaFieldConstraintRecord::field_id);
+  // A projected promise may be null; compilation checks the assertion against its result.
+  const bool nullable =
+      promised != declared.end() && promised->parameter && !promised->parameter_projector.empty();
+  if (promised != declared.end() && !nullable && (asserted.values & ~promised->values) != 0U) {
+    return make_unexpected(graph_error(
+        ErrorCode::kIncompatible,
+        fmt::format("GRAPH_FIELD_OVERRIDE_CONFLICT: an output override may only state or narrow "
+                    "the operator's promised values; {}: override={}, declared={}",
+                    diagnostic_display_text(asserted.field_name),
+                    schema_field_values_name(asserted.values, asserted.value_names),
+                    schema_field_values_name(promised->values, promised->value_names))));
+  }
+  PortConfigurationRecord overridden = port->record.graph_override;
+  const auto replaced = std::ranges::find(
+      overridden.field_constraints, asserted.field_id, &SchemaFieldConstraintRecord::field_id);
+  if (replaced != overridden.field_constraints.end()) {
+    *replaced = asserted;
+  } else {
+    overridden.field_constraints.push_back(asserted);
+    std::ranges::sort(overridden.field_constraints, {}, &SchemaFieldConstraintRecord::field_id);
+  }
+  // Connections made before the claim must still admit every value it names.
+  const auto effective = effective_field_constraints(port->record.setup, overridden);
+  for (const auto& edge : state->edges_) {
+    if (edge.source != id) {
+      continue;
+    }
+    const PortStorage* target = find_port(*state, edge.target);
+    if (target == nullptr) {
+      continue;
+    }
+    if (const auto fields =
+            evaluate_field_coverage(effective, target->record.setup.field_constraints);
+        fields.outcome == TensorCoverageOutcome::kIncompatible) {
+      return make_unexpected(connection_error(
+          *state, *port, *target, "GRAPH_FIELD_EDGE_CONFLICT", fields.incompatible));
+    }
+  }
+  GraphMutationRollback::checkpoint(*state);
+  port->record.graph_override.field_constraints = std::move(overridden.field_constraints);
+  state->mark_mutation();
+  return {};
+}
+
 expected<void, Error> graph_configure_output_payload(const std::shared_ptr<GraphState>& state,
                                                      GraphPortId id, const void* handle_identity,
                                                      PayloadOptions options) {
@@ -1175,7 +1414,8 @@ expected<void, Error> graph_configure_output_payload(const std::shared_ptr<Graph
   const auto layout = effective_tensor_layout(*port);
   if ((port->record.graph_override.tensor_contract ||
        port->record.setup.tensor_byte_span_expression ||
-       port->record.setup.tensor_memory_kind_expression) &&
+       port->record.setup.tensor_memory_kind_expression ||
+       port->record.setup.tensor_dtype_expression) &&
       payload_options_carry_tensor_transfer(copied)) {
     return make_unexpected(
         graph_error(ErrorCode::kInvalidArgument, "GRAPH_TENSOR_TRANSFER_SOURCE_CONFLICT"));

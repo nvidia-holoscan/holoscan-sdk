@@ -32,7 +32,8 @@ add_subdirectory(b)
 holoscan_add_installed_consumer_test(command-shape
     SOURCE_DIRECTORY "${{CMAKE_CURRENT_SOURCE_DIR}}"
     WORKING_DIRECTORY "${{CMAKE_CURRENT_BINARY_DIR}}/unused"
-    CMAKE_ARGS "-DHOLOSCAN_EXTRA_BUILD_TARGETS=alpha;beta")
+    CMAKE_ARGS "-DHOLOSCAN_EXTRA_BUILD_TARGETS=alpha;beta"
+    CONFIGURE_ARGS "-DCAMERA_OPERATORS=alpha;beta" "-DSPACE=two words" "-DCONFIG=$<CONFIG>")
 """
     )
     (source / "record.py").write_text(
@@ -148,3 +149,86 @@ def test_launcher_cache_preserves_arguments_and_overrides(project, override):
     subprocess.run(command, check=True)
     expected = override or "tool path;--arg=two words;Debug;consumer_launcher_target"
     assert (probe_build / "launcher.txt").read_text() == expected
+
+
+def test_consumer_configure_arguments_preserve_lists_spaces_and_configuration(project):
+    _, build = project
+    arguments = build / "unused" / "configure-args-Release.cmake"
+    probe = build / "arguments-probe.cmake"
+    probe.write_text(
+        f"include([==[{arguments}]==])\n"
+        "list(LENGTH holoscan_consumer_configure_args count)\n"
+        "if(NOT count EQUAL 3)\n"
+        '  message(FATAL_ERROR "Argument boundaries changed")\n'
+        "endif()\n"
+        "list(GET holoscan_consumer_configure_args 0 operators)\n"
+        "list(GET holoscan_consumer_configure_args 1 space)\n"
+        "list(GET holoscan_consumer_configure_args 2 config)\n"
+        'if(NOT operators STREQUAL "-DCAMERA_OPERATORS=alpha;beta" OR\n'
+        '   NOT space STREQUAL "-DSPACE=two words" OR\n'
+        '   NOT config STREQUAL "-DCONFIG=Release")\n'
+        '  message(FATAL_ERROR "Consumer arguments changed")\n'
+        "endif()\n"
+    )
+    subprocess.run(["cmake", "-P", str(probe)], check=True)
+
+
+def test_runner_forwards_arguments_without_overriding_isolated_sdk(project):
+    source, build = project
+    work = build / "unused"
+    prefix = work / "install"
+    prerequisites = [
+        "tools/holoscan/flatc",
+        "include/holoscan/core/managed_shutdown_signals.hpp",
+        "include/holoscan/core/source_id.hpp",
+        "include/holoscan/core/tag.hpp",
+        "include/holoscan/time/clock_registry.hpp",
+        "include/holoscan/time/time_point.hpp",
+        "lib/cmake/holoscan/HoloscanSchemaTools.cmake",
+        "lib/cmake/holoscan/generate_schema_traits.py",
+        "lib/cmake/holoscan/holoscan-config.cmake",
+        "share/holoscan/schemas/flatbuffers/reflection.fbs",
+        "share/holoscan/schemas/tensor.fbs",
+        "include/holoscan/sensor_io/schemas/image_generated.h",
+        "share/holoscan/schemas/sensor_io/image.fbs",
+    ]
+    for relative in prerequisites:
+        path = prefix / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    probe = source / "consumer"
+    probe.mkdir()
+    (probe / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 4.0)\nproject(argument_probe NONE)\n"
+        'if(NOT CAMERA_OPERATORS STREQUAL "alpha;beta" OR\n'
+        '   NOT SPACE STREQUAL "two words" OR NOT CONFIG STREQUAL "Release")\n'
+        '  message(FATAL_ERROR "Arguments did not reach consumer intact")\nendif()\n'
+        'if(NOT holoscan_DIR STREQUAL "${HOLOSCAN_TEST_INSTALL_PREFIX}/lib/cmake/holoscan")\n'
+        '  message(FATAL_ERROR "Consumer selected the wrong SDK")\nendif()\n'
+        'enable_testing()\nadd_test(NAME smoke COMMAND "${CMAKE_COMMAND}" -E true)\n'
+    )
+    inventory = json.loads(
+        subprocess.check_output(
+            ["ctest", "--test-dir", str(build), "--show-only=json-v1"], text=True
+        )
+    )
+    command = next(t["command"] for t in inventory["tests"] if t["name"] == "command-shape")
+    command = [
+        a
+        for a in command
+        if not a.startswith(
+            (
+                "-DHOLOSCAN_CONSUMER_SOURCE_DIR=",
+                "-DHOLOSCAN_CXX_COMPILER=",
+                "-DHOLOSCAN_CONSUMER_PHASE=",
+            )
+        )
+    ]
+    command[1:1] = [
+        f"-DHOLOSCAN_CONSUMER_SOURCE_DIR={probe}",
+        "-DHOLOSCAN_CXX_COMPILER=/usr/bin/c++",
+        "-DHOLOSCAN_CONSUMER_PHASE=run",
+    ]
+    with (work / "configure-args-Release.cmake").open("a") as arguments:
+        arguments.write('list(APPEND holoscan_consumer_configure_args "-Dholoscan_DIR=poison")\n')
+    subprocess.run(command, check=True)

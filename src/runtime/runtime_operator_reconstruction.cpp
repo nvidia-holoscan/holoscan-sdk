@@ -7,9 +7,11 @@
 
 #include "runtime_operator_plan_validation.hpp"
 #include "runtime_operator_replay_validation.hpp"
+#include "runtime_profiling.hpp"
 #include "runtime_work_inventory.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -28,6 +30,7 @@
 #include "../compiler/optional_input_plan_validation.hpp"
 #include "../compiler/partition_runner_plan.hpp"
 #include "../core/operator_runtime_access.hpp"
+#include "../logger/logger_fork.hpp"
 #include "operator_profile_labels.hpp"
 #include "parameter_control_state.hpp"
 #include "runtime_clock_reconstruction.hpp"
@@ -35,6 +38,12 @@
 
 namespace holoscan::detail {
 namespace {
+
+enum class ProfilingAdmission { kUninitialized, kInitializing, kReady };
+std::atomic<ProfilingAdmission>& profiling_admission() noexcept {
+  static constinit std::atomic<ProfilingAdmission> state{ProfilingAdmission::kUninitialized};
+  return state;
+}
 
 [[nodiscard]] expected<std::unique_ptr<OperatorBase>, Error> construct_operator(
     const ExecutableOperatorFactoryRecord& record, RuntimeDiagnosticDetail* failure_detail) {
@@ -85,6 +94,7 @@ namespace {
   auto reconstructed_operator = std::move(created).value();
 
   auto replay = std::make_unique<OperatorSpec>();
+  ConditionBinding condition_binding;
   auto operation = DiagnosticOperation::kSetup;
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   try {
@@ -97,7 +107,8 @@ namespace {
                                                     *replay,
                                                     factory_slot,
                                                     replay_mismatch,
-                                                    failure_detail);
+                                                    failure_detail,
+                                                    &condition_binding);
         !validated) {
       return make_unexpected(std::move(validated.error()));
     }
@@ -160,6 +171,7 @@ namespace {
       .execution_lane = partition->execution_lane,
       .op = std::move(reconstructed_operator),
       .replay_spec = std::move(replay),
+      .condition_binding = std::move(condition_binding),
       .tags = std::move(tags),
       .temporal_trigger = temporal_trigger,
       .predicate_trigger = predicate_trigger,
@@ -235,6 +247,32 @@ namespace {
 }
 
 }  // namespace
+
+expected<void, Error> prepare_python_runtime_start() {
+  if (logger::detail::prepare_logger_for_fork() != 0) {
+    return make_unexpected(Error{ErrorCode::kFailure, "RUNTIME_LOGGER_FORK_PREPARATION_FAILED"});
+  }
+  auto& admission = profiling_admission();
+  if (admission.load(std::memory_order_acquire) == ProfilingAdmission::kReady) {
+    return {};
+  }
+  auto expected = ProfilingAdmission::kUninitialized;
+  if (!admission.compare_exchange_strong(expected,
+                                         ProfilingAdmission::kInitializing,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+    if (expected == ProfilingAdmission::kReady) {
+      return {};
+    }
+    return make_unexpected(
+        Error{ErrorCode::kNotReady, "RUNTIME_PROFILING_INITIALIZATION_IN_PROGRESS"});
+  }
+  // This noexcept call uses the same Core linkage unit as worker reconstruction. A foreign
+  // callback throwing through it cannot be recovered here; no inherited initializer is reset.
+  static_cast<void>(profiler::operator_profile_domain());
+  admission.store(ProfilingAdmission::kReady, std::memory_order_release);
+  return {};
+}
 
 // Reconstruction validates every frozen Operator inventory before publishing any run-owned state,
 // then builds Operators, indexes, and Parameter bindings in dependency order.

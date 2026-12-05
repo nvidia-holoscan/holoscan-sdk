@@ -108,7 +108,8 @@ struct DiagnosticDetail {
   std::vector<DiagnosticMismatch> mismatches;  ///< Bounded incompatible field evidence.
   std::vector<Error> causes;  ///< Nested causes, ordered outermost first after the primary error.
   std::optional<std::uint32_t> primary_diagnostic_index;  ///< Earlier zero-based report record.
-  bool truncated{};  ///< Some supplemental evidence could not be retained.
+  bool truncated{};            ///< Some supplemental evidence could not be retained.
+  bool setup_evidence_only{};  ///< This connection cannot use process-local Discover bindings.
 };
 
 /// @brief Report one stable bounded compile or runtime result.
@@ -136,7 +137,9 @@ struct Diagnostic {
 /// @param graph Immutable compiled graph from the diagnostic's plan, used to resolve primary
 /// and related vertices and ports. A default-constructed view retains numeric identities and
 /// available owned names without graph lookup.
-/// @return One human-readable line without a trailing newline.
+/// @return A plain-text diagnostic without a trailing newline. Narrative cause, remedy and
+/// do_not fields start on their own lines. Values are indented and word-wrapped; advice items
+/// use bullets with aligned continuation lines.
 /// @note Source vertex IDs are canonical plan IDs, so an authoring GraphView is not accepted.
 /// Related endpoint names prefer owned detail over compiled names. An owned primary port name
 /// matching its compiled name appears once; when both names are nonempty and differ, the owned
@@ -171,13 +174,16 @@ HOLOSCAN_CORE_EXPORT void log_diagnostics(const ExecutionPlan& plan) noexcept;
 /// severities skip formatting. Rendering and logging failures are contained. This helper does
 /// not wait, drain records, subscribe, deduplicate, or initialize automatic-report policy.
 /// Wait for a retained RunSession before calling when complete terminal diagnostics are needed.
+/// Supported terminals receive color highlights; redirected logs remain plain. NO_COLOR disables
+/// diagnostic highlights. Logger-owned prefixes follow the logger's color policy.
 HOLOSCAN_CORE_EXPORT void log_diagnostics(std::span<const Diagnostic> diagnostics,
                                           const ExecutionGraphView& graph) noexcept;
 
 /// @brief Set the process-wide preference for existing automatic Core warning/error reports.
 /// @param enabled Whether future automatic reports are enabled; the initial preference is true.
 /// @note Calling with true at startup is normally unnecessary. This setting never prints saved
-/// diagnostics, replays a report, or makes compile() dump its returned diagnostics. False does
+/// diagnostics or replays a report. Accepted compiles may log one missing-evidence summary;
+/// complete records remain available through log_diagnostics(plan). False does
 /// not suppress explicit log_diagnostics() calls, user logging, or structured diagnostic sinks.
 /// The first policy access snapshots HOLOSCAN_AUTOMATIC_DIAGNOSTIC_LOGGING: case-insensitive
 /// ON/OFF overrides this preference; unset/empty does not. Invalid values generate at most one

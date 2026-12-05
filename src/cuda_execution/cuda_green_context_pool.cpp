@@ -239,19 +239,23 @@ expected<void, Error> CudaGreenContextPool::reserve_green_contexts() {
     if (auto result = driver_->green_context_get_resource(
             green_contexts_[idx], &green_ctx_resource, CU_DEV_RESOURCE_TYPE_SM);
         result != CUDA_SUCCESS) {
-      return make_unexpected(driver_error(*driver_, "cuGreenCtxGetDevResource failed", result));
+      return make_unexpected(driver_error(
+          *driver_, fmt::format("cuGreenCtxGetDevResource failed for partition {}", idx), result));
     }
     if (green_ctx_resource.sm.smCount != requested_sms) {
-      return unexpected_runtime_error(ErrorCode::kFailure,
-                                      fmt::format("green context SM count {} != requested {}",
-                                                  green_ctx_resource.sm.smCount,
-                                                  requested_sms));
+      return unexpected_runtime_error(
+          ErrorCode::kFailure,
+          fmt::format("green context SM count {} != requested {} for partition {}",
+                      green_ctx_resource.sm.smCount,
+                      requested_sms,
+                      idx));
     }
 
     if (auto result =
             driver_->context_from_green_context(&cuda_contexts_[idx], green_contexts_[idx]);
         result != CUDA_SUCCESS) {
-      return make_unexpected(driver_error(*driver_, "cuCtxFromGreenCtx failed", result));
+      return make_unexpected(driver_error(
+          *driver_, fmt::format("cuCtxFromGreenCtx failed for partition {}", idx), result));
     }
     if (cuda_contexts_[idx] == nullptr) {
       return unexpected_runtime_error(ErrorCode::kFailure,

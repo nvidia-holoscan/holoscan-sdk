@@ -30,6 +30,11 @@ enum class RuntimePhaseCounter : std::uint8_t {
   kReadinessScans,
   kNoProgressScans,
   kWaitCalls,
+  // Owners that cold-allocated a native-descriptor control wait.
+  kExternalWaitOwners,
+  // Observation accounting for admitted sleeping native slots; busy polls are excluded.
+  kNativeReadinessObservations,
+  kNativeReadinessObservationElisions,
   kWakeSignals,
   kWakeReturns,
   kTimeoutReturns,
@@ -37,6 +42,10 @@ enum class RuntimePhaseCounter : std::uint8_t {
   kCandidatesFrozen,
   kCandidatesSelected,
   kReadinessPollDispatches,
+  // Held-credit control visits, including callbacks that find no active source or due sample.
+  // These count attempts, not native syscalls, Condition evaluations, or lane handoffs.
+  kHeldCreditNativeHealthVisits,
+  kHeldCreditConditionPollVisits,
   kReadinessPollSkippedByCoordinatorBound,
   kReadinessPollSkippedBySourceCredit,
   kReadinessPollSkippedByNoTarget,
@@ -85,14 +94,11 @@ enum class RuntimePhaseCounter : std::uint8_t {
   // Skips decided only after waiting for the pump scan lock; a subset of the skip total.
   kChannelActivationCutSkipsAfterLock,
   // Channel scan-lock acquisitions, contended acquisitions, and nanoseconds spent waiting, per
-  // acquiring site: emit-time admission, activation cut, and background pump scan.
-  kChannelScanLockAcquisitionsEmit,
+  // acquiring site: activation cut and background pump scan. Emit-time admission never takes it.
   kChannelScanLockAcquisitionsCut,
   kChannelScanLockAcquisitionsPump,
-  kChannelScanLockContendedEmit,
   kChannelScanLockContendedCut,
   kChannelScanLockContendedPump,
-  kChannelScanLockWaitNsEmit,
   kChannelScanLockWaitNsCut,
   kChannelScanLockWaitNsPump,
   // Contended input cache-mutex acquisitions on the admission paths, and time spent waiting, split
@@ -193,6 +199,11 @@ enum class RuntimePhaseCounter : std::uint8_t {
   // wakes posted because typed capacity was released on a subscriber with such a head.
   kChannelBlockedHeadsMasked,
   kChannelPumpWakesSignaled,
+  // Owner-cap recovery probes for acknowledged, nonterminal catalog activity still masked.
+  kChannelCatalogRecoveryPolls,
+  kChannelCatalogIncarnationFences,
+  // Pump wakes posted by an owner pass that released a still-held catalog activity mask.
+  kChannelCatalogRearmWakes,
   kCandidateTagTimeReservations,
   kLaneDispatches,
   kLaneComputeDispatches,
@@ -222,6 +233,10 @@ enum class RuntimePhaseCounter : std::uint8_t {
   kChannelTransportMutexContended,
   kChannelCacheMutexAcquisitions,
   kChannelCacheMutexContended,
+  kGPUResidentLaneIdleParks,
+  kPublisherMaintenanceTurns,
+  kPublisherMaintenanceAttempts,
+  kPublisherMaintenanceBusy,
   kCount,
 };
 
@@ -282,6 +297,7 @@ enum class RuntimeThreadUsageRole : std::uint8_t {
   kExecutionLane,
   kChannelPump,
   kNotificationDriver,
+  kPublisherMaintenance,
   kCount,
 };
 
@@ -477,9 +493,18 @@ inline constexpr auto kRuntimePhaseCounterFields =
         {"readiness_scans", RuntimePhaseCounter::kReadinessScans},
         {"no_progress_scans", RuntimePhaseCounter::kNoProgressScans},
         {"wait_calls", RuntimePhaseCounter::kWaitCalls},
+        {"external_wait_owners", RuntimePhaseCounter::kExternalWaitOwners},
+        {"native_readiness_observations", RuntimePhaseCounter::kNativeReadinessObservations},
+        {"held_credit_native_health_visits", RuntimePhaseCounter::kHeldCreditNativeHealthVisits},
+        {"held_credit_condition_poll_visits", RuntimePhaseCounter::kHeldCreditConditionPollVisits},
+        {"native_readiness_observation_elisions",
+         RuntimePhaseCounter::kNativeReadinessObservationElisions},
         {"wake_returns", RuntimePhaseCounter::kWakeReturns},
         {"timeout_returns", RuntimePhaseCounter::kTimeoutReturns},
         {"wake_signals", RuntimePhaseCounter::kWakeSignals},
+        {"catalog_recovery_polls", RuntimePhaseCounter::kChannelCatalogRecoveryPolls},
+        {"catalog_incarnation_fences", RuntimePhaseCounter::kChannelCatalogIncarnationFences},
+        {"catalog_rearm_wakes", RuntimePhaseCounter::kChannelCatalogRearmWakes},
         {"partition_runner_wake_signals", RuntimePhaseCounter::kPartitionRunnerWakeSignals},
         {"lane_dispatches", RuntimePhaseCounter::kLaneDispatches},
         {"lane_compute_dispatches", RuntimePhaseCounter::kLaneComputeDispatches},
@@ -495,10 +520,7 @@ inline constexpr auto kRuntimePhaseCounterFields =
         {"scan_lock_contended_pump", RuntimePhaseCounter::kChannelScanLockContendedPump},
         {"scan_lock_wait_ns_cut", RuntimePhaseCounter::kChannelScanLockWaitNsCut},
         {"scan_lock_wait_ns_pump", RuntimePhaseCounter::kChannelScanLockWaitNsPump},
-        // Delivery inside emit(): its scan-lock use, scoped retries, elided hints, replacements.
-        {"scan_lock_acquisitions_emit", RuntimePhaseCounter::kChannelScanLockAcquisitionsEmit},
-        {"scan_lock_contended_emit", RuntimePhaseCounter::kChannelScanLockContendedEmit},
-        {"scan_lock_wait_ns_emit", RuntimePhaseCounter::kChannelScanLockWaitNsEmit},
+        // Delivery inside emit(): scoped retries, elided hints, replacements.
         {"cut_scoped_retries", RuntimePhaseCounter::kChannelActivationCutScopedRetries},
         {"cut_scoped_skips", RuntimePhaseCounter::kChannelActivationCutScopedSkips},
         {"emit_staged_hints_elided", RuntimePhaseCounter::kChannelEmitStagedHintsElided},
@@ -516,6 +538,9 @@ inline constexpr auto kRuntimePhaseCounterFields =
          RuntimePhaseCounter::kPartitionCausalFrontierBoundaryFallbacks},
         {"continuation_receipts_accepted",
          RuntimePhaseCounter::kDirectContinuationReceiptsAccepted},
+        {"publisher_maintenance_turns", RuntimePhaseCounter::kPublisherMaintenanceTurns},
+        {"publisher_maintenance_attempts", RuntimePhaseCounter::kPublisherMaintenanceAttempts},
+        {"publisher_maintenance_busy", RuntimePhaseCounter::kPublisherMaintenanceBusy},
         {"pump_waits", RuntimePhaseCounter::kChannelPumpWaits},
         {"pump_waits_ready", RuntimePhaseCounter::kChannelPumpWaitsReady},
         {"pump_wait_timeouts", RuntimePhaseCounter::kChannelPumpWaitTimeouts},

@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -399,6 +400,7 @@ struct OversizeProbe {
   std::condition_variable ready;
   std::atomic<bool> rejected{};
   std::atomic<bool> received{};
+  std::atomic<std::size_t> received_count{};
   std::atomic<bool> valid{true};
   std::atomic<int> rejection_code{static_cast<int>(ErrorCode::kSuccess)};
   bool wait() {
@@ -468,11 +470,14 @@ class OversizeSink final : public Operator<> {
   expected<void, Error> compute(ExecutionContext&) override {
     HOLOSCAN_TRY(auto view, input.selected_sample());
     const auto& value = view.data();
-    probe_->valid.store(probe_->rejected.load(std::memory_order_acquire) && value.sequence == 1 &&
+    probe_->valid.store(probe_->valid.load(std::memory_order_acquire) &&
+                            probe_->rejected.load(std::memory_order_acquire) &&
+                            view.metadata().sequence == 1U && value.sequence == 1 &&
                             value.label.empty() && value.first && value.second &&
                             *value.first->data_as<std::uint64_t>() == 7 &&
                             *value.second->data_as<std::uint64_t>() == 11,
                         std::memory_order_release);
+    probe_->received_count.fetch_add(1U, std::memory_order_relaxed);
     probe_->received.store(true, std::memory_order_release);
     probe_->ready.notify_all();
     return {};
@@ -482,6 +487,102 @@ class OversizeSink final : public Operator<> {
  private:
   std::shared_ptr<OversizeProbe> probe_;
 };
+
+// Count later-field exceptions while reusing OversizeProbe's publication and recovery observations.
+// Representative test: LaterFieldExceptionRejectsPartialPublicationAndExactPoolsRecover.
+struct PartialWriteProbe : OversizeProbe {
+  std::size_t failures{};
+};
+
+// Exhaust repeated partial-write attempts before publishing one complete descriptor from exact
+// pools. Representative test: LaterFieldExceptionRejectsPartialPublicationAndExactPoolsRecover.
+class ThrowingFieldSource final : public Operator<> {
+ public:
+  explicit ThrowingFieldSource(std::shared_ptr<PartialWriteProbe> probe)
+      : probe_(std::move(probe)) {}
+  void setup(OperatorSpec& spec) override { declare_output(spec, output, MemoryKind::kHost); }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1us});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    if (published_)
+      return {};
+    HOLOSCAN_TRY(auto bundle, output.allocate_tensors(shape_requests()));
+    auto value = make_metadata(0);
+    value.sequence = 99U;
+    if (probe_->failures < 8U) {
+      try {
+        auto written = bundle.write_all(
+            host_field(Fields::first,
+                       [](const TensorOutputWriteGuard& w) { *w.data_as<std::uint64_t>() = 99U; }),
+            host_field(Fields::second, [](const TensorOutputWriteGuard&) {
+              throw std::runtime_error{"partial Tensor fill sentinel"};
+            }));
+        static_cast<void>(written);
+        return make_unexpected(Error{ErrorCode::kFailure, "expected field exception"});
+      } catch (const std::runtime_error& error) {
+        const std::string_view message{error.what()};
+        if (message != "partial Tensor fill sentinel")
+          return make_unexpected(Error{ErrorCode::kFailure, "lost field exception"});
+      }
+      // A committed first field must not make the incomplete descriptor publishable.
+      auto rejected = output.emit_tensors(std::move(bundle), value);
+      if (rejected || rejected.error().code != ErrorCode::kInvalidArgument)
+        return make_unexpected(Error{ErrorCode::kFailure, "partial publication was not rejected"});
+      ++probe_->failures;
+      probe_->rejected.store(true, std::memory_order_release);
+      return {};
+    }
+    HOLOSCAN_TRY(bundle.write_all(
+        host_field(Fields::first,
+                   [](const TensorOutputWriteGuard& w) { *w.data_as<std::uint64_t>() = 7U; }),
+        host_field(Fields::second,
+                   [](const TensorOutputWriteGuard& w) { *w.data_as<std::uint64_t>() = 11U; })));
+    value.sequence = 1U;
+    HOLOSCAN_TRY(output.emit_tensors(std::move(bundle), value));
+    published_ = true;
+    return {};
+  }
+  Output<Packet> output{"output"};
+
+ private:
+  std::shared_ptr<PartialWriteProbe> probe_;
+  bool published_{};
+};
+
+// REQ: OPERATOR-044
+// REQ: CHAN-127
+// Graph: [source partition] source --descriptor, depth 1--> sink [sink partition]
+TEST(PreparedDescriptorGraph, LaterFieldExceptionRejectsPartialPublicationAndExactPoolsRecover) {
+  // Key setup: Throw while writing the later Tensor field repeatedly beyond exact-pool capacity.
+  auto probe = std::make_shared<PartialWriteProbe>();
+  Graph graph{"partial-descriptor-write-recovery"};
+  auto source = graph.op<ThrowingFieldSource>("source", probe);
+  auto sink = graph.op<OversizeSink>("sink", probe);
+  graph.add_flow(source->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+  graph.partition("source").add(source);
+  graph.partition("sink").add(sink);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const auto plan = detail::compile_with_process_local_holomq(graph, {});
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  ASSERT_EQ(plan.tensor_field_allocations().size(), 2U);
+  for (const auto& allocation : plan.tensor_field_allocations())
+    ASSERT_LT(allocation.slot_count, 8U);
+  auto session = run_async(plan);
+  const bool completed = probe->wait();
+  session.request_stop();
+  session.wait();
+  ASSERT_TRUE(completed) << (session.diagnostics().empty() ? "timeout"
+                                                           : session.diagnostics().front().token);
+  // Key assertion: Only the recovered complete descriptor reaches the sink; both field pools remain
+  // usable.
+  EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  EXPECT_EQ(probe->failures, 8U);
+  EXPECT_EQ(probe->received_count.load(), 1U);
+  EXPECT_TRUE(probe->valid.load());
+}
 
 // REQ: SCHEMA-008
 // REQ: SCHEMA-009

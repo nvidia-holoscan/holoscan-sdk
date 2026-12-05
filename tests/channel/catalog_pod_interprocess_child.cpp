@@ -7,8 +7,6 @@
  * borrowing the parent's in-memory catalog or native object representation.
  */
 
-#include <unistd.h>
-
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -30,15 +28,8 @@ namespace {
 using holoscan::channel_test::read_exact;
 using holoscan::channel_test::write_exact;
 
-[[nodiscard]] int env_fd(const char* const name) {
-  const char* const value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') {
-    return -1;
-  }
-  const std::string_view text(value);
-  int fd = -1;
-  const auto parsed = std::from_chars(text.begin(), text.end(), fd);
-  return parsed.ec == std::errc() && parsed.ptr == text.end() && fd >= 0 ? fd : -1;
+[[nodiscard]] holoscan::channel_test::PipeHandle env_fd(const char* const name) {
+  return holoscan::test::subprocess::pipe_from_environment(name);
 }
 
 [[nodiscard]] std::string env_string(const char* const name) {
@@ -46,25 +37,27 @@ using holoscan::channel_test::write_exact;
   return value == nullptr ? std::string{} : std::string{value};
 }
 
-[[nodiscard]] int finish(const int result_fd, const std::uint8_t code) {
+[[nodiscard]] int finish(const holoscan::channel_test::PipeHandle result_fd,
+                         const std::uint8_t code) {
   static_cast<void>(write_exact(result_fd, &code, sizeof(code)));
-  ::close(result_fd);
+  holoscan::test::subprocess::close_pipe(result_fd);
   return code == 0U ? 0 : 1;
 }
 
 }  // namespace
 
 int main() {
-  const int result_fd = env_fd("HOLOSCAN_CHANNEL_RESULT_FD");
-  const int start_fd = env_fd("HOLOSCAN_CHANNEL_START_FD");
+  const holoscan::channel_test::PipeHandle result_fd = env_fd("HOLOSCAN_CHANNEL_RESULT_FD");
+  const holoscan::channel_test::PipeHandle start_fd = env_fd("HOLOSCAN_CHANNEL_START_FD");
   const std::string endpoint_name = env_string("HOLOSCAN_CHANNEL_ENDPOINT_NAME");
-  if (result_fd < 0 || start_fd < 0 || endpoint_name.empty()) {
+  if (!holoscan::test::subprocess::valid_pipe(result_fd) ||
+      !holoscan::test::subprocess::valid_pipe(start_fd) || endpoint_name.empty()) {
     return 1;
   }
 
   std::uint8_t start_code = 0U;
   const bool started = read_exact(start_fd, &start_code, sizeof(start_code)) && start_code == 1U;
-  ::close(start_fd);
+  holoscan::test::subprocess::close_pipe(start_fd);
   if (!started) {
     return finish(result_fd, 9U);
   }

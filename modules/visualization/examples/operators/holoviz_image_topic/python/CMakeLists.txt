@@ -31,6 +31,7 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
             # The strict driver imports the same camera service.
             RESOURCE_LOCK "holoviz-image-topic-service"
             TIMEOUT 120)
+    holoscan_require_example_contract_evidence()
 endif()
 
 unset(_holoviz_image_topic_script)

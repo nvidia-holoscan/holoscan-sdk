@@ -39,7 +39,7 @@ Licensed under MIT (https://raw.githubusercontent.com/cupy/cupy/v13.6.0/LICENSE)
 
 CV-CUDA (https://github.com/CVCUDA/CV-CUDA)
 Copyright (c) 2023-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-Licensed under Apache-2.0 (https://github.com/CVCUDA/CV-CUDA/blob/v0.18.0/LICENSE.md)
+Licensed under Apache-2.0 (https://github.com/CVCUDA/CV-CUDA/blob/v0.19.0/LICENSE.md)
 
 dear_imgui (https://github.com/ocornut/imgui)
 Copyright (c) 2014-2023 Omar Cornut

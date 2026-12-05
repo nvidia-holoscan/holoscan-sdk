@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <array>
+#include <holoscan/core/tensor_dtype.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
 #include <holoscan/testing/operator_test_harness.hpp>
 #include <iostream>
@@ -27,13 +28,15 @@ class ImageResizeOp final : public holoscan::Operator<ResizeParams> {
     spec.input(input, "input")
         .expects_tensor(
             holoscan::TensorInputSpec{.representation = {.memory_kind = holoscan::MemoryKind::kHost,
-                                                         .dtype = DLDataType{kDLUInt, 8, 1},
+                                                         .dtype = holoscan::dtype::kUInt8,
                                                          .rank = 3U},
                                       .bounds = holoscan::tensor_bounds(maximum_shape)});
     spec.output(output, "output")
+        .produces_field(holoscan::schema::ImageFields::encoding,
+                        {holoscan::schema::ImageEncoding_RGB8})
         .produces_tensor(holoscan::TensorOutputSpec{
             .representation = {.memory_kind = holoscan::MemoryKind::kHost,
-                               .dtype = DLDataType{kDLUInt, 8, 1},
+                               .dtype = holoscan::dtype::kUInt8,
                                .rank = 3U},
             .bounds = holoscan::tensor_bounds(16U * 16U * 3U),
             .storage = holoscan::TensorOutputStorage::kRuntimePool});

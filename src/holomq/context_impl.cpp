@@ -13,6 +13,15 @@
 
 namespace holomq {
 
+#if defined(_WIN32)
+ContextImpl::ContextImpl(detail::transport::Runtime transport) : transport_(std::move(transport)) {}
+
+ContextImpl::~ContextImpl() noexcept = default;
+
+bool ContextImpl::vmm_fd_export_enabled() const noexcept {
+  return false;
+}
+#else
 ContextImpl::ContextImpl(detail::transport::Runtime transport, std::string configured_fd_pass_path,
                          std::optional<fd_pass::Server> fd_pass_server,
                          std::optional<std::filesystem::path> generated_fd_pass_directory)
@@ -39,6 +48,7 @@ ContextImpl::~ContextImpl() noexcept {
 bool ContextImpl::vmm_fd_export_enabled() const noexcept {
   return fd_pass_server_.has_value();
 }
+#endif
 
 const std::string& ContextImpl::fd_pass_socket_path() const noexcept {
   return configured_fd_pass_path_;

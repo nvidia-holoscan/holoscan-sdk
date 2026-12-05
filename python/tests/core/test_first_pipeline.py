@@ -42,7 +42,7 @@ def current_signal_state():
     return dispositions, mask
 
 
-# REQ: PY-API-005
+# REQ: PY-API-045
 def test_first_pipeline_runs_until_explicit_stop_without_signal_changes():
     # Key setup: Compile the canonical pipeline and run it asynchronously under observation.
     #
@@ -91,7 +91,7 @@ def test_first_pipeline_runs_until_explicit_stop_without_signal_changes():
     assert "STOPPED" in repr(session)
 
 
-# REQ: PY-API-005
+# REQ: PY-API-045
 def test_blocking_run_returns_terminal_session():
     # Key setup: Run a finite source/sink graph through the blocking API.
     #

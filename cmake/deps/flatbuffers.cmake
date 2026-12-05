@@ -31,12 +31,16 @@ if(NOT TARGET flatbuffers::flatbuffers OR NOT TARGET flatbuffers::flatc)
     set(_holoscan_flatbuffers_static_flatc OFF)
   endif()
 
+  holoscan_generate_dependency_patch_command(_holoscan_flatbuffers_patch_command
+    PATCHES
+      "${CMAKE_CURRENT_LIST_DIR}/patches/flatbuffers/0001-allow-overriding-the-cmake-package-install-directory.patch")
   rapids_cpm_find(Flatbuffers ${HOLOSCAN_FLATBUFFERS_VERSION}
     GLOBAL_TARGETS flatbuffers::flatbuffers flatbuffers::flatc
     CPM_ARGS
       GITHUB_REPOSITORY google/flatbuffers
       GIT_TAG v${HOLOSCAN_FLATBUFFERS_VERSION_EXACT}
       GIT_SHALLOW TRUE
+      PATCH_COMMAND ${_holoscan_flatbuffers_patch_command}
       EXCLUDE_FROM_ALL
     OPTIONS
       "FLATBUFFERS_BUILD_TESTS OFF"
@@ -45,7 +49,10 @@ if(NOT TARGET flatbuffers::flatbuffers OR NOT TARGET flatbuffers::flatc)
       "FLATBUFFERS_BUILD_FLATLIB ON"
       "FLATBUFFERS_STATIC_FLATC ${_holoscan_flatbuffers_static_flatc}"
       "FLATBUFFERS_STRICT_MODE ON"
+      # Keep the package config beside the Holoscan package config; the runtime stays private.
+      "FLATBUFFERS_INSTALL_CMAKEDIR ${HOLOSCAN_THIRD_PARTY_INSTALL_CMAKE_DIR}/flatbuffers"
   )
+  unset(_holoscan_flatbuffers_patch_command)
 
   # GCC 13 reports -Wstringop-overflow from libstdc++'s vector::insert implementation.
   # FlatBuffers already classifies this diagnostic as a non-error in strict mode; suppress it

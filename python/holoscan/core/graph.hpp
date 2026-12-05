@@ -33,13 +33,17 @@ namespace nb = nanobind;
 void init_graph(nb::module_& module);
 
 // Use the same configured construction route for a caller-owned native Graph.
-// Adapted Python constructor callbacks require a GC-visible Python owner and are rejected here.
+// The matched testing caller supplies a GC-visible carrier for hosted captures and resources.
+// Arbitrary registry constructor callbacks retain their existing unsupported status here.
 [[nodiscard]] authoring::OpaqueOperatorRef add_python_operator(Graph& graph, nb::handle type,
                                                                std::string_view name,
-                                                               const nb::dict& params);
+                                                               const nb::dict& params,
+                                                               nb::handle carrier);
 
 // The returned string views remain valid while the Python options object is retained.
 [[nodiscard]] ConnectionOptions python_connection_options(nb::handle options);
+
+[[nodiscard]] authoring::OpaqueOperatorRef python_operator_reference(nb::handle value);
 
 void prepare_python_graph_for_compile(nb::handle value);
 

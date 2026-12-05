@@ -317,7 +317,7 @@ class ChannelTensorSchemaPublisher {
     for (const auto& tensor : tensors) {
       const std::int64_t byte_size = tensor.nbytes();
       if (byte_size < 0 || static_cast<std::uint64_t>(byte_size) >
-                               std::numeric_limits<std::uint64_t>::max() - aggregate_byte_size) {
+                               (std::numeric_limits<std::uint64_t>::max)() - aggregate_byte_size) {
         return make_unexpected(channel_internal::make_channel_error(
             ErrorCode::kInvalidArgument, "Tensor schema payload byte size is invalid"));
       }
@@ -430,7 +430,8 @@ class ChannelTensorSchemaPublisher {
     for (std::size_t index = 0U; index < Payload::max_tensors; ++index) {
       const PayloadDescriptor* descriptor = payload_value.descriptor_at(index);
       if (descriptor == nullptr ||
-          descriptor->byte_size > std::numeric_limits<std::uint64_t>::max() - aggregate_byte_size) {
+          descriptor->byte_size >
+              (std::numeric_limits<std::uint64_t>::max)() - aggregate_byte_size) {
         return make_unexpected(channel_internal::make_channel_error(
             ErrorCode::kInvalidArgument, "Tensor schema descriptor byte size is invalid"));
       }
@@ -641,7 +642,7 @@ class ChannelTensorSchemaSubscriber {
         const PayloadDescriptor* descriptor = payload.descriptor_at(index);
         if (descriptor == nullptr ||
             descriptor->byte_size >
-                std::numeric_limits<std::uint64_t>::max() - aggregate_byte_size) {
+                (std::numeric_limits<std::uint64_t>::max)() - aggregate_byte_size) {
           release_local_claims_from(0U);
           return make_unexpected(
               Error{ErrorCode::kProtocolError, "Tensor schema descriptor byte size is invalid"});

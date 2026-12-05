@@ -87,11 +87,17 @@ compile_with_process_local_holomq_event_wake(Graph& graph, CompileOptions option
 [[nodiscard]] HOLOSCAN_CORE_EXPORT ExecutionPlan compile_with_process_local_pump_delivery(
     Graph& graph, CompileOptions options, bool force_holomq_process_local_inline = false);
 
-/// Compile the restricted, source-private split-partition fanout experiment.
-/// Unsupported graphs are rejected; ordinary compile() never selects this mode.
-/// force_event_wake exercises incompatible-control admission in source-tree tests.
+/// @brief Compile with explicit source-private process-local delivery controls.
+///
+/// Each compile_with_process_local_*() entry point above is one preset of
+/// ProcessLocalDeliveryControls; this form lets a test or benchmark choose a preset as a value.
+/// @param controls Delivery controls; the defaults compile exactly as compile() does.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT ExecutionPlan compile_with_process_local_delivery(
+    Graph& graph, CompileOptions options, const ProcessLocalDeliveryControls& controls);
+
+/// Compile with the source-private fanout experiment, which also delivers blocking
+/// descriptor-backed payloads inside emit(). Ordinary compile() never selects this mode.
 [[nodiscard]] HOLOSCAN_CORE_EXPORT ExecutionPlan compile_with_process_local_fanout_experiment(
-    Graph& graph, CompileOptions options, ProcessLocalFanoutExperiment experiment,
-    bool force_event_wake = false);
+    Graph& graph, CompileOptions options, ProcessLocalFanoutExperiment experiment);
 
 }  // namespace holoscan::detail

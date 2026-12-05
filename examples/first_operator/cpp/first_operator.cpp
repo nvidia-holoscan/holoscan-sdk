@@ -16,6 +16,7 @@
 #include <holoscan/core/activation.hpp>
 #include <holoscan/core/compile.hpp>
 #include <holoscan/core/connection_options.hpp>
+#include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/graph.hpp>
 #include <holoscan/core/operator.hpp>
@@ -135,7 +136,7 @@ class IMUSource final : public holoscan::Operator<> {
 };
 
 // The contract-less teaching operator: with at least one connected input and no contract()
-// override, compilation applies the OnAnyInput{} default, so compute() runs once per accepted
+// override, compilation applies the OnEach default, so compute() runs once per accepted
 // sample. That default is exactly right for a stateless per-sample transform like this one.
 class Doubler final : public holoscan::Operator<> {
  public:
@@ -203,7 +204,7 @@ class SensorFusion final : public holoscan::Operator<> {
   holoscan::Input<std::uint32_t> imu;
 };
 
-// Also contract-less: OnAnyInput{} is the right default for a per-sample terminal consumer.
+// Also contract-less: OnEach is the default for a per-sample terminal consumer.
 class DoubledSink final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override { spec.input(input, "input").queue_depth(8U); }
@@ -242,8 +243,8 @@ int main() {
   graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
 
   const holoscan::ExecutionPlan plan = holoscan::compile(graph);
+  holoscan::log_diagnostics(plan);
   if (!plan.ok()) {
-    std::cerr << plan.json() << '\n';
     return 1;
   }
 

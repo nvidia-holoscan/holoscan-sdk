@@ -202,7 +202,7 @@ TEST(CompilePhysicalPlan, SelectsDeliveryInsideEmitPerServiceByDefault) {
   EXPECT_FALSE(valid_process_local_channel_plan(tampered));
   // The pump-delivery control admits nothing, so the same records no longer replay.
   tampered = state;
-  tampered.force_process_local_pump_delivery = true;
+  tampered.process_local_delivery.force_pump_delivery = true;
   EXPECT_FALSE(valid_process_local_channel_plan(tampered));
 
   // A restartable drop-oldest target keeps its service eventful, and the family wake then covers
@@ -351,7 +351,7 @@ TEST(CompilePhysicalPlan, KeepsRestartClosureDependentsOffDeliveryInsideEmit) {
 TEST(CompilePhysicalPlan, SelectsDeliveryInsideEmitForHostDropOldestTensorFamilies) {
   const auto lower = [](const QueuePolicy policy,
                         const MemoryKind memory,
-                        const ProcessLocalEmitAdmissionScope scope) {
+                        const ProcessLocalDeliveryControls delivery) {
     GraphSnapshotData snapshot;
     snapshot.generation = GraphGeneration{7U};
     snapshot.vertices = {vertex(1U, "source"), vertex(2U, "first"), vertex(3U, "second")};
@@ -380,26 +380,23 @@ TEST(CompilePhysicalPlan, SelectsDeliveryInsideEmitForHostDropOldestTensorFamili
     if (memory == MemoryKind::kCudaDevice) {
       bindings.push_back(TensorDeviceBindingRecord{.port = PortId{1U}, .device = DeviceId{0}});
     }
-    auto result = lower_for_test(
-        snapshot,
-        41U,
-        standard_profiles(snapshot.vertices.size()),
-        {},
-        {},
-        {},
-        nullptr,
-        bindings,
-        partitions,
-        LowerForTestOptions{.force_holomq_process_local_fanout = true, .emit_admission = scope});
+    auto result = lower_for_test(snapshot,
+                                 41U,
+                                 standard_profiles(snapshot.vertices.size()),
+                                 {},
+                                 {},
+                                 {},
+                                 nullptr,
+                                 bindings,
+                                 partitions,
+                                 LowerForTestOptions{.delivery = delivery});
     EXPECT_TRUE(result.errors.empty())
         << (result.errors.empty() ? std::string{} : result.errors.front().token);
     EXPECT_EQ(result.process_local_channel_services.size(), 1U);
     ExecutionPlanState state;
     state.plan_generation = 41U;
     state.execution_partitions.assign(partitions.begin(), partitions.end());
-    if (scope == ProcessLocalEmitAdmissionScope::kAllSupported) {
-      state.fanout_experiment = ProcessLocalFanoutExperiment::kEmitRecipients;
-    }
+    state.process_local_delivery = delivery;
     detail::publish_physical_plan_records(std::move(result), state);
     return state;
   };
@@ -412,27 +409,29 @@ TEST(CompilePhysicalPlan, SelectsDeliveryInsideEmitForHostDropOldestTensorFamili
 
   // Key assertion: the default admits only the host-memory drop-oldest family.
   const auto host = lower(
-      QueuePolicy::kDropOldest, MemoryKind::kHost, ProcessLocalEmitAdmissionScope::kInlinePayloads);
+      QueuePolicy::kDropOldest, MemoryKind::kHost, ProcessLocalDeliveryControls::holomq_fanout());
   EXPECT_TRUE(admitted(host));
   EXPECT_FALSE(host.process_local_channel_services.front().event_wake);
   EXPECT_TRUE(valid_process_local_channel_plan(host));
   const auto device = lower(QueuePolicy::kDropOldest,
                             MemoryKind::kCudaDevice,
-                            ProcessLocalEmitAdmissionScope::kInlinePayloads);
+                            ProcessLocalDeliveryControls::holomq_fanout());
   EXPECT_FALSE(admitted(device));
   EXPECT_TRUE(valid_process_local_channel_plan(device));
   const auto blocking = lower(
-      QueuePolicy::kBlocking, MemoryKind::kHost, ProcessLocalEmitAdmissionScope::kInlinePayloads);
+      QueuePolicy::kBlocking, MemoryKind::kHost, ProcessLocalDeliveryControls::holomq_fanout());
   EXPECT_FALSE(admitted(blocking));
   EXPECT_TRUE(valid_process_local_channel_plan(blocking));
 
   // The private experiment admits the device and blocking families too.
   for (const auto& experiment : {lower(QueuePolicy::kDropOldest,
                                        MemoryKind::kCudaDevice,
-                                       ProcessLocalEmitAdmissionScope::kAllSupported),
+                                       ProcessLocalDeliveryControls::fanout_experiment_arm(
+                                           ProcessLocalFanoutExperiment::kEmitRecipients)),
                                  lower(QueuePolicy::kBlocking,
                                        MemoryKind::kHost,
-                                       ProcessLocalEmitAdmissionScope::kAllSupported)}) {
+                                       ProcessLocalDeliveryControls::fanout_experiment_arm(
+                                           ProcessLocalFanoutExperiment::kEmitRecipients))}) {
     EXPECT_TRUE(admitted(experiment));
     EXPECT_TRUE(valid_process_local_channel_plan(experiment));
   }
@@ -713,7 +712,7 @@ TEST(CompilePhysicalPlan, KeepsMixedPolicySiblingEventWakesWhenOneTargetUsesAnot
                                   [](const auto& subscriber) { return subscriber.event_wake; }));
   ExecutionPlanState state;
   state.plan_generation = 41U;
-  state.force_process_local_pump_delivery = true;
+  state.process_local_delivery.force_pump_delivery = true;
   state.execution_partitions.assign(partitions.begin(), partitions.end());
   detail::publish_physical_plan_records(std::move(result), state);
   EXPECT_TRUE(valid_process_local_channel_plan(state));
@@ -874,7 +873,7 @@ TEST(CompilePhysicalPlan, KeepsScalarFanoutEventWakeWhenAnyTargetUsesAnotherPart
                                   [](const auto& subscriber) { return subscriber.event_wake; }));
   ExecutionPlanState state;
   state.plan_generation = 41U;
-  state.force_process_local_pump_delivery = true;
+  state.process_local_delivery.force_pump_delivery = true;
   state.execution_partitions.assign(partitions.begin(), partitions.end());
   detail::publish_physical_plan_records(std::move(result), state);
   EXPECT_TRUE(valid_process_local_channel_plan(state));
@@ -1179,6 +1178,55 @@ TEST(CompilePhysicalPlan, PreservesDropOldestDepthOnHoloMQ) {
             ProcessLocalChannelDeliveryKind::kHoloMQ);
 }
 
+// The process-local delivery rules share one payload-family classifier and differ only in the
+// families each accepts: fanout-one delivery also takes a Python object, a blocking fanout member
+// excludes Tensor-backed payloads, and a transported leg must be drop-oldest.
+// REQ: CHAN-167
+// REQ: CHAN-171
+TEST(CompilePhysicalPlan, ProcessLocalRulesListTheirPayloadFamilies) {
+  using enum ProcessLocalPayloadFamily;
+  const PayloadIdentityRecord py_object{
+      .kind = PayloadIdentityKind::kSchema,
+      .payload_kind = PayloadKind::kInlineTyped,
+      .schema = make_schema_identity_record(py_object_payload_schema_identity()),
+  };
+  const PayloadIdentityRecord inline_tensor{
+      .kind = PayloadIdentityKind::kTensor,
+      .payload_kind = PayloadKind::kInlineTyped,
+  };
+  EXPECT_EQ(process_local_payload_family(scalar_payload()), kInline);
+  EXPECT_EQ(process_local_payload_family(schema_payload()), kGeneratedSchema);
+  EXPECT_EQ(process_local_payload_family(py_object), kProcessLocalObject);
+  EXPECT_EQ(process_local_payload_family(tensor_payload()), kTensor);
+  EXPECT_EQ(process_local_payload_family(image_payload()), kDescriptorSchema);
+  EXPECT_EQ(process_local_payload_family(inline_tensor), kOther);
+
+  const auto edge = [](const PayloadIdentityRecord& payload, const QueuePolicy policy) {
+    return PayloadEdgePlanRecord{
+        .payload_identity = payload,
+        .queue_policy = policy,
+        .fanout = 1U,
+        .locality = ChannelLocalityKind::kProcessLocal,
+        .disposition = PlanDisposition::kAccepted,
+    };
+  };
+  for (const auto policy : {QueuePolicy::kBlocking, QueuePolicy::kDropOldest}) {
+    SCOPED_TRACE(static_cast<std::uint32_t>(policy));
+    const bool drop_oldest = policy == QueuePolicy::kDropOldest;
+    EXPECT_EQ(process_local_channel_delivery_kind(edge(py_object, policy)),
+              ProcessLocalChannelDeliveryKind::kDirectRetained);
+    EXPECT_TRUE(process_local_direct_fanout_member(edge(py_object, policy)));
+    EXPECT_TRUE(process_local_direct_fanout_member(edge(scalar_payload(), policy)));
+    EXPECT_TRUE(process_local_direct_fanout_member(edge(schema_payload(), policy)));
+    EXPECT_EQ(process_local_direct_fanout_member(edge(tensor_payload(), policy)), drop_oldest);
+    EXPECT_EQ(process_local_direct_fanout_member(edge(image_payload(), policy)), drop_oldest);
+    EXPECT_EQ(mixed_locality_fanout_leg(edge(scalar_payload(), policy)), drop_oldest);
+    EXPECT_FALSE(mixed_locality_fanout_leg(edge(py_object, policy)));
+    EXPECT_EQ(process_local_channel_delivery_kind(edge(inline_tensor, policy)),
+              ProcessLocalChannelDeliveryKind::kHoloMQ);
+  }
+}
+
 // REQ: CHAN-101
 // REQ: RUNTIME-019
 TEST(CompilePhysicalPlan, SuppressesHoloMQEventWakeOnlyForCertifiedSamePartitionService) {
@@ -1245,8 +1293,7 @@ TEST(CompilePhysicalPlan, SuppressesHoloMQEventWakeOnlyForCertifiedSamePartition
                               {},
                               split_partitions,
                               LowerForTestOptions{
-                                  .force_holomq_process_local_inline = true,
-                                  .emit_admission = ProcessLocalEmitAdmissionScope::kNone,
+                                  .delivery = ProcessLocalDeliveryControls::pump_delivery(true),
                               });
 
   // Key assertion: exact colocated plans disable wake regardless of lifecycle capability, the
@@ -1283,10 +1330,10 @@ TEST(CompilePhysicalPlan, SuppressesHoloMQEventWakeOnlyForCertifiedSamePartition
   ExecutionPlanState forced_wake_state;
   forced_wake_state.plan_generation = 41U;
   forced_wake_state.execution_partitions = same_partitions;
-  forced_wake_state.force_process_local_holomq_event_wake = true;
+  forced_wake_state.process_local_delivery.force_holomq_event_wake = true;
   detail::publish_physical_plan_records(std::move(forced_wake), forced_wake_state);
   EXPECT_TRUE(valid_process_local_channel_plan(forced_wake_state));
-  forced_wake_state.force_process_local_holomq_event_wake = false;
+  forced_wake_state.process_local_delivery.force_holomq_event_wake = false;
   EXPECT_FALSE(valid_process_local_channel_plan(forced_wake_state));
 
   ASSERT_TRUE(split.errors.empty());
@@ -1298,7 +1345,7 @@ TEST(CompilePhysicalPlan, SuppressesHoloMQEventWakeOnlyForCertifiedSamePartition
   EXPECT_TRUE(split.process_local_channel_subscribers.front().event_wake);
   ExecutionPlanState split_state;
   split_state.plan_generation = 41U;
-  split_state.force_process_local_pump_delivery = true;
+  split_state.process_local_delivery.force_pump_delivery = true;
   split_state.execution_partitions.assign(split_partitions.begin(), split_partitions.end());
   detail::publish_physical_plan_records(std::move(split), split_state);
   EXPECT_TRUE(valid_process_local_channel_plan(split_state));

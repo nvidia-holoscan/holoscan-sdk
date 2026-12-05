@@ -244,7 +244,7 @@ class TensorBatchSink(hs.Operator):
     values = []
     retained_batch = None
     retained_tensor = None
-    materializations_after_len = None
+    materializations_after_len = 0
 
     def setup(self, spec):
         spec.input(self.inp, queue_depth=8)
@@ -255,9 +255,12 @@ class TensorBatchSink(hs.Operator):
         )
 
     def compute(self, ctx):
+        # The 1 ms source can split its three samples across 10 ms ticks, so count only the views
+        # this tick materializes before reading its batch.
+        before = LazyTensorView.materializations
         batch = self.inp.selected_batch()
         if batch:
-            type(self).materializations_after_len = LazyTensorView.materializations
+            type(self).materializations_after_len += LazyTensorView.materializations - before
             type(self).values.extend(tensor_bytes(sample.data) for sample in batch)
             type(self).retained_batch = batch
             type(self).retained_tensor = batch[-1].data
@@ -520,7 +523,7 @@ def test_selected_tensor_batch_retains_payloads():
     TensorBatchSink.values = []
     TensorBatchSink.retained_batch = None
     TensorBatchSink.retained_tensor = None
-    TensorBatchSink.materializations_after_len = None
+    TensorBatchSink.materializations_after_len = 0
     LazyTensorView.materializations = 0
     graph = hs.Graph("python-tensor-selected-batch", default_clock=hs.RealtimeClock)
     source = graph.op(TensorBatchSource, "source")

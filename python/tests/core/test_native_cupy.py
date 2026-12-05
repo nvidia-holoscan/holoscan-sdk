@@ -27,6 +27,7 @@ from holoscan_test_support import (
     _native_completion_callback_counts,
     _temporal_tensor_probe_status,
     _tensor_client_catalogs,
+    _TensorPublisherMaintenanceProbe,
 )
 
 import holoscan as hs
@@ -34,6 +35,7 @@ from holoscan._core import (
     _test_drain_tensor_releases,
     _test_release_tensor_in_cuda_callback,
     _test_shutdown_tensor_releases,
+    _test_tensor_release_counts,
     _test_tensor_stream_lifetime,
 )
 
@@ -532,6 +534,136 @@ def test_imported_cuda_owner_waits_for_pending_work(pending, cupy):
         np.testing.assert_array_equal(cp.asnumpy(fast_result), 7)
 
 
+# REQ: TENSOR-STORAGE-010
+# REQ: TENSOR-CORE-016
+# REQ: TENSOR-PY-022
+@pytest.mark.parametrize("fail_callback", [False, True])
+@pytest.mark.parametrize("retain_tensor", [False, True])
+def test_callback_external_stream_retains_import_until_pending_read_finishes(
+    cupy, fail_callback, retain_tensor
+):
+    """Retain imported CUDA owners across callback exit and application-owned stream completion."""
+    # Key setup: Export one imported Tensor twice to an external stream, with optional callback
+    # failure.
+    #
+    #   (1 ms clock) --> callback[CuPy import] --DLPack--> external CUDA read
+    cp = cupy
+    external = cp.cuda.Stream(non_blocking=True)
+    gate = _CUDATensorGate()
+    result = cp.empty((64,), dtype=cp.float32)
+    owners = []
+    retained = []
+    submitted = threading.Event()
+    callback_errors = []
+    observed = {"streams": [], "pointers": [], "distinct": [], "lifetime_errors": []}
+
+    class Consumer(hs.Operator):
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1)))
+
+        def compute(self, context):
+            if submitted.is_set():
+                return
+            try:
+                with cp.cuda.Stream.null:
+                    owner = _CudaOwner(cp.full((64,), 29, dtype=cp.float32), 1)
+                    tensor = hs.Tensor.as_tensor(owner)
+                owners.append(weakref.ref(owner))
+                observed["distinct"].append(external.ptr != context.stream().__cuda_stream__()[1])
+
+                class Export:
+                    # Use the Python protocol explicitly so the application-owned consumer stream
+                    # reaches Tensor.__dlpack__, rather than CuPy selecting the no-sync C exchange.
+                    def __init__(self, value):
+                        self.tensor = value
+
+                    def __dlpack_device__(self):
+                        return self.tensor.__dlpack_device__()
+
+                    def __dlpack__(self, *, stream, **kwargs):
+                        observed["streams"].append(stream)
+                        return self.tensor.__dlpack__(stream=stream, max_version=(1, 0))
+
+                with external:
+                    view = cp.from_dlpack(Export(tensor))
+                    second = cp.from_dlpack(Export(tensor))
+                    observed["pointers"].append((view.data.ptr, second.data.ptr, tensor.data))
+                    try:
+                        _test_tensor_stream_lifetime(tensor, external.ptr)
+                    except RuntimeError as error:
+                        observed["lifetime_errors"].append(str(error))
+                    else:
+                        observed["lifetime_errors"].append(None)
+                    gate.block(external.ptr)
+                    cp.cuda.runtime.memcpyAsync(
+                        result.data.ptr,
+                        view.data.ptr,
+                        result.nbytes,
+                        cp.cuda.runtime.memcpyDeviceToDevice,
+                        external.ptr,
+                    )
+                if retain_tensor:
+                    retained.append(tensor)
+                del view, second, tensor, owner
+                gc.collect()
+            except BaseException as error:
+                callback_errors.append(repr(error))
+                raise
+            finally:
+                submitted.set()
+            if fail_callback:
+                raise ValueError("external stream callback sentinel")
+
+    graph = hs.Graph("callback-external-stream", default_clock=hs.RealtimeClock)
+    graph.op(Consumer, "consumer")
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    session = None
+    try:
+        session = hs.run_async(plan)
+        assert submitted.wait(5.0)
+        assert callback_errors == []
+        assert observed["distinct"] == [True]
+        assert observed["streams"] == [external.ptr, external.ptr]
+        assert len(observed["pointers"]) == 1
+        first, second, tensor_pointer = observed["pointers"][0]
+        assert first == second == tensor_pointer
+        assert len(observed["lifetime_errors"]) == 1
+        assert "no SDK lifetime" in observed["lifetime_errors"][0]
+        assert gate.wait_started(5.0)
+        # Scope cleanup and the final owner release must finish while the external read is held.
+        if not fail_callback:
+            session.request_stop()
+        assert session.wait(timeout=5.0)
+        gc.collect()
+        assert len(owners) == 1
+        assert owners[0]() is not None
+        if fail_callback:
+            assert session.termination is hs.RunTermination.FAILED
+            assert any(
+                diagnostic.detail is not None
+                and "external stream callback sentinel" in diagnostic.detail.error.message
+                for diagnostic in session.diagnostics
+            )
+        else:
+            assert session.diagnostics == []
+    finally:
+        gate.release()
+        external.synchronize()
+        if session is not None:
+            session.request_stop()
+            assert session.wait(timeout=5.0)
+        # The callback must have snapshotted completion while the application stream was alive.
+        # A tensor retained past callback exit may be dropped after that stream is destroyed.
+        external = None
+        retained.clear()
+        _test_drain_tensor_releases(timeout=5.0)
+    # Key assertion: Backing survives pending work and late Tensor destruction after the
+    # external stream retires.
+    assert owners[0]() is None
+    np.testing.assert_array_equal(cp.asnumpy(result), np.full((64,), 29, dtype=np.float32))
+
+
 @pytest.mark.parametrize("method", ["as_tensor", "from_dlpack"])
 @pytest.mark.parametrize("stream_form", ["pointer", "protocol"])
 def test_dlpack_import_negotiates_explicit_stream_without_copy(method, stream_form, cupy):
@@ -638,10 +770,8 @@ def test_native_completion_snapshots_cover_later_reads_on_the_same_stream(shared
             with ctx.stream():
                 try:
                     self.out.emit(owners[0] if owners else replacement)
-                except RuntimeError as error:
-                    if "backpressure" in str(error).lower():
-                        return
-                    raise
+                except hs.errors.BackpressuredError:
+                    return
             if owners:
                 owners.clear()
             self.frames += 1
@@ -1031,7 +1161,8 @@ def test_channel_copy_keeps_import_alive_after_publisher_close(memory_kind, cupy
         if memory_kind == "cuda_device":
             values = cp.asnumpy(cp.from_dlpack(sample.data))
         else:
-            values = np.asarray(sample.data)
+            # DLPack waits for the asynchronous copy before exposing the host view.
+            values = np.from_dlpack(sample.data)
         np.testing.assert_array_equal(values, np.arange(8, dtype=np.uint8).reshape(2, 4))
         del sample
     # Key assertion: Final release uses the completed copy event, not a closed endpoint stream.
@@ -1088,6 +1219,194 @@ def test_retirement_worker_sleeps_while_gpu_completion_is_pending(cupy):
         stream.synchronize()
     _test_drain_tensor_releases(timeout=5)
     assert reference() is None
+
+
+# REQ: RUNTIME-100
+@pytest.mark.parametrize("sdk_lifetime", [False, True])
+@pytest.mark.parametrize("saturated", [False, True])
+def test_precise_publisher_retirement_ignores_unrelated_gpu_work(cupy, sdk_lifetime, saturated):
+    # This private Channel probe installs retirement context; it does not run a RunSession worker.
+    cp = cupy
+    if saturated and cp.cuda.runtime.getDeviceCount() < 2:
+        pytest.skip("Precise queue saturation requires a second GPU")
+    _test_drain_tensor_releases(timeout=5)
+    with cp.cuda.Device(0):
+        producer = cp.cuda.Stream(non_blocking=True)
+        unrelated = cp.cuda.Stream(non_blocking=True)
+        unrelated_gate = _CUDATensorValueGate()
+        with producer:
+            owner = cp.full((1,), 73, dtype=cp.int32)
+            reference = weakref.ref(owner)
+            tensor = hs.Tensor.as_tensor(owner, stream=producer)
+            probe = _TensorPublisherMaintenanceProbe(
+                tensor, producer.ptr, sdk_lifetime=sdk_lifetime
+            )
+        # Key setup: finish producer/staging work before holding an unrelated GPU0 stream.
+        cp.cuda.runtime.deviceSynchronize()
+    queue_gate = None
+    started = False
+    try:
+        if saturated:
+            with cp.cuda.Device(1):
+                queue_stream = cp.cuda.Stream(non_blocking=True)
+                queue_gate = _CUDATensorValueGate()
+                with queue_stream:
+                    owners = [cp.full((1,), index, dtype=cp.int32) for index in range(2048)]
+                    tensors = [hs.Tensor.as_tensor(item, stream=queue_stream) for item in owners]
+                    # These queue occupants owe a fence only on GPU1: their allocation,
+                    # readiness stream and current device all belong to that device. Complete
+                    # readiness before blocking it so setup never fills CUDA's submission queue.
+                    assert cp.cuda.runtime.getDevice() == 1
+                    assert all(item.__dlpack_device__()[1] == 1 for item in tensors)
+                    capsules = [item.__dlpack__(stream=-1, max_version=(1, 0)) for item in tensors]
+                    queue_stream.synchronize()
+                    queue_gate.release_after(15)
+                    queue_gate.block(queue_stream.ptr)
+                del capsules, tensors, owners
+            assert _test_tensor_release_counts() == (2048, 0)
+        with cp.cuda.Device(0):
+            unrelated_gate.release_after(15)
+            unrelated_gate.block(unrelated.ptr)
+            del tensor, owner
+            probe.start()
+            started = True
+            completed = probe.join(timeout_ms=2000)
+            assert completed
+            assert probe.entered()
+            assert probe.maintenance_context()
+            assert probe.owner_released()
+            if saturated:
+                if sdk_lifetime:
+                    # Outcome retirement can wait behind the normal batch; the callback cannot.
+                    assert _test_tensor_release_counts() == (2048, 1)
+                    assert reference() is not None
+                else:
+                    # Full normal queue forces precise native inline retirement of only GPU0.
+                    assert _test_tensor_release_counts() == (2048, 0)
+                    assert reference() is None
+                queue_gate.release()
+            deadline = time.monotonic() + 2
+            while reference() is not None and time.monotonic() < deadline:
+                time.sleep(0.001)
+            # Key assertion: the owner retires while unrelated GPU0 work remains held, including
+            # after the optional GPU1 queue-saturation batch drains.
+            assert reference() is None
+            assert not unrelated_gate.expired()
+            if queue_gate is not None:
+                assert not queue_gate.expired()
+    finally:
+        unrelated_gate.release()
+        if queue_gate is not None:
+            queue_gate.release()
+        with cp.cuda.Device(0):
+            unrelated.synchronize()
+            producer.synchronize()
+            if started:
+                assert probe.join()
+            del probe
+        if queue_gate is not None:
+            with cp.cuda.Device(1):
+                queue_stream.synchronize()
+                del queue_gate
+        _test_drain_tensor_releases(timeout=5)
+
+
+# REQ: RUNTIME-100
+@pytest.mark.parametrize("fail_after_publish", [False, True])
+def test_publisher_probe_releases_owners_on_early_or_failed_teardown(cupy, fail_after_publish):
+    cp = cupy
+    _test_drain_tensor_releases(timeout=5)
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        owner = cp.full((1,), 19, dtype=cp.int32)
+        reference = weakref.ref(owner)
+        tensor = hs.Tensor.as_tensor(owner, stream=stream)
+        if fail_after_publish:
+            with pytest.raises(RuntimeError, match="requested construction failure"):
+                _TensorPublisherMaintenanceProbe(tensor, stream.ptr, fail_after_publish=True)
+        else:
+            probe = _TensorPublisherMaintenanceProbe(tensor, stream.ptr)
+            del tensor, owner
+            # No worker starts. Endpoint destruction drops the last imported-memory reference.
+            del probe
+    if fail_after_publish:
+        # This case checks callback observation storage during constructor unwind; the caller
+        # Tensor still keeps the Python owner alive until the failed construction returns.
+        del tensor, owner
+    stream.synchronize()
+    _test_drain_tensor_releases(timeout=5)
+    assert reference() is None
+
+
+# REQ: RUNTIME-100
+@pytest.mark.parametrize("pending", [0, 2048])
+def test_publisher_maintenance_releases_python_cuda_owner_with_full_retirement_queue(cupy, pending):
+    # A native BufferHandle schema publication retains the staged Python CUDA source.
+    # The raw peer returns its envelope without adding an SDK consumer-stream lifetime.
+    cp = cupy
+    _test_drain_tensor_releases(timeout=5)
+    stream = cp.cuda.Stream(non_blocking=True)
+    gate = _CUDATensorValueGate()
+    with stream:
+        owners = [cp.full((1,), index, dtype=cp.int32) for index in range(pending)]
+        references = [weakref.ref(owner) for owner in owners]
+        tensors = [hs.Tensor.as_tensor(owner, stream=stream) for owner in owners]
+        capsules = [tensor.__dlpack__(stream=-1, max_version=(1, 0)) for tensor in tensors]
+        owner = cp.full((1,), 73, dtype=cp.int32)
+        reference = weakref.ref(owner)
+        tensor = hs.Tensor.as_tensor(owner, stream=stream)
+        capsule = tensor.__dlpack__(stream=-1, max_version=(1, 0))
+        probe = _TensorPublisherMaintenanceProbe(tensor, stream.ptr)
+    # Producer readiness completes before the gate. Untracked external DLPack retirement waits
+    # for device completion, without submitting 2048 consumer event records behind the gate.
+    stream.synchronize()
+    gate.release_after(10)  # Emergency cleanup is native, GIL-free, and fails the test on expiry.
+    gate.block(stream.ptr)
+    started = False
+    try:
+        del capsules
+        del tensors
+        del owners
+        del capsule, tensor, owner
+        if pending:
+            with pytest.raises(
+                RuntimeError, match="Timed out waiting for Python Tensor retirement"
+            ):
+                _test_drain_tensor_releases(timeout=0.01)
+            assert all(item() is not None for item in references)
+        assert not gate.expired()
+        probe.start()
+        started = True
+        deadline = time.monotonic() + 5
+        while not probe.entered() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert probe.entered()
+        assert probe.maintenance_context()
+        assert reference() is not None
+        if pending:
+            # Exactly 2048 existing records fill the real bounded queue (including its batch).
+            # A bounded observation establishes the native callback is still unfinished while
+            # the gate is held. This observation slack is not a product latency guarantee.
+            assert not probe.join(timeout_ms=50)
+            assert not probe.owner_released()
+            assert sum(item() is not None for item in references) == pending
+        else:
+            # With space available, maintenance can enqueue retirement and finish before CUDA.
+            assert probe.join()
+            assert probe.owner_released()
+    finally:
+        gate.release()
+        stream.synchronize()
+        joined = probe.join() if started else False
+        released = probe.owner_released()
+        # Failed assertions must also destroy endpoints and drain before pytest retains a traceback.
+        del probe
+        _test_drain_tensor_releases(timeout=5)
+    assert joined
+    assert released
+    assert not gate.expired()
+    assert reference() is None
+    assert all(item() is None for item in references)
 
 
 def test_async_host_copy_snapshot_outlives_copy_stream(cupy):

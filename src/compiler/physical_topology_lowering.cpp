@@ -24,6 +24,7 @@
 #include "compiler/process_plan_records.hpp"
 #include "compiler/rate_plan_lowering.hpp"
 #include "compiler/snapshot_lookup.hpp"
+#include "core/clock_fenced_input.hpp"
 #include "core/domain/tensor_layout_validation.hpp"
 
 namespace holoscan::detail {
@@ -298,6 +299,295 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
                    edge, direct_fanout_sources.contains(edge.source.value()));
 }
 
+namespace {
+
+struct ProcessLocalDeliveryResolution {
+  std::unordered_map<std::uint64_t, ProcessLocalChannelDeliveryKind> delivery_by_edge;
+  std::set<std::pair<std::uint64_t, std::uint64_t>> holomq_activation_pairs;
+};
+
+// Resolve each candidate edge's process-local delivery: the HoloMQ activation-pair and
+// direct-fanout fixed point, the rejection of projected edges it cannot deliver directly, and the
+// final kind of every surviving edge with the final pair set. Rejected projection families leave
+// `candidates`.
+[[nodiscard]] ProcessLocalDeliveryResolution
+// The fixed point and projection rejection share the edge, pair and family sets they rebuild.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+resolve_process_local_delivery(
+    PhysicalPlanLoweringResult& result, const GraphSnapshotData& snapshot,
+    const std::span<const VertexProcessPlacementPlanRecord> process_placements,
+    const ProcessLocalDeliveryControls& delivery,
+    const std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets,
+    const std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures,
+    std::vector<std::pair<const EdgeRecord*, PayloadEdgePlanRecord>>& candidates) {
+  // One callback can publish sibling samples that participate in the same downstream temporal
+  // decision. Mixing direct retention with HoloMQ would order those samples by materialization
+  // time rather than the callback's publication order. Keep each producer/consumer Operator pair
+  // on HoloMQ whenever an edge in that pair requires the general transport path.
+  //
+  // A whole drop-oldest fanout family may use direct retention. One output cannot mix direct and
+  // process-local HoloMQ recipients, so a pair that forces one family member onto HoloMQ forces
+  // the whole family, and that can force further pairs. Iterate until neither set changes.
+  //
+  // A cross-process or exported member keeps its transported service beside the direct ones. Its
+  // consumer is in another process or outside the Graph, so it shares no pair with a process-local
+  // edge and never forces one.
+  std::set<std::pair<std::uint64_t, std::uint64_t>> holomq_activation_pairs;
+  std::unordered_set<std::uint64_t> direct_fanout_sources;
+  const auto operator_pair = [&](const PayloadEdgePlanRecord& edge)
+      -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+    const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
+    const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
+    if (source == nullptr || target == nullptr || source->owner_kind != PortOwnerKind::kOperator ||
+        target->owner_kind != PortOwnerKind::kOperator) {
+      return std::nullopt;
+    }
+    return std::pair{source->owner.value, target->owner.value};
+  };
+  // Process placement sets edge locality only after lowering, so an edge into another process
+  // group still reads as process-local here.
+  const auto remote_edge = [&](const PayloadEdgePlanRecord& edge) {
+    if (edge.locality == ChannelLocalityKind::kExternalExport) {
+      return true;
+    }
+    const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
+    const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
+    if (source == nullptr || target == nullptr) {
+      return false;
+    }
+    const auto source_group = process_group_for(process_placements, source->owner);
+    const auto target_group = process_group_for(process_placements, target->owner);
+    return source_group && target_group && *source_group != *target_group;
+  };
+  // A blocking member with a restartable endpoint keeps its family on HoloMQ.
+  const auto restartable_edge = [&](const PayloadEdgePlanRecord& edge) {
+    const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
+    const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
+    return process_local_edge_restartable(lifecycle_targets,
+                                          lifecycle_closures,
+                                          source != nullptr ? source->owner : VertexId{},
+                                          target != nullptr ? target->owner : VertexId{});
+  };
+  // Keep pair collection and family escalation together so every rebuild clears the derived
+  // sets before reaching the same delivery fixed point for the surviving candidate edges.
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+  const auto collect_holomq_activation_pairs = [&] {
+    holomq_activation_pairs.clear();
+    direct_fanout_sources.clear();
+    if (delivery.direct_fanout_allowed()) {
+      direct_fanout_sources = process_local_direct_fanout_sources(
+          candidates,
+          [](const auto& item) -> const PayloadEdgePlanRecord& { return item.second; },
+          [&](const auto& item) { return remote_edge(item.second); },
+          [&](const auto& item) { return restartable_edge(item.second); });
+    }
+    for (const auto& [authored, edge] : candidates) {
+      if (edge.locality != ChannelLocalityKind::kProcessLocal || remote_edge(edge) ||
+          process_local_channel_delivery_kind(
+              edge, direct_fanout_sources.contains(edge.source.value())) !=
+              ProcessLocalChannelDeliveryKind::kHoloMQ) {
+        continue;
+      }
+      if (const auto pair = operator_pair(edge)) {
+        holomq_activation_pairs.insert(*pair);
+      }
+    }
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const auto& [authored, edge] : candidates) {
+        if (!direct_fanout_sources.contains(edge.source.value()) || remote_edge(edge)) {
+          continue;
+        }
+        const auto pair = operator_pair(edge);
+        if (!pair || !holomq_activation_pairs.contains(*pair)) {
+          continue;
+        }
+        const std::uint64_t escalated = edge.source.value();
+        direct_fanout_sources.erase(escalated);
+        for (const auto& [sibling_authored, sibling] : candidates) {
+          if (sibling.source.value() != escalated || remote_edge(sibling)) {
+            continue;
+          }
+          if (const auto sibling_pair = operator_pair(sibling)) {
+            holomq_activation_pairs.insert(*sibling_pair);
+          }
+        }
+        changed = true;
+      }
+    }
+  };
+  collect_holomq_activation_pairs();
+
+  std::unordered_set<std::uint64_t> rejected_sources;
+  for (const auto& [authored, candidate] : candidates) {
+    if (!candidate.tensor_projection) {
+      continue;
+    }
+    const auto* source = find_port(snapshot, GraphPortId{candidate.source.value()});
+    const auto* target = find_port(snapshot, GraphPortId{candidate.target.value()});
+    const auto source_group = process_group_for(process_placements, source->owner);
+    const auto target_group = process_group_for(process_placements, target->owner);
+    // Keep conversion rejection in family admission: dropping only the projection would leave
+    // ordinary schema arms with the authored fanout but potentially no realizable service.
+    if (candidate.locality == ChannelLocalityKind::kProcessLocal && source_group && target_group &&
+        resolved_memory_conversion(*authored, *target) != MemoryConversionPolicy::kDefault) {
+      reject_physical_plan(result,
+                           kTensorConversionUnsupported,
+                           source_for(snapshot, target->owner, candidate.target));
+      rejected_sources.insert(candidate.source.value());
+      continue;
+    }
+    if (candidate.locality != ChannelLocalityKind::kProcessLocal || !source_group ||
+        !target_group) {
+      reject_physical_plan(result,
+                           kTensorProjectionDeliveryUnsupported,
+                           source_for(snapshot, target->owner, candidate.target),
+                           "/edges/" + std::to_string(candidate.edge.value) + "/tensor_projection",
+                           "an internal schema-to-Tensor connection with resolved placement",
+                           "unsupported projected delivery");
+      rejected_sources.insert(candidate.source.value());
+    }
+  }
+  const auto remove_rejected_sources = [&] {
+    // The ordinary arms share the authored fanout and may also be unrealizable (for example,
+    // an oversized schema envelope forced onto HoloMQ). Omit the entire source-port family
+    // before publishing bindings or capacity records, preserving the Graph and diagnostics.
+    std::erase_if(candidates, [&](const auto& item) {
+      return rejected_sources.contains(item.second.source.value());
+    });
+    // Rejected families cannot force independent outputs onto HoloMQ. Surviving ordinary
+    // HoloMQ siblings still govern delivery; rejected projections are never re-admitted.
+    collect_holomq_activation_pairs();
+  };
+  remove_rejected_sources();
+  // Check transport capacity only after projection admission, so a rejected conversion cannot
+  // change an independent output's route. Report each unrealizable source family once.
+  for (const auto& [authored, candidate] : candidates) {
+    if (rejected_sources.contains(candidate.source.value())) {
+      continue;
+    }
+    const auto* source = find_port(snapshot, GraphPortId{candidate.source.value()});
+    const auto* target = find_port(snapshot, GraphPortId{candidate.target.value()});
+    const auto source_group = process_group_for(process_placements, source->owner);
+    const auto target_group = process_group_for(process_placements, target->owner);
+    const bool transported = source_group && target_group &&
+                             (*source_group != *target_group ||
+                              physical_process_local_delivery_kind(holomq_activation_pairs,
+                                                                   direct_fanout_sources,
+                                                                   candidate,
+                                                                   *source,
+                                                                   *target,
+                                                                   delivery.force_holomq_inline) !=
+                                  ProcessLocalChannelDeliveryKind::kDirectRetained);
+    if (transported && source->payload_identity.kind == PayloadIdentityKind::kSchema &&
+        source->payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
+        source->serialized_payload_capacity_bytes > channel_internal::kMaximumInlinePayloadBytes) {
+      reject_physical_plan(result,
+                           "CHANNEL_SCHEMA_DESCRIPTOR_ENVELOPE_CAPACITY_EXCEEDED",
+                           source_for(snapshot, source->owner, candidate.source));
+      rejected_sources.insert(candidate.source.value());
+    }
+  }
+  remove_rejected_sources();
+  // The delivery fixed point is final here. Record each surviving edge's delivery kind once for
+  // the later passes instead of recomputing it from the pair and family sets.
+  std::unordered_map<std::uint64_t, ProcessLocalChannelDeliveryKind> delivery_by_edge;
+  delivery_by_edge.reserve(candidates.size());
+  for (const auto& [authored, candidate] : candidates) {
+    const auto* source = find_port(snapshot, GraphPortId{candidate.source.value()});
+    const auto* target = find_port(snapshot, GraphPortId{candidate.target.value()});
+    if (source != nullptr && target != nullptr) {
+      delivery_by_edge.emplace(candidate.edge.value,
+                               physical_process_local_delivery_kind(holomq_activation_pairs,
+                                                                    direct_fanout_sources,
+                                                                    candidate,
+                                                                    *source,
+                                                                    *target,
+                                                                    delivery.force_holomq_inline));
+    }
+  }
+  return {
+      .delivery_by_edge = std::move(delivery_by_edge),
+      .holomq_activation_pairs = std::move(holomq_activation_pairs),
+  };
+}
+
+// Accumulate each output's Tensor transport retention from its published edges: transport queue
+// positions, staged arrivals and single-slot holders that no typed slot accounts for.
+void accumulate_tensor_transport_retention(
+    PhysicalPlanLoweringResult& result, const GraphSnapshotData& snapshot,
+    const std::span<const VertexProcessPlacementPlanRecord> process_placements,
+    std::span<const InputSelectionPlanRecord> input_selections,
+    std::span<const TemporalTriggerPlanRecord> temporal_triggers, PhysicalTopologyFacts& facts) {
+  facts.transport_retention_by_output.assign(snapshot.ports.size(), 0U);
+  facts.fixed_transport_by_output.assign(snapshot.ports.size(), 0U);
+  for (const auto& edge : result.payload_edges) {
+    const bool tensor_backed = is_tensor_backed_payload(edge.payload_identity);
+    const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
+    const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
+    if (!tensor_backed || source == nullptr || target == nullptr) {
+      continue;
+    }
+    const auto source_group = process_group_for(process_placements, source->owner);
+    const auto target_group = process_group_for(process_placements, target->owner);
+    const bool cross_process_edge = source_group && target_group && *source_group != *target_group;
+    const bool direct_retained =
+        !cross_process_edge &&
+        facts.delivery_kind(edge) == ProcessLocalChannelDeliveryKind::kDirectRetained;
+    if (direct_retained && edge.queue_policy == QueuePolicy::kBlocking) {
+      continue;
+    }
+    // HoloMQ and lossy direct ingress retain an unread queue position independently from a typed
+    // Tensor that can keep the prior sample's backing afterward. These are simultaneous live sets.
+    //
+    // A HoloMQ subscriber that drops oldest also stages the arrivals its pump drains while the
+    // typed slots are pinned, beside the transport queue and the typed Tensors. That is a third
+    // live set of the authored depth. A subscriber in another process group of this application
+    // stages too, and each staged import keeps its exporter slot leased. External imports and
+    // exports do not stage.
+    const bool ingress_staging = !direct_retained &&
+                                 edge.locality == ChannelLocalityKind::kProcessLocal &&
+                                 edge.queue_policy != QueuePolicy::kBlocking;
+    // A transported subscriber can also hold one endpoint head that no slot could take yet, and a
+    // subscriber that stages keeps one reservation slot for a freshness refill beside its staged
+    // depth. Each is one backing, whatever the depth.
+    const bool tick_survivor =
+        !cross_process_edge && (direct_retained || ingress_staging) &&
+        edge.queue_policy == QueuePolicy::kDropOldest &&
+        clock_fences_drain_input(
+            edge.target, target->owner.value, input_selections, temporal_triggers);
+    // A clock-fenced DrainAll input keeps survivors for its frozen and next coalesced ticks.
+    // A transported input also needs an independent vacant receive slot while its refill is
+    // reserved. These are fixed contributions to fixed-size and recipe-sized pools and every
+    // descriptor field; none increases the authored unread depth.
+    const std::uint32_t single_slots =
+        (direct_retained ? 0U : 1U) +
+        (edge.queue_policy != QueuePolicy::kBlocking && (direct_retained || ingress_staging) ? 1U
+                                                                                             : 0U) +
+        (tick_survivor ? (direct_retained ? 2U : 3U) : 0U);
+    const auto output_index = static_cast<std::size_t>(edge.source.value() - 1U);
+    auto& transport_retention = facts.transport_retention_by_output[output_index];
+    std::uint32_t next = 0U;
+    std::uint32_t next_fixed = 0U;
+    if (!checked_add(transport_retention, edge.queue_depth, next) ||
+        (ingress_staging && !checked_add(next, edge.queue_depth, next)) ||
+        !checked_add(next, single_slots, next) ||
+        !checked_add(facts.fixed_transport_by_output[output_index], single_slots, next_fixed)) {
+      reject_physical_plan(
+          result, kTensorOverflow, source_for(snapshot, source->owner, edge.source));
+      continue;
+    }
+    transport_retention = next;
+    facts.fixed_transport_by_output[output_index] = next_fixed;
+    facts.transport_retention_edges.insert(edge.edge.value);
+    if (ingress_staging) {
+      facts.ingress_staging_edges.insert(edge.edge.value);
+    }
+  }
+}
+
+}  // namespace
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] PhysicalTopologyFacts lower_physical_topology(
     PhysicalPlanLoweringResult& result, const GraphSnapshotData& snapshot,
@@ -307,13 +597,13 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
     std::span<const ChannelEndpointRecord> catalog_endpoints,
     std::span<const VertexProcessPlacementPlanRecord> process_placements,
     std::span<const TensorDeviceBindingRecord> tensor_device_bindings,
-    bool force_holomq_process_local_inline, bool force_holomq_process_local_event_wake,
+    const ProcessLocalDeliveryControls& delivery,
     std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations,
     std::span<const ResolvedQueueSizing> resolved_queue_sizings,
-    const bool force_holomq_process_local_fanout,
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets,
     std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures,
-    std::span<const TensorDeviceInheritanceRecord> tensor_device_inheritance) {
+    std::span<const TensorDeviceInheritanceRecord> tensor_device_inheritance,
+    std::span<const TemporalTriggerPlanRecord> temporal_triggers) {
   result.ports.reserve(snapshot.ports.size());
   std::vector<std::uint32_t> fanout(snapshot.ports.size(), 0U);
   std::unordered_map<std::uint64_t, const ExternalTopicRecord*> imported_by_port;
@@ -431,7 +721,11 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
     if (const auto* derivation =
             find_port_tensor_byte_span_derivation(tensor_byte_span_derivations, port);
         derivation != nullptr) {
-      if (!tensor_contract || tensor_contract->max_byte_span ||
+      const bool resolved_span =
+          tensor_contract && tensor_contract->max_byte_span == derivation->resolved_max_byte_span &&
+          tensor_contract->origins.max_byte_span ==
+              TensorContractValueOrigin::kCompilerDerivedByteSpan;
+      if (!tensor_contract || (tensor_contract->max_byte_span && !resolved_span) ||
           tensor_contract->storage != TensorOutputStorage::kRuntimePool) {
         reject_physical_plan(
             result, kTensorPoolBoundsInvalid, source_for(snapshot, port.owner, plan_id));
@@ -472,6 +766,7 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
         .tensor_layout = layout,
         .tensor_contract = std::move(tensor_contract),
         .effective_profile = effective_profile_for_vertex(effective_profiles, port.owner),
+        .field_constraints = effective_field_constraints(port.setup, port.graph_override),
     });
   }
 
@@ -499,10 +794,6 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
   }
 
   std::vector<std::uint32_t> delivery_by_output(snapshot.ports.size(), 0U);
-  std::vector<std::uint32_t> transport_retention_by_output(snapshot.ports.size(), 0U);
-  std::unordered_set<std::uint64_t> transport_retention_edges;
-  std::unordered_set<std::uint64_t> ingress_staging_edges;
-  std::vector<std::uint32_t> fixed_transport_by_output(snapshot.ports.size(), 0U);
   std::vector<std::uint32_t> fixed_retention_by_output(snapshot.ports.size(), 0U);
   std::vector<std::uint32_t> cache_by_output(snapshot.ports.size(), 0U);
   std::vector<std::uint32_t> window_by_output(snapshot.ports.size(), 0U);
@@ -618,176 +909,14 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
         });
   }
 
-  // One callback can publish sibling samples that participate in the same downstream temporal
-  // decision. Mixing direct retention with HoloMQ would order those samples by materialization
-  // time rather than the callback's publication order. Keep each producer/consumer Operator pair
-  // on HoloMQ whenever an edge in that pair requires the general transport path.
-  //
-  // A whole drop-oldest fanout family may use direct retention. One output cannot mix direct and
-  // process-local HoloMQ recipients, so a pair that forces one family member onto HoloMQ forces
-  // the whole family, and that can force further pairs. Iterate until neither set changes.
-  //
-  // A cross-process or exported member keeps its transported service beside the direct ones. Its
-  // consumer is in another process or outside the Graph, so it shares no pair with a process-local
-  // edge and never forces one.
-  std::set<std::pair<std::uint64_t, std::uint64_t>> holomq_activation_pairs;
-  std::unordered_set<std::uint64_t> direct_fanout_sources;
-  const auto operator_pair = [&](const PayloadEdgePlanRecord& edge)
-      -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
-    const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
-    const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
-    if (source == nullptr || target == nullptr || source->owner_kind != PortOwnerKind::kOperator ||
-        target->owner_kind != PortOwnerKind::kOperator) {
-      return std::nullopt;
-    }
-    return std::pair{source->owner.value, target->owner.value};
-  };
-  // Process placement sets edge locality only after lowering, so an edge into another process
-  // group still reads as process-local here.
-  const auto remote_edge = [&](const PayloadEdgePlanRecord& edge) {
-    if (edge.locality == ChannelLocalityKind::kExternalExport) {
-      return true;
-    }
-    const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
-    const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
-    if (source == nullptr || target == nullptr) {
-      return false;
-    }
-    const auto source_group = process_group_for(process_placements, source->owner);
-    const auto target_group = process_group_for(process_placements, target->owner);
-    return source_group && target_group && *source_group != *target_group;
-  };
-  // A blocking member with a restartable endpoint keeps its family on HoloMQ.
-  const auto restartable_edge = [&](const PayloadEdgePlanRecord& edge) {
-    const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
-    const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
-    return (source != nullptr && process_local_emit_admission_restart_owner(
-                                     lifecycle_targets, lifecycle_closures, source->owner)) ||
-           (target != nullptr && process_local_emit_admission_restart_owner(
-                                     lifecycle_targets, lifecycle_closures, target->owner));
-  };
-  // Keep pair collection and family escalation together so every rebuild clears the derived
-  // sets before reaching the same delivery fixed point for the surviving candidate edges.
-  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-  const auto collect_holomq_activation_pairs = [&] {
-    holomq_activation_pairs.clear();
-    direct_fanout_sources.clear();
-    if (!force_holomq_process_local_inline && !force_holomq_process_local_fanout) {
-      direct_fanout_sources = process_local_direct_fanout_sources(
-          candidates,
-          [](const auto& item) -> const PayloadEdgePlanRecord& { return item.second; },
-          [&](const auto& item) { return remote_edge(item.second); },
-          [&](const auto& item) { return restartable_edge(item.second); });
-    }
-    for (const auto& [authored, edge] : candidates) {
-      if (edge.locality != ChannelLocalityKind::kProcessLocal || remote_edge(edge) ||
-          process_local_channel_delivery_kind(
-              edge, direct_fanout_sources.contains(edge.source.value())) !=
-              ProcessLocalChannelDeliveryKind::kHoloMQ) {
-        continue;
-      }
-      if (const auto pair = operator_pair(edge)) {
-        holomq_activation_pairs.insert(*pair);
-      }
-    }
-    for (bool changed = true; changed;) {
-      changed = false;
-      for (const auto& [authored, edge] : candidates) {
-        if (!direct_fanout_sources.contains(edge.source.value()) || remote_edge(edge)) {
-          continue;
-        }
-        const auto pair = operator_pair(edge);
-        if (!pair || !holomq_activation_pairs.contains(*pair)) {
-          continue;
-        }
-        const std::uint64_t escalated = edge.source.value();
-        direct_fanout_sources.erase(escalated);
-        for (const auto& [sibling_authored, sibling] : candidates) {
-          if (sibling.source.value() != escalated || remote_edge(sibling)) {
-            continue;
-          }
-          if (const auto sibling_pair = operator_pair(sibling)) {
-            holomq_activation_pairs.insert(*sibling_pair);
-          }
-        }
-        changed = true;
-      }
-    }
-  };
-  collect_holomq_activation_pairs();
-
-  std::unordered_set<std::uint64_t> rejected_sources;
-  for (const auto& [authored, candidate] : candidates) {
-    if (!candidate.tensor_projection) {
-      continue;
-    }
-    const auto* source = find_port(snapshot, GraphPortId{candidate.source.value()});
-    const auto* target = find_port(snapshot, GraphPortId{candidate.target.value()});
-    const auto source_group = process_group_for(process_placements, source->owner);
-    const auto target_group = process_group_for(process_placements, target->owner);
-    // Keep conversion rejection in family admission: dropping only the projection would leave
-    // ordinary schema arms with the authored fanout but potentially no realizable service.
-    if (candidate.locality == ChannelLocalityKind::kProcessLocal && source_group && target_group &&
-        resolved_memory_conversion(*authored, *target) != MemoryConversionPolicy::kDefault) {
-      reject_physical_plan(result,
-                           kTensorConversionUnsupported,
-                           source_for(snapshot, target->owner, candidate.target));
-      rejected_sources.insert(candidate.source.value());
-      continue;
-    }
-    if (candidate.locality != ChannelLocalityKind::kProcessLocal || !source_group ||
-        !target_group) {
-      reject_physical_plan(result,
-                           kTensorProjectionDeliveryUnsupported,
-                           source_for(snapshot, target->owner, candidate.target),
-                           "/edges/" + std::to_string(candidate.edge.value) + "/tensor_projection",
-                           "an internal schema-to-Tensor connection with resolved placement",
-                           "unsupported projected delivery");
-      rejected_sources.insert(candidate.source.value());
-    }
-  }
-  const auto remove_rejected_sources = [&] {
-    // The ordinary arms share the authored fanout and may also be unrealizable (for example,
-    // an oversized schema envelope forced onto HoloMQ). Omit the entire source-port family
-    // before publishing bindings or capacity records, preserving the Graph and diagnostics.
-    std::erase_if(candidates, [&](const auto& item) {
-      return rejected_sources.contains(item.second.source.value());
-    });
-    // Rejected families cannot force independent outputs onto HoloMQ. Surviving ordinary
-    // HoloMQ siblings still govern delivery; rejected projections are never re-admitted.
-    collect_holomq_activation_pairs();
-  };
-  remove_rejected_sources();
-  // Check transport capacity only after projection admission, so a rejected conversion cannot
-  // change an independent output's route. Report each unrealizable source family once.
-  for (const auto& [authored, candidate] : candidates) {
-    if (rejected_sources.contains(candidate.source.value())) {
-      continue;
-    }
-    const auto* source = find_port(snapshot, GraphPortId{candidate.source.value()});
-    const auto* target = find_port(snapshot, GraphPortId{candidate.target.value()});
-    const auto source_group = process_group_for(process_placements, source->owner);
-    const auto target_group = process_group_for(process_placements, target->owner);
-    const bool transported =
-        source_group && target_group &&
-        (*source_group != *target_group ||
-         physical_process_local_delivery_kind(holomq_activation_pairs,
-                                              direct_fanout_sources,
-                                              candidate,
-                                              *source,
-                                              *target,
-                                              force_holomq_process_local_inline) !=
-             ProcessLocalChannelDeliveryKind::kDirectRetained);
-    if (transported && source->payload_identity.kind == PayloadIdentityKind::kSchema &&
-        source->payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
-        source->serialized_payload_capacity_bytes > channel_internal::kMaximumInlinePayloadBytes) {
-      reject_physical_plan(result,
-                           "CHANNEL_SCHEMA_DESCRIPTOR_ENVELOPE_CAPACITY_EXCEEDED",
-                           source_for(snapshot, source->owner, candidate.source));
-      rejected_sources.insert(candidate.source.value());
-    }
-  }
-  remove_rejected_sources();
+  auto [delivery_by_edge, holomq_activation_pairs] =
+      resolve_process_local_delivery(result,
+                                     snapshot,
+                                     process_placements,
+                                     delivery,
+                                     lifecycle_targets,
+                                     lifecycle_closures,
+                                     candidates);
 
   for (const auto& [authored, candidate] : candidates) {
     const auto& edge = *authored;
@@ -859,76 +988,7 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
         reexport_by_output[output_index] || exported_by_port.contains(edge.target.value);
   }
 
-  for (const auto& edge : result.payload_edges) {
-    const bool tensor_backed = is_tensor_backed_payload(edge.payload_identity);
-    const auto* source = find_port(snapshot, GraphPortId{edge.source.value()});
-    const auto* target = find_port(snapshot, GraphPortId{edge.target.value()});
-    if (!tensor_backed || source == nullptr || target == nullptr) {
-      continue;
-    }
-    const auto source_group = process_group_for(process_placements, source->owner);
-    const auto target_group = process_group_for(process_placements, target->owner);
-    const bool cross_process_edge = source_group && target_group && *source_group != *target_group;
-    const bool direct_retained =
-        !cross_process_edge &&
-        physical_process_local_delivery_kind(holomq_activation_pairs,
-                                             direct_fanout_sources,
-                                             edge,
-                                             *source,
-                                             *target,
-                                             force_holomq_process_local_inline) ==
-            ProcessLocalChannelDeliveryKind::kDirectRetained;
-    if (direct_retained && edge.queue_policy == QueuePolicy::kBlocking) {
-      continue;
-    }
-    // HoloMQ and lossy direct ingress retain an unread queue position independently from a typed
-    // Tensor that can keep the prior sample's backing afterward. These are simultaneous live sets.
-    //
-    // A HoloMQ subscriber that drops oldest also stages the arrivals its pump drains while the
-    // typed slots are pinned, beside the transport queue and the typed Tensors. That is a third
-    // live set of the authored depth. A subscriber in another process group of this application
-    // stages too, and each staged import keeps its exporter slot leased. External imports and
-    // exports do not stage.
-    const bool ingress_staging = !direct_retained &&
-                                 edge.locality == ChannelLocalityKind::kProcessLocal &&
-                                 edge.queue_policy != QueuePolicy::kBlocking;
-    // A transported subscriber can also hold one endpoint head that no slot could take yet, and a
-    // subscriber that stages keeps one reservation slot for a freshness refill beside its staged
-    // depth. Each is one backing, whatever the depth.
-    const bool tick_survivor =
-        direct_retained && edge.queue_policy == QueuePolicy::kDropOldest &&
-        std::any_of(input_selections.begin(), input_selections.end(), [&](const auto& selection) {
-          return selection.input == edge.target &&
-                 selection.selector == InputSelectorKind::kDrainAll;
-        });
-    // A clock-fenced DrainAll input keeps one extra survivor beside its authored ingress depth.
-    // This is a fixed slot in both fixed-size and recipe-sized pools, including descriptor fields.
-    const std::uint32_t single_slots =
-        (direct_retained ? 0U : 1U) +
-        (edge.queue_policy != QueuePolicy::kBlocking && (direct_retained || ingress_staging) ? 1U
-                                                                                             : 0U) +
-        (tick_survivor ? 1U : 0U);
-    const auto output_index = static_cast<std::size_t>(edge.source.value() - 1U);
-    auto& transport_retention = transport_retention_by_output[output_index];
-    std::uint32_t next = 0U;
-    std::uint32_t next_fixed = 0U;
-    if (!checked_add(transport_retention, edge.queue_depth, next) ||
-        (ingress_staging && !checked_add(next, edge.queue_depth, next)) ||
-        !checked_add(next, single_slots, next) ||
-        !checked_add(fixed_transport_by_output[output_index], single_slots, next_fixed)) {
-      reject_physical_plan(
-          result, kTensorOverflow, source_for(snapshot, source->owner, edge.source));
-      continue;
-    }
-    transport_retention = next;
-    fixed_transport_by_output[output_index] = next_fixed;
-    transport_retention_edges.insert(edge.edge.value);
-    if (ingress_staging) {
-      ingress_staging_edges.insert(edge.edge.value);
-    }
-  }
-
-  return PhysicalTopologyFacts{
+  PhysicalTopologyFacts facts{
       .imported_by_port = std::move(imported_by_port),
       .exported_by_port = std::move(exported_by_port),
       .endpoint_by_port = std::move(endpoint_by_port),
@@ -936,10 +996,6 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
       .device_inheritance_by_port = std::move(device_inheritance_by_port),
       .consumed_device_bindings = std::move(consumed_device_bindings),
       .delivery_by_output = std::move(delivery_by_output),
-      .transport_retention_by_output = std::move(transport_retention_by_output),
-      .transport_retention_edges = std::move(transport_retention_edges),
-      .ingress_staging_edges = std::move(ingress_staging_edges),
-      .fixed_transport_by_output = std::move(fixed_transport_by_output),
       .fixed_retention_by_output = std::move(fixed_retention_by_output),
       .cache_by_output = std::move(cache_by_output),
       .window_by_output = std::move(window_by_output),
@@ -947,9 +1003,12 @@ ProcessLocalChannelDeliveryKind physical_process_local_delivery_kind(
       .drain_by_output = std::move(drain_by_output),
       .copy_by_output = std::move(copy_by_output),
       .reexport_by_output = std::move(reexport_by_output),
+      .delivery_by_edge = std::move(delivery_by_edge),
       .holomq_activation_pairs = std::move(holomq_activation_pairs),
-      .direct_fanout_sources = std::move(direct_fanout_sources),
   };
+  accumulate_tensor_transport_retention(
+      result, snapshot, process_placements, input_selections, temporal_triggers, facts);
+  return facts;
 }
 
 }  // namespace holoscan::detail

@@ -11,7 +11,9 @@
 #include <cstdint>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
+#include <holoscan/core/hosted_parameter_snapshot.hpp>
 #include <holoscan/core/lifecycle.hpp>
 #include <holoscan/core/port.hpp>
 
@@ -419,6 +421,189 @@ TEST(LifecycleSurface, LoggingSinkPreservesStructuralEvidenceAndCannotAffectCont
        .operation = detail::LifecycleLogOperation::kRestart,
        .disposition = detail::LifecycleExecutionDisposition::kRollbackFailed}));
   EXPECT_NO_THROW(detail::emit_lifecycle_log_noexcept(nullptr, nullptr, records.front()));
+}
+
+}  // namespace
+}  // namespace holoscan
+
+namespace holoscan {
+namespace {
+
+// REQ: OPERATOR-087
+// REQ: PY-API-040
+TEST(LifecycleContext, HostedFactoryParamsRejectInvalidAndUnrelatedContexts) {
+  detail::LifecycleContextState state;
+  const auto context = detail::LifecycleContextTestAccess::context(state);
+  auto result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, ErrorCode::kLifecycleInvalidCallingContext);
+
+  LifecycleTestParams unrelated{.value = 42U};
+  state.params = &unrelated;
+  state.params_type = param_type_descriptor<LifecycleTestParams>().local_type_token;
+  state.params_descriptor = &param_type_descriptor<LifecycleTestParams>();
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, ErrorCode::kIncompatible);
+
+  // An unrelated empty native type has the accepted sentinel's exact layout: RTTI must
+  // discriminate it even when size/alignment alone would admit it.
+  struct UnrelatedEmpty {};
+  static_assert(sizeof(UnrelatedEmpty) == sizeof(NoParams));
+  static_assert(alignof(UnrelatedEmpty) == alignof(NoParams));
+  UnrelatedEmpty same_layout;
+  state.params = &same_layout;
+  state.params_type = param_type_descriptor<UnrelatedEmpty>().local_type_token;
+  state.params_descriptor = &param_type_descriptor<UnrelatedEmpty>();
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, ErrorCode::kIncompatible);
+
+  NoParams empty;
+  state.params = &empty;
+  state.params_type = param_type_descriptor<NoParams>().local_type_token;
+  state.params_descriptor = nullptr;
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, ErrorCode::kIncompatible);
+
+  auto descriptor = param_type_descriptor<NoParams>();
+  state.params_descriptor = &descriptor;
+  descriptor.local_type_token = &unrelated;
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, ErrorCode::kIncompatible);
+  descriptor.local_type_token = state.params_type;
+  descriptor.local_type_info = nullptr;
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, ErrorCode::kIncompatible);
+  descriptor = param_type_descriptor<NoParams>();
+  ++descriptor.object_size;
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, ErrorCode::kIncompatible);
+  descriptor = param_type_descriptor<NoParams>();
+  descriptor.object_alignment *= 2U;
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, ErrorCode::kIncompatible);
+}
+
+// REQ: OPERATOR-087
+// REQ: PY-API-040
+TEST(LifecycleContext, HostedFactoryParamsUseDefiningTypeProofAndSelectedAddress) {
+  NoParams empty;
+  auto descriptor = param_type_descriptor<NoParams>();
+  const int defining_token{};
+  descriptor.local_type_token = &defining_token;
+  detail::LifecycleContextState state{
+      .params = &empty,
+      .params_type = &defining_token,
+      .params_descriptor = &descriptor,
+  };
+  const auto context = detail::LifecycleContextTestAccess::context(state);
+  auto result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, nullptr);
+
+  HostedParameterSnapshot first;
+  HostedParameterSnapshot second;
+  descriptor = param_type_descriptor<HostedParameterSnapshot>();
+  descriptor.local_type_token = &defining_token;
+  state.params = &first;
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, &first);
+  state.params = &second;
+  state.params_generation = 2U;
+  result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, &second);
+}
+
+// REQ: OPERATOR-087
+// REQ: PY-API-040
+TEST(LifecycleContext, HostedFactorySyntheticPhaseViewsResolveFreshNonemptyFields) {
+  // Explicitly synthetic selected-context evidence: hosted snapshots do not admit live updates.
+  // Actual native typed-Params rollback/restore is covered by ResourceFactoryRestart separately.
+  const auto make_snapshot = [](std::int64_t value, bool with_levels) {
+    HostedParameterSnapshotBuilder builder{"holoscan.test.FactoryPhaseSnapshot"};
+    builder.field(HostedParameterField{.name = "value",
+                                       .type_shape = {.type = ParamLogicalType::kSignedInteger,
+                                                      .bit_width = 64U,
+                                                      .has_stable_shape = true},
+                                       .values = {ParamScalarValue::from(value)}});
+    builder.field(HostedParameterField{
+        .name = "levels",
+        .type_shape = {.type = ParamLogicalType::kSequence,
+                       .element_or_rep_type = ParamLogicalType::kSignedInteger,
+                       .element_or_rep_bit_width = 64U,
+                       .has_stable_shape = true},
+        .constraints = {.max_elements = 2U},
+        .values = with_levels
+                      ? std::vector<ParamScalarValue>{ParamScalarValue::from(std::int64_t{3}),
+                                                      ParamScalarValue::from(std::int64_t{4})}
+                      : std::vector<ParamScalarValue>{}});
+    return builder.build();
+  };
+  const auto old_snapshot = make_snapshot(7, true);
+  const auto candidate_snapshot = make_snapshot(42, false);
+  const detail::LifecycleParameterViewInputs inputs{
+      .old_published = 0U,
+      .current_published = 0U,
+      .private_candidate = 1U,
+      .creating_view = detail::LifecycleParameterViewSelection{
+          .kind = detail::LifecycleParameterViewKind::kPrivateCandidate, .generation = 1U}};
+  detail::LifecycleContextState state;
+  const auto context = detail::LifecycleContextTestAccess::context(state);
+  for (const auto phase : {LifecycleTransitionPhase::kStartupForward,
+                           LifecycleTransitionPhase::kPreRestartTeardown,
+                           LifecycleTransitionPhase::kRestartForward,
+                           LifecycleTransitionPhase::kForwardRollback,
+                           LifecycleTransitionPhase::kRestoreOld,
+                           LifecycleTransitionPhase::kShutdownTeardown}) {
+    const auto selection = detail::select_lifecycle_parameter_view(phase, inputs);
+    ASSERT_TRUE(selection);
+    const bool candidate = phase == LifecycleTransitionPhase::kRestartForward ||
+                           phase == LifecycleTransitionPhase::kForwardRollback;
+    EXPECT_EQ(selection->generation, candidate ? 1U : 0U);
+    const auto& selected = candidate ? candidate_snapshot : old_snapshot;
+    const auto& foreign = candidate ? old_snapshot : candidate_snapshot;
+    state.params = &selected;
+    state.params_type = selected.type().local_type_token;
+    state.params_descriptor = &selected.type();
+    state.params_generation = selection->generation;
+    state.phase = phase;
+    const auto actual = detail::HostedResourceFactoryAccess::params(context);
+    ASSERT_TRUE(actual);
+    ASSERT_EQ(*actual, &selected);
+    ASSERT_NE((*actual)->schema(), nullptr);
+    ASSERT_EQ((*actual)->schema()->fields.size(), 2U);
+    const auto& scalar = (*actual)->schema()->fields[0];
+    const auto& sequence = (*actual)->schema()->fields[1];
+    ParamScalarValue value;
+    ASSERT_TRUE((*actual)->read_scalar(scalar, value));
+    std::int64_t decoded{};
+    ASSERT_TRUE(value.try_as(decoded));
+    EXPECT_EQ(decoded, candidate ? 42 : 7);
+    EXPECT_FALSE((*actual)->read_scalar(foreign.schema()->fields[0], value));
+    ASSERT_EQ(sequence.type_shape.type, ParamLogicalType::kSequence);
+    const auto levels = (*actual)->read_scalar_sequence(sequence);
+    EXPECT_EQ(levels.size(), candidate ? 0U : 2U);
+    EXPECT_TRUE((*actual)->read_scalar_sequence(foreign.schema()->fields[1]).empty());
+    if (!candidate) {
+      ASSERT_TRUE(levels[1].try_as(decoded));
+      EXPECT_EQ(decoded, 4);
+    }
+  }
+  // A schema-null Hosted snapshot is a real snapshot pointer, not the NoParams null success.
+  const HostedParameterSnapshot empty;
+  state.params = &empty;
+  const auto empty_result = detail::HostedResourceFactoryAccess::params(context);
+  ASSERT_TRUE(empty_result);
+  ASSERT_EQ(*empty_result, &empty);
+  EXPECT_EQ((*empty_result)->schema(), nullptr);
 }
 
 }  // namespace

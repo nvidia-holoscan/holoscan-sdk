@@ -540,7 +540,7 @@ expected<nvcv::Tensor, Error> wrap_nvcv_tensor(const void* data,
     buffer.basePtr = reinterpret_cast<NVCVByte*>(const_cast<void*>(data));
     const nvcv::TensorShape tensor_shape(
         shape.data(), static_cast<std::int32_t>(shape.size()), layout);
-    // CV-CUDA 0.18.x copies this descriptor synchronously and the wrapper has no cleanup
+    // CV-CUDA 0.19.x copies this descriptor synchronously and the wrapper has no cleanup
     // callback, so it neither owns nor releases the Holoscan backing allocation. Revalidate this
     // assumption, plus asynchronous metadata/workspace retention, for every new CV-CUDA operator
     // and supported CV-CUDA version before relying on callback-lifetime wrapper destruction.
@@ -556,7 +556,7 @@ expected<void, Error> prepare_nvcv_tensor_handles(std::size_t count) noexcept {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   try {
-    // NVCV 0.18 wraps/validates metadata without dereferencing the base address or querying CUDA.
+    // NVCV 0.19 wraps/validates metadata without dereferencing the base address or querying CUDA.
     // The placeholder is never submitted to a GPU operation; destroy every wrapper before it
     // leaves scope. Revalidate when changing HOLOSCAN_VISION_CVCUDA_VERSION_MIN/MAX in
     // public/modules/vision/cmake/CVCUDAVersion.cmake.

@@ -84,8 +84,18 @@ Iox2LogBridge& iox2_log_bridge_instance() noexcept {
   return bridge;
 }
 
-std::once_flag g_install_once;
-bool g_bridge_installed = false;
+struct BridgeInstallState {
+  std::once_flag once;
+  bool installed = false;
+
+  static BridgeInstallState& instance() noexcept { return instance_; }
+
+ private:
+  static BridgeInstallState instance_;
+};
+
+// Keep eager initialization at the former globals' declaration point.
+BridgeInstallState BridgeInstallState::instance_;
 
 }  // namespace
 
@@ -94,13 +104,14 @@ void sync_iox2_log_level(const LogLevel level) noexcept {
 }
 
 bool install_iox2_log_bridge() noexcept {
-  std::call_once(g_install_once, []() {
-    g_bridge_installed = iox2::set_logger(iox2_log_bridge_instance());
-    if (g_bridge_installed) {
+  auto& state = BridgeInstallState::instance();
+  std::call_once(state.once, [&state]() {
+    state.installed = iox2::set_logger(iox2_log_bridge_instance());
+    if (state.installed) {
       sync_iox2_log_level(log_level());
     }
   });
-  return g_bridge_installed;
+  return state.installed;
 }
 
 }  // namespace holomq

@@ -10,8 +10,6 @@
 #include <holomq/expected.hpp>
 #include <holomq/logger.hpp>
 #include "context_impl.hpp"
-#include "fd_pass/server.hpp"
-#include "fd_pass/sockaddr.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -25,6 +23,10 @@
 #include <string>
 #include <system_error>
 #include <utility>
+
+#if !defined(_WIN32)
+#include "fd_pass/server.hpp"
+#include "fd_pass/sockaddr.hpp"
 
 #include <unistd.h>
 
@@ -127,6 +129,7 @@ holomq::expected<DefaultFdPassEndpoint, holomq::Error> default_fd_pass_socket_en
 }
 
 }  // namespace
+#endif
 
 namespace holomq {
 
@@ -152,6 +155,15 @@ auto ContextBuilder::create() const -> expected<Context, Error> {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
 
+#if defined(_WIN32)
+  if (vmm_fd_export_enabled_) {
+    return make_unexpected(
+        Error{ErrorCode::kNotSupported,
+              "Windows VMM handle exchange is unavailable; use with_vmm_fd_export(false) "
+              "for inline typed payload transport"});
+  }
+#endif
+
   if (transport_logging_enabled_) {
     enable_transport_logging();
   }
@@ -162,6 +174,9 @@ auto ContextBuilder::create() const -> expected<Context, Error> {
     return holomq::forward_error(std::move(transport_or));
   }
 
+#if defined(_WIN32)
+  auto impl = std::make_shared<ContextImpl>(std::move(transport_or).value());
+#else
   std::string fd_pass_socket_path = fd_pass_socket_path_;
   std::optional<std::filesystem::path> generated_fd_pass_directory;
   if (fd_pass_socket_path.empty()) {
@@ -215,6 +230,7 @@ auto ContextBuilder::create() const -> expected<Context, Error> {
     }
     HOLOMQ_LOG_INFO("fd-pass server listening (AF_UNIX SCM_RIGHTS)");
   }
+#endif
 
   return Context(std::move(impl));
 }

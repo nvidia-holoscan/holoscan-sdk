@@ -237,7 +237,17 @@ TrtInfer::~TrtInfer() {
 bool TrtInfer::load_engine() {
   HOLOSCAN_LOG_INFO("Loading Engine: {}", engine_path_);
   std::ifstream file(engine_path_, std::ios::binary | std::ios::ate);
+  if (!file.is_open()) {
+    HOLOSCAN_LOG_ERROR("Load Engine: Cannot open file: {}", engine_path_);
+    return false;
+  }
+
   const std::streamsize size = file.tellg();
+  if (size <= 0) {
+    HOLOSCAN_LOG_ERROR("Load Engine: Invalid file size: {}", engine_path_);
+    return false;
+  }
+
   file.seekg(0, std::ios::beg);
 
   std::vector<char> buffer(size);

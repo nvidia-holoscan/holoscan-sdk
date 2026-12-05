@@ -253,6 +253,7 @@ struct Options {
   std::optional<std::array<std::uint64_t, kStageCount>> work_iterations;
   int control_cpu{-1};
   int target_cpu{-1};
+  int second_source_cpu{-1};
   int controller_cpu{-1};
   int pump_cpu{-1};
   std::uint32_t control_fifo_priority{};
@@ -264,6 +265,9 @@ struct Options {
   bool force_holomq_fanout{};
   // Pump delivery instead of compile()'s delivery inside emit() (A/B control).
   bool force_pump_delivery{};
+  bool second_target_input{};
+  // Busy-wait before each second-source emission, moving its store away from the control lane's.
+  std::uint64_t second_source_delay_ns{};
   // Keeps the Read->Motion hop on the ordinary scan instead of continuing it (A/B control).
   bool disable_side_input_continuation{};
   bool disable_boundary_causal_chain{};
@@ -544,6 +548,12 @@ struct State {
   // Scalar target-side reads made through the selected-sample view of a borrowed codec.
   std::uint64_t target_side_borrowed{};
   std::uint64_t target_publications{};
+  std::uint64_t second_side_selected{};
+  std::uint64_t second_side_reused{};
+  std::uint64_t second_side_absent{};
+  std::uint64_t second_side_borrowed{};
+  std::uint64_t second_side_samples{};
+  std::uint64_t fixed_tensor_pool_bytes{};
   // The joint-state output's process-local delivery, from the compiled plan (joint_state_delivery).
   std::string joint_state_delivery{"none"};
   std::atomic<bool> finished{};
@@ -1127,6 +1137,47 @@ class ReadJointState final : public Operator<> {
   std::optional<std::int64_t> epoch_;
 };
 
+// Independent producer for contention on two fenced inputs of the same clock owner. It has
+// no access to the primary control lane's timing records or sequence counters.
+template <typename Codec>
+class SecondJointSource final : public Operator<> {
+ public:
+  Output<typename Codec::Wire> out;
+
+  void setup(OperatorSpec& spec) override {
+    Codec::configure_output(spec.output(out, "out_joint_state_second").max_emits_per_compute(1U));
+  }
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = std::chrono::nanoseconds{g_state->control_period_ns()}});
+    return result;
+  }
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext& context) override {
+    if (const std::uint64_t delay = g_state->options.second_source_delay_ns; delay != 0U) {
+      const auto until = BenchmarkMonotonicClock::now_ns() + static_cast<std::int64_t>(delay);
+      while (BenchmarkMonotonicClock::now_ns() < until) {
+      }
+    }
+    ControlJointState joint{.sequence = ++sequence_,
+                            .scheduled_ns = context.activation_time().timestamp_ns,
+                            .entry_ns = BenchmarkMonotonicClock::now_ns()};
+    seal(joint);
+    auto emitted = Codec::emit(
+        out,
+        joint,
+        context,
+        EmitOptions{.capture_time =
+                        stamp_capture(g_state->options) ? context.activation_time() : TimePoint{}});
+    if (!emitted && emitted.error().code == ErrorCode::kBackpressured) {
+      return {};
+    }
+    return emitted;
+  }
+
+ private:
+  std::uint64_t sequence_{};
+};
+
 template <typename Codec>
 class MotionPlanner final : public Operator<> {
  public:
@@ -1328,11 +1379,15 @@ template <typename Codec>
 class TargetProducer final : public Operator<> {
  public:
   Input<typename Codec::Wire> in_state;
+  Input<typename Codec::Wire> in_second_state;
   Output<ControlTargetPose> out;
 
   void setup(OperatorSpec& spec) override {
     if (target_reads_joint_state(g_state->options)) {
       Codec::configure_input(spec.input(in_state, "in_joint_state").queue_depth(1U));
+    }
+    if (g_state->options.second_target_input) {
+      Codec::configure_input(spec.input(in_second_state, "in_second_joint_state").queue_depth(1U));
     }
     if (motion_reads_target(g_state->options)) {
       spec.output(out, "out_target").max_emits_per_compute(1U);
@@ -1344,6 +1399,9 @@ class TargetProducer final : public Operator<> {
     result.trigger(OnClock{.period = std::chrono::nanoseconds{g_state->target_period_ns()}});
     if (target_reads_joint_state(g_state->options)) {
       declare_side(result, in_state, g_state->options, false);
+    }
+    if (g_state->options.second_target_input) {
+      declare_side(result, in_second_state, g_state->options, false);
     }
     return result;
   }
@@ -1371,6 +1429,24 @@ class TargetProducer final : public Operator<> {
             }
             joint_sequence_ = std::max(joint_sequence_, joint.sequence);
           });
+      if (!read) {
+        return read;
+      }
+    }
+    if (state.options.second_target_input) {
+      auto read = read_side<Codec::kBorrowedInput>(in_second_state,
+                                                   scalar_side(state.options, false),
+                                                   state.second_side_selected,
+                                                   state.second_side_reused,
+                                                   state.second_side_absent,
+                                                   state.second_side_borrowed,
+                                                   [&](const Sample<typename Codec::Wire>& sample) {
+                                                     ++state.second_side_samples;
+                                                     if (!sealed(Codec::decode(sample))) {
+                                                       state.checksum_failures.fetch_add(
+                                                           1U, std::memory_order_relaxed);
+                                                     }
+                                                   });
       if (!read) {
         return read;
       }
@@ -1533,6 +1609,11 @@ template <typename Codec>
     if (motion_reads_target(options)) {
       graph.add_flow(target->out, motion->in_target, latest);
     }
+    if (options.second_target_input) {
+      auto second = graph.op<SecondJointSource<Codec>>("second_joint_source");
+      graph.partition("second_source").add(second);
+      graph.add_flow(second->out, target->in_second_state, latest);
+    }
     // Exports are rejected for Tensor and descriptor payloads (parse()); a descriptor schema has no
     // export overload without a Tensor topic contract. The exported member keeps its own service,
     // and the local recipients of the joint-state family stay direct (CHAN-165).
@@ -1572,6 +1653,10 @@ template <typename Codec>
       placement(options.control_cpu, options.control_fifo_priority, options.busy_poll_control));
   compile_options.deployment.bind_thread_placement(
       "target", placement(options.target_cpu, options.target_fifo_priority, false));
+  if (options.second_target_input) {
+    compile_options.deployment.bind_thread_placement(
+        "second_source", placement(options.second_source_cpu, 0U, false));
+  }
   if (options.controller_cpu >= 0) {
     compile_options.deployment.bind_support_thread_affinity(
         holoscan::SupportThreadRole::kController,
@@ -2177,7 +2262,7 @@ constexpr const auto& kPartitionFields = detail::kRuntimePartitionCounterFields;
 constexpr const auto& kPhaseFields = detail::kRuntimePhaseCounterFields;
 
 // Run counts by JSON name; also the names `count.X` guards accept.
-constexpr std::array<std::string_view, 21U> kCountNames{"measured_ticks",
+constexpr std::array<std::string_view, 22U> kCountNames{"measured_ticks",
                                                         "missing_ticks",
                                                         "late",
                                                         "coalesced",
@@ -2196,6 +2281,7 @@ constexpr std::array<std::string_view, 21U> kCountNames{"measured_ticks",
                                                         "target_side_reused",
                                                         "target_side_absent",
                                                         "target_side_borrowed",
+                                                        "second_side_samples",
                                                         "side_input_staleness_samples",
                                                         "side_input_staleness_max"};
 
@@ -2221,6 +2307,7 @@ constexpr std::array<std::string_view, 21U> kCountNames{"measured_ticks",
       {"target_side_reused", state.target_side_reused},
       {"target_side_absent", state.target_side_absent},
       {"target_side_borrowed", state.target_side_borrowed},
+      {"second_side_samples", state.second_side_samples},
       {"side_input_staleness_samples", analysis.staleness.size()},
       {"side_input_staleness_max",
        analysis.staleness.empty()
@@ -2372,6 +2459,20 @@ void emit_lane_evidence(std::ostream& output, const BenchmarkSupportThreadContro
     joined += (joined.empty() ? "" : "+") + part;
   }
   return joined.empty() ? std::string{"none"} : joined;
+}
+
+[[nodiscard]] bool uses_publisher_maintenance(const ExecutionPlan& plan) {
+  const auto state = detail::ExecutionPlanAccess::retain(plan);
+  // Tensor and descriptor exports are rejected by parse(); only transported local joint-state
+  // services can contribute a publisher. The native option mapping selects BufferHandle only
+  // for cross-process services; ordinary process-local sidecars have no maintenance capability.
+  return state != nullptr &&
+         std::ranges::any_of(state->process_local_channel_services, [](const auto& service) {
+           return (service.tensor_payload || !service.tensor_fields.empty()) &&
+                  service.delivery_kind !=
+                      detail::ProcessLocalChannelDeliveryKind::kDirectRetained &&
+                  service.cross_process_transport;
+         });
 }
 
 // Whether a name table (pairs keyed by name, or plain names) contains `name`.
@@ -2572,7 +2673,9 @@ struct GuardResult {
 void emit_guards(std::ostream& output, const State& state,
                  const std::vector<GuardResult>& results) {
   output << ",\"plan\":{\"joint_state\":\"" << json_escape(state.joint_state_delivery)
-         << "\"},\"guards\":{\"passed\":" << (guards_passed(results) ? "true" : "false")
+         << "\",\"fixed_tensor_pool_bytes\":" << state.fixed_tensor_pool_bytes
+         << ",\"second_target_input\":" << (state.options.second_target_input ? "true" : "false")
+         << "},\"guards\":{\"passed\":" << (guards_passed(results) ? "true" : "false")
          << ",\"results\":[";
   for (std::size_t index = 0U; index < results.size(); ++index) {
     const GuardResult& result = results[index];
@@ -2595,12 +2698,13 @@ struct RunEvidence {
 
 [[nodiscard]] bool valid_run(const State& state, const Analysis& analysis,
                              const RunEvidence& evidence) {
-  const bool framework_ok = evidence.native.has_value()
-                                ? evidence.native->completed &&
-                                      evidence.native->control.error.empty() &&
-                                      evidence.native->target.error.empty()
-                                : evidence.termination == RunTermination::kStopped &&
-                                      evidence.diagnostics.empty() && state.clock_offset_valid;
+  const bool framework_ok =
+      evidence.native.has_value()
+          ? evidence.native->completed && evidence.native->control.error.empty() &&
+                evidence.native->target.error.empty()
+          : evidence.termination == RunTermination::kStopped && evidence.diagnostics.empty() &&
+                state.clock_offset_valid && evidence.threads != nullptr &&
+                evidence.threads->required_roles_entered();
   const bool yield_ok =
       !state.options.require_yield_shim || (state.yield_begin.taken && state.yield_end.taken);
   return !evidence.timed_out && framework_ok && yield_ok && analysis.missing_ticks == 0U &&
@@ -2625,6 +2729,8 @@ void emit_result(std::ostream& output, const State& state, const Analysis& analy
          << ",\"warmup\":" << options.warmup
          << ",\"placement_request\":{\"control_cpu\":" << options.control_cpu
          << ",\"target_cpu\":" << options.target_cpu
+         << ",\"second_source_cpu\":" << options.second_source_cpu
+         << ",\"second_source_delay_ns\":" << options.second_source_delay_ns
          << ",\"controller_cpu\":" << options.controller_cpu << ",\"pump_cpu\":" << options.pump_cpu
          << ",\"control_fifo_priority\":" << options.control_fifo_priority
          << ",\"target_fifo_priority\":" << options.target_fifo_priority
@@ -2746,6 +2852,92 @@ void emit_result(std::ostream& output, const State& state, const Analysis& analy
   output << "}\n";
 }
 
+// Exercise the actual publication ledger and validity/serialization path without relying on
+// calibrated work or a scheduling overlap to exhaust the target observations.
+[[nodiscard]] int self_test_target_observation_overflow() {
+  const auto fail = [](const std::string_view reason) {
+    std::cerr << "target observation overflow self-test: " << reason << '\n';
+    return 1;
+  };
+  Options options;
+  options.mode = Mode::kNoFramework;
+  options.samples = 20U;
+  options.warmup = 5U;
+  State state{options, Work{}};
+  state.target_times_native = true;
+  for (std::size_t index = 0U; index < state.ticks.size(); ++index) {
+    TickRecord& tick = state.ticks[index];
+    tick.scheduled =
+        static_cast<std::int64_t>(options.warmup + 1U + index) * state.control_period_ns();
+    tick.entry = tick.scheduled + 1;
+    tick.read_emit = tick.scheduled + 2;
+    tick.done = tick.scheduled + 3;
+    tick.written = true;
+  }
+  const auto first_missing = static_cast<std::uint64_t>(state.targets.size());
+  if (first_missing <= 2U) {
+    return fail("ledger has no distinct first and last valid slots");
+  }
+  for (std::uint64_t version = 1U; version < first_missing; ++version) {
+    TargetRecord* const record = state.published_target(version);
+    if (record != &state.targets[version] || state.target_observation_overflows.load() != 0U) {
+      return fail("a valid publication lost its exact ledger slot");
+    }
+    record->scheduled = static_cast<std::int64_t>(version) * state.target_period_ns();
+    record->emitted = record->scheduled + 1;
+    record->published = record->scheduled + 2;
+    ++state.target_publications;
+  }
+  const Analysis analysis = analyze(state);
+  NoFrameworkRun native;
+  native.completed = true;
+  RunEvidence evidence;
+  evidence.native = native;
+  const bool valid_before = valid_run(state, analysis, evidence);
+  if (!valid_before) {
+    return fail("otherwise-valid positive control was rejected");
+  }
+  const auto guards = evaluate_guards(state, &analysis, nullptr);
+  std::ostringstream positive;
+  emit_result(positive, state, analysis, evidence, valid_before, guards);
+  const std::string positive_result = positive.str();
+  if (!positive || !positive_result.ends_with("}\n") ||
+      positive_result.find("\"valid\":true") == std::string::npos ||
+      positive_result.find("\"target_observation_overflows\":0,") == std::string::npos) {
+    return fail("positive result serialization disagrees with the ledger");
+  }
+  TargetRecord* const first_lost = state.published_target(first_missing);
+  ++state.target_publications;
+  if (first_lost != nullptr || state.target_observation_overflows.load() != 1U ||
+      valid_run(state, analysis, evidence)) {
+    return fail("first lost publication did not invalidate the run exactly once");
+  }
+  TargetRecord* const second_lost = state.published_target(first_missing + 1U);
+  ++state.target_publications;
+  if (second_lost != nullptr || state.target_observation_overflows.load() != 2U ||
+      valid_run(state, analysis, evidence)) {
+    return fail("second lost publication was not counted exactly once");
+  }
+  if (state.target(1U) != &state.targets[1U] ||
+      state.target(first_missing - 1U) != &state.targets[first_missing - 1U] ||
+      state.target_observation_overflows.load() != 2U) {
+    return fail("overflow changed the valid ledger boundaries");
+  }
+  const bool valid_after = valid_run(state, analysis, evidence);
+  std::ostringstream negative;
+  emit_result(negative, state, analysis, evidence, valid_after, guards);
+  const std::string result = negative.str();
+  if (!negative || !result.ends_with("}\n") ||
+      result.find("\"valid\":false") == std::string::npos ||
+      result.find("\"target_observation_overflows\":2,") == std::string::npos) {
+    return fail("negative result serialization disagrees with the ledger");
+  }
+  // CTest's PASS_REGULAR_EXPRESSION can ignore a nonzero exit. Publish its matching record only
+  // after every boundary, positive/negative validity, and complete serialization check passes.
+  std::cout << result;
+  return std::cout ? 0 : 1;
+}
+
 [[nodiscard]] bool write_observations(const std::string& path, const State& state) {
   std::ofstream file(path);
   if (!file) {
@@ -2839,6 +3031,22 @@ void emit_result(std::ostream& output, const State& state, const Analysis& analy
       return 2;
     }
     state.joint_state_delivery = joint_state_delivery(plan);
+    if (const auto inventory = detail::ExecutionPlanAccess::retain(plan)) {
+      std::vector<std::string_view> counted_pools;
+      const auto count_pool = [&](const auto& allocation) {
+        if (std::find(counted_pools.begin(), counted_pools.end(), allocation.pool_id) ==
+            counted_pools.end()) {
+          counted_pools.push_back(allocation.pool_id);
+          state.fixed_tensor_pool_bytes += allocation.aggregate_byte_capacity;
+        }
+      };
+      for (const auto& allocation : inventory->tensor_allocations) {
+        count_pool(allocation);
+      }
+      for (const auto& allocation : inventory->tensor_field_allocations) {
+        count_pool(allocation);
+      }
+    }
     if (state.options.plan_only) {
       const auto guards = evaluate_guards(state, nullptr, nullptr);
       output << "{\"schema\":\"holoscan.control_loop.plan.v1\",\"topology\":\""
@@ -2853,11 +3061,16 @@ void emit_result(std::ostream& output, const State& state, const Analysis& analy
       }
       return guards_passed(guards) ? 0 : 1;
     }
+    const bool maintenance = uses_publisher_maintenance(plan);
     threads = std::make_shared<BenchmarkSupportThreadControl>(std::vector<SupportThreadBinding>{
         {.role = SupportThreadRole::kController,
          .requested_cpu = state.options.controller_cpu,
          .required = true},
-        {.role = SupportThreadRole::kChannelPump, .requested_cpu = state.options.pump_cpu}});
+        {.role = SupportThreadRole::kChannelPump, .requested_cpu = state.options.pump_cpu},
+        {.role = SupportThreadRole::kPublisherMaintenance,
+         .requested_cpu = maintenance ? state.options.pump_cpu : -1,
+         .required = maintenance,
+         .forbidden = !maintenance}});
     plan = detail::RuntimeTestPlanAccess::with_support_thread_control(plan, threads);
     plan = detail::RuntimeTestPlanAccess::with_diagnostic_sink(plan, threads);
     if (state.options.disable_side_input_continuation) {
@@ -2883,7 +3096,8 @@ void emit_result(std::ostream& output, const State& state, const Analysis& analy
     evidence.counters = counters.get();
   }
   const Analysis analysis = analyze(state);
-  const bool valid = valid_run(state, analysis, evidence);
+  const bool valid = valid_run(state, analysis, evidence) &&
+                     (!state.options.second_target_input || state.second_side_samples != 0U);
   if (!state.options.observations.empty() &&
       !write_observations(state.options.observations, state)) {
     std::cerr << "control-loop observations could not be written to " << state.options.observations
@@ -2963,6 +3177,10 @@ template <typename T>
     }
     if (key == "--force-pump-delivery") {
       options.force_pump_delivery = true;
+      continue;
+    }
+    if (key == "--second-target-input") {
+      options.second_target_input = true;
       continue;
     }
     if (key == "--disable-side-input-continuation") {
@@ -3107,6 +3325,8 @@ template <typename T>
         options.control_cpu = cpu;
       } else if (key == "--target-cpu") {
         options.target_cpu = cpu;
+      } else if (key == "--second-source-cpu") {
+        options.second_source_cpu = cpu;
       } else if (key == "--controller-cpu") {
         options.controller_cpu = cpu;
       } else if (key == "--pump-cpu") {
@@ -3127,6 +3347,8 @@ template <typename T>
         options.target_fifo_priority = count;
       } else if (key == "--timer-slack-ns") {
         options.timer_slack_ns = count;
+      } else if (key == "--second-source-delay-ns") {
+        options.second_source_delay_ns = count;
       } else if (key == "--latest-within-us") {
         options.latest_within_us = count;
       } else {
@@ -3136,9 +3358,16 @@ template <typename T>
   }
   const bool valid_rates = options.control_rate_hz >= 1U && options.control_rate_hz <= 10'000U &&
                            options.target_rate_hz >= 1U && options.target_rate_hz <= 10'000U;
-  if (!valid_rates || options.samples == 0U || options.samples > 10'000'000U ||
-      options.warmup > 1'000'000U || options.control_fifo_priority > 99U ||
-      options.target_fifo_priority > 99U ||
+  if ((options.second_target_input &&
+       (options.mode != Mode::kSplit || !target_reads_joint_state(options) ||
+        (options.joint_payload != JointPayload::kTensorHost &&
+         options.joint_payload != JointPayload::kTensorPinned))) ||
+      !valid_rates ||
+      (options.second_source_delay_ns != 0U &&
+       (!options.second_target_input ||
+        options.second_source_delay_ns >= 1'000'000'000U / options.control_rate_hz)) ||
+      options.samples == 0U || options.samples > 10'000'000U || options.warmup > 1'000'000U ||
+      options.control_fifo_priority > 99U || options.target_fifo_priority > 99U ||
       (options.force_pump_delivery && options.force_holomq_event_wake) ||
       // The other HoloMQ controls already keep the fanout on HoloMQ.
       (options.force_holomq_fanout &&
@@ -3194,6 +3423,9 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "--self-test-target-freshness") {
     return holoscan::self_test_target_freshness();
   }
+  if (argc == 2 && std::string_view(argv[1]) == "--self-test-target-observation-overflow") {
+    return holoscan::self_test_target_observation_overflow();
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--help") {
     std::cout
         << "Robot control loop: 1 kHz read -> plan -> safety -> write chain and a 137 Hz target.\n"
@@ -3208,6 +3440,8 @@ int main(int argc, char** argv) {
            "  --timer-slack-ns N (applied to the control and target threads; 1 is the minimum)\n"
            "  --force-holomq --force-holomq-event-wake --force-holomq-fanout\n"
            "  --force-pump-delivery --disable-side-input-continuation\n"
+           "  --second-target-input --second-source-cpu N (independent host side-input producer)\n"
+           "  --second-source-delay-ns N (busy-wait before each second-source emission; < period)\n"
            "  --disable-boundary-causal-chain --counters --mlock\n"
            "  --control-policy drop-oldest|blocking (the control chain's edges; target edges stay\n"
            "    drop-oldest)\n"
@@ -3225,6 +3459,7 @@ int main(int argc, char** argv) {
            "  --output PATH --observations PATH.csv\n"
            "  --self-test-native-schedule (alone: compare native tick selection with OnClock)\n"
            "  --self-test-target-freshness (alone: check target delivery and freshness)\n"
+           "  --self-test-target-observation-overflow (alone: check lost publication rejection)\n"
            "  --self-test-device-shadow (alone: check device joint-state shadow decoding)\n";
     return 0;
   }

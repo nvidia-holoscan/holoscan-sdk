@@ -19,6 +19,7 @@
 
 #include "compiler/detail/canonical_utils.hpp"
 #include "compiler/execution_plan_contracts.hpp"
+#include "compiler/execution_plan_schema.hpp"
 #include "compiler/snapshot_lookup.hpp"
 
 namespace holoscan::detail {
@@ -36,7 +37,7 @@ struct Scope {
 };
 
 [[nodiscard]] bool tightens_or_equals(Profile candidate, Profile baseline) noexcept {
-  // REQ: COMPILE-003 - semantic dominance is policy data, never enum ordinal order.
+  // Semantic dominance is policy data, never enum ordinal order.
   const auto candidate_rank = profile_semantic_rank(candidate);
   const auto baseline_rank = profile_semantic_rank(baseline);
   return candidate_rank && baseline_rank && *candidate_rank >= *baseline_rank;
@@ -178,7 +179,7 @@ void apply_operator_region_scopes(const GraphSnapshotData& snapshot,
                                   std::span<const std::optional<Profile>> effective_region_profiles,
                                   std::optional<Profile> root_profile,
                                   std::vector<Scope>& vertex_scopes) {
-  // REQ: COMPILE-003 - Graph-member regions propagate through descendants,
+  // Graph-member regions propagate through descendants,
   // every authored region is independently tighten-only, and overlaps use the
   // strictest semantic join without changing canonical topology.
   for (std::size_t vertex_pos = 0; vertex_pos < snapshot.vertices.size(); ++vertex_pos) {
@@ -450,7 +451,7 @@ ProfileAdmissionResult resolve_profile_admission(const GraphSnapshotData& snapsh
   ProfileAdmissionResult result;
   ProfileManifest& manifest = result.manifest;
   manifest.profile_policy_id = make_policy_id();
-  manifest.plan_schema_version = "holoscan.execution_plan.private.v9";
+  manifest.plan_schema_version = kExecutionPlanSchema;
   result.effective_vertex_profiles.resize(snapshot.vertices.size());
   result.contributing_regions_by_vertex.resize(snapshot.vertices.size());
 

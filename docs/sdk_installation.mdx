@@ -9,7 +9,7 @@ For Yocto recipes and demo images, see [Yocto on Jetson](/holoscan/sdk-user-guid
 ## Prerequisites
 
 Before you choose an installation method, check that your system meets the
-Holoscan SDK 5.0 requirements:
+requirements for this release:
 
 - **Operating system:** The packaged options use Ubuntu 24.04. You can run the
   development container on another Linux host supported by the
@@ -20,11 +20,12 @@ Holoscan SDK 5.0 requirements:
   with discrete GPUs and NVIDIA Jetson and IGX systems running JetPack 7 or
   IGX OS 2 and later.
 - **GPU Architectures:** Ampere or newer. See a complete list of tested platforms below.
-- **GPU mode:** Holoscan SDK 5.0 uses a single CUDA 13 software stack for
-  discrete and integrated GPUs. JetPack 6 and earlier are not supported; there is no separate iGPU container or
-  package.
-- **CUDA:** Holoscan SDK 5.0 requires CUDA 13. Use an NVIDIA driver compatible with CUDA 13
-  (R580 or newer) on the host machine. Container users also need Docker and the NVIDIA Container Toolkit.
+- **GPU mode:** This release uses a single CUDA 13 software stack for discrete
+  and integrated GPUs. It provides no separate iGPU container or package.
+  JetPack 6 and earlier are not supported.
+- **CUDA:** This release requires CUDA 13. Use an NVIDIA driver compatible with
+  CUDA 13 (R580 or newer) on the host machine. Container users also need Docker
+  and the NVIDIA Container Toolkit.
 - **Python:** Use Python 3.12 or newer. Holoscan SDK wheels use the CPython 3.12
   stable ABI and are intended for Python 3.12, 3.13, and 3.14.
 - **CMake:** Building C++ applications against an installed SDK requires
@@ -38,7 +39,7 @@ identified by their selected components.
 
 ### Tested platforms
 
-Holoscan SDK 5.0 is tested on the following platforms:
+This SDK release is tested on the following platforms:
 
 | Platform | OS | GPU |
 | --- | --- | --- |
@@ -54,10 +55,10 @@ Holoscan SDK 5.0 is tested on the following platforms:
 IGX Orin (IGX OS 1.x) and JetPack 6 are not supported.
 
 For hardware-specific configuration, see
-[Additional Setup](/holoscan/sdk-user-guide/setup/additional-setup) and
+[Platform Setup Tips](/holoscan/sdk-user-guide/setup/additional-setup) and
 [Third-Party Hardware Setup](/holoscan/sdk-user-guide/setup/third-party-hardware).
 For RDMA, see
-[Enabling RDMA](/holoscan/sdk-user-guide/setup/additional-setup/gpudirect-rdma).
+[Enabling RDMA](/holoscan/sdk-user-guide/setup/additional-setup#enable-gpudirect-rdma).
 
 ## Install the SDK
 
@@ -69,11 +70,9 @@ There are multiple ways to install and develop with the Holoscan SDK:
 
   <Tab title="NGC Container">
 
-  {/* holoscan-version-sync:begin */}
-  ```bash
-  docker pull nvcr.io/nvidia/clara-holoscan/holoscan:v5.0.0-cuda13
-  ```
-  {/* holoscan-version-sync:end */}
+  Choose the development container for a C++ and Python application environment
+  with the SDK already installed. To build the SDK itself, use the separate
+  [source-build workflow](#build-from-source).
 
   The container includes:
 
@@ -85,10 +84,59 @@ There are multiple ways to install and develop with the Holoscan SDK:
   - the runtime, debugging, profiling, graphics, and networking dependencies
     required by the supported installed-SDK workflows.
 
-  Choose the development container when you want a ready-to-use C++ and Python
-  environment without installing each dependency yourself. It contains a
-  pre-installed SDK for application development; it is not the build container
-  used to compile the SDK itself. See the [NGC catalog][container] to learn more.
+  Select the documentation version for the SDK release you intend to install.
+  Confirm the exact published image tag in the [NGC catalog][container] and
+  [release notes](https://github.com/nvidia-holoscan/holoscan-sdk/releases)
+  before pulling it. A development guide can show a tag before
+  its image is available. If that tag is unavailable, use a matching source
+  checkout with the [source-build workflow](#build-from-source).
+
+  These commands use the NVIDIA Container Toolkit setup described in
+  [Prerequisites](#prerequisites). The Core checks exercise CPU workloads.
+
+  1. On your Linux host, pull the selected image:
+
+     {/* holoscan-version-sync:begin */}
+     ```bash
+     IMAGE="nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.0-cuda13"
+     docker pull "$IMAGE"
+     ```
+     {/* holoscan-version-sync:end */}
+
+     Keep `IMAGE` set in this host shell for the commands below.
+
+  2. From the same host shell, verify the installed Core SDK:
+
+     ```bash
+     docker run --rm --gpus all "$IMAGE" bash -eu -c '
+       example=$(find /usr/lib -type f -path "*/holoscan/examples/hello_world/cpp/hello_world" -print -quit)
+       test -n "$example"
+       "$example"
+       python3 -c "import holoscan as hs; print(hs.__version__); print(hs.RealtimeClock); print(len(hs.registry.operators()))"
+     '
+     ```
+
+     The command locates the installed example without assuming an architecture's
+     library directory. Expect `Hello Holoscan!`, the selected SDK version, a clock
+     class, an operator count, and exit status `0`. The count depends on the
+     imported operator providers. This checks the Core C++ executable and Python
+     API access. Validate GPU work, optional modules, graphics, and sensors with
+     their own examples and target hardware.
+
+  3. Start an interactive container using the installed SDK directory as the
+     working directory:
+
+     ```bash
+     docker run --rm -it --gpus all \
+       --workdir /usr/lib/holoscan \
+       "$IMAGE" bash
+     ```
+
+     The container includes example sources and executables under
+     `/usr/lib/holoscan/examples`. Run the
+     [minimal application](/holoscan/sdk-user-guide/getting-started#start-with-the-minimal-application)
+     commands in that shell using the bundled sources and installed SDK.
+     Type `exit` to return to the host shell.
 
   </Tab>
   <Tab title="Debian package">
@@ -99,12 +147,20 @@ There are multiple ways to install and develop with the Holoscan SDK:
 
   <Warning title="Debian repository setup required">
 
-  If the `holoscan` package is not already available from APT on your system,
-  visit the [Holoscan Downloads](https://developer.nvidia.com/holoscan-downloads) page
+  On systems other than JetPack and IGX OS, if the `holoscan` package is not
+  already available from APT, visit the [Holoscan Downloads](https://developer.nvidia.com/holoscan-downloads) page
   and use the network installer or local installer commands to configure
   the NVIDIA CUDA APT repository source.
 
   </Warning>
+
+  <Note title="JetPack and IGX OS: use the L4T APT repository">
+
+  On JetPack and IGX OS, install `holoscan` and `holoscan-camera` from the default L4T APT
+  repository that the operating system configures; do not add the CUDA APT
+  repository. Mixing the CUDA and L4T APT sources is generally discouraged and may result in unexpected behavior. For example, the CUDA APT `holoscan-camera` distribution may be selected instead of the L4T distribution, resulting in a package missing L4T-specific features like SIPL and Argus capture backends.
+
+  </Note>
 
   After configuring the repository, refresh its package list:
 
@@ -175,10 +231,10 @@ There are multiple ways to install and develop with the Holoscan SDK:
 
   {/* holoscan-version-sync:begin */}
   ```bash
-  python3 -m pip install holoscan-core-cu13==5.0.0
-  python3 -m pip install holoscan-vision-cu13==5.0.0
-  python3 -m pip install holoscan-visualization-cu13==5.0.0
-  python3 -m pip install holoscan-inference-cu13==5.0.0
+  python3 -m pip install holoscan-core-cu13==5.1.0
+  python3 -m pip install holoscan-vision-cu13==5.1.0
+  python3 -m pip install holoscan-visualization-cu13==5.1.0
+  python3 -m pip install holoscan-inference-cu13==5.1.0
   ```
   {/* holoscan-version-sync:end */}
 
@@ -187,7 +243,7 @@ There are multiple ways to install and develop with the Holoscan SDK:
   through their Python distributions. The Inference
   runtime expects the application environment to provide TensorRT 10. See
   [Python installation](/holoscan/sdk-user-guide/python/installation) for the
-  5.0 Python surface and the build-tree workflow.
+  Python API and the build-tree workflow.
 
   Visit [PyPI][pypi] for more information. See each package's PyPI page for
   additional details such as other host environment requirements.
@@ -261,9 +317,15 @@ different configuration options or source patches, please start from the Holosca
 | Dependencies | Development and runtime stack included | Enumerated for `apt` installation | Enumerated for `pip` installation when available | Supplied by the build container |
 | Installation location | Container `/usr` | Host `/usr` | Python environment | Architecture-specific build and install directories |
 
-Camera/V4L2 is outside the initial development-container support contract.
-Install ConnectX kernel drivers and other host hardware support separately,
-and validate them on your target system.
+The development container includes
+[Holoscan Sensor Bridge](/holoscan/sdk-user-guide/setup/third-party-hardware/sensor-bridge)
+under `/opt/nvidia/hololink`.
+The development container includes the Holoscan Camera V4L2 capture operator
+for C++ applications and its `holoscan_camera_v4l2` demo application. SIPL and
+Argus capture are not included. To build the container locally with Camera, run
+`./run build_dev_image --feature camera`.
+Install ConnectX kernel drivers, V4L2 device drivers, and other host hardware
+support separately, and validate them on your target system.
 
 <Warning title="Attention">
 

@@ -858,8 +858,9 @@ TEST(AuthoringThunkParity, PreservesMissingDefaultClockDiagnostic) {
   author_template_pipeline(typed_graph, false);
   holoscan::Graph row_graph{"missing-clock"};
   author_registered_pipeline(row_graph, false);
-  const holoscan::ExecutionPlan typed_plan = holoscan::compile(typed_graph);
-  const holoscan::ExecutionPlan row_plan = holoscan::compile(row_graph);
+  const holoscan::CompileOptions options{.require_explicit_clock = true};
+  const holoscan::ExecutionPlan typed_plan = holoscan::compile(typed_graph, options);
+  const holoscan::ExecutionPlan row_plan = holoscan::compile(row_graph, options);
   ASSERT_FALSE(typed_plan.ok());
   ASSERT_FALSE(row_plan.ok());
   const auto typed_tokens = diagnostic_tokens(typed_plan);

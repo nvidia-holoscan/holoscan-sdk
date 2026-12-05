@@ -66,6 +66,7 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
     unset(_image_formats_option)
     unset(_image_formats_value)
     unset(_image_formats_test)
+    holoscan_require_example_contract_evidence()
 endif()
 
 install(TARGETS image_formats

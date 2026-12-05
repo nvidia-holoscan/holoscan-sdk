@@ -108,7 +108,9 @@ def pattern_source(config, cupy):
         out = hs.Output("out", Image)
 
         def setup(self, spec):
-            """Declare runtime-pool CUDA storage for the Image's RGBA8 tensor field."""
+            """Declare runtime-pool CUDA storage for the Image's RGBA8 tensor field and encoding."""
+            # The encoding declaration is the compile-time evidence Holoviz's rgba8_unorm layer
+            # requires; compute() emits only RGBA8 Images.
             spec.output(self.out).produces_tensor(
                 hs.tensor.OutputSpec(
                     storage="runtime_pool",
@@ -118,7 +120,7 @@ def pattern_source(config, cupy):
                 ),
                 hs.tensor.byte_span(config.height * config.width * 4),
                 field="data",
-            )
+            ).produces_field("encoding", [ImageEncoding.RGBA8])
 
         def contract(self):
             """Pace invocations with a clock trigger at the configured frame rate."""

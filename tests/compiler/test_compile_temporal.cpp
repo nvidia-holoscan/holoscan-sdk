@@ -4,12 +4,14 @@
  */
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <holoscan/core/condition.hpp>
 #include <holoscan/core/diagnostic.hpp>
 #include <holoscan/logger/logger.hpp>
+#include <type_traits>
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -25,6 +27,7 @@
 
 #include <holoscan/core/compile.hpp>
 #include <holoscan/core/predicate.hpp>
+#include <holoscan/core/readiness_source.hpp>
 #include <holoscan/time/manual_clock.hpp>
 #include <holoscan/time/realtime_clock.hpp>
 
@@ -415,14 +418,16 @@ enum class TriggerMode : std::uint8_t {
   kNotified,
   kDoorbell,
   kSpin,
+  kCondition,
   kAligned,
   kWindow,
   kPredicate,
 };
 
-// Exercises every trigger variant (Any/Each/Clock/Readable/Notified/Doorbell/Spin/Aligned/
-// Window/Predicate) via a runtime TriggerMode enum, with an optional deadline violation policy.
-// Used in ReplaysEveryClosedTriggerAndFailsClosedOnMissingWindowEvidence and deadline tests.
+// Exercises every trigger variant
+// (Any/Each/Clock/Readable/Notified/Doorbell/Spin/Condition/Aligned/ Window/Predicate) via a
+// runtime TriggerMode enum, with an optional deadline violation policy. Used in
+// ReplaysEveryClosedTriggerAndFailsClosedOnMissingWindowEvidence and deadline tests.
 class TriggerMatrixOperator final : public Operator<> {
  public:
   explicit TriggerMatrixOperator(TriggerMode mode,
@@ -440,7 +445,11 @@ class TriggerMatrixOperator final : public Operator<> {
     spec.readable_source(readable, "readable");
     spec.notification_source(notified, "notified").capacity(2).sender_reference_capacity(1);
     spec.doorbell_source(doorbell, "doorbell").capacity(2);
-    spec.spin_source(spin, "spin");
+    spec.spin_source(legacy_spin, "legacy-spin");
+    spin = holoscan::condition(
+        "spin",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
   }
 
   Contract contract() const override {
@@ -465,7 +474,11 @@ class TriggerMatrixOperator final : public Operator<> {
         result.trigger(OnDoorbell{doorbell});
         break;
       case TriggerMode::kSpin:
-        result.trigger(OnSpin{spin});
+        result.trigger(OnSpin{legacy_spin});
+        break;
+      case TriggerMode::kCondition:
+        result.trigger(
+            OnCondition{spin, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
         break;
       case TriggerMode::kAligned:
         result.trigger(OnAligned{.ports = ports(first, second), .window = 1ms})
@@ -503,7 +516,10 @@ class TriggerMatrixOperator final : public Operator<> {
   ReadableSource readable;
   NotificationSource notified;
   DoorbellSource doorbell;
-  SpinSource spin;
+  SpinSource legacy_spin;
+  holoscan::ConditionBinding spin;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 
  private:
   TriggerMode mode_;
@@ -531,7 +547,13 @@ class CompletionSourceOperator final : public Operator<> {
         spec.doorbell_source(doorbell, "doorbell").capacity(2U);
         break;
       case TriggerMode::kSpin:
-        spec.spin_source(spin, "spin");
+        spec.spin_source(legacy_spin, "legacy-spin");
+        break;
+      case TriggerMode::kCondition:
+        spin = holoscan::condition(
+            "spin",
+            &std::remove_cvref_t<decltype(*this)>::condition_ready,
+            holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
         break;
       default:
         break;
@@ -554,7 +576,11 @@ class CompletionSourceOperator final : public Operator<> {
         result.trigger(OnDoorbell{doorbell});
         break;
       case TriggerMode::kSpin:
-        result.trigger(OnSpin{spin});
+        result.trigger(OnSpin{legacy_spin});
+        break;
+      case TriggerMode::kCondition:
+        result.trigger(
+            OnCondition{spin, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
         break;
       default:
         break;
@@ -569,7 +595,10 @@ class CompletionSourceOperator final : public Operator<> {
   ReadableSource readable;
   NotificationSource notified;
   DoorbellSource doorbell;
-  SpinSource spin;
+  SpinSource legacy_spin;
+  holoscan::ConditionBinding spin;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 
  private:
   TriggerMode mode_;
@@ -748,7 +777,14 @@ class ReadinessClockSelectionOperator final : public Operator<> {
         spec.doorbell_source(doorbell, "doorbell").capacity(2U).clock(ClockKey::named("readiness"));
         break;
       case TriggerMode::kSpin:
-        spec.spin_source(spin, "spin").clock(ClockKey::named("readiness"));
+        spec.spin_source(legacy_spin, "legacy-spin").clock(ClockKey::named("readiness"));
+        break;
+      case TriggerMode::kCondition:
+        spin = holoscan::condition(
+            "spin",
+            &std::remove_cvref_t<decltype(*this)>::condition_ready,
+            holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
+        spin_condition_clock_ = ClockKey::named("readiness");
         break;
       default:
         break;
@@ -768,7 +804,11 @@ class ReadinessClockSelectionOperator final : public Operator<> {
         result.trigger(OnDoorbell{doorbell});
         break;
       case TriggerMode::kSpin:
-        result.trigger(OnSpin{spin});
+        result.trigger(OnSpin{legacy_spin});
+        break;
+      case TriggerMode::kCondition:
+        result.trigger(
+            OnCondition{spin, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
         break;
       default:
         break;
@@ -783,7 +823,10 @@ class ReadinessClockSelectionOperator final : public Operator<> {
   ReadableSource readable;
   NotificationSource notified;
   DoorbellSource doorbell;
-  SpinSource spin;
+  SpinSource legacy_spin;
+  holoscan::ConditionBinding spin;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 
  private:
   TriggerMode mode_;
@@ -1660,13 +1703,16 @@ void add_default_realtime_clock(Graph& graph) {
 
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
+// REQ: CONTRACT-030
 TEST(CompileOperatorCompletion, AcceptsEveryExplicitZeroInputProducerTrigger) {
-  constexpr std::array<TriggerMode, 5> kModes{
+  constexpr std::array<TriggerMode, 6> kModes{
       TriggerMode::kClock,
       TriggerMode::kReadable,
       TriggerMode::kNotified,
       TriggerMode::kDoorbell,
       TriggerMode::kSpin,
+      TriggerMode::kCondition,
   };
 
   for (const TriggerMode mode : kModes) {
@@ -1676,7 +1722,7 @@ TEST(CompileOperatorCompletion, AcceptsEveryExplicitZeroInputProducerTrigger) {
     graph.partition("source").add(source);
 
     CompileOptions options;
-    if (mode == TriggerMode::kSpin) {
+    if (mode == TriggerMode::kSpin || mode == TriggerMode::kCondition) {
       options.deployment.bind_thread_placement("source",
                                                ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
     }
@@ -1698,6 +1744,7 @@ TEST(CompileOperatorCompletion, AcceptsEveryExplicitZeroInputProducerTrigger) {
 // canonical VertexId through the executable-factory inventory.
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompileOperatorCompletion, ResolvesEmbeddedOwnerAcrossRootBoundaryIdentitySpace) {
   Graph graph{"embedded-operator-completion"};
   auto leaf = graph.embed<CompletionSourceLeaf>("leaf");
@@ -1721,6 +1768,7 @@ TEST(CompileOperatorCompletion, ResolvesEmbeddedOwnerAcrossRootBoundaryIdentityS
 
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompileOperatorCompletion, ExposesZeroAndMaximumLimitsInSeparateCanonicalPlanRecords) {
   const ExecutionPlan plan =
       compile_completion_pair(false, 0U, std::numeric_limits<std::uint64_t>::max());
@@ -1745,6 +1793,7 @@ TEST(CompileOperatorCompletion, ExposesZeroAndMaximumLimitsInSeparateCanonicalPl
 
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompileOperatorCompletion, RejectsEveryUnsupportedPlacementWithOneStableDiagnostic) {
   constexpr std::array<UnsupportedCompletionShape, 8> kShapes{
       UnsupportedCompletionShape::kInputful,
@@ -1792,6 +1841,7 @@ TEST(CompileOperatorCompletion, RejectsEveryUnsupportedPlacementWithOneStableDia
 // partial temporal or completion record.
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompileOperatorCompletion, RejectsCompletionWithoutAnExplicitTriggerDuringAdmission) {
   Graph graph{"missing-operator-completion-trigger"};
   auto target =
@@ -1809,6 +1859,7 @@ TEST(CompileOperatorCompletion, RejectsCompletionWithoutAnExplicitTriggerDuringA
 
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompileOperatorCompletion, CanonicalizesOwnerOrderAndHashesOwnerBoundLimits) {
   const ExecutionPlan forward = compile_completion_pair(false, 2U, 7U);
   const ExecutionPlan repeated = compile_completion_pair(false, 2U, 7U);
@@ -1865,8 +1916,13 @@ TEST(CompileOperatorCompletion, CanonicalizesOwnerOrderAndHashesOwnerBoundLimits
 //
 // REQ: COMPILE-015
 // REQ: COMPILE-060
+// REQ: COMPILE-134
+// REQ: COMPILE-132
+// REQ: COMPILE-133
+// REQ: CONTRACT-029
 TEST(CompileTemporalTriggers, ReplaysEveryClosedTriggerAndFailsClosedOnMissingWindowEvidence) {
-  // Key setup: every TriggerMode enum value compiled in order; kSpin needs a busy-poll placement.
+  // Key setup: every TriggerMode enum value compiled in order; Spin and Condition need busy-poll
+  // placement.
   for (std::uint8_t value = 0U; value <= static_cast<std::uint8_t>(TriggerMode::kPredicate);
        ++value) {
     Graph graph{"trigger-matrix"};
@@ -1883,7 +1939,8 @@ TEST(CompileTemporalTriggers, ReplaysEveryClosedTriggerAndFailsClosedOnMissingWi
     graph.partition("trigger-target").add(target);
 
     CompileOptions options;
-    if (static_cast<TriggerMode>(value) == TriggerMode::kSpin) {
+    if (static_cast<TriggerMode>(value) == TriggerMode::kSpin ||
+        static_cast<TriggerMode>(value) == TriggerMode::kCondition) {
       options.deployment.bind_thread_placement("trigger-target",
                                                ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
     }
@@ -1895,8 +1952,19 @@ TEST(CompileTemporalTriggers, ReplaysEveryClosedTriggerAndFailsClosedOnMissingWi
     EXPECT_EQ(plan.digest(), repeated.digest());
     ASSERT_EQ(plan.temporal_triggers().size(), 1U);
     const auto& common = plan.temporal_triggers().front();
-    // Key assertion: trigger kind matches the iterated TriggerMode enum ordinal.
-    EXPECT_EQ(static_cast<std::uint8_t>(common.kind), value);
+    // Public wire values are independent of the fixture enum; Spin6 and Condition10 stay distinct.
+    constexpr std::array expected_kinds{TemporalRecordTriggerKind::kAnyInput,
+                                        TemporalRecordTriggerKind::kEach,
+                                        TemporalRecordTriggerKind::kClock,
+                                        TemporalRecordTriggerKind::kReadable,
+                                        TemporalRecordTriggerKind::kNotified,
+                                        TemporalRecordTriggerKind::kDoorbell,
+                                        TemporalRecordTriggerKind::kSpin,
+                                        TemporalRecordTriggerKind::kCondition,
+                                        TemporalRecordTriggerKind::kAligned,
+                                        TemporalRecordTriggerKind::kWindow,
+                                        TemporalRecordTriggerKind::kPredicate};
+    EXPECT_EQ(common.kind, expected_kinds[value]);
     EXPECT_EQ(common.origin, TemporalRecordOrigin::kAuthored);
     EXPECT_TRUE(common.owner.valid());
     EXPECT_TRUE(static_cast<bool>(common.readiness_source));
@@ -1908,7 +1976,8 @@ TEST(CompileTemporalTriggers, ReplaysEveryClosedTriggerAndFailsClosedOnMissingWi
     const TriggerMode mode = static_cast<TriggerMode>(value);
     const bool explicit_readiness = mode == TriggerMode::kReadable ||
                                     mode == TriggerMode::kNotified ||
-                                    mode == TriggerMode::kDoorbell || mode == TriggerMode::kSpin;
+                                    mode == TriggerMode::kDoorbell || mode == TriggerMode::kSpin ||
+                                    mode == TriggerMode::kCondition;
     EXPECT_EQ(
         std::any_of(plan.readiness().begin(),
                     plan.readiness().end(),
@@ -2010,18 +2079,21 @@ TEST(CompileTemporalTriggers, ReplaysEveryClosedTriggerAndFailsClosedOnMissingWi
       << missing_window_evidence.json();
 }
 
-// Compiles a kSpin trigger graph under three placement configurations and checks admission.
+// Compiles a kCondition trigger graph under three placement configurations and checks admission.
 //
-//   source --[first,  depth=8]--> target(kSpin)
+//   source --[first,  depth=8]--> target(kCondition)
 //          --[second, depth=8]--> target
 //
 // REQ: COMPILE-015
 // REQ: COMPILE-060
-TEST(CompileTemporalTriggers, RejectsReferencedSpinWithoutBusyPollPlacementEvidence) {
+// REQ: COMPILE-134
+// REQ: COMPILE-132
+// REQ: COMPILE-133
+TEST(CompileTemporalTriggers, RejectsConditionWithoutMatchingPartitionPollPeriod) {
   auto compile_spin = [](std::optional<ThreadPlacement> placement) {
     Graph graph{"spin-placement-admission"};
     auto source = graph.op<TemporalSource>("source");
-    auto target = graph.op<TriggerMatrixOperator>("target", TriggerMode::kSpin);
+    auto target = graph.op<TriggerMatrixOperator>("target", TriggerMode::kCondition);
     graph.add_flow(source->first, target->first, ConnectionOptions{.queue_depth = 8U});
     graph.add_flow(source->second, target->second, ConnectionOptions{.queue_depth = 8U});
     add_default_clock(graph);
@@ -2037,16 +2109,17 @@ TEST(CompileTemporalTriggers, RejectsReferencedSpinWithoutBusyPollPlacementEvide
 
   const ExecutionPlan unbound = compile_spin(std::nullopt);
   EXPECT_FALSE(unbound.ok());
-  EXPECT_TRUE(test::has_diagnostic(unbound, "SPIN_UNPLACED")) << unbound.json();
+  EXPECT_TRUE(test::has_diagnostic(unbound, "CONDITION_POLL_PLACEMENT_INVALID")) << unbound.json();
 
   const ExecutionPlan sleeping =
       compile_spin(ThreadPlacement{.wake_mode = WakeMode::kSleepingWaitset});
   EXPECT_FALSE(sleeping.ok());
-  EXPECT_TRUE(test::has_diagnostic(sleeping, "SPIN_UNPLACED")) << sleeping.json();
+  EXPECT_TRUE(test::has_diagnostic(sleeping, "CONDITION_POLL_PLACEMENT_INVALID"))
+      << sleeping.json();
 
   const ExecutionPlan busy_poll = compile_spin(ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
   EXPECT_TRUE(busy_poll.ok()) << busy_poll.json();
-  EXPECT_FALSE(test::has_diagnostic(busy_poll, "SPIN_UNPLACED"));
+  EXPECT_FALSE(test::has_diagnostic(busy_poll, "CONDITION_POLL_PLACEMENT_INVALID"));
 }
 
 // Graph with two named clocks and an affine conversion; ExplicitClockOperator references
@@ -2325,6 +2398,9 @@ TEST(CompileTemporalTriggers, DiagnosesTheExactMissingNestedClockBinding) {
 }
 
 // REQ: COMPILE-054
+// REQ: COMPILE-126
+// REQ: COMPILE-131
+// REQ: COMPILE-138
 TEST(CompileTemporalTriggers, DistinguishesMissingDefaultSelectionFromMissingDeclaration) {
   for (const bool local_clock : {false, true}) {
     SCOPED_TRACE(local_clock);
@@ -2372,6 +2448,9 @@ TEST(CompileTemporalTriggers, DistinguishesMissingDefaultSelectionFromMissingDec
 }
 
 // REQ: COMPILE-054
+// REQ: COMPILE-126
+// REQ: COMPILE-131
+// REQ: COMPILE-138
 TEST(CompileTemporalTriggers, DiagnosesUnselectedConcreteChildClock) {
   Graph graph{"unselected-child-clock"};
   (void)graph.embed<ConcreteClockGraph>("fusion", false);
@@ -2464,15 +2543,93 @@ TEST(CompileTemporalTriggers, AcceptsExplicitClockBindingsAtEveryNestedBoundary)
   EXPECT_EQ(plan.clock_catalog().clocks.size(), 1U);
 }
 
-// Arrival-backed triggers use the Graph default clock as their deterministic
-// arrival/readiness coordinate. Reject every such trigger family at compile
-// time when that coordinate is absent instead of deferring a generic replay
-// mismatch to Runtime.
+// Arrival-backed triggers use the Graph default clock as their arrival/readiness
+// coordinate. Standard roots can resolve it; stricter profiles reject omission.
 //
 //   source->first --[depth=2]--> target->first
 //
+// REQ: COMPILE-126
+// REQ: COMPILE-138
+TEST(CompileTemporalTriggers, StandardResolvesDefaultForEveryArrivalBackedTrigger) {
+  for (const auto mode : {TriggerMode::kAny, TriggerMode::kEach, TriggerMode::kPredicate}) {
+    Graph graph{"arrival-trigger-default-clock"};
+    auto source = graph.op<TemporalSource>("source");
+    auto target = graph.op<ArrivalTriggerWithoutClockOperator>("target", mode);
+    graph.add_flow(source->first, target->input, ConnectionOptions{.queue_depth = 2U});
+    const auto plan = compile(graph);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    ASSERT_EQ(plan.clock_catalog().clocks.size(), 1U);
+    EXPECT_EQ(plan.clock_catalog().clocks.front().origin, ClockOrigin::kCoreSynthesized);
+    EXPECT_TRUE(graph.view().clocks().empty());
+  }
+}
+
+// No physical readiness declarations: these cases exercise post-replay clock synthesis.
+class TemporalOnlyDefaultClockOperator final : public Operator<> {
+ public:
+  explicit TemporalOnlyDefaultClockOperator(TriggerMode mode) : mode_(mode) {}
+  void setup(OperatorSpec& spec) override {
+    spec.input(first, "first");
+    spec.input(second, "second");
+  }
+  Contract contract() const override {
+    Contract result;
+    if (mode_ == TriggerMode::kAligned) {
+      result.trigger(OnAligned{.ports = ports(first, second), .window = 1ms})
+          .input(first, Exact{})
+          .input(second, Exact{});
+    } else if (mode_ == TriggerMode::kWindow) {
+      result.trigger(OnWindow{.anchor = first, .max_wait = 2ms, .max_pending_windows = 2U})
+          .input(first, Exact{})
+          .input(second, BracketedWindow{.lookbehind = 1U, .lookahead = 1U, .max_samples = 3U})
+          .on_missing(second, Skip{});
+    } else {
+      auto evaluator =
+          predicate("default-clock-predicate",
+                    [](const PredicateEvaluationContext&,
+                       const PredicateInputView<std::uint32_t>&) noexcept { return true; });
+      result
+          .trigger(
+              OnPredicate{.evaluate_on = OnInputUpdate{first}, .predicate = std::move(evaluator)})
+          .input(first, Exact{});
+    }
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<std::uint32_t> first;
+  Input<std::uint32_t> second;
+
+ private:
+  TriggerMode mode_;
+};
+
+// REQ: COMPILE-126
+// REQ: COMPILE-138
+TEST(CompileTemporalTriggers, ResolvesDefaultForAlignedWindowAndClockPredicate) {
+  for (const auto mode : {TriggerMode::kAligned, TriggerMode::kWindow, TriggerMode::kPredicate}) {
+    Graph graph{"temporal-default"};
+    const auto source = graph.op<TemporalSource>("source");
+    const auto target = graph.op<TemporalOnlyDefaultClockOperator>("target", mode);
+    graph.add_flow(source->first, target->first, ConnectionOptions{.queue_depth = 8U});
+    graph.add_flow(source->second, target->second, ConnectionOptions{.queue_depth = 8U});
+    const auto plan = compile(graph);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    ASSERT_EQ(plan.clock_catalog().clocks.size(), 1U);
+    EXPECT_EQ(plan.clock_catalog().clocks.front().origin, ClockOrigin::kCoreSynthesized);
+    EXPECT_EQ(plan.digest(), compile(graph).digest());
+  }
+  Graph predicate{"clock-predicate-default"};
+  (void)predicate.op<ClockPredicateOperator>("predicate");
+  const auto plan = compile(predicate);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  EXPECT_EQ(plan.clock_catalog().clocks.front().origin, ClockOrigin::kCoreSynthesized);
+}
+
 // REQ: COMPILE-054
-TEST(CompileTemporalTriggers, RejectsEveryArrivalBackedTriggerWithoutAResolvedClock) {
+// REQ: COMPILE-131
+// REQ: COMPILE-126
+// REQ: COMPILE-138
+TEST(CompileTemporalTriggers, NonStandardRejectsEveryArrivalBackedTriggerWithoutAResolvedClock) {
   constexpr std::array modes{
       TriggerMode::kAny,
       TriggerMode::kEach,
@@ -2488,7 +2645,9 @@ TEST(CompileTemporalTriggers, RejectsEveryArrivalBackedTriggerWithoutAResolvedCl
     const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
     ASSERT_TRUE(snapshot);
     ASSERT_EQ(snapshot->graphs.size(), 1U);
-    const ExecutionPlan plan = compile(graph);
+    CompileOptions options;
+    options.profile = Profile::kRobotics;
+    const ExecutionPlan plan = compile(graph, options);
     ASSERT_FALSE(plan.ok()) << plan.json();
     ASSERT_EQ(plan.diagnostics().size(), 1U) << plan.json();
     const auto& diagnostic = plan.diagnostics().front();
@@ -2511,12 +2670,17 @@ TEST(CompileTemporalTriggers, RejectsEveryArrivalBackedTriggerWithoutAResolvedCl
 //   [external capture clock] --[depth=2]--> target(readiness source clock)
 //
 // REQ: COMPILE-054
+// REQ: COMPILE-126
+// REQ: COMPILE-131
+// REQ: COMPILE-133
+// REQ: COMPILE-138
 TEST(CompileTemporalTriggers, UsesReadinessSourceClockForInputSelectionAdmission) {
   constexpr std::array modes{
       TriggerMode::kReadable,
       TriggerMode::kNotified,
       TriggerMode::kDoorbell,
       TriggerMode::kSpin,
+      TriggerMode::kCondition,
   };
 
   const auto compile_with = [](TriggerMode mode, bool add_conversion) {
@@ -2543,7 +2707,7 @@ TEST(CompileTemporalTriggers, UsesReadinessSourceClockForInputSelectionAdmission
     graph.partition("readiness-source").add(target);
 
     CompileOptions options;
-    if (mode == TriggerMode::kSpin) {
+    if (mode == TriggerMode::kSpin || mode == TriggerMode::kCondition) {
       options.deployment.bind_thread_placement("readiness-source",
                                                ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
     }
@@ -2801,6 +2965,10 @@ TEST(CompileTemporalAligned, FreezesCheckedOverflowAndFormationFailurePolicy) {
 //
 // REQ: COMPILE-021
 // REQ: CONTRACT-023
+// REQ: CONTRACT-027
+// REQ: CONTRACT-036
+// REQ: RUNTIME-107
+// REQ: CONTRACT-037
 TEST(CompileTemporalMaxStartDelays, FreezesActionAndSourceCoordinateForEveryTriggerFamily) {
   constexpr std::array<OnViolation, 3U> kActions{
       OnViolation::kSafeDefault, OnViolation::kEmitWitness, OnViolation::kFailRun};
@@ -2835,10 +3003,11 @@ TEST(CompileTemporalMaxStartDelays, FreezesActionAndSourceCoordinateForEveryTrig
   }
 
   // Key setup: kExpectedCoordinates maps each TriggerMode to the deadline source coordinate kind.
-  constexpr std::array<MaxStartDelaySourceCoordinateKind, 10U> kExpectedCoordinates{
+  constexpr std::array<MaxStartDelaySourceCoordinateKind, 11U> kExpectedCoordinates{
       MaxStartDelaySourceCoordinateKind::kTriggerSample,
       MaxStartDelaySourceCoordinateKind::kTriggerSample,
       MaxStartDelaySourceCoordinateKind::kScheduledTick,
+      MaxStartDelaySourceCoordinateKind::kReadinessWitness,
       MaxStartDelaySourceCoordinateKind::kReadinessWitness,
       MaxStartDelaySourceCoordinateKind::kReadinessWitness,
       MaxStartDelaySourceCoordinateKind::kReadinessWitness,
@@ -2863,7 +3032,7 @@ TEST(CompileTemporalMaxStartDelays, FreezesActionAndSourceCoordinateForEveryTrig
     graph.partition("deadline-source").add(source);
     graph.partition("deadline-target").add(target);
     CompileOptions options;
-    if (mode == TriggerMode::kSpin) {
+    if (mode == TriggerMode::kSpin || mode == TriggerMode::kCondition) {
       options.deployment.bind_thread_placement("deadline-target",
                                                ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
     }
@@ -3090,6 +3259,9 @@ TEST(CompileTemporalTriggers, AutomaticallySplitsReadableOperatorWithUpstreamPay
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, RejectsUnwiredSafeDefaultWithoutOptionalDeclaration) {
   // Key setup: leave an Exact/SafeDefault input unwired without declaring it optional.
   // Graph topology: [unwired]   target.optional
@@ -3109,6 +3281,9 @@ TEST(CompileTemporalOptionalInput, RejectsUnwiredSafeDefaultWithoutOptionalDecla
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, RejectsInvalidPermissionEvenWhenWiredOrInert) {
   // Key setup: wire both inputs while varying invalid optional contracts, including no contract.
   // Graph topology:
@@ -3146,6 +3321,9 @@ TEST(CompileTemporalOptionalInput, RejectsInvalidPermissionEvenWhenWiredOrInert)
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, InvalidPermissionHasOwnedActionableContextForEitherTopology) {
   // Key setup: compile each invalid optional contract with and without its incoming edge,
   // then destroy the authored graph before inspecting the retained diagnostic.
@@ -3210,6 +3388,9 @@ TEST(CompileTemporalOptionalInput, InvalidPermissionHasOwnedActionableContextFor
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, OptionalInputsDoNotSupplyAMissingTrigger) {
   // Key setup: declare an unwired optional Exact/SafeDefault input without a trigger.
   // Graph topology: [unwired]   target.optional
@@ -3228,6 +3409,9 @@ TEST(CompileTemporalOptionalInput, OptionalInputsDoNotSupplyAMissingTrigger) {
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, FreezesCanonicalConnectivityAcrossNestedAliasesAndPlanCopy) {
   // Key setup: compile both connectivity states through two exported aliases, then copy the plan.
   // Graph topology (==> denotes an exported alias):
@@ -3262,6 +3446,9 @@ TEST(CompileTemporalOptionalInput, FreezesCanonicalConnectivityAcrossNestedAlias
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, PermissionChangesIdentityWithoutChangingConnectedSelection) {
   // Key setup: compile the same wired Exact/SafeDefault input with and without optional permission.
   // Graph topology: source.first --> target.optional
@@ -3288,6 +3475,9 @@ TEST(CompileTemporalOptionalInput, PermissionChangesIdentityWithoutChangingConne
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, RejectsTamperedFrozenPermissionConnectivityAndRoles) {
   // Key setup: corrupt each frozen authority in copies of wired and unwired optional plans.
   // Graph topology: source.first --[wired case only]--> target.optional
@@ -3358,6 +3548,9 @@ TEST(CompileTemporalOptionalInput, RejectsTamperedFrozenPermissionConnectivityAn
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, AdmitsOnlyUnwiredExactSafeDefaultWithAWarning) {
   // Key setup: compile eligible and invalid optional contracts with the input unwired.
   // Graph topology (all cases): [unwired]   target.optional
@@ -3460,6 +3653,9 @@ TEST(CompileTemporalOptionalInput, AdmitsOnlyUnwiredExactSafeDefaultWithAWarning
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, AdmitsUnwiredSideInputOutsideOnAlignedPresenceSet) {
   // Key setup: wire the two OnAligned members and leave both optional side inputs unwired.
   // Graph topology:
@@ -3671,8 +3867,13 @@ TEST(CompileTemporalSelections, ResolvesBoundedDurationParameterDependenciesInto
 }
 
 // REQ: CONTRACT-023
+// REQ: CONTRACT-027
+// REQ: CONTRACT-037
+
+// REQ: CONTRACT-036
 // REQ: COMPILE-017
 // REQ: PARAM-006
+// REQ: CONTRACT-037
 TEST(CompileTemporalSelections, RepeatedMaxStartDelayReplacesLiteralAndParameterForms) {
   for (const bool literal_last : {false, true}) {
     Graph graph{"replace-start-delay"};
@@ -4199,6 +4400,62 @@ TEST(CompileTemporalSources, AllocatesPhysicalAndSynthesizedSourcesInOneStableId
   EXPECT_EQ(first.digest(), second.digest());
 }
 
+class ExhaustedConditionSource final : public Operator<> {
+ public:
+  bool ready() const noexcept { return false; }
+  Contract contract() const override {
+    return Contract{}.trigger(
+        OnCondition{condition("ready",
+                              &ExhaustedConditionSource::ready,
+                              {.poll_period = std::chrono::milliseconds{1},
+                               .invocation_budget = std::chrono::milliseconds{500}}),
+                    ConditionFiring::kRisingEdge});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+// REQ: COMPILE-007
+// REQ: COMPILE-132
+TEST(CompileTemporalSources, ConditionIdentityExhaustionRetainsCauseAndOwner) {
+  Graph graph{"exhausted-condition-source"};
+  graph.op<MixedPhysicalReadinessOperator>("physical");
+  graph.op<ExhaustedConditionSource>("condition");
+  add_default_clock(graph);
+  const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
+  const auto profile = detail::resolve_profile_admission(*snapshot, Profile::kStandard);
+  constexpr PlanGenerationId generation{1U};
+  const auto clocks =
+      detail::lower_clocks_and_readiness(*snapshot, generation, profile.effective_profiles());
+  ASSERT_TRUE(clocks);
+  auto readiness = clocks->readiness;
+  ASSERT_EQ(readiness.size(), 1U);
+  // Key setup: one controlled physical identity saturates the space without a huge Graph.
+  readiness.front().source_id = detail::make_source_id(std::numeric_limits<std::uint32_t>::max());
+  const auto factories = detail::GraphCompilerAccess::executable_factories(graph, *snapshot);
+  const auto contracts = detail::GraphCompilerAccess::replay_temporal_contracts(
+      factories, *snapshot, generation, readiness);
+  ASSERT_TRUE(contracts);
+  const auto lowered = detail::lower_temporal_plan(*contracts,
+                                                   *snapshot,
+                                                   generation,
+                                                   clocks->clocks,
+                                                   clocks->clock_conversions,
+                                                   readiness,
+                                                   profile.effective_profiles(),
+                                                   ParameterCompileOptions{},
+                                                   detail::runtime_package_capability_view());
+  const auto diagnostic = std::ranges::find_if(lowered.errors, [](const auto& row) {
+    return row.token == "TEMPORAL_TRIGGER_SOURCE_UNRESOLVED";
+  });
+  ASSERT_NE(diagnostic, lowered.errors.end());
+  ASSERT_TRUE(diagnostic->detail);
+  EXPECT_EQ(diagnostic->detail->operator_path, "condition");
+  EXPECT_EQ(diagnostic->detail->error.code, ErrorCode::kResourceExhausted);
+  EXPECT_NE(diagnostic->detail->error.message.find("CONDITION_SOURCE_ID_EXHAUSTED condition=ready"),
+            std::string::npos);
+  EXPECT_EQ(readiness.size(), 1U);
+}
+
 // Forces the physical readiness source ID to UINT32_MAX to saturate the ID space, then
 // verifies the temporal lowering pass emits READINESS_SOURCE_ID_EXHAUSTED.
 //
@@ -4248,6 +4505,53 @@ TEST(CompileTemporalSources, RejectsSynthesizedSourceAfterThePhysicalIdentitySpa
   EXPECT_TRUE(readiness.front().materialized);
   ASSERT_EQ(lowered.triggers.size(), 1U);
   EXPECT_EQ(lowered.triggers.front().readiness_source, readiness.front().source_id);
+}
+
+// REQ: CONTRACT-025
+TEST(CompileTemporalSources, PreservesFieldSpecificTemporalRecordValidationErrors) {
+  // Key setup: Tamper a cold replay name; public admission rejects this text.
+  // Graph: physical readiness -> MixedPhysicalReadinessOperator (one executable owner).
+  Graph graph{"temporal-record-diagnostic"};
+  (void)graph.op<MixedPhysicalReadinessOperator>("physical");
+  add_default_clock(graph);
+  const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
+  const auto profile = detail::resolve_profile_admission(*snapshot, Profile::kStandard);
+  const PlanGenerationId generation{1U};
+  const auto clocks =
+      detail::lower_clocks_and_readiness(*snapshot, generation, profile.effective_profiles());
+  ASSERT_TRUE(clocks);
+  const auto factories = detail::GraphCompilerAccess::executable_factories(graph, *snapshot);
+  const auto normalized = detail::GraphCompilerAccess::replay_temporal_contracts(
+      factories, *snapshot, generation, clocks->readiness);
+  ASSERT_TRUE(normalized);
+  const auto lower = [&](const auto& candidate) {
+    auto readiness = clocks->readiness;
+    return detail::lower_temporal_plan(candidate,
+                                       *snapshot,
+                                       generation,
+                                       clocks->clocks,
+                                       clocks->clock_conversions,
+                                       readiness,
+                                       profile.effective_profiles(),
+                                       ParameterCompileOptions{},
+                                       detail::runtime_package_capability_view());
+  };
+  ASSERT_TRUE(lower(*normalized).accepted());
+  auto invalid = *normalized;
+  ASSERT_EQ(invalid.size(), 1U);
+  invalid.front().operator_name =
+      "before\xC2\x9B"
+      "after";
+  const auto rejected = lower(invalid);
+  ASSERT_FALSE(rejected.accepted());
+  ASSERT_EQ(rejected.errors.size(), 1U);
+  EXPECT_EQ(rejected.errors.front().token, "TEMPORAL_CONTRACT_INVALID");
+  EXPECT_EQ(rejected.errors.front().source.vertex, invalid.front().owner);
+  // Key assertion: The compile diagnostic retains the rejected record field and valid replay
+  // recovers.
+  EXPECT_EQ(rejected.errors.front().provided,
+            "contract operator name must be valid UTF-8 without control characters");
+  EXPECT_TRUE(lower(*normalized).accepted());
 }
 
 // Probes four package-manifest configurations: no offer → kDecisionReplay; matching offer →
@@ -4483,6 +4787,8 @@ TEST(CompilePredicatePlan, RejectsInvalidDriverAndAdditionalInputShapes) {
 //
 // REQ: COMPILE-015
 // REQ: COMPILE-060
+// REQ: COMPILE-134
+// REQ: COMPILE-132
 TEST(CompileTemporalValidation, RejectsAContractPortOutsideTheSetupCatalog) {
   Graph graph{"unknown-contract-port"};
   (void)graph.op<UnknownInputOperator>("invalid");
@@ -4501,6 +4807,8 @@ TEST(CompileTemporalValidation, RejectsAContractPortOutsideTheSetupCatalog) {
 //
 // REQ: COMPILE-015, COMPILE-016, COMPILE-017
 // REQ: COMPILE-060
+// REQ: COMPILE-134
+// REQ: COMPILE-132
 TEST(CompileTemporalDeterminism, EquivalentGraphsProduceIdenticalTemporalProjections) {
   auto make_plan = [] {
     Graph graph{"stable-temporal"};
@@ -4576,6 +4884,9 @@ TEST(CompileTemporal, ContractFailureRetainsOriginalCauseAndOwner) {
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, SupplementalAllocationFailurePreservesInvalidClassification) {
   // Key setup: lower an invalid optional LatestWithin input with a long owner name and exhaust
   // allocations at each checkpoint, including optional diagnostic-context construction.
@@ -4667,6 +4978,9 @@ class NestedOptionalDiagnosticGraph final : public Graph {
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(CompileTemporalOptionalInput, BoundsOwnedContextAndEscapesControlText) {
   // Key setup: compile an invalid optional input below ten long nested names, destroy the graph,
   // then inject control characters into a copy of the retained supplemental context.

@@ -22,6 +22,7 @@ namespace holoscan::detail {
 /// only after validation fails; resetting the port is enough to start a new activation.
 struct TensorContractMismatchCapture {
   PortId port{};
+  PortId related_port{};  ///< The recipient whose requirement rejected the value, when not \c port.
   std::array<char, 48U> field{};
   std::array<char, 96U> provided{};
   std::array<char, 96U> required{};

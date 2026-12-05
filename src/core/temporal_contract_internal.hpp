@@ -25,10 +25,11 @@ enum class TemporalTriggerKind : std::uint8_t {
   kReadable,
   kNotified,
   kDoorbell,
-  kSpin,
   kAligned,
   kWindow,
   kPredicate,
+  kCondition,
+  kSpin,
 };
 
 enum class TemporalSelectorKind : std::uint8_t {
@@ -69,6 +70,8 @@ struct TemporalTriggerRecord {
   std::uint32_t capacity{};
   std::vector<std::string> ports;
   SourceId source_id{};
+  ConditionBinding condition{};
+  ConditionFiring condition_firing{};
   PredicateBinding predicate{};
   std::vector<std::string> predicate_input_names;
   std::optional<SemanticVersion> predicate_semantic_version;
@@ -96,16 +99,19 @@ struct TemporalContractSnapshot {
   std::vector<TemporalInputRecord> inputs;
   std::size_t connected_input_count{};
   std::optional<ComputeCalls> compute_calls;
+  bool allow_continuation{};
+  bool seed_on_run_start{};
   std::optional<std::chrono::nanoseconds> max_start_delay;
   ParamDurationDependency max_start_delay_dependency{};
   std::optional<OnViolation> violation;
   bool synthesized_default{};
 };
 
-class ContractTestAccess {
+class TemporalContractAccess {
  public:
   [[nodiscard]] HOLOSCAN_CORE_EXPORT static expected<TemporalContractSnapshot, Error> normalize(
-      const Contract& contract, std::size_t connected_input_count) noexcept;
+      const Contract& contract, std::size_t connected_input_count,
+      std::string_view single_connected_input = {}) noexcept;
 
   [[nodiscard]] HOLOSCAN_CORE_EXPORT static std::size_t trigger_count(
       const Contract& contract) noexcept;

@@ -14,6 +14,7 @@
 #include "channel_common.hpp"
 #include "channel_readiness_handle.hpp"
 #include "channel_runtime_impl.hpp"
+#include "channel_tensor_loan_internal.hpp"
 #include "channel_tensor_sidecar_store.hpp"
 #include "channel_tensor_test_access.hpp"
 #include "channel_tensor_transport_payload.hpp"
@@ -81,7 +82,7 @@ template <typename T>
   return std::addressof(value.value());
 }
 
-[[nodiscard]] bool tensor_dtype_equal(const DLDataType lhs, const DLDataType rhs) noexcept {
+[[nodiscard]] bool dl_data_type_exactly_equal(const DLDataType lhs, const DLDataType rhs) noexcept {
   return lhs.code == rhs.code && lhs.bits == rhs.bits && lhs.lanes == rhs.lanes;
 }
 
@@ -105,7 +106,7 @@ template <typename T>
       static_cast<bool>(descriptor.buffer_handle) && descriptor.dtype.bits != 0U &&
       descriptor.dtype.lanes != 0U && memory_kind_matches;
   const bool contract_valid =
-      (!contract.dtype || tensor_dtype_equal(descriptor.dtype, *contract.dtype)) &&
+      (!contract.dtype || dl_data_type_exactly_equal(descriptor.dtype, *contract.dtype)) &&
       (!contract.rank || descriptor.rank == *contract.rank) &&
       (!contract.max_rank || descriptor.rank <= *contract.max_rank) &&
       (!contract.max_byte_span || descriptor.byte_size <= *contract.max_byte_span);
@@ -307,6 +308,7 @@ class ManualTensorPublisher::Impl {
 
   std::shared_ptr<ChannelRuntime::Impl> runtime_;
   std::unique_ptr<ManualChannelBinding::Impl> binding_;
+  bool catalog_span_metadata_{};
   holomq::Publisher<TensorTransportPayload> publisher_;
   std::optional<holomq::Publisher<TensorTransportPayload>> terminal_publisher_;
   std::shared_ptr<TensorSidecarStore> sidecar_store_;
@@ -318,6 +320,7 @@ class ManualTensorPublisher::Impl {
 
 class ChannelSubscriber<Tensor>::Impl : public channel_internal::WaitSetSubscriber,
                                         public channel_internal::ProtectedTerminalWaitSetSubscriber,
+                                        public channel_internal::CatalogHealthWaitSetSubscriber,
                                         public channel_internal::StagedDataWaitSetSubscriber {
  public:
   Impl(std::shared_ptr<void> runtime_lifetime, holomq::Context& context,
@@ -828,6 +831,13 @@ class ChannelSubscriber<Tensor>::Impl : public channel_internal::WaitSetSubscrib
   }
 
   [[nodiscard]] expected<void, Error> detach_wait_set() noexcept override {
+    if (health_subscriber_) {
+      auto detached = health_subscriber_->detach_wait_set();
+      if (!detached) {
+        return detached;
+      }
+    }
+    health_wait_handle_.reset();
     terminal_attachment_.reset();
     terminal_wait_handle_ = 0U;
     attachment_.reset();
@@ -992,17 +1002,32 @@ class ChannelSubscriber<Tensor>::Impl : public channel_internal::WaitSetSubscrib
     if (!attached) {
       return make_unexpected(from_holomq_error(std::move(attached).error()));
     }
+    std::optional<holomq::WaitSetAttachment> terminal_attachment;
     if (terminal_subscriber_) {
       auto terminal_attached = typed_wait_set->attach(*terminal_subscriber_);
       if (!terminal_attached) {
         return make_unexpected(from_holomq_error(std::move(terminal_attached).error()));
       }
-      terminal_wait_handle_ = terminal_attached->handle().id();
-      terminal_attachment_.emplace(std::move(*terminal_attached));
+      terminal_attachment.emplace(std::move(*terminal_attached));
+    }
+    if (health_subscriber_) {
+      auto health = health_subscriber_->attach_wait_set(wait_set);
+      if (!health) {
+        return make_unexpected(std::move(health).error());
+      }
+      health_wait_handle_ = *health;
+    }
+    if (terminal_attachment) {
+      terminal_wait_handle_ = terminal_attachment->handle().id();
+      terminal_attachment_ = std::move(terminal_attachment);
     }
     const std::uint64_t handle = attached->handle().id();
     attachment_.emplace(std::move(*attached));
     return handle;
+  }
+
+  [[nodiscard]] std::optional<std::uint64_t> clock_health_wait_handle() const noexcept override {
+    return health_wait_handle_;
   }
 
   [[nodiscard]] std::optional<std::uint64_t> protected_terminal_wait_handle()
@@ -1141,6 +1166,7 @@ class ChannelSubscriber<Tensor>::Impl : public channel_internal::WaitSetSubscrib
   std::optional<holomq::WaitSetAttachment> attachment_;
   std::optional<holomq::WaitSetAttachment> terminal_attachment_;
   std::uint64_t terminal_wait_handle_{};
+  std::optional<std::uint64_t> health_wait_handle_;
   std::shared_ptr<TensorSidecarStore> sidecar_store_;
   std::size_t recipient_index_{};
   bool has_receive_contract_{};
@@ -1173,6 +1199,11 @@ ManualTensorPublisher::ManualTensorPublisher(std::unique_ptr<Impl> impl) noexcep
 ManualTensorPublisher::ManualTensorPublisher(ManualTensorPublisher&& other) noexcept = default;
 
 ManualTensorPublisher::~ManualTensorPublisher() noexcept = default;
+
+void channel_internal::TensorPublishLoanAccess::use_catalog_span_metadata(
+    ManualTensorPublisher& publisher) noexcept {
+  publisher.impl_->catalog_span_metadata_ = true;
+}
 
 std::uint64_t ManualTensorPublisher::producer_generation() const noexcept {
   return impl_ ? impl_->producer_generation_ : 0U;
@@ -1258,6 +1289,20 @@ expected<std::uint32_t, Error> ManualTensorPublisher::emit_sample(Sample<Tensor>
     if (!descriptor) {
       return make_unexpected(std::move(descriptor).error());
     }
+    if (impl_->catalog_span_metadata_) {
+      // Catalog admission uses the addressed span; schema descriptors retain logical bytes.
+      const auto strides = sample.data.dlpack_strides_span();
+      const auto layout =
+          detail::validate_tensor_layout(sample.data.shape_span(),
+                                         sample.data.dtype(),
+                                         strides.empty() ? std::nullopt : std::optional{strides},
+                                         detail::TensorStrideUnit::kElements);
+      if (!layout) {
+        return make_unexpected(make_channel_error(ErrorCode::kInvalidArgument,
+                                                  "Tensor channel export layout is invalid"));
+      }
+      descriptor->byte_size = layout->byte_span;
+    }
     payload.payload_kind = ChannelPayloadKind::kBufferHandle;
     payload.reference.holomq = descriptor.value();
     auto metadata =
@@ -1318,6 +1363,34 @@ expected<std::uint32_t, Error> ManualTensorPublisher::emit_sample(Sample<Tensor>
   }
   return from_holomq_publication_result(
       std::move(sent), impl_->options_.expected_recipient_count, impl_->graph_retry_boundary_);
+}
+
+channel_internal::TensorPublisherMaintenance channel_internal::TensorPublishLoanAccess::maintenance(
+    ManualTensorPublisher& publisher) noexcept {
+  if (!publisher.impl_ ||
+      publisher.impl_->options_.tensor_transfer_mode != ChannelTensorTransferMode::kBufferHandle) {
+    return {};
+  }
+  return {
+      .state = publisher.impl_.get(),
+      .attempt = [](void* state) noexcept -> expected<void, Error> {
+        try {
+          auto loan = static_cast<ManualTensorPublisher::Impl*>(state)->publisher_.loan();
+          if (!loan) {
+            return make_unexpected(from_holomq_error(std::move(loan).error()));
+          }
+          return {};
+        } catch (...) {
+          return make_unexpected(Error{ErrorCode::kFailure});
+        }
+      },
+      .needs_cuda_context = true,
+  };
+}
+
+channel_internal::TensorPublisherMaintenance channel_internal::bind_tensor_publisher_maintenance(
+    ManualTensorPublisher& publisher) noexcept {
+  return TensorPublishLoanAccess::maintenance(publisher);
 }
 
 expected<void, Error> ManualTensorPublisher::update_connections() noexcept {
@@ -1493,6 +1566,35 @@ channel_internal::WaitSetSubscriber* ChannelSubscriber<Tensor>::wait_set_subscri
 
 std::uint64_t ChannelSubscriber<Tensor>::accepted_end_of_stream_sequence() const noexcept {
   return impl_ != nullptr && impl_->stream_closed_ ? impl_->last_operation_sequence_ : 0U;
+}
+
+expected<detail::RuntimeChannelBindingAccess::TensorNativePublisherPresence, Error>
+detail::RuntimeChannelBindingAccess::tensor_native_publisher_presence_for_test(
+    ChannelSubscriber<Tensor>& subscriber) {
+  if (!subscriber.impl_) {
+    return make_unexpected(Error{ErrorCode::kClosed});
+  }
+  auto& impl = *subscriber.impl_;
+  auto data = from_holomq_result(impl.subscriber_.has_samples());
+  if (!data) {
+    return make_unexpected(std::move(data).error());
+  }
+  TensorNativePublisherPresence result{.data = impl.subscriber_.has_publishers()};
+  if (impl.health_subscriber_) {
+    auto health = impl.health_subscriber_->has_samples();
+    if (!health) {
+      return make_unexpected(std::move(health).error());
+    }
+    result.health = impl.health_subscriber_->has_publishers();
+  }
+  if (impl.terminal_subscriber_) {
+    auto terminal = from_holomq_result(impl.terminal_subscriber_->has_samples());
+    if (!terminal) {
+      return make_unexpected(std::move(terminal).error());
+    }
+    result.terminal = impl.terminal_subscriber_->has_publishers();
+  }
+  return result;
 }
 
 expected<channel_internal::CatalogReceivedOperation, Error>

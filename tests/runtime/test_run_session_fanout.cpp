@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <ranges>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -60,12 +61,10 @@ TEST(RunSessionTest, SamePartitionFanoutCompletesWithoutFinalPublication) {
           test::RuntimeComputeCallAction::kSkipFinalPublication,
           1U,
           false,
-          force_event_wake,
-          detail::ProcessLocalFanoutExperiment::kDisabled,
+          force_event_wake ? detail::ProcessLocalDeliveryControls::holomq_event_wake()
+                           : detail::ProcessLocalDeliveryControls::holomq_fanout(),
           false,
           QueuePolicy::kBlocking,
-          false,
-          true,
           1U);
       ASSERT_TRUE(plan.ok()) << plan.json();
       const auto accepted = detail::ExecutionPlanAccess::retain(plan);
@@ -181,12 +180,9 @@ TEST(RunSessionTest, DirectBlockingFanoutDeliversEverySampleLikeHoloMQ) {
           test::RuntimeComputeCallAction::kNone,
           1U,
           true,
-          false,
-          detail::ProcessLocalFanoutExperiment::kDisabled,
+          detail::ProcessLocalDeliveryControls{.force_holomq_fanout = force_holomq_fanout},
           false,
           second_policy,
-          false,
-          force_holomq_fanout,
           1U);
       ASSERT_TRUE(plan.ok()) << plan.json();
       const auto accepted = detail::ExecutionPlanAccess::retain(plan);
@@ -270,6 +266,15 @@ TEST(RunSessionTest, DirectBlockingFanoutStallRejectsBeforeAnyStore) {
   const auto& detail = diagnostic.detail;
   HOLOSCAN_ASSERT_HAS_VALUE(detail);
   EXPECT_EQ(detail->error.code, ErrorCode::kBackpressured);
+  ASSERT_FALSE(detail->operator_path.empty());
+  const auto rendered = format_diagnostic(diagnostic, plan.graph());
+  EXPECT_NE(rendered.find(detail->operator_path), std::string::npos);
+  // Scalar errors preserve the operator but not an exact port. Name inspection candidates.
+  EXPECT_NE(rendered.find("candidate_output=source.output"), std::string::npos);
+  EXPECT_NE(rendered.find("inspect_resolved_defaults(plan)"), std::string::npos);
+  EXPECT_NE(rendered.find("queue_depth"), std::string::npos);
+  EXPECT_NE(rendered.find("do_not="), std::string::npos);
+  EXPECT_NE(rendered.find("consumed output loan"), std::string::npos);
   EXPECT_GT(counters->snapshot()[detail::RuntimePhaseCounters::index(
                 detail::RuntimePhaseCounter::kChannelDirectPublicationCapacityWaitsExpired)],
             0U);
@@ -374,110 +379,103 @@ TEST(RunSessionTest, DirectPublicationWaitExpiresAsBackpressure) {
 // REQ: RUNTIME-077
 // REQ: CHAN-136
 TEST(RunSessionFanout, ExperimentalFanoutRetainsNaturalCompletionWithoutFinalPublication) {
-  for (const auto experiment : {detail::ProcessLocalFanoutExperiment::kPostComputeCut,
-                                detail::ProcessLocalFanoutExperiment::kEmitRecipients}) {
-    for (const std::uint32_t sink_stall_us : {0U, 5000U}) {
-      for (const std::uint64_t limit : {0U, 1U, 2U, 64U}) {
-        SCOPED_TRACE(::testing::Message()
-                     << "mode=" << static_cast<unsigned>(experiment) << " limit=" << limit
-                     << " sink_stall_us=" << sink_stall_us);
-        test::RuntimeComputeCallChannelProbeState::reset();
-        test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(sink_stall_us);
-        // Completion coverage retains every publication even when a recipient stalls.
-        const ExecutionPlan plan = test::make_runtime_compute_call_channel_plan(
-            limit,
-            test::RuntimeComputeCallAction::kSkipFinalPublication,
-            1U,
-            true,
-            false,
-            experiment,
-            false,
-            QueuePolicy::kBlocking,
-            false,
-            false,
-            static_cast<std::uint32_t>(limit + 1U));
-        ASSERT_TRUE(plan.ok()) << plan.json();
-        const auto accepted = detail::ExecutionPlanAccess::retain(plan);
-        ASSERT_TRUE(detail::valid_process_local_channel_plan(*accepted));
-        ASSERT_EQ(accepted->execution_partitions.size(), 3U);
-        ASSERT_EQ(accepted->process_local_channel_subscribers.size(), 2U);
-        for (const auto& subscriber : accepted->process_local_channel_subscribers) {
-          EXPECT_FALSE(subscriber.event_wake);
-        }
-        RunSession session = run_async(plan);
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
-        while (session.is_running() && std::chrono::steady_clock::now() < deadline) {
-          std::this_thread::sleep_for(1ms);
-        }
-        if (session.is_running()) {
-          session.request_stop();
-        }
-        session.wait();
-        EXPECT_EQ(session.termination(), RunTermination::kCompleted);
-        EXPECT_TRUE(session.diagnostics().empty());
-        EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::source_count.load(), limit);
-        EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_compute_count.load(),
-                  limit == 0U ? 0U : 2U * (limit - 1U));
-        EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(),
-                  limit == 0U ? 0U : 2U * (limit - 1U));
+  constexpr auto experiment = detail::ProcessLocalFanoutExperiment::kEmitRecipients;
+  for (const std::uint32_t sink_stall_us : {0U, 5000U}) {
+    for (const std::uint64_t limit : {0U, 1U, 2U, 64U}) {
+      SCOPED_TRACE(::testing::Message() << "limit=" << limit << " sink_stall_us=" << sink_stall_us);
+      test::RuntimeComputeCallChannelProbeState::reset();
+      test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(sink_stall_us);
+      // Completion coverage retains every publication even when a recipient stalls.
+      const ExecutionPlan plan = test::make_runtime_compute_call_channel_plan(
+          limit,
+          test::RuntimeComputeCallAction::kSkipFinalPublication,
+          1U,
+          true,
+          experiment == detail::ProcessLocalFanoutExperiment::kDisabled
+              ? detail::ProcessLocalDeliveryControls{}
+              : detail::ProcessLocalDeliveryControls::fanout_experiment_arm(experiment),
+          false,
+          QueuePolicy::kBlocking,
+          static_cast<std::uint32_t>(limit + 1U));
+      ASSERT_TRUE(plan.ok()) << plan.json();
+      const auto accepted = detail::ExecutionPlanAccess::retain(plan);
+      ASSERT_TRUE(detail::valid_process_local_channel_plan(*accepted));
+      ASSERT_EQ(accepted->execution_partitions.size(), 3U);
+      ASSERT_EQ(accepted->process_local_channel_subscribers.size(), 2U);
+      for (const auto& subscriber : accepted->process_local_channel_subscribers) {
+        EXPECT_FALSE(subscriber.event_wake);
       }
+      RunSession session = run_async(plan);
+      const auto deadline = std::chrono::steady_clock::now() + 2s;
+      while (session.is_running() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+      }
+      if (session.is_running()) {
+        session.request_stop();
+      }
+      session.wait();
+      EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+      EXPECT_TRUE(session.diagnostics().empty());
+      EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::source_count.load(), limit);
+      EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_compute_count.load(),
+                limit == 0U ? 0U : 2U * (limit - 1U));
+      EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(),
+                limit == 0U ? 0U : 2U * (limit - 1U));
     }
   }
 }
 
-// Emit-time and post-compute-cut delivery also serve a mixed-policy family: a blocking and a
-// drop-oldest consumer, each in its own partition, take one source output through two eventless
-// services, with no pump. Natural completion shows end of stream reached both after their data.
+// Emit-time delivery also serves a mixed-policy family: a blocking and a drop-oldest consumer,
+// each in its own partition, take one source output through two eventless services, with no
+// pump. Natural completion shows end of stream reached both after their data.
 // REQ: CHAN-128
 // REQ: RUNTIME-050
 // REQ: RUNTIME-083
 TEST(RunSessionTest, ExperimentalFanoutDeliversAMixedPolicyFamilyWithoutAPump) {
   constexpr std::uint64_t kLimit = 16U;
-  for (const auto experiment : {detail::ProcessLocalFanoutExperiment::kPostComputeCut,
-                                detail::ProcessLocalFanoutExperiment::kEmitRecipients}) {
-    SCOPED_TRACE(::testing::Message() << "mode=" << static_cast<unsigned>(experiment));
-    test::RuntimeComputeCallChannelProbeState::reset();
-    ExecutionPlan plan =
-        test::make_runtime_compute_call_channel_plan(kLimit,
-                                                     test::RuntimeComputeCallAction::kNone,
-                                                     1U,
-                                                     true,
-                                                     false,
-                                                     experiment,
-                                                     false,
-                                                     QueuePolicy::kDropOldest);
-    const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
-    plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
-    ASSERT_TRUE(plan.ok()) << plan.json();
-    const auto accepted = detail::ExecutionPlanAccess::retain(plan);
-    ASSERT_TRUE(accepted);
-    ASSERT_TRUE(detail::valid_process_local_channel_plan(*accepted));
-    ASSERT_EQ(accepted->process_local_channel_services.size(), 2U);
-    bool saw_blocking = false;
-    bool saw_drop_oldest = false;
-    for (const auto& service : accepted->process_local_channel_services) {
-      EXPECT_FALSE(service.event_wake);
-      saw_blocking |= service.queue_policy == QueuePolicy::kBlocking;
-      saw_drop_oldest |= service.queue_policy == QueuePolicy::kDropOldest;
-    }
-    EXPECT_TRUE(saw_blocking && saw_drop_oldest);
-    RunSession session = run_async(plan);
-    if (!session.wait_for(10s)) {
-      ADD_FAILURE() << "session did not complete";
-      session.request_stop();
-    }
-    session.wait();
-    EXPECT_EQ(session.termination(), RunTermination::kCompleted);
-    EXPECT_TRUE(session.diagnostics().empty());
-    // Key assertion: the blocking consumer sees every sample, the drop-oldest one at least the
-    // newest, and no pump ever waited.
-    const std::uint64_t delivered = test::RuntimeComputeCallChannelProbeState::sink_count.load();
-    EXPECT_GE(delivered, kLimit + 1U);
-    EXPECT_LE(delivered, 2U * kLimit);
-    EXPECT_EQ(counters->snapshot()[detail::RuntimePhaseCounters::index(
-                  detail::RuntimePhaseCounter::kChannelPumpWaits)],
-              0U);
+  constexpr auto experiment = detail::ProcessLocalFanoutExperiment::kEmitRecipients;
+  test::RuntimeComputeCallChannelProbeState::reset();
+  ExecutionPlan plan = test::make_runtime_compute_call_channel_plan(
+      kLimit,
+      test::RuntimeComputeCallAction::kNone,
+      1U,
+      true,
+      experiment == detail::ProcessLocalFanoutExperiment::kDisabled
+          ? detail::ProcessLocalDeliveryControls{}
+          : detail::ProcessLocalDeliveryControls::fanout_experiment_arm(experiment),
+      false,
+      QueuePolicy::kDropOldest);
+  const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto accepted = detail::ExecutionPlanAccess::retain(plan);
+  ASSERT_TRUE(accepted);
+  ASSERT_TRUE(detail::valid_process_local_channel_plan(*accepted));
+  ASSERT_EQ(accepted->process_local_channel_services.size(), 2U);
+  bool saw_blocking = false;
+  bool saw_drop_oldest = false;
+  for (const auto& service : accepted->process_local_channel_services) {
+    EXPECT_FALSE(service.event_wake);
+    saw_blocking |= service.queue_policy == QueuePolicy::kBlocking;
+    saw_drop_oldest |= service.queue_policy == QueuePolicy::kDropOldest;
   }
+  EXPECT_TRUE(saw_blocking && saw_drop_oldest);
+  RunSession session = run_async(plan);
+  if (!session.wait_for(10s)) {
+    ADD_FAILURE() << "session did not complete";
+    session.request_stop();
+  }
+  session.wait();
+  EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+  EXPECT_TRUE(session.diagnostics().empty());
+  // Key assertion: the blocking consumer sees every sample, the drop-oldest one at least the
+  // newest, and no pump ever waited.
+  const std::uint64_t delivered = test::RuntimeComputeCallChannelProbeState::sink_count.load();
+  EXPECT_GE(delivered, kLimit + 1U);
+  EXPECT_LE(delivered, 2U * kLimit);
+  EXPECT_EQ(counters->snapshot()[detail::RuntimePhaseCounters::index(
+                detail::RuntimePhaseCounter::kChannelPumpWaits)],
+            0U);
 }
 
 // A split family can feed both direct retention and a second eventless family in one partition.
@@ -485,54 +483,50 @@ TEST(RunSessionTest, ExperimentalFanoutDeliversAMixedPolicyFamilyWithoutAPump) {
 // REQ: CHAN-136
 // REQ: RUNTIME-077
 TEST(RunSessionFanout, MixedEventlessFamiliesRetainDataAndTerminalProgress) {
-  for (const auto experiment : {detail::ProcessLocalFanoutExperiment::kPostComputeCut,
-                                detail::ProcessLocalFanoutExperiment::kEmitRecipients}) {
-    for (const std::uint32_t sink_stall_us : {0U, 5000U}) {
-      for (const std::uint64_t limit : {0U, 1U, 2U, 64U}) {
-        SCOPED_TRACE(::testing::Message()
-                     << "mode=" << static_cast<unsigned>(experiment) << " limit=" << limit
-                     << " sink_stall_us=" << sink_stall_us);
-        test::RuntimeComputeCallChannelProbeState::reset();
-        test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(sink_stall_us);
-        const ExecutionPlan plan = test::make_runtime_mixed_eventless_fanout_plan(
-            limit,
-            test::RuntimeComputeCallAction::kSkipFinalPublication,
-            experiment,
-            static_cast<std::uint32_t>(limit + 1U));
-        ASSERT_TRUE(plan.ok()) << plan.json();
-        const auto accepted = detail::ExecutionPlanAccess::retain(plan);
-        ASSERT_TRUE(accepted);
-        ASSERT_TRUE(detail::valid_process_local_channel_plan(*accepted));
-        ASSERT_EQ(accepted->process_local_channel_services.size(), 3U);
-        EXPECT_EQ(
-            std::ranges::count_if(accepted->process_local_channel_services,
-                                  [](const auto& service) {
-                                    return service.delivery_kind ==
-                                           detail::ProcessLocalChannelDeliveryKind::kDirectRetained;
-                                  }),
-            1);
-        EXPECT_TRUE(
-            std::ranges::none_of(accepted->process_local_channel_subscribers,
-                                 [](const auto& subscriber) { return subscriber.event_wake; }));
-        RunSession session = run_async(plan);
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
-        while (session.is_running() && std::chrono::steady_clock::now() < deadline) {
-          std::this_thread::sleep_for(1ms);
-        }
-        if (session.is_running()) {
-          session.request_stop();
-        }
-        session.wait();
-        EXPECT_EQ(session.termination(), RunTermination::kCompleted);
-        EXPECT_TRUE(session.diagnostics().empty());
-        const std::uint64_t publications = limit == 0U ? 0U : limit - 1U;
-        EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::source_count.load(), limit);
-        EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::transform_count.load(),
-                  2U * publications);
-        EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_compute_count.load(),
-                  3U * publications);
-        EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(), 3U * publications);
+  constexpr auto experiment = detail::ProcessLocalFanoutExperiment::kEmitRecipients;
+  for (const std::uint32_t sink_stall_us : {0U, 5000U}) {
+    for (const std::uint64_t limit : {0U, 1U, 2U, 64U}) {
+      SCOPED_TRACE(::testing::Message() << "limit=" << limit << " sink_stall_us=" << sink_stall_us);
+      test::RuntimeComputeCallChannelProbeState::reset();
+      test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(sink_stall_us);
+      const ExecutionPlan plan = test::make_runtime_mixed_eventless_fanout_plan(
+          limit,
+          test::RuntimeComputeCallAction::kSkipFinalPublication,
+          experiment,
+          static_cast<std::uint32_t>(limit + 1U));
+      ASSERT_TRUE(plan.ok()) << plan.json();
+      const auto accepted = detail::ExecutionPlanAccess::retain(plan);
+      ASSERT_TRUE(accepted);
+      ASSERT_TRUE(detail::valid_process_local_channel_plan(*accepted));
+      ASSERT_EQ(accepted->process_local_channel_services.size(), 3U);
+      EXPECT_EQ(
+          std::ranges::count_if(accepted->process_local_channel_services,
+                                [](const auto& service) {
+                                  return service.delivery_kind ==
+                                         detail::ProcessLocalChannelDeliveryKind::kDirectRetained;
+                                }),
+          1);
+      EXPECT_TRUE(
+          std::ranges::none_of(accepted->process_local_channel_subscribers,
+                               [](const auto& subscriber) { return subscriber.event_wake; }));
+      RunSession session = run_async(plan);
+      const auto deadline = std::chrono::steady_clock::now() + 2s;
+      while (session.is_running() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
       }
+      if (session.is_running()) {
+        session.request_stop();
+      }
+      session.wait();
+      EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+      EXPECT_TRUE(session.diagnostics().empty());
+      const std::uint64_t publications = limit == 0U ? 0U : limit - 1U;
+      EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::source_count.load(), limit);
+      EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::transform_count.load(),
+                2U * publications);
+      EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_compute_count.load(),
+                3U * publications);
+      EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(), 3U * publications);
     }
   }
 }
@@ -547,8 +541,8 @@ TEST(RunSessionFanout, ExperimentalFanoutAdmitsWhilePublisherCallbackIsStillRunn
       test::RuntimeComputeCallAction::kObserveCallbackProgress,
       1U,
       true,
-      false,
-      detail::ProcessLocalFanoutExperiment::kEmitRecipients);
+      detail::ProcessLocalDeliveryControls::fanout_experiment_arm(
+          detail::ProcessLocalFanoutExperiment::kEmitRecipients));
   ASSERT_TRUE(plan.ok()) << plan.json();
   RunSession session = run_async(plan);
   const auto deadline = std::chrono::steady_clock::now() + 2s;
@@ -564,18 +558,13 @@ TEST(RunSessionFanout, ExperimentalFanoutAdmitsWhilePublisherCallbackIsStillRunn
   EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(), 16U);
 }
 
-// Concurrent admission admits emit-time recipients without the channel scan lock, retries
+// Delivery inside emit() admits its recipients concurrently, without the channel scan lock, retries
 // blocked heads on capacity release, and skips known-blocked heads. Every ordinary completion and
 // callback-time progress contract still holds, including mixed eventless families and completion
 // without a final publication.
 // REQ: CHAN-136
 // REQ: RUNTIME-077
 TEST(RunSessionFanout, ConcurrentAdmissionRetainsProgressAndCompletion) {
-  const auto with_concurrent_admission = [](const ExecutionPlan& plan) {
-    auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
-    control->concurrent_admission = true;
-    return detail::RuntimeTestPlanAccess::with_fanout_test_control(plan, std::move(control));
-  };
   const auto run_to_completion = [](const ExecutionPlan& plan) {
     RunSession session = run_async(plan);
     const auto deadline = std::chrono::steady_clock::now() + 2s;
@@ -596,19 +585,16 @@ TEST(RunSessionFanout, ConcurrentAdmissionRetainsProgressAndCompletion) {
       SCOPED_TRACE(::testing::Message() << "limit=" << limit << " sink_stall_us=" << sink_stall_us);
       test::RuntimeComputeCallChannelProbeState::reset();
       test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(sink_stall_us);
-      const ExecutionPlan plan =
-          with_concurrent_admission(test::make_runtime_compute_call_channel_plan(
-              limit,
-              test::RuntimeComputeCallAction::kSkipFinalPublication,
-              1U,
-              true,
-              false,
-              detail::ProcessLocalFanoutExperiment::kEmitRecipients,
-              false,
-              QueuePolicy::kBlocking,
-              false,
-              false,
-              static_cast<std::uint32_t>(limit + 1U)));
+      const ExecutionPlan plan = test::make_runtime_compute_call_channel_plan(
+          limit,
+          test::RuntimeComputeCallAction::kSkipFinalPublication,
+          1U,
+          true,
+          detail::ProcessLocalDeliveryControls::fanout_experiment_arm(
+              detail::ProcessLocalFanoutExperiment::kEmitRecipients),
+          false,
+          QueuePolicy::kBlocking,
+          static_cast<std::uint32_t>(limit + 1U));
       ASSERT_TRUE(plan.ok()) << plan.json();
       run_to_completion(plan);
       EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::source_count.load(), limit);
@@ -619,12 +605,11 @@ TEST(RunSessionFanout, ConcurrentAdmissionRetainsProgressAndCompletion) {
 
       test::RuntimeComputeCallChannelProbeState::reset();
       test::RuntimeComputeCallChannelProbeState::sink_stall_us.store(sink_stall_us);
-      const ExecutionPlan mixed =
-          with_concurrent_admission(test::make_runtime_mixed_eventless_fanout_plan(
-              limit,
-              test::RuntimeComputeCallAction::kSkipFinalPublication,
-              detail::ProcessLocalFanoutExperiment::kEmitRecipients,
-              static_cast<std::uint32_t>(limit + 1U)));
+      const ExecutionPlan mixed = test::make_runtime_mixed_eventless_fanout_plan(
+          limit,
+          test::RuntimeComputeCallAction::kSkipFinalPublication,
+          detail::ProcessLocalFanoutExperiment::kEmitRecipients,
+          static_cast<std::uint32_t>(limit + 1U));
       ASSERT_TRUE(mixed.ok()) << mixed.json();
       run_to_completion(mixed);
       const std::uint64_t publications = limit == 0U ? 0U : limit - 1U;
@@ -637,13 +622,12 @@ TEST(RunSessionFanout, ConcurrentAdmissionRetainsProgressAndCompletion) {
     }
   }
   test::RuntimeComputeCallChannelProbeState::reset();
-  const ExecutionPlan progress =
-      with_concurrent_admission(test::make_runtime_compute_call_channel_plan(
-          8U,
-          test::RuntimeComputeCallAction::kObserveCallbackProgress,
-          1U,
-          true,
-          false,
+  const ExecutionPlan progress = test::make_runtime_compute_call_channel_plan(
+      8U,
+      test::RuntimeComputeCallAction::kObserveCallbackProgress,
+      1U,
+      true,
+      detail::ProcessLocalDeliveryControls::fanout_experiment_arm(
           detail::ProcessLocalFanoutExperiment::kEmitRecipients));
   ASSERT_TRUE(progress.ok()) << progress.json();
   run_to_completion(progress);
@@ -651,34 +635,26 @@ TEST(RunSessionFanout, ConcurrentAdmissionRetainsProgressAndCompletion) {
   EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::sink_count.load(), 16U);
 }
 
-// Stop shares the aggregate wake mechanism with data hints and must win over natural completion,
-// with admission under the channel scan lock or concurrent.
+// Stop shares the aggregate wake mechanism with data hints and must win over natural completion
+// under delivery inside emit().
 // REQ: RUNTIME-077
 TEST(RunSessionFanout, CooperativeStopPreservesPartialCompletion) {
-  for (const bool concurrent : {false, true}) {
-    SCOPED_TRACE(::testing::Message() << "concurrent=" << concurrent);
-    test::RuntimeComputeCallChannelProbeState::reset(true);
-    ExecutionPlan plan = test::make_runtime_compute_call_channel_plan(
-        3U,
-        test::RuntimeComputeCallAction::kRequestStopAfterFirst,
-        1U,
-        true,
-        false,
-        detail::ProcessLocalFanoutExperiment::kEmitRecipients);
-    if (concurrent) {
-      auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
-      control->concurrent_admission = true;
-      plan = detail::RuntimeTestPlanAccess::with_fanout_test_control(plan, std::move(control));
-    }
-    ASSERT_TRUE(plan.ok()) << plan.json();
-    RunSession session = run_async(plan);
-    EXPECT_TRUE(test::RuntimeComputeCallChannelProbeState::wait_until_source_compute());
-    test::RuntimeComputeCallChannelProbeState::release_source_compute();
-    session.wait();
-    EXPECT_EQ(session.termination(), RunTermination::kStopped);
-    EXPECT_TRUE(session.diagnostics().empty());
-    EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::source_count.load(), 1U);
-  }
+  test::RuntimeComputeCallChannelProbeState::reset(true);
+  const ExecutionPlan plan = test::make_runtime_compute_call_channel_plan(
+      3U,
+      test::RuntimeComputeCallAction::kRequestStopAfterFirst,
+      1U,
+      true,
+      detail::ProcessLocalDeliveryControls::fanout_experiment_arm(
+          detail::ProcessLocalFanoutExperiment::kEmitRecipients));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  RunSession session = run_async(plan);
+  EXPECT_TRUE(test::RuntimeComputeCallChannelProbeState::wait_until_source_compute());
+  test::RuntimeComputeCallChannelProbeState::release_source_compute();
+  session.wait();
+  EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  EXPECT_TRUE(session.diagnostics().empty());
+  EXPECT_EQ(test::RuntimeComputeCallChannelProbeState::source_count.load(), 1U);
 }
 
 // Channel-driven owners honor explicitly admitted busy-poll placement, including an idle
@@ -689,7 +665,13 @@ TEST(RunSessionFanout, BusyPollChannelOwnersNeverParkAndStillCompleteOrStop) {
                             test::RuntimeComputeCallAction::kRequestStopAfterFirst}) {
     test::RuntimeComputeCallChannelProbeState::reset(true);
     auto plan = test::make_runtime_compute_call_channel_plan(
-        8U, action, 1U, true, false, detail::ProcessLocalFanoutExperiment::kEmitRecipients, true);
+        8U,
+        action,
+        1U,
+        true,
+        detail::ProcessLocalDeliveryControls::fanout_experiment_arm(
+            detail::ProcessLocalFanoutExperiment::kEmitRecipients),
+        true);
     const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
     plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
     ASSERT_TRUE(plan.ok()) << plan.json();
@@ -722,22 +704,20 @@ TEST(RunSessionFanout, BusyPollChannelOwnersNeverParkAndStillCompleteOrStop) {
 }
 
 // REQ: CHAN-136
-TEST(RunSessionTest, ExperimentalFanoutRejectsUnsupportedAndInconsistentPlans) {
+TEST(RunSessionTest, ExperimentalFanoutRejectsInconsistentPlans) {
   using Experiment = detail::ProcessLocalFanoutExperiment;
   const auto plan = test::make_runtime_compute_call_channel_plan(
-      1U, test::RuntimeComputeCallAction::kNone, 1U, true, false, Experiment::kPostComputeCut);
+      1U,
+      test::RuntimeComputeCallAction::kNone,
+      1U,
+      true,
+      detail::ProcessLocalDeliveryControls::fanout_experiment_arm(Experiment::kEmitRecipients));
   ASSERT_TRUE(plan.ok()) << plan.json();
   const auto accepted = detail::ExecutionPlanAccess::retain(plan);
   ASSERT_TRUE(accepted);
   // Each rejection below must come from its mutation, not from an already invalid plan.
   ASSERT_TRUE(detail::valid_process_local_channel_plan(*accepted));
   auto changed = *accepted;
-  changed.fanout_experiment = Experiment::kDisabled;
-  EXPECT_FALSE(detail::valid_process_local_channel_plan(changed));
-  changed = *accepted;
-  changed.executable_factories.test_force_process_local_channel_pump = true;
-  EXPECT_FALSE(detail::valid_process_local_channel_plan(changed));
-  changed = *accepted;
   changed.process_local_channel_services.front().event_wake = true;
   EXPECT_FALSE(detail::valid_process_local_channel_plan(changed));
   changed = *accepted;
@@ -750,33 +730,13 @@ TEST(RunSessionTest, ExperimentalFanoutRejectsUnsupportedAndInconsistentPlans) {
   changed.execution_partitions.back().members.clear();
   EXPECT_FALSE(detail::valid_process_local_channel_plan(changed));
   changed = *accepted;
-  changed.vertex_process_placements.back().process_group = ProcessGroupId{2U};
-  EXPECT_FALSE(detail::valid_process_local_channel_plan(changed));
-  changed = *accepted;
   changed.payload_edges.front().queue_policy = QueuePolicy::kDropOldest;
   EXPECT_FALSE(detail::valid_process_local_channel_plan(changed));
   changed = *accepted;
   // Unknown fanout policies must fail plan validation.
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
-  changed.fanout_experiment = static_cast<Experiment>(255U);
+  changed.process_local_delivery.fanout_experiment = static_cast<Experiment>(255U);
   EXPECT_FALSE(detail::valid_process_local_channel_plan(changed));
-
-  EXPECT_FALSE(
-      test::make_runtime_compute_call_channel_plan(
-          1U, test::RuntimeComputeCallAction::kNone, 1U, false, false, Experiment::kPostComputeCut)
-          .ok());
-  EXPECT_FALSE(
-      test::make_runtime_compute_call_channel_plan(
-          1U, test::RuntimeComputeCallAction::kNone, 1U, true, true, Experiment::kPostComputeCut)
-          .ok());
-  EXPECT_FALSE(test::make_runtime_compute_call_channel_plan(
-                   1U,
-                   test::RuntimeComputeCallAction::kRestartAfterFirst,
-                   1U,
-                   true,
-                   false,
-                   Experiment::kPostComputeCut)
-                   .ok());
 }
 
 }  // namespace

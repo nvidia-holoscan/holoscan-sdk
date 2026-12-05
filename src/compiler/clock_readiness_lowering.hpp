@@ -39,6 +39,13 @@ struct ClockAndReadinessLoweringResult {
   std::vector<DiagnosticSource> unused_source_warnings;
 };
 
+/// Identify a failed source-clock resolution without publishing a partial lowered table.
+struct ReadinessClockFailure {
+  VertexId owner{};
+  std::uint32_t declaration_ordinal{};
+  std::size_t canonical_index{};
+};
+
 /// Find the default clock for one Graph in an already lowered plan-local clock catalog.
 [[nodiscard]] ClockId find_plan_default_clock_id(std::span<const ClockPlanRecord> clocks,
                                                  GraphId graph) noexcept;
@@ -52,8 +59,10 @@ struct ClockAndReadinessLoweringResult {
 ///
 /// On failure the result is absent, so callers cannot accidentally publish a
 /// partial clock catalog, conversion table, or source table.
+/// @param failure Optional output identifying a readiness source whose clock cannot resolve.
 [[nodiscard]] expected<ClockAndReadinessLoweringResult, Error> lower_clocks_and_readiness(
     const GraphSnapshotData& snapshot, PlanGenerationId plan_generation,
-    std::span<const std::optional<Profile>> effective_vertex_profiles);
+    std::span<const std::optional<Profile>> effective_vertex_profiles,
+    ReadinessClockFailure* failure = nullptr);
 
 }  // namespace holoscan::detail

@@ -10,6 +10,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <iterator>
 #include <map>
@@ -21,10 +23,12 @@
 #include <utility>
 #include <vector>
 
+#include "../common/allocation_counter.hpp"
 #include "core/source_id_internal.hpp"
 #include "runtime/execution_lane.hpp"
 #include "runtime/runtime_callback_context.hpp"
 #include "runtime/runtime_phase_counters.hpp"
+#include "runtime/source_wait.hpp"
 #include "threading/thread_placement_contracts.hpp"
 
 namespace holoscan::detail {
@@ -472,6 +476,7 @@ TEST(ExecutionLaneSet, AppliesAndReadsBackEveryAcceptedLaneOnce) {
 }
 
 // REQ: RUNTIME-061
+// REQ: RUNTIME-099
 TEST(ExecutionLaneSet, RestoresPreControllerAffinityOnlyForUnboundWorkerLanes) {
   const std::vector lanes{
       default_lane(),
@@ -1586,6 +1591,418 @@ TEST(ExecutionLaneSet, RejectsInlineOwnerModeForMultipleLocalLanes) {
   EXPECT_EQ(created.error().message, "RUNTIME_INLINE_EXECUTION_LANE_INVALID");
 }
 
+// REQ: RUNTIME-111
+TEST(ExecutionLaneSet, IdleParkedLaneWaitFailureIsReturnedByJoin) {
+  struct Gate {
+    std::atomic_bool armed{};
+    std::promise<void> failed;
+  } gate;
+  const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+  auto created = ExecutionLaneSet::create(
+      serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
+  ASSERT_TRUE(created);
+  auto lane_set = std::move(*created);
+  ASSERT_TRUE(lane_set->park_gpu_resident_idle_lane(1U));
+  auto observed = gate.failed.get_future();
+  auto control = std::make_shared<ExecutionLaneDispatchTestControl>();
+  control->state = &gate;
+  control->before_idle_wait = +[](void* state) {
+    if (static_cast<Gate*>(state)->armed.load()) {
+      throw std::runtime_error{"RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED"};
+    }
+  };
+  control->worker_failed =
+      +[](void* state) noexcept { static_cast<Gate*>(state)->failed.set_value(); };
+  ExecutionLaneSetTestAccess::set_dispatch_control(*lane_set, control);
+  ASSERT_TRUE(lane_set->start());
+  gate.armed = true;
+  auto* wake = ExecutionLaneSetTestAccess::idle_wake(*lane_set, 1U);
+  ASSERT_NE(wake, nullptr);
+  wake->signal();
+  ASSERT_EQ(observed.wait_for(std::chrono::seconds{2}), std::future_status::ready);
+  for (unsigned attempt = 0; attempt != 2; ++attempt) {
+    const auto joined = lane_set->join();
+    ASSERT_FALSE(joined);
+    EXPECT_EQ(joined.error().code, ErrorCode::kFailure);
+    EXPECT_EQ(joined.error().message, "RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED");
+  }
+  const auto exhausted = [&] {
+    const test::ScopedAllocationExhaustion no_allocations{0U};
+    return lane_set->join();
+  }();
+  ASSERT_FALSE(exhausted);
+  EXPECT_EQ(exhausted.error().code, ErrorCode::kFailure);
+  EXPECT_TRUE(exhausted.error().message.empty());
+  EXPECT_TRUE(lane_set->join_completed());
+  ASSERT_TRUE(lane_set->take_unreported_worker_failure());
+  EXPECT_FALSE(lane_set->take_unreported_worker_failure());
+}
+
+// REQ: RUNTIME-111
+TEST(ExecutionLaneSet, ParkedLaneWaitFailureDuringPreparingReturnsTypedFailure) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      ([&] {
+        const auto probe = [&] {
+          struct Gate {
+            std::atomic<bool> fail_wait{};
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool worker_failed{};
+            bool timed_out{};
+            RuntimeWakeState* wake{};
+          } gate;
+          const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+          auto created = ExecutionLaneSet::create(
+              serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
+          ASSERT_TRUE(created);
+          auto lane_set = std::move(*created);
+          ASSERT_TRUE(lane_set->park_gpu_resident_idle_lane(1U));
+          gate.wake = ExecutionLaneSetTestAccess::idle_wake(*lane_set, 1U);
+          ASSERT_NE(gate.wake, nullptr);
+          auto control = std::make_shared<ExecutionLaneDispatchTestControl>();
+          control->state = &gate;
+          control->preparing = +[](void* opaque) noexcept {
+            auto& state = *static_cast<Gate*>(opaque);
+            state.fail_wait.store(true);
+            state.wake->signal();
+            std::unique_lock lock{state.mutex};
+            state.timed_out = !state.cv.wait_for(
+                lock, std::chrono::seconds{2}, [&] { return state.worker_failed; });
+          };
+          control->before_idle_wait = +[](void* opaque) {
+            if (static_cast<Gate*>(opaque)->fail_wait.load()) {
+              throw std::runtime_error{"RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED"};
+            }
+          };
+          control->worker_failed = +[](void* opaque) noexcept {
+            auto& state = *static_cast<Gate*>(opaque);
+            const std::lock_guard lock{state.mutex};
+            state.worker_failed = true;
+            state.cv.notify_all();
+          };
+          ExecutionLaneSetTestAccess::set_dispatch_control(*lane_set, control);
+          ASSERT_TRUE(lane_set->start());
+          std::atomic<bool> finished{};
+          std::jthread watchdog([&](std::stop_token stop) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            while (!stop.stop_requested() && !finished.load()) {
+              if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "dispatch blocked after its lane worker exited\n");
+                std::_Exit(2);
+              }
+              std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+          });
+          unsigned calls{};
+          const auto task = +[](void* value) -> expected<void, Error> {
+            ++*static_cast<unsigned*>(value);
+            return {};
+          };
+          const auto result = lane_set->dispatch(1U, ExecutionLaneTask{&calls, task});
+          EXPECT_FALSE(gate.timed_out);
+          ASSERT_FALSE(result);
+          EXPECT_EQ(result.error().code, ErrorCode::kFailure);
+          EXPECT_EQ(result.error().message, "RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED");
+          EXPECT_EQ(calls, 0U);
+          const auto joined = lane_set->join();
+          ASSERT_FALSE(joined);
+          EXPECT_EQ(joined.error().message, "RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED");
+          EXPECT_TRUE(lane_set->join_completed());
+          EXPECT_FALSE(lane_set->take_unreported_worker_failure());
+          finished.store(true);
+          watchdog.request_stop();
+        };
+        probe();
+        std::_Exit(testing::Test::HasFailure() ? 1 : 0);
+      }()),
+      testing::ExitedWithCode(0),
+      "");
+}
+
+// REQ: RUNTIME-111
+TEST(ExecutionLaneSet, ParkedLaneTaskHandoffPublishesANewTokenWhenOneIsAlreadyPending) {
+  struct Gate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool worker_waiting{};
+    bool release_worker{};
+    bool timed_out{};
+    RuntimeWakeState* wake{};
+    std::uint64_t tokens{};
+  } gate;
+  const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+  auto created = ExecutionLaneSet::create(
+      serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
+  ASSERT_TRUE(created);
+  auto lane_set = std::move(*created);
+  ASSERT_TRUE(lane_set->park_gpu_resident_idle_lane(1U));
+  gate.wake = ExecutionLaneSetTestAccess::idle_wake(*lane_set, 1U);
+  ASSERT_NE(gate.wake, nullptr);
+  auto control = std::make_shared<ExecutionLaneDispatchTestControl>();
+  control->state = &gate;
+  control->before_idle_wait = +[](void* opaque) {
+    auto& state = *static_cast<Gate*>(opaque);
+    std::unique_lock lock{state.mutex};
+    state.worker_waiting = true;
+    state.cv.notify_all();
+    state.cv.wait(lock, [&] { return state.release_worker; });
+  };
+  control->preparing = +[](void* opaque) noexcept {
+    auto& state = *static_cast<Gate*>(opaque);
+    std::unique_lock lock{state.mutex};
+    state.timed_out =
+        !state.cv.wait_for(lock, std::chrono::seconds{2}, [&] { return state.worker_waiting; });
+    state.wake->signal();  // Arm an older token while the consumer is held outside its wait.
+  };
+  control->after_task_handoff = +[](void* opaque) noexcept {
+    auto& state = *static_cast<Gate*>(opaque);
+    state.tokens = state.wake->drain();
+    state.wake->signal();  // Restore a token so the released worker can observe kPending.
+    const std::lock_guard lock{state.mutex};
+    state.release_worker = true;
+    state.cv.notify_all();
+  };
+  ExecutionLaneSetTestAccess::set_dispatch_control(*lane_set, control);
+  ASSERT_TRUE(lane_set->start());
+  unsigned calls{};
+  const auto task = +[](void* value) -> expected<void, Error> {
+    ++*static_cast<unsigned*>(value);
+    return {};
+  };
+  EXPECT_TRUE(lane_set->dispatch(1U, ExecutionLaneTask{&calls, task}));
+  EXPECT_FALSE(gate.timed_out);
+  EXPECT_EQ(gate.tokens, 2U);  // A coalesced task handoff deterministically produces only one.
+  EXPECT_EQ(calls, 1U);
+  EXPECT_TRUE(lane_set->join());
+}
+
+// REQ: RUNTIME-111
+TEST(ExecutionLaneSet, ParkedLaneStopPublishesANewTokenWhenOneIsAlreadyPending) {
+  const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+  auto created = ExecutionLaneSet::create(
+      serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
+  ASSERT_TRUE(created);
+  auto lane_set = std::move(*created);
+  ASSERT_TRUE(lane_set->park_gpu_resident_idle_lane(1U));
+  auto* wake = ExecutionLaneSetTestAccess::idle_wake(*lane_set, 1U);
+  ASSERT_NE(wake, nullptr);
+  // Before start there is no concurrent consumer. Exercise stop_lanes itself, not a copy of it.
+  wake->signal();
+  lane_set->request_stop();
+  EXPECT_EQ(wake->drain(), 2U);  // Coalesced publication deterministically returns only one.
+  EXPECT_TRUE(lane_set->join());
+}
+
+// REQ: RUNTIME-111
+TEST(ExecutionLaneSet, ParkedGPUResidentLaneDispatchAndJoinNeverNeedsASecondStop) {
+  using namespace std::chrono_literals;
+  std::mutex watch_mutex;
+  ExecutionLaneSet* active{};
+  auto deadline = std::chrono::steady_clock::time_point::max();
+  std::atomic<unsigned> rescues{};
+  std::jthread watchdog([&](std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      std::this_thread::sleep_for(1ms);
+      const std::lock_guard lock{watch_mutex};
+      if (active && std::chrono::steady_clock::now() >= deadline) {
+        ++rescues;
+        active->request_stop();
+        deadline = std::chrono::steady_clock::now() + 2s;
+      }
+    }
+  });
+  const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+  for (unsigned iteration = 0; iteration < 10000U; ++iteration) {
+    auto created = ExecutionLaneSet::create(
+        serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
+    ASSERT_TRUE(created);
+    auto lane_set = std::move(*created);
+    ASSERT_TRUE(lane_set->start());
+    ASSERT_TRUE(lane_set->park_gpu_resident_idle_lane(1U));
+    {
+      const std::lock_guard lock{watch_mutex};
+      active = lane_set.get();
+      deadline = std::chrono::steady_clock::now() + 2s;
+    }
+    const auto noop = +[](void*) -> expected<void, Error> { return {}; };
+    EXPECT_TRUE(lane_set->dispatch(1U, ExecutionLaneTask{nullptr, noop}));
+    EXPECT_TRUE(lane_set->join());  // join alone must publish the stop handoff
+    {
+      const std::lock_guard lock{watch_mutex};
+      active = nullptr;
+    }
+  }
+  EXPECT_EQ(rescues.load(), 0U);
+}
+
+// REQ: RUNTIME-111
+TEST(ExecutionLaneSet, TaskEnablingParkingThenThrowingReturnsFailure) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      ([&] {
+        const auto probe = [&] {
+          std::jthread watchdog([](std::stop_token stop) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            while (!stop.stop_requested()) {
+              if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "dispatch blocked after parking task threw\n");
+                std::_Exit(2);
+              }
+              std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+          });
+          const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+          auto created = ExecutionLaneSet::create(
+              serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
+          ASSERT_TRUE(created);
+          auto lane_set = std::move(*created);
+          ASSERT_TRUE(lane_set->start());
+          const auto task = +[](void* opaque) -> expected<void, Error> {
+            auto parked = static_cast<ExecutionLaneSet*>(opaque)->park_gpu_resident_idle_lane(1U);
+            if (!parked) {
+              return parked;
+            }
+            throw std::runtime_error{"parking task failed"};
+          };
+          const auto result = lane_set->dispatch(1U, ExecutionLaneTask{lane_set.get(), task});
+          ASSERT_FALSE(result);
+          EXPECT_EQ(result.error().code, ErrorCode::kFailure);
+          EXPECT_EQ(result.error().message, "parking task failed");
+          const auto joined = lane_set->join();
+          ASSERT_FALSE(joined);
+          EXPECT_EQ(joined.error().message, "parking task failed");
+          EXPECT_TRUE(lane_set->join_completed());
+          EXPECT_FALSE(lane_set->take_unreported_worker_failure());
+        };
+        probe();
+        std::_Exit(testing::Test::HasFailure() ? 1 : 0);
+      }()),
+      testing::ExitedWithCode(0),
+      "");
+}
+
+// REQ: RUNTIME-111
+TEST(ExecutionLaneSet, TaskEnablingParkingRetiresAfterStopConsumesItsWake) {
+  using namespace std::chrono_literals;
+  const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+  auto created = ExecutionLaneSet::create(
+      serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
+  ASSERT_TRUE(created);
+  auto lane_set = std::move(*created);
+  struct Gate {
+    RuntimeWakeState* wake{};
+    std::mutex mutex;
+    std::condition_variable cv;
+    unsigned waits{};
+    bool join_requested{};
+    bool stopped{};
+    bool timed_out{};
+  } gate;
+  gate.wake = ExecutionLaneSetTestAccess::idle_wake(*lane_set, 1U);
+  ASSERT_NE(gate.wake, nullptr);
+  auto control = std::make_shared<ExecutionLaneDispatchTestControl>();
+  control->state = &gate;
+  control->before_idle_wait = +[](void* opaque) {
+    auto& state = *static_cast<Gate*>(opaque);
+    std::unique_lock lock{state.mutex};
+    ++state.waits;
+    state.cv.notify_all();
+    if (state.waits == 1U) {
+      state.timed_out |= !state.cv.wait_for(lock, 2s, [&] { return state.stopped; });
+    }
+  };
+  control->before_task_retirement = +[](void* opaque) noexcept {
+    auto& state = *static_cast<Gate*>(opaque);
+    std::unique_lock lock{state.mutex};
+    state.timed_out |= !state.cv.wait_for(lock, 2s, [&] { return state.waits >= 1U; });
+    static_cast<void>(state.wake->drain());
+    state.join_requested = true;
+    state.cv.notify_all();
+    lock.unlock();
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!state.wake->pending() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    lock.lock();
+    state.timed_out |= !state.wake->pending();
+    state.stopped = true;
+    state.cv.notify_all();
+    // A second wait proves the worker consumed join's sole stop token at kComplete.
+    state.timed_out |= !state.cv.wait_for(lock, 2s, [&] { return state.waits >= 2U; });
+  };
+  ExecutionLaneSetTestAccess::set_dispatch_control(*lane_set, control);
+  ASSERT_TRUE(lane_set->start());
+  auto joined = std::async(std::launch::async, [&] {
+    {
+      std::unique_lock lock{gate.mutex};
+      gate.cv.wait(lock, [&] { return gate.join_requested; });
+    }
+    return lane_set->join();
+  });
+  const auto enable_parking = +[](void* opaque) -> expected<void, Error> {
+    return static_cast<ExecutionLaneSet*>(opaque)->park_gpu_resident_idle_lane(1U);
+  };
+  EXPECT_TRUE(lane_set->dispatch(1U, ExecutionLaneTask{lane_set.get(), enable_parking}));
+  EXPECT_FALSE(gate.timed_out);
+  const bool rescued = joined.wait_for(2s) != std::future_status::ready;
+  if (rescued) {
+    lane_set->request_stop();  // rescue a lost wake instead of hanging the test process
+  }
+  EXPECT_TRUE(joined.get());
+  EXPECT_FALSE(rescued);
+}
+
+// REQ: RUNTIME-111
+TEST(ExecutionLaneSet, GPUResidentIdleLaneParksAndWakesForTasksRoundsAndStop) {
+  using namespace std::chrono_literals;
+  const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+  auto counters = std::make_shared<RuntimePhaseCounters>();
+  auto created = ExecutionLaneSet::create(parallel_owner_scheduler(2U),
+                                          lanes,
+                                          std::make_shared<RecordingPlacementAdapter>(),
+                                          counters.get());
+  ASSERT_TRUE(created);
+  auto lane_set = std::move(*created);
+  ASSERT_TRUE(lane_set->start());
+  EXPECT_FALSE(lane_set->park_gpu_resident_idle_lane(99U));
+  ASSERT_TRUE(lane_set->park_gpu_resident_idle_lane(1U));
+  const auto parks = [&] {
+    return counters
+        ->snapshot()[RuntimePhaseCounters::index(RuntimePhaseCounter::kGPUResidentLaneIdleParks)];
+  };
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (parks() == 0U && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_GT(parks(), 0U);
+  for (unsigned round = 0; round < 2; ++round) {
+    const auto dispatched = lane_set->dispatch(1U, ExecutionLaneTask{nullptr, &fail_callback});
+    ASSERT_FALSE(dispatched);
+    EXPECT_EQ(dispatched.error().message, "TEST_BUSY_TASK_FAILURE");
+    const auto complete = +[](void*) -> expected<void, Error> { return {}; };
+    const std::array tasks{ExecutionLaneOwnerTask{.execution_lane = 0U, .invoke = complete},
+                           ExecutionLaneOwnerTask{.execution_lane = 1U, .invoke = complete}};
+    ASSERT_TRUE(lane_set->launch_owner_tasks(tasks));
+    ASSERT_TRUE(lane_set->wait_owner_tasks());
+#if defined(__linux__)
+    auto* wake = ExecutionLaneSetTestAccess::idle_wake(*lane_set, 1U);
+    ASSERT_NE(wake, nullptr);
+    const auto idle_deadline = std::chrono::steady_clock::now() + 2s;
+    while (!wake->parked() && std::chrono::steady_clock::now() < idle_deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_TRUE(wake->parked());
+#else
+    GTEST_SKIP() << "Stable idle-wait observation requires the Linux parked-state probe";
+#endif
+    const auto before = parks();
+    std::this_thread::sleep_for(20ms);
+    EXPECT_EQ(parks(), before);
+  }
+  EXPECT_TRUE(lane_set->join());
+}
+
 // REQ: RUNTIME-011
 TEST(ExecutionLaneSet, BusyPollReturnsExactTaskFailure) {
   // Key setup: dispatch one typed failure through a started busy-poll lane.
@@ -1630,39 +2047,45 @@ TEST(ExecutionLaneSet, BusyPollExceptionClosesLaneAndReleasesDispatch) {
 }
 
 // REQ: RUNTIME-011
+// REQ: RUNTIME-111
 TEST(ExecutionLaneSet, BusyPollStopDuringRunningTaskPreservesCompletion) {
-  // Key setup: hold one busy-poll task in its callback while another thread requests stop.
-  const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
-  auto created = ExecutionLaneSet::create(
-      serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
-  ASSERT_TRUE(created);
-  auto lane_set = std::move(created).value();
-  ASSERT_TRUE(lane_set->start());
+  for (const bool gpu_resident : {false, true}) {
+    // Key setup: hold one busy-poll task in its callback while another thread requests stop.
+    const std::vector lanes{default_lane(), explicit_lane(1U, 1U, 11U, WakeMode::kBusyPoll)};
+    auto created = ExecutionLaneSet::create(
+        serial_scheduler(2U), lanes, std::make_shared<RecordingPlacementAdapter>());
+    ASSERT_TRUE(created);
+    auto lane_set = std::move(created).value();
+    ASSERT_TRUE(lane_set->start());
+    if (gpu_resident) {
+      ASSERT_TRUE(lane_set->park_gpu_resident_idle_lane(1U));
+    }
 
-  BlockingCallbackState callback;
-  std::optional<expected<void, Error>> dispatch_result;
-  std::thread caller([&] {
-    dispatch_result =
-        lane_set->dispatch(1U, ExecutionLaneTask{.context = &callback, .invoke = &block_callback});
-  });
-  {
-    std::unique_lock lock(callback.mutex);
-    callback.cv.wait(lock, [&] { return callback.entered; });
+    BlockingCallbackState callback;
+    std::optional<expected<void, Error>> dispatch_result;
+    std::thread caller([&] {
+      dispatch_result = lane_set->dispatch(
+          1U, ExecutionLaneTask{.context = &callback, .invoke = &block_callback});
+    });
+    {
+      std::unique_lock lock(callback.mutex);
+      callback.cv.wait(lock, [&] { return callback.entered; });
+    }
+
+    // Shutdown rejects later work but lets the already-running callback publish its exact result.
+    lane_set->request_stop();
+    {
+      const std::lock_guard lock(callback.mutex);
+      callback.released = true;
+    }
+    callback.cv.notify_all();
+    caller.join();
+
+    // Key assertion: stop does not overwrite the successful completion already in flight.
+    ASSERT_TRUE(dispatch_result.has_value());
+    EXPECT_TRUE(*dispatch_result);
+    EXPECT_TRUE(lane_set->join());
   }
-
-  // Shutdown rejects later work but lets the already-running callback publish its exact result.
-  lane_set->request_stop();
-  {
-    const std::lock_guard lock(callback.mutex);
-    callback.released = true;
-  }
-  callback.cv.notify_all();
-  caller.join();
-
-  // Key assertion: stop does not overwrite the successful completion already in flight.
-  ASSERT_TRUE(dispatch_result.has_value());
-  EXPECT_TRUE(*dispatch_result);
-  EXPECT_TRUE(lane_set->join());
 }
 
 // REQ: RUNTIME-011

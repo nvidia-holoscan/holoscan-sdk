@@ -11,12 +11,14 @@ ARG NCCL_VERSION=2.29  # match DLFW 26.03 development stack
 ARG LIBCUSPARSELT_VERSION=0.9      # match DLFW 26.03 development stack
 ARG TENSORRT_VERSION=10.16
 ARG NSYS_VERSION=2026.4.1
-ARG NVCOMP_VERSION=5.0.0.6    # Pin to <5.1 for stable CRC32 functionality on arm64 platforms.
-ARG CVCUDA_VERSION=0.18.0
-ARG CVCUDA_DEV_SHA256_AMD64=379f4333b3e3e093a00db8607b64614d8c992ae6039165be8eaa5a23a4166b2c
-ARG CVCUDA_DEV_SHA256_ARM64=5697357517176c0ea22df74bef2704fd7ff7395bda8157d93b9c5ca487d5260f
-ARG CVCUDA_LIB_SHA256_AMD64=75b2e996a3a2d9edefa28ef16332619cc01c6149abd6adf80f4ffb122e094ae7
-ARG CVCUDA_LIB_SHA256_ARM64=cc8009cc759bd0c89dbd5d856e7d217538645f9fe3c0dd7a7e5aa19263b5351b
+ARG NVCOMP_VERSION=5.2.0.10   # Match Holoscan Sensor Bridge 3.0.0 (nvCOMP 5.2.0) for its CRC32 operators.
+ARG DOCA_VERSION=3.4.0
+ARG CVCUDA_VERSION=0.19.0
+ARG CVCUDA_DEV_SHA256_AMD64=bda597ccba4d2f17caa757a3e6844c26ccb21ef1a2e872e0a8625bff3729279e
+ARG CVCUDA_DEV_SHA256_ARM64=5e9087ea738aafd7dd3a4ba20edb8956a4eb43dfd59345ed83e9a3f05dd8cd1a
+ARG CVCUDA_LIB_SHA256_AMD64=df69839ac17ac91e102f1ded5a6bcd239a6c26135089869d95154c6436a007fd
+ARG CVCUDA_LIB_SHA256_ARM64=147e0ca98045e02fe37ab18031169c8bc6ace41fd635a9fdefdf6e62e5721159
+
 ARG RUST_VERSION=1.85.0
 ARG RUSTUP_VERSION=1.29.0
 ARG RUSTUP_INIT_SHA256_AMD64=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
@@ -26,6 +28,14 @@ ARG RUSTUP_INIT_SHA256_ARM64=9732d6c5e2a098d3521fca8145d826ae0aaa067ef2385ead08e
 ARG SLANG_VERSION=2026.14
 ARG SLANG_SHA256_AMD64=9445cf0b35332bfda055c9424e307f957ff58befb04c5b45b9f9f29894a41cf8
 ARG SLANG_SHA256_ARM64=7acbfe80260009263346f72efaadabfa7666248a045e720b573ba78fb008ac42
+ARG GET_PIP_COMMIT=37ae3c4daaf63a0c203176251fb99c0e238562b5
+ARG GET_PIP_SHA256=f4448a01e3ab2914c65f4ca59d4cacba6b2dbde19a483fbac46587f8bbaff424
+ARG NGC_CLI_VERSION=4.5.2
+ARG NGC_CLI_SHA256_AMD64=95bab3069e7ede214848c002daf3478b716a621504eb86143d145dca68de3eae
+ARG NGC_CLI_SHA256_ARM64=15725250849a5d7d6b40b4f8615817de34e1bc18731148966706ddd414513af5
+ARG SCCACHE_VERSION=v0.18.0-rapids.11
+ARG SCCACHE_SHA256_AMD64=0f91f5a283a4c99200d65dfc10337fe8e6c5ce6b7297a4f532aad7488d50553c
+ARG SCCACHE_SHA256_ARM64=5464b82a6dbb5cbf145a1a683b4a0d219da593404005bf830f411a9a808ad185
 
 ############################################################
 # Generic base image
@@ -93,16 +103,10 @@ RUN if ! grep -q "developer.download.nvidia.com/compute/cuda/repos" /etc/apt/sou
 ############################################################
 FROM base AS python-base
 
-# Use Python 3.12 to match the Ubuntu 24.04/DLFW development stack.
+# Use Ubuntu 24.04's Python 3.12 to match the DLFW development stack.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=${APT_CACHE_ID} \
     --mount=type=cache,target=/var/lib/apt,sharing=locked,id=${APT_LIB_ID} \
-    OS_CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME") \
-    && curl -fsSL --retry 5 --retry-delay 3 \
-        "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" \
-        | gpg --dearmor -o /etc/apt/trusted.gpg.d/deadsnakes.gpg \
-    && echo "deb https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu ${OS_CODENAME} main" \
-        > /etc/apt/sources.list.d/deadsnakes-ppa.list \
-    && apt-get update \
+    apt-get update \
     && apt-get install --no-install-recommends -y \
         python3.12 \
         python3.12-dev \
@@ -121,7 +125,13 @@ RUN update-alternatives --install /usr/bin/python python $(command -v python3) 1
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
 
 # Get recent pip from pypa.io
-RUN curl -sS https://bootstrap.pypa.io/get-pip.py | python3
+ARG GET_PIP_COMMIT
+ARG GET_PIP_SHA256
+RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/get-pip.py \
+        "https://raw.githubusercontent.com/pypa/get-pip/${GET_PIP_COMMIT}/public/get-pip.py" \
+    && echo "${GET_PIP_SHA256}  /tmp/get-pip.py" | sha256sum -c - \
+    && python3 /tmp/get-pip.py \
+    && rm -f /tmp/get-pip.py
 
 ############################################################
 # Build tools
@@ -129,6 +139,9 @@ RUN curl -sS https://bootstrap.pypa.io/get-pip.py | python3
 FROM python-base AS build-tools
 
 # Install build tools
+# CMake 4.5.0 exports FindCUDAToolkit targets as CUDAToolkit::<lib>, which
+# consumers on CMake 4.4 and older cannot load; CMake 4.5.1 reverts that
+# change. Keep 4.4.5 until the Kitware APT repository publishes 4.5.1.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=${APT_CACHE_ID} \
     --mount=type=cache,target=/var/lib/apt,sharing=locked,id=${APT_LIB_ID} \
     OS_CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME") \
@@ -139,7 +152,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=${APT_CACHE_ID} \
         > /etc/apt/sources.list.d/kitware.list \
     && apt-get update \
     && apt-get install --no-install-recommends -y \
-        cmake="4.*" \
+        cmake="4.4.5-*" \
         build-essential \
         patchelf \
         ninja-build \
@@ -420,11 +433,22 @@ FROM base AS ngc-cli-downloader
 
 WORKDIR /opt/ngc-cli
 
-RUN if [ $(uname -m) = "aarch64" ]; then ARCH=arm64; else ARCH=linux; fi \
-    && curl -S -# -L -o ngccli_linux.zip https://ngc.nvidia.com/downloads/ngccli_${ARCH}.zip \
-    && unzip -q ngccli_linux.zip \
-    && rm ngccli_linux.zip \
-    && export ngc_exec=$(find . -type f -executable -name "ngc" | head -n1)
+ARG TARGETARCH
+ARG NGC_CLI_VERSION
+ARG NGC_CLI_SHA256_AMD64
+ARG NGC_CLI_SHA256_ARM64
+RUN case "${TARGETARCH}" in \
+        amd64) ngc_archive="ngccli_linux.zip"; ngc_sha256="${NGC_CLI_SHA256_AMD64}" ;; \
+        arm64) ngc_archive="ngccli_arm64.zip"; ngc_sha256="${NGC_CLI_SHA256_ARM64}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl --proto '=https' --tlsv1.2 -fsSL --retry 5 \
+        "https://api.ngc.nvidia.com/v2/resources/nvidia/ngc-apps/ngc_cli/versions/${NGC_CLI_VERSION}/files/${ngc_archive}?download=true" \
+        -o "/tmp/${ngc_archive}" \
+    && echo "${ngc_sha256}  /tmp/${ngc_archive}" | sha256sum -c - \
+    && unzip -q "/tmp/${ngc_archive}" \
+    && rm -f "/tmp/${ngc_archive}" \
+    && test -n "$(find . -type f -executable -name ngc -print -quit)"
 
 ############################################################
 # sccache
@@ -433,14 +457,26 @@ FROM base AS sccache-downloader
 
 WORKDIR /opt/sccache
 
-# Set sccache version
-ENV SCCACHE_VERSION=v0.14.0-rapids.1
 ENV SCCACHE_BASE_URL=https://github.com/rapidsai/sccache/releases/download
 
 # Download and extract the binary
-RUN curl -S -# -L -o sccache.tar.gz \
-    ${SCCACHE_BASE_URL}/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-$(uname -m)-unknown-linux-musl.tar.gz && \
-    tar -xzf sccache.tar.gz -C /opt/sccache --strip-components=1 sccache-${SCCACHE_VERSION}-$(uname -m)-unknown-linux-musl/sccache
+ARG TARGETARCH
+ARG SCCACHE_VERSION
+ARG SCCACHE_SHA256_AMD64
+ARG SCCACHE_SHA256_ARM64
+RUN case "${TARGETARCH}" in \
+        amd64) sccache_arch="x86_64"; sccache_sha256="${SCCACHE_SHA256_AMD64}" ;; \
+        arm64) sccache_arch="aarch64"; sccache_sha256="${SCCACHE_SHA256_ARM64}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && sccache_archive="sccache-${SCCACHE_VERSION}-${sccache_arch}-unknown-linux-musl.tar.gz" \
+    && curl --proto '=https' --tlsv1.2 -fsSL --retry 5 \
+        "${SCCACHE_BASE_URL}/${SCCACHE_VERSION}/${sccache_archive}" \
+        -o "/tmp/${sccache_archive}" \
+    && echo "${sccache_sha256}  /tmp/${sccache_archive}" | sha256sum -c - \
+    && tar -xzf "/tmp/${sccache_archive}" -C /opt/sccache --strip-components=1 \
+        "sccache-${SCCACHE_VERSION}-${sccache_arch}-unknown-linux-musl/sccache" \
+    && rm -f "/tmp/${sccache_archive}"
 
 ############################################################
 # Slang downloader
@@ -587,6 +623,7 @@ COPY --from=apt-repo-config /etc/apt/trusted.gpg.d/ /etc/apt/trusted.gpg.d/
 #  clang-tidy-18, clang-tools-18 - static analysis (from LLVM apt repo)
 #  abigail-tools - ABI diff utilities, including abidiff
 #  libexpected-dev - external tl-expected provider for installed SDK consumers
+#  libibverbs-dev - headers for the lazily loaded RDMA completion-event backend
 #  xvfb - testing on headless systems
 #  libx* - X packages
 #  (Holoviz direct display talks to the kernel DRM UAPI directly; its headers come from
@@ -610,6 +647,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=${APT_CACHE_ID} \
         clang-tools-${LLVM_VERSION} \
         abigail-tools \
         libexpected-dev \
+        libibverbs-dev \
         xvfb \
         libx11-dev \
         libxcb-glx0 \
@@ -711,8 +749,59 @@ ENV SLANG_DIR=/opt/slang
 COPY --from=slang-downloader ${SLANG_DIR} ${SLANG_DIR}
 ENV PATH="${PATH}:${SLANG_DIR}/bin"
 
+############################################################
+# Optional Holoscan Sensor Bridge build dependencies
+#
+# The default final image includes this stage for nightly module coverage.
+# Developers can target the preceding `build` stage to omit RDMA, DOCA, and nvCOMP.
+############################################################
+FROM build AS build-holoscan-sensor-bridge-deps
+
+ARG NVCOMP_VERSION
+ARG DOCA_VERSION
+ARG TARGETARCH
+
+# RDMA development and runtime support for standard HSB RoCE operators, DOCA
+# GPUNetIO and verbs support for the GPU RoCE transceiver, and nvCOMP for CRC32.
+# Use HSB's versioned DOCA host repository to avoid the moving latest repository.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=${APT_CACHE_ID} \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked,id=${APT_LIB_ID} \
+    CUDA_MAJOR=$(echo "${CUDA_VERSION}" | cut -d. -f1) \
+    && UBUNTU_VERSION=$(. /etc/os-release && echo "$VERSION_ID" | tr -d .) \
+    && DOCA_DEB=doca-host_${DOCA_VERSION}-085000-26.04-ubuntu${UBUNTU_VERSION}_${TARGETARCH}.deb \
+    && curl -fsSL -o /tmp/${DOCA_DEB} https://www.mellanox.com/downloads/DOCA/DOCA_v${DOCA_VERSION}/host/${DOCA_DEB} \
+    && apt-get update \
+    && apt-get install --no-install-recommends -y /tmp/${DOCA_DEB} \
+    && printf 'Package: *\nPin: origin ""\nPin-Priority: 1001\n' > /etc/apt/preferences.d/00-hsb-local-repo \
+    && apt-get update \
+    && apt-get install --no-install-recommends -y \
+        ibverbs-providers \
+        libibverbs1 \
+        librdmacm1 \
+        rdma-core \
+        libibverbs-dev \
+        librdmacm-dev \
+        libcurlpp-dev \
+        libssl-dev \
+        zlib1g-dev \
+        net-tools \
+        iproute2 \
+        doca-sdk-gpunetio \
+        libdoca-sdk-gpunetio-dev \
+        libdoca-sdk-verbs-dev \
+        libnvcomp5-cuda-${CUDA_MAJOR}=${NVCOMP_VERSION}-1 \
+        libnvcomp5-dev-cuda-${CUDA_MAJOR}=${NVCOMP_VERSION}-1 \
+        libnvcomp5-static-cuda-${CUDA_MAJOR}=${NVCOMP_VERSION}-1 \
+        nvcomp-cuda-${CUDA_MAJOR}=${NVCOMP_VERSION}-1 \
+    && apt-get purge -y doca-host \
+    && rm -f /tmp/${DOCA_DEB} /etc/apt/preferences.d/00-hsb-local-repo /etc/apt/sources.list.d/doca.list \
+    && rm -rf /usr/share/doca-host-*
+
+# Python bindings and the HSB pytest suite use NVTX annotations and timeout markers.
+RUN --mount=type=cache,target=/root/.cache/pip,id=${PIP_CACHE_ID} \
+    python3 -m pip install nvtx==0.2.16 pytest-timeout==2.4.0
 
 ############################################################
 # Final stage
 ############################################################
-FROM build AS final
+FROM build-holoscan-sensor-bridge-deps AS final

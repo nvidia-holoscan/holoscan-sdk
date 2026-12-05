@@ -4,11 +4,13 @@
  */
 
 #include <array>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <limits>
 #include <memory>
 #include <span>
@@ -25,10 +27,13 @@
 
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/operator_spec.hpp>
+#include <holoscan/memory/tensor_storage.hpp>
+#include <holoscan/memory/unbounded_allocator.hpp>
 #include <holoscan/schema/sdk_schemas.hpp>
 #include <holoscan/schema/tensor_materialization.hpp>
 #include <holoscan/sensor_io/image_metadata.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
+#include "../common/cuda_test_utils.hpp"
 #include "channel/channel_payload_limits.hpp"
 #include "core/domain/tensor_access.hpp"
 
@@ -845,10 +850,17 @@ TEST(Schema, StandardDescriptorTensorAdapterOwnsCommonLifecycle) {
   EXPECT_EQ(tensor_metadata->shape[0], 2);
   EXPECT_EQ(tensor_metadata->shape[1], 3);
   EXPECT_EQ(tensor_metadata->dtype.code, kDLFloat);
+  auto missing_header = ops->descriptor_tensor_sample_metadata(
+      encoded_prefix.first(offsetof(Envelope, payload)), 0U, kEndpointGeneration);
+  ASSERT_FALSE(missing_header);
+  EXPECT_EQ(missing_header.error().code, ErrorCode::kProtocolError);
+  EXPECT_EQ(missing_header.error().message,
+            "descriptor Tensor envelope size or generation is invalid");
   auto truncated = ops->descriptor_tensor_sample_metadata(
       encoded_prefix.first(encoded_prefix.size() - 1U), 0U, kEndpointGeneration);
   ASSERT_FALSE(truncated);
   EXPECT_EQ(truncated.error().code, ErrorCode::kProtocolError);
+  EXPECT_EQ(truncated.error().message, "descriptor Tensor metadata size is invalid");
   Envelope malformed_envelope = encoded_envelope;
   malformed_envelope.payload.metadata[0] = std::byte{0xFF};
   alignas(std::max_align_t) std::array<std::byte, sizeof(Envelope)> malformed_wire{};
@@ -857,10 +869,12 @@ TEST(Schema, StandardDescriptorTensorAdapterOwnsCommonLifecycle) {
       ops->descriptor_tensor_view_metadata(malformed_wire, kEndpointGeneration);
   ASSERT_FALSE(malformed_metadata);
   EXPECT_EQ(malformed_metadata.error().code, ErrorCode::kProtocolError);
+  EXPECT_EQ(malformed_metadata.error().message, "descriptor Tensor metadata failed verification");
   auto invalid_carriage_mask =
       ops->descriptor_tensor_sample_metadata(wire, 0b10U, kEndpointGeneration);
   ASSERT_FALSE(invalid_carriage_mask);
   EXPECT_EQ(invalid_carriage_mask.error().code, ErrorCode::kProtocolError);
+  EXPECT_EQ(invalid_carriage_mask.error().message, "descriptor Tensor carriage mask is invalid");
   // Key assertion: decode rejects an envelope from a stale endpoint attachment.
   auto stale_metadata = ops->descriptor_tensor_sample_metadata(wire, 0U, kEndpointGeneration + 1U);
   ASSERT_FALSE(stale_metadata);
@@ -987,6 +1001,8 @@ TEST(Schema, TensorPacksMetadataOnlyByDefault) {
 
 // WithTensorMaterialization forces the bytes into Tensor.data, and UnPackTo reconstructs an owned
 // (copied) Tensor with the same data.
+// REQ: SCHEMA-012
+// REQ: TENSOR-SCHEMA-002
 TEST(Schema, TensorMaterializesAndUnpacksUnderScope) {
   const Tensor tensor = make_cpu_tensor_2x3();
   flatbuffers::FlatBufferBuilder builder;
@@ -1015,6 +1031,204 @@ TEST(Schema, TensorMaterializesAndUnpacksUnderScope) {
   const float* values = static_cast<const float*>(unpacked.data());
   EXPECT_FLOAT_EQ(values[0], 1.0F);
   EXPECT_FLOAT_EQ(values[5], 6.0F);
+}
+
+// Exercise actual storage providers, serialized bytes, and the final owning DLPack boundary.
+// Representative test: EmbeddedBytesOwnTheirPlacementAndOutliveSourceAndWire.
+class TensorMaterializationStorageTest : public testing::TestWithParam<MemoryStorageType> {};
+
+// REQ: SCHEMA-012
+// REQ: TENSOR-CORE-016
+TEST_P(TensorMaterializationStorageTest, EmbeddedBytesOwnTheirPlacementAndOutliveSourceAndWire) {
+  int count{};
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+    (void)cudaGetLastError();
+    GTEST_SKIP() << "CUDA device required for non-default materialization storage";
+  }
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  const auto storage = GetParam();
+  if (storage == MemoryStorageType::kCudaManaged) {
+    int supported{};
+    ASSERT_EQ(cudaDeviceGetAttribute(&supported, cudaDevAttrManagedMemory, 0), cudaSuccess);
+    if (!supported) {
+      GTEST_SKIP() << "Managed memory is not supported by this device";
+    }
+  }
+  // Key setup: snapshot real pinned/device/managed Tensor storage, then retire both source and
+  // wire.
+  //   native Tensor --> materialized FlatBuffer --> independent Tensor --> owning DLPack export
+  constexpr std::array<std::int64_t, 2U> shape{2, 3};
+  constexpr std::array<std::int64_t, 2U> byte_strides{12, 4};
+  constexpr std::array<float, 6U> expected_values{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+  constexpr ::DLDataType dtype{.code = kDLFloat, .bits = 32U, .lanes = 1U};
+  Tensor unpacked;
+  std::weak_ptr<TensorMemoryReference> source_owner;
+  {
+    auto allocator = std::make_shared<UnboundedAllocator>();
+    auto source = make_tensor(shape,
+                              dtype,
+                              TensorByteStridesView{std::span<const std::int64_t>{byte_strides}},
+                              storage,
+                              allocator);
+    ASSERT_TRUE(source) << runtime_error_message(source.error());
+    source_owner = detail::TensorAccess::context(*source)->memory_reference;
+    auto writable = source->mutable_data();
+    ASSERT_TRUE(writable);
+    if (storage == MemoryStorageType::kDevice) {
+      ASSERT_EQ(
+          cudaMemcpy(
+              *writable, expected_values.data(), sizeof(expected_values), cudaMemcpyHostToDevice),
+          cudaSuccess);
+    } else {
+      std::memcpy(*writable, expected_values.data(), sizeof(expected_values));
+    }
+    flatbuffers::FlatBufferBuilder builder;
+    {
+      const schema::WithTensorMaterialization scope;
+      schema::FinishTensorBuffer(builder, schema::Tensor::Pack(builder, &*source));
+    }
+    flatbuffers::Verifier verifier(builder.GetBufferPointer(), builder.GetSize());
+    ASSERT_TRUE(schema::VerifyTensorBuffer(verifier));
+    const auto* packed = schema::GetTensor(builder.GetBufferPointer());
+    ASSERT_NE(packed->data(), nullptr);
+    EXPECT_EQ(packed->data()->size(), sizeof(expected_values));
+    packed->UnPackTo(&unpacked);
+    ASSERT_NE(unpacked.data(), nullptr);
+    EXPECT_NE(unpacked.data(), source->data());
+    EXPECT_NE(unpacked.data(), packed->data()->Data());
+  }
+  EXPECT_TRUE(source_owner.expired());
+  const auto device_type = storage == MemoryStorageType::kHost     ? kDLCUDAHost
+                           : storage == MemoryStorageType::kDevice ? kDLCUDA
+                                                                   : kDLCUDAManaged;
+  EXPECT_EQ(unpacked.device().device_type, device_type);
+  EXPECT_EQ(unpacked.device().device_id, 0);
+  EXPECT_EQ(unpacked.shape(), (std::vector<std::int64_t>{2, 3}));
+  EXPECT_EQ(unpacked.strides(), (std::vector<std::int64_t>{12, 4}));
+  EXPECT_EQ(unpacked.dtype().code, kDLFloat);
+  EXPECT_EQ(unpacked.dtype().bits, 32U);
+  EXPECT_EQ(unpacked.dtype().lanes, 1U);
+  EXPECT_TRUE(unpacked.is_dlpack_copied());
+  cudaPointerAttributes attributes{};
+  ASSERT_EQ(cudaPointerGetAttributes(&attributes, unpacked.data()), cudaSuccess);
+  const auto memory_type = storage == MemoryStorageType::kHost     ? cudaMemoryTypeHost
+                           : storage == MemoryStorageType::kDevice ? cudaMemoryTypeDevice
+                                                                   : cudaMemoryTypeManaged;
+  EXPECT_EQ(attributes.type, memory_type);
+  EXPECT_EQ(attributes.device, 0);
+  const std::weak_ptr<TensorMemoryReference> retained_owner =
+      detail::TensorAccess::context(unpacked)->memory_reference;
+  auto exported = unpacked.to_dlpack_versioned();
+  ASSERT_TRUE(exported) << runtime_error_message(exported.error());
+  const auto delete_export = [](DLManagedTensorVersioned* value) {
+    if (value != nullptr && value->deleter != nullptr) {
+      value->deleter(value);
+    }
+  };
+  std::unique_ptr<DLManagedTensorVersioned, decltype(delete_export)> retained{*exported,
+                                                                              delete_export};
+  unpacked = Tensor{};
+  EXPECT_FALSE(retained_owner.expired());
+  std::array<float, 6U> actual{};
+  if (storage == MemoryStorageType::kDevice) {
+    ASSERT_EQ(
+        cudaMemcpy(actual.data(), retained->dl_tensor.data, sizeof(actual), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+  } else {
+    std::memcpy(actual.data(), retained->dl_tensor.data, sizeof(actual));
+  }
+  // Key assertion: metadata and bytes are independent of source/wire, and only the final export
+  // retirement releases the newly allocated backing.
+  EXPECT_EQ(actual, expected_values);
+  EXPECT_EQ(retained->dl_tensor.shape[0], 2);
+  EXPECT_EQ(retained->dl_tensor.strides[0], 3);
+  EXPECT_NE(retained->flags & DLPACK_FLAG_BITMASK_IS_COPIED, 0U);
+  retained.reset();
+  EXPECT_TRUE(retained_owner.expired());
+}
+
+INSTANTIATE_TEST_SUITE_P(OwnedCudaStorage, TensorMaterializationStorageTest,
+                         testing::Values(MemoryStorageType::kHost, MemoryStorageType::kDevice,
+                                         MemoryStorageType::kCudaManaged),
+                         [](const testing::TestParamInfo<MemoryStorageType>& info) {
+                           switch (info.param) {
+                             case MemoryStorageType::kHost:
+                               return "PinnedHost";
+                             case MemoryStorageType::kDevice:
+                               return "Device";
+                             case MemoryStorageType::kCudaManaged:
+                               return "Managed";
+                             case MemoryStorageType::kSystem:
+                               return "System";
+                           }
+                           return "Unknown";
+                         });
+
+// REQ: SCHEMA-012
+TEST(Schema, PinnedMaterializationWaitsForItsPendingCudaProducer) {
+  int count{};
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+    (void)cudaGetLastError();
+    GTEST_SKIP() << "CUDA device required for pending-producer materialization";
+  }
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  using namespace std::chrono_literals;
+  // Key setup: the producer's D2H write is behind a real CUDA gate while a second host thread
+  // packs.
+  //   CUDA source --> producer[gate, D2H] --> pinned Tensor --> FlatBuffer snapshot
+  test::UniqueCudaStream producer;
+  ASSERT_EQ(test::create_non_blocking_cuda_stream(producer), cudaSuccess);
+  auto allocator = std::make_shared<UnboundedAllocator>();
+  constexpr std::array<std::int64_t, 1U> shape{6};
+  constexpr ::DLDataType dtype{.code = kDLUInt, .bits = 8U, .lanes = 1U};
+  auto source = make_tensor(shape, dtype, std::nullopt, MemoryStorageType::kDevice, allocator);
+  auto pinned = make_tensor(shape, dtype, std::nullopt, MemoryStorageType::kHost, allocator);
+  ASSERT_TRUE(source);
+  ASSERT_TRUE(pinned);
+  auto device_data = source->mutable_data();
+  auto host_data = pinned->mutable_data();
+  ASSERT_TRUE(device_data);
+  ASSERT_TRUE(host_data);
+  constexpr std::array<std::uint8_t, 6U> values{1, 2, 3, 4, 5, 6};
+  ASSERT_EQ(cudaMemcpy(*device_data, values.data(), values.size(), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  std::memset(*host_data, 0, values.size());
+  ASSERT_TRUE(pinned->set_readiness_stream(producer.get()));
+  test::BlockingHostState state;
+  std::future<std::vector<std::uint8_t>> snapshot;
+  test::BlockingHostReleaseGuard release{state};
+  ASSERT_EQ(cudaLaunchHostFunc(producer.get(), test::blocking_host_callback, &state), cudaSuccess);
+  if (!test::wait_until_started(state)) {
+    test::release_blocking_host(state);
+    EXPECT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    FAIL() << "producer gate did not start";
+  }
+  const auto queued = cudaMemcpyAsync(
+      *host_data, *device_data, values.size(), cudaMemcpyDeviceToHost, producer.get());
+  std::promise<void> entered;
+  auto started = entered.get_future();
+  snapshot = std::async(std::launch::async, [&] {
+    entered.set_value();
+    flatbuffers::FlatBufferBuilder builder;
+    const schema::WithTensorMaterialization scope;
+    schema::FinishTensorBuffer(builder, schema::Tensor::Pack(builder, &*pinned));
+    const auto* data = schema::GetTensor(builder.GetBufferPointer())->data();
+    return std::vector<std::uint8_t>(data->begin(), data->end());
+  });
+  const bool worker_started = started.wait_for(5s) == std::future_status::ready;
+  const bool blocked = snapshot.wait_for(100ms) == std::future_status::timeout;
+  // Collect facts before asserting so every failure path first releases and drains the producer.
+  test::release_blocking_host(state);
+  const auto synchronized = cudaStreamSynchronize(producer.get());
+  release.dismiss();
+  auto bytes = snapshot.get();
+  // Key assertion: serialization waits for producer readiness and captures the new bytes, not
+  // zeros.
+  EXPECT_EQ(queued, cudaSuccess);
+  EXPECT_EQ(synchronized, cudaSuccess);
+  EXPECT_TRUE(worker_started);
+  EXPECT_TRUE(blocked);
+  EXPECT_EQ(bytes, (std::vector<std::uint8_t>{1, 2, 3, 4, 5, 6}));
 }
 
 // UnPackTo accepts verifier-valid Tensor metadata when rank, shape, and explicit strides agree.
@@ -1180,6 +1394,7 @@ TEST(Schema, TensorUnpackRejectsInvalidLayoutMetadata) {
 }
 
 // WithTensorGather materializes only tensors strictly smaller than the byte threshold.
+// REQ: TENSOR-SCHEMA-003
 TEST(Schema, TensorGatherRespectsSizeThreshold) {
   const Tensor tensor = make_cpu_tensor_2x3();  // 24 bytes
 
@@ -1523,6 +1738,16 @@ TEST(Schema, ImageMetadataHelperRejectsFieldsTheSchemaGivesNoMeaning) {
            // An unknown wire enum value deliberately exercises rejection.
            // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
            .color_space = static_cast<schema::ColorSpace>(schema::ColorSpace_MAX + 1)});
+  rejects({.height = 2,
+           .width = 3,
+           // An unknown wire enum value deliberately exercises rejection.
+           // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+           .color_range = static_cast<schema::ColorRange>(schema::ColorRange_MAX + 1)});
+  rejects({.height = 2,
+           .width = 3,
+           // An unknown wire enum value deliberately exercises rejection.
+           // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+           .chroma_location = static_cast<schema::ChromaLocation>(schema::ChromaLocation_MAX + 1)});
   rejects({.height = 2, .width = 3, .roi_offset_x = -1});
   rejects({.height = 2, .width = 3, .roi_offset_y = -1});
   rejects({.height = 2, .width = 3, .exposure_time_ns = -1});
@@ -1545,6 +1770,18 @@ TEST(Schema, ImageMetadataHelperRejectsFieldsTheSchemaGivesNoMeaning) {
   admits({.height = 2, .width = 3, .significant_bits = 64U});
   // Zero stays the way a producer says the precision equals the container width.
   admits({.height = 2, .width = 3, .significant_bits = 0U});
+  // The code range and chroma siting a YUV producer states survive authoring and parsing.
+  const auto sited =
+      schema::build_image_metadata(tensor,
+                                   {.height = 2,
+                                    .width = 3,
+                                    .color_range = schema::ColorRange_LIMITED,
+                                    .chroma_location = schema::ChromaLocation_TOP_LEFT});
+  ASSERT_TRUE(sited) << runtime_error_message(sited.error());
+  const auto parsed = schema::parse_image_metadata(*sited);
+  ASSERT_TRUE(parsed);
+  EXPECT_EQ(parsed->image->color_range(), schema::ColorRange_LIMITED);
+  EXPECT_EQ(parsed->image->chroma_location(), schema::ChromaLocation_TOP_LEFT);
 }
 
 // significant_bits is precision inside a container, so the container bounds it. The bound has to be
@@ -2177,7 +2414,10 @@ struct ForgedImageFields {
   std::int32_t roi_offset_y = 0;
   std::int64_t exposure_time_ns = 0;
   float gain = 1.0F;
+  schema::ColorRange color_range = schema::ColorRange_UNSPECIFIED;
+  schema::ChromaLocation chroma_location = schema::ChromaLocation_UNSPECIFIED;
   std::vector<schema::ImagePlaneLayout> plane_layouts;
+  schema::DLDevice device{schema::DLDeviceType_kDLCPU, 0};
 };
 
 /// @brief Serialize one Image root the way a producer outside this SDK would.
@@ -2188,10 +2428,23 @@ struct ForgedImageFields {
 [[nodiscard]] std::vector<std::byte> forge_image_metadata(const Tensor& tensor,
                                                           const ForgedImageFields& fields) {
   flatbuffers::FlatBufferBuilder builder;
-  auto tensor_metadata = schema::create_tensor_metadata(builder, tensor);
-  EXPECT_TRUE(tensor_metadata);
-  const auto tensor_offset =
-      tensor_metadata ? *tensor_metadata : flatbuffers::Offset<schema::Tensor>{};
+  const auto shape = tensor.shape_span();
+  const auto shape_offset = builder.CreateVector(shape.data(), shape.size());
+  const auto strides = tensor.dlpack_strides_span();
+  flatbuffers::Offset<flatbuffers::Vector<std::int64_t>> strides_offset{};
+  if (!strides.empty()) {
+    strides_offset = builder.CreateVector(strides.data(), strides.size());
+  }
+  const auto dtype_value = tensor.dtype();
+  const schema::DLDataType dtype{
+      static_cast<schema::DLDataTypeCode>(dtype_value.code), dtype_value.bits, dtype_value.lanes};
+  const auto tensor_offset = schema::CreateTensor(builder,
+                                                  /*data=*/0,
+                                                  shape_offset,
+                                                  &dtype,
+                                                  &fields.device,
+                                                  static_cast<std::uint32_t>(tensor.ndim()),
+                                                  strides_offset);
   const auto plane_layouts =
       fields.plane_layouts.empty()
           ? flatbuffers::Offset<flatbuffers::Vector<const schema::ImagePlaneLayout*>>{}
@@ -2209,7 +2462,9 @@ struct ForgedImageFields {
                                                 fields.roi_offset_y,
                                                 plane_layouts,
                                                 fields.exposure_time_ns,
-                                                fields.gain));
+                                                fields.gain,
+                                                fields.color_range,
+                                                fields.chroma_location));
   const auto* bytes = reinterpret_cast<const std::byte*>(builder.GetBufferPointer());
   return {bytes, bytes + builder.GetSize()};
 }
@@ -2237,9 +2492,14 @@ void splice_forged_metadata(const std::span<std::byte> wire,
 TEST(Schema, ImageRGB16AndRGBA16ValidateAndRoundTrip) {
   const auto* ops = detail::runtime_port_type_ops<schema::ImageT>();
   ASSERT_NE(ops, nullptr);
-  for (const auto encoding : {schema::ImageEncoding_RGB16, schema::ImageEncoding_RGBA16}) {
+  for (const auto encoding : {schema::ImageEncoding_RGB16,
+                              schema::ImageEncoding_BGR16,
+                              schema::ImageEncoding_RGBA16,
+                              schema::ImageEncoding_BGRA16}) {
     SCOPED_TRACE(schema::EnumNameImageEncoding(encoding));
-    const std::int64_t frame_bytes = encoding == schema::ImageEncoding_RGB16 ? 36 : 48;
+    const bool three_channel =
+        encoding == schema::ImageEncoding_RGB16 || encoding == schema::ImageEncoding_BGR16;
+    const std::int64_t frame_bytes = three_channel ? 36 : 48;
     for (const auto& tensor :
          {make_cpu_uint16_tensor(frame_bytes), make_cpu_byte_tensor(frame_bytes)}) {
       SCOPED_TRACE(tensor.dtype().bits);
@@ -2295,9 +2555,14 @@ TEST(Schema, ImageRGB16AndRGBA16ValidateAndRoundTrip) {
 TEST(Schema, ImageRGB16AndRGBA16RejectInvalidStorageAndMetadata) {
   const auto* ops = detail::runtime_port_type_ops<schema::ImageT>();
   ASSERT_NE(ops, nullptr);
-  for (const auto encoding : {schema::ImageEncoding_RGB16, schema::ImageEncoding_RGBA16}) {
+  for (const auto encoding : {schema::ImageEncoding_RGB16,
+                              schema::ImageEncoding_BGR16,
+                              schema::ImageEncoding_RGBA16,
+                              schema::ImageEncoding_BGRA16}) {
     SCOPED_TRACE(schema::EnumNameImageEncoding(encoding));
-    const std::int64_t frame_bytes = encoding == schema::ImageEncoding_RGB16 ? 36 : 48;
+    const bool three_channel =
+        encoding == schema::ImageEncoding_RGB16 || encoding == schema::ImageEncoding_BGR16;
+    const std::int64_t frame_bytes = three_channel ? 36 : 48;
     const auto rejects = [&](const Tensor& tensor, const schema::ImageMetadataOptions& options) {
       const auto built = schema::build_image_metadata(tensor, options);
       ASSERT_FALSE(built);
@@ -2359,6 +2624,7 @@ TEST(Schema, ImageRGB16AndRGBA16RejectInvalidStorageAndMetadata) {
 // no consumer can interpret, and each has to be refused before the sample slot is touched: a
 // half-updated slot is one a consumer reads as a measurement.
 // REQ: SENSOR-IO-010
+// REQ: SCHEMA-014
 TEST(Schema, ImageReceivePathRejectsDescriptorFieldsTheSchemaGivesNoMeaning) {
   const detail::RuntimePortTypeOps* const ops = detail::runtime_port_type_ops<schema::ImageT>();
   ASSERT_NE(ops, nullptr);
@@ -2378,10 +2644,30 @@ TEST(Schema, ImageReceivePathRejectsDescriptorFieldsTheSchemaGivesNoMeaning) {
   ASSERT_TRUE(prepared) << runtime_error_message(prepared.error());
   auto* sample = reinterpret_cast<Sample<schema::ImageT>*>(storage.data());
 
-  const auto rejects = [&](const ForgedImageFields& fields) {
+  // Key setup: change one verifier-valid Image fact while keeping the encoded envelope intact.
+  const auto rejects = [&](const ForgedImageFields& fields, const char* tensor_message = nullptr) {
     alignas(std::max_align_t) std::array<std::byte, sizeof(ReceivedImageEnvelope)> forged_wire{};
     std::memcpy(forged_wire.data(), wire.data(), wire.size());
-    splice_forged_metadata(forged_wire, forge_image_metadata(make_cpu_tensor_2x3(), fields));
+    const auto forged = forge_image_metadata(make_cpu_tensor_2x3(), fields);
+    if (tensor_message != nullptr) {
+      auto view = schema::parse_image_metadata(forged);
+      ASSERT_TRUE(view);
+      auto decoded = schema::image_tensor_metadata(*view);
+      ASSERT_FALSE(decoded);
+      EXPECT_EQ(decoded.error().code, ErrorCode::kCodecError);
+      EXPECT_EQ(decoded.error().message, tensor_message);
+      auto zero_id_fields = fields;
+      zero_id_fields.device = {fields.device.device_type(), 0};
+      const auto recovered = forge_image_metadata(make_cpu_tensor_2x3(), zero_id_fields);
+      auto recovered_view = schema::parse_image_metadata(recovered);
+      ASSERT_TRUE(recovered_view);
+      auto recovered_tensor = schema::image_tensor_metadata(*recovered_view);
+      ASSERT_TRUE(recovered_tensor);
+      EXPECT_EQ(recovered_tensor->device.device_type,
+                static_cast<::DLDeviceType>(fields.device.device_type()));
+      EXPECT_EQ(recovered_tensor->device.device_id, 0);
+    }
+    splice_forged_metadata(forged_wire, forged);
     // The wire metadata is the envelope's own, so a rejection below is the semantic Image verdict
     // and not the envelope-match check refusing metadata the encoder never wrote.
     auto assigned =
@@ -2398,6 +2684,10 @@ TEST(Schema, ImageReceivePathRejectsDescriptorFieldsTheSchemaGivesNoMeaning) {
     EXPECT_EQ(sample->metadata.sequence, 0U);
   };
 
+  rejects({.device = {schema::DLDeviceType_kDLCUDAHost, 1}},
+          "Image metadata Tensor host or managed device id must be zero");
+  rejects({.device = {schema::DLDeviceType_kDLCUDAManaged, 1}},
+          "Image metadata Tensor host or managed device id must be zero");
   rejects({.height = -2});
   rejects({.width = 0});
   // An unknown wire enum value deliberately exercises rejection.
@@ -2406,6 +2696,12 @@ TEST(Schema, ImageReceivePathRejectsDescriptorFieldsTheSchemaGivesNoMeaning) {
   // An unknown wire enum value deliberately exercises rejection.
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   rejects({.color_space = static_cast<schema::ColorSpace>(schema::ColorSpace_MAX + 1)});
+  // An unknown wire enum value deliberately exercises rejection.
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  rejects({.color_range = static_cast<schema::ColorRange>(schema::ColorRange_MAX + 1)});
+  // An unknown wire enum value deliberately exercises rejection.
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  rejects({.chroma_location = static_cast<schema::ChromaLocation>(schema::ChromaLocation_MAX + 1)});
   rejects({.roi_offset_x = -1});
   rejects({.roi_offset_y = -1});
   rejects({.exposure_time_ns = -1});
@@ -2451,7 +2747,9 @@ TEST(Schema, ImageReceivePathRejectsDescriptorFieldsTheSchemaGivesNoMeaning) {
   alignas(std::max_align_t) std::array<std::byte, sizeof(ReceivedImageEnvelope)> accepted_wire{};
   std::memcpy(accepted_wire.data(), wire.data(), wire.size());
   splice_forged_metadata(accepted_wire,
-                         forge_image_metadata(make_cpu_tensor_2x3(), ForgedImageFields{}));
+                         forge_image_metadata(make_cpu_tensor_2x3(),
+                                              {.color_range = schema::ColorRange_LIMITED,
+                                               .chroma_location = schema::ChromaLocation_LEFT}));
   auto assigned =
       ops->assign_descriptor_tensor_sample(storage.data(),
                                            accepted_wire,
@@ -2462,6 +2760,8 @@ TEST(Schema, ImageReceivePathRejectsDescriptorFieldsTheSchemaGivesNoMeaning) {
   EXPECT_EQ(sample->data.height, 2);
   EXPECT_EQ(sample->data.width, 3);
   EXPECT_EQ(sample->data.color_space, schema::ColorSpace_SRGB);
+  EXPECT_EQ(sample->data.color_range, schema::ColorRange_LIMITED);
+  EXPECT_EQ(sample->data.chroma_location, schema::ChromaLocation_LEFT);
   EXPECT_FLOAT_EQ(sample->data.gain, 1.0F);
   EXPECT_EQ(sample->metadata.sequence, 11U);
   ops->destroy_sample(storage.data());

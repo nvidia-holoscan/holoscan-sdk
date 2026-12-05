@@ -976,6 +976,185 @@ TEST(RuntimeRateStateTest, InspectionDoesNotOfferAnAlreadyExplicitDepthAsAnAutom
   EXPECT_NE(json->find(R"("explicit_depth":7)"), std::string::npos);
   EXPECT_NE(json->find(R"("paste_ready_exact_pin":null)"), std::string::npos);
   EXPECT_NE(json->find(R"("paste_ready_exact_pin_effect":"already_explicit")"), std::string::npos);
+  const auto human = render_rate_queue_inspection(plan,
+                                                  *snapshot,
+                                                  snapshot->published()->rate_generation,
+                                                  plan.payload_edges().front().edge,
+                                                  RateQueueInspectionFormat::kHumanText);
+  ASSERT_TRUE(human);
+  EXPECT_NE(human->find("explicit depth: 7"), std::string::npos);
+  EXPECT_NE(human->find("paste-ready exact pin: not applicable"), std::string::npos);
+  EXPECT_NE(human->find("pin effect: already_explicit"), std::string::npos);
+}
+
+// REQ: LIFECYCLE-012
+// REQ: COMPILE-070
+// Graph: source --uint32--> sink
+TEST(RuntimeRateStateTest, InspectionSeparatesRejectedSizingFromPublishedAndRecoveredGenerations) {
+  // Key setup: Stage rejected and accepted rate generations while retaining the published plan.
+  Graph graph{"rate-inspection-rejected-candidate"};
+  const auto authored_source = graph.op<RuntimeRateLifecycleSource>("source");
+  const auto sink = graph.op<RuntimeRateClockSink>("sink");
+  graph.add_flow(authored_source->output, sink->input);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-rate-clock"));
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const std::string original_plan{plan.json()};
+  ASSERT_EQ(plan.payload_edges().size(), 1U);
+  const EdgeId edge = plan.payload_edges()[0].edge;
+  auto exec = detail::GraphExec::reconstruct(detail::ExecutionPlanAccess::retain(plan),
+                                             RunGenerationId{171U});
+  ASSERT_TRUE(exec) << exec.error().message;
+  auto rates = detail::RuntimeRateState::create(
+      (*exec)->plan(), (*exec)->operators(), RunGenerationId{171U}, 1U);
+  ASSERT_TRUE(rates) << rates.error().message;
+  auto* const source = find_runtime_operator<RuntimeRateLifecycleSource>(**exec);
+  ASSERT_NE(source, nullptr);
+  const auto owner = find_runtime_operator_id<RuntimeRateLifecycleSource>(**exec);
+  const auto inspect = [&](const RateGenerationSnapshot& snapshot,
+                           RateGenerationId generation,
+                           RateQueueInspectionFormat format) {
+    return render_rate_queue_inspection(plan, snapshot, generation, edge, format);
+  };
+
+  ASSERT_TRUE((*rates)->begin_startup_candidate());
+  ASSERT_TRUE((*rates)->bind_nominal_rate(owner,
+                                          LifecycleStage::kDiscover,
+                                          LifecycleTransitionPhase::kStartupForward,
+                                          &source->output,
+                                          Rate::hz(60U)));
+  ASSERT_TRUE((*rates)->close_stage_barrier(LifecycleStage::kDiscover,
+                                            LifecycleTransitionPhase::kStartupForward));
+  ASSERT_TRUE((*rates)->preflight_candidate_publication());
+  ASSERT_TRUE((*rates)->publish_candidate());
+  auto before = (*rates)->capture_snapshot();
+  ASSERT_TRUE(before);
+  ASSERT_NE(before->published(), nullptr);
+  const auto initial_generation = before->published()->rate_generation;
+  const auto initial_json =
+      inspect(*before, initial_generation, RateQueueInspectionFormat::kCanonicalJson);
+  ASSERT_TRUE(initial_json) << initial_json.error().message;
+  EXPECT_NE(initial_json->find(R"("effective_logical_depth":120)"), std::string::npos);
+
+  const std::array members{owner};
+  ASSERT_TRUE((*rates)->begin_restart_candidate(members, LifecycleStage::kDiscover));
+  ASSERT_TRUE((*rates)->bind_nominal_rate(owner,
+                                          LifecycleStage::kDiscover,
+                                          LifecycleTransitionPhase::kRestartForward,
+                                          &source->output,
+                                          Rate::hz(30U)));
+  ASSERT_TRUE((*rates)->close_stage_barrier(LifecycleStage::kDiscover,
+                                            LifecycleTransitionPhase::kRestartForward));
+  std::uint32_t rejected_depth{};
+  auto failed = (*rates)->visit_candidate_materialization(
+      &rejected_depth,
+      [](void* state,
+         const detail::RuntimeRateMaterializationView& view) noexcept -> expected<void, Error> {
+        if (view.queue_depths.size() != 1U)
+          return make_unexpected(Error{ErrorCode::kInvalidArgument});
+        *static_cast<std::uint32_t*>(state) = view.queue_depths[0].active_logical_depth;
+        return make_unexpected(Error{ErrorCode::kResourceExhausted});
+      });
+  ASSERT_FALSE(failed);
+  // Key assertion: Inspection distinguishes rejected sizing from published and recovered
+  // generations.
+  EXPECT_EQ(failed.error().code, ErrorCode::kResourceExhausted);
+  EXPECT_EQ(rejected_depth, 60U);
+  (*rates)->reject_candidate(failed.error());
+  auto rejected = (*rates)->capture_snapshot();
+  ASSERT_TRUE(rejected);
+  ASSERT_NE(rejected->published(), nullptr);
+  ASSERT_NE(rejected->last_rejected(), nullptr);
+  EXPECT_EQ(rejected->published()->rate_generation, initial_generation);
+  const auto rejected_generation = rejected->last_rejected()->rate_generation;
+  const auto rejected_json =
+      inspect(*rejected, rejected_generation, RateQueueInspectionFormat::kCanonicalJson);
+  ASSERT_TRUE(rejected_json) << rejected_json.error().message;
+  EXPECT_NE(rejected_json->find(R"("generation_disposition":"rejected")"), std::string::npos);
+  EXPECT_NE(rejected_json->find(R"("effective_logical_depth":60)"), std::string::npos);
+  const auto rejected_human =
+      inspect(*rejected, rejected_generation, RateQueueInspectionFormat::kHumanText);
+  ASSERT_TRUE(rejected_human) << rejected_human.error().message;
+  EXPECT_NE(rejected_human->find("rate generation: " + std::to_string(rejected_generation) +
+                                 " (rejected)"),
+            std::string::npos);
+  EXPECT_NE(rejected_human->find("effective logical depth: 60"), std::string::npos);
+  const auto still_published =
+      inspect(*rejected, initial_generation, RateQueueInspectionFormat::kCanonicalJson);
+  ASSERT_TRUE(still_published);
+  EXPECT_EQ(*still_published, *initial_json);
+
+  ASSERT_TRUE((*rates)->begin_restart_candidate(members, LifecycleStage::kDiscover));
+  ASSERT_TRUE((*rates)->bind_nominal_rate(owner,
+                                          LifecycleStage::kDiscover,
+                                          LifecycleTransitionPhase::kRestartForward,
+                                          &source->output,
+                                          Rate::hz(15U)));
+  ASSERT_TRUE((*rates)->close_stage_barrier(LifecycleStage::kDiscover,
+                                            LifecycleTransitionPhase::kRestartForward));
+  ASSERT_TRUE((*rates)->preflight_candidate_publication());
+  ASSERT_TRUE((*rates)->publish_candidate());
+  auto recovered = (*rates)->capture_snapshot();
+  ASSERT_TRUE(recovered);
+  ASSERT_NE(recovered->published(), nullptr);
+  EXPECT_GT(recovered->published()->rate_generation, rejected_generation);
+  const auto recovered_json = inspect(*recovered,
+                                      recovered->published()->rate_generation,
+                                      RateQueueInspectionFormat::kCanonicalJson);
+  ASSERT_TRUE(recovered_json);
+  EXPECT_NE(recovered_json->find(R"("generation_disposition":"published")"), std::string::npos);
+  EXPECT_NE(recovered_json->find(R"("effective_logical_depth":30)"), std::string::npos);
+  const auto retained_json =
+      inspect(*before, initial_generation, RateQueueInspectionFormat::kCanonicalJson);
+  ASSERT_TRUE(retained_json);
+  EXPECT_EQ(*retained_json, *initial_json);
+  EXPECT_EQ(plan.json(), original_plan);
+}
+
+// REQ: COMPILE-070
+// Graph: source --uint32--> sink
+TEST(RuntimeRateStateTest, InspectionUnresolvedRatesDoNotInventSizingEvidenceOrAnExactPin) {
+  // Key setup: Inspect a graph whose rates cannot resolve finite sizing evidence.
+  Graph graph{"rate-inspection-unresolved"};
+  const auto source = graph.op<RuntimeRateUnspecifiedSource>("source");
+  const auto sink = graph.op<RuntimeRateClockSink>("sink");
+  graph.add_flow(source->output, sink->input);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-rate-clock"));
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto exec = detail::GraphExec::reconstruct(detail::ExecutionPlanAccess::retain(plan),
+                                             RunGenerationId{172U});
+  ASSERT_TRUE(exec);
+  auto rates = detail::RuntimeRateState::create(
+      (*exec)->plan(), (*exec)->operators(), RunGenerationId{172U}, 1U);
+  ASSERT_TRUE(rates);
+  ASSERT_TRUE((*rates)->begin_startup_candidate());
+  ASSERT_TRUE((*rates)->preflight_candidate_publication());
+  ASSERT_TRUE((*rates)->publish_candidate());
+  auto snapshot = (*rates)->capture_snapshot();
+  ASSERT_TRUE(snapshot);
+  ASSERT_NE(snapshot->published(), nullptr);
+  ASSERT_EQ(plan.payload_edges().size(), 1U);
+  const auto generation = snapshot->published()->rate_generation;
+  const auto json = render_rate_queue_inspection(plan,
+                                                 *snapshot,
+                                                 generation,
+                                                 plan.payload_edges()[0].edge,
+                                                 RateQueueInspectionFormat::kCanonicalJson);
+  ASSERT_TRUE(json) << json.error().message;
+  // Key assertion: Unresolved rates cannot fabricate sizing evidence or an exact pin.
+  EXPECT_NE(json->find(R"("nominal_arrivals":null)"), std::string::npos);
+  EXPECT_NE(json->find(R"("rate_recommendation":null)"), std::string::npos);
+  EXPECT_NE(json->find(R"("paste_ready_exact_pin":null)"), std::string::npos);
+  const auto human = render_rate_queue_inspection(plan,
+                                                  *snapshot,
+                                                  generation,
+                                                  plan.payload_edges()[0].edge,
+                                                  RateQueueInspectionFormat::kHumanText);
+  ASSERT_TRUE(human) << human.error().message;
+  EXPECT_NE(human->find("producer rate: unavailable"), std::string::npos);
+  EXPECT_NE(human->find("rate recommendation: unavailable"), std::string::npos);
+  EXPECT_NE(human->find("paste-ready exact pin: not applicable"), std::string::npos);
 }
 
 // Bracketed windows retain a non-destructive snapshot, so their maximum selected-sample count is
@@ -2194,6 +2373,21 @@ TEST(RuntimeRateStateTest, EvaluatesNoMaximumTensorCandidateWithoutMutatingThePl
   EXPECT_NE(inspection->find(R"("materialized_entries":242)"), std::string::npos);
   EXPECT_NE(inspection->find(R"("stride_bytes_per_entry":null)"), std::string::npos);
   EXPECT_NE(inspection->find(R"("reserved_bytes_total":null)"), std::string::npos);
+  const auto human = render_rate_queue_inspection(plan,
+                                                  *reused,
+                                                  reused->published()->rate_generation,
+                                                  plan.payload_edges().front().edge,
+                                                  RateQueueInspectionFormat::kHumanText);
+  ASSERT_TRUE(human) << human.error().message;
+  EXPECT_NE(human->find("required entries " + std::to_string(restart_observed.required_entries)),
+            std::string::npos);
+  EXPECT_NE(human->find("action reused_larger"), std::string::npos);
+  EXPECT_NE(human->find("allocation generation " + std::to_string(allocation_generation->value)),
+            std::string::npos);
+  EXPECT_NE(human->find("storage binding generation " +
+                        std::to_string(storage_binding_generation->value)),
+            std::string::npos);
+  EXPECT_NE(human->find("reserved bytes unavailable"), std::string::npos);
   EXPECT_EQ(plan.json(), plan_json_before_inspection);
   EXPECT_EQ(reused->provider_allocations(*reused->published()).front().id, reused_provider.id);
 

@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <holoscan/core/tensor_dtype.hpp>
 #include <holoscan/cuda_execution/cuda_green_context.hpp>
 #include <holoscan/memory/tensor_storage.hpp>
 #include <holoscan/memory/unbounded_allocator.hpp>
@@ -25,14 +26,14 @@ class DeviceConcatOp final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
     const TensorInputSpec input_spec{.representation = {.memory_kind = MemoryKind::kCudaDevice,
-                                                        .dtype = DLDataType{kDLUInt, 8, 1},
+                                                        .dtype = holoscan::dtype::kUInt8,
                                                         .rank = 1U},
                                      .bounds = tensor_bounds(4U)};
     spec.input(left, "left").expects_tensor(input_spec);
     spec.input(right, "right").expects_tensor(input_spec);
     spec.output(out, "out")
         .produces_tensor(TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kCudaDevice,
-                                                             .dtype = DLDataType{kDLUInt, 8, 1},
+                                                             .dtype = holoscan::dtype::kUInt8,
                                                              .rank = 1U},
                                           .bounds = tensor_bounds(8U),
                                           .storage = TensorOutputStorage::kRuntimePool});
@@ -89,7 +90,7 @@ class DeviceConcatOp final : public Operator<> {
 Tensor device_input(std::uint8_t value) {
   const std::array<std::int64_t, 1> shape{4};
   auto tensor = make_tensor(shape,
-                            DLDataType{kDLUInt, 8, 1},
+                            holoscan::dtype::kUInt8,
                             std::nullopt,
                             MemoryStorageType::kDevice,
                             std::make_shared<UnboundedAllocator>());

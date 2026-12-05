@@ -70,6 +70,19 @@ struct OperatorCompletionPlanRecord {
                                    const OperatorCompletionPlanRecord&) noexcept = default;
 };
 
+/// @brief Record explicit cooperative continuation admission for one Operator.
+///
+/// Presence enables continuation; absence preserves ordinary callback behavior.
+/// This immutable policy contains no pending work, payload, capacity token, or
+/// Runtime activation state. A seed belongs only to successful new-session startup.
+struct OperatorContinuationPlanRecord {
+  OperatorRef owner{};       ///< Plan-bound logical Operator that owns the policy.
+  bool seed_on_run_start{};  ///< Admit one initial turn after successful session startup.
+
+  friend constexpr bool operator==(const OperatorContinuationPlanRecord&,
+                                   const OperatorContinuationPlanRecord&) noexcept = default;
+};
+
 /// @brief Record one fully resolved input selector.
 ///
 /// Every identity is plan-local and must be interpreted with the enclosing

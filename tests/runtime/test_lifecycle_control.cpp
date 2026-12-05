@@ -4,11 +4,13 @@
  */
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <holoscan/core/condition.hpp>
+#include <type_traits>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -17,10 +19,10 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -389,7 +391,7 @@ class SilentOpenPortBinding final : public detail::PortBinding {
         source_generation_(request.source_generation) {}
 
   [[nodiscard]] expected<std::size_t, Error> drain(
-      std::span<detail::RuntimeEvent>) noexcept override {
+      std::span<detail::RuntimeEvent>, detail::ReadinessErrorOrigin*) noexcept override {
     LifecycleControlProbeState::publish_readiness_poll();
     return 0U;
   }
@@ -444,7 +446,10 @@ class LifecycleControlProbeOperator final : public Operator<> {
         deadline_enabled_(deadline_enabled) {}
 
   void setup(OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     auto& lifecycle = spec.lifecycle();
     lifecycle.stage(LifecycleStage::kConfigure, &LifecycleControlProbeOperator::configure)
         .stage(LifecycleStage::kDiscover, &LifecycleControlProbeOperator::discover)
@@ -463,7 +468,8 @@ class LifecycleControlProbeOperator final : public Operator<> {
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_});
+    result.trigger(
+        OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     if (deadline_enabled_) {
       result.max_start_delay(5ns).on_violation(OnViolation::kEmitWitness);
     }
@@ -535,11 +541,68 @@ class LifecycleControlProbeOperator final : public Operator<> {
   }
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   std::int32_t identity_{};
   ProbeAction action_{ProbeAction::kNone};
   StartStopRegistration start_stop_registration_{StartStopRegistration::kRequired};
   bool deadline_enabled_{};
+};
+
+struct DiscoverPrefixProbe {
+  std::atomic<unsigned> discoveries{};
+  std::atomic<unsigned> releases{};
+  std::atomic_bool complete_after_rollback{};
+  std::atomic_bool retained_compute{};
+};
+
+// Only Discover creates state. Logical Allocate/Start checkpoints must not acquire a Release
+// obligation when a later owner's partial restart fails.
+class DiscoverPrefixOperator final : public Operator<> {
+ public:
+  explicit DiscoverPrefixOperator(std::shared_ptr<DiscoverPrefixProbe> probe)
+      : probe_(std::move(probe)) {}
+  void setup(OperatorSpec& spec) override {
+    spec.lifecycle()
+        .stage(LifecycleStage::kDiscover, &DiscoverPrefixOperator::discover)
+        .stage(LifecycleStage::kRelease, &DiscoverPrefixOperator::release);
+  }
+  [[nodiscard]] Contract contract() const override { return Contract{}.trigger(OnClock{1ms}); }
+  LifecycleStatus discover(LifecycleContext& context) noexcept {
+    sentinel_ = std::make_unique<unsigned>(++probe_->discoveries);
+    original_ = sentinel_.get();
+    record(context, LifecycleStage::kDiscover);
+    return LifecycleStatus::kOk;
+  }
+  LifecycleStatus release(LifecycleContext& context) noexcept {
+    record(context, LifecycleStage::kRelease);
+    if (context.transition_phase() == LifecycleTransitionPhase::kPreRestartTeardown)
+      return LifecycleStatus::kOk;
+    ++probe_->releases;
+    sentinel_.reset();
+    return LifecycleStatus::kOk;
+  }
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext& context) override {
+    LifecycleControlProbeState::record(
+        {.kind = ProbeEventKind::kComputeEntered, .identity = 1, .tag = context.tag()});
+    if (probe_->complete_after_rollback.load(std::memory_order_acquire)) {
+      probe_->retained_compute = sentinel_ && sentinel_.get() == original_ && *sentinel_ == 1U;
+      context.request_completion();
+    }
+    return {};
+  }
+
+ private:
+  static void record(const LifecycleContext& context, LifecycleStage stage) {
+    LifecycleControlProbeState::record({.kind = ProbeEventKind::kLifecycle,
+                                        .identity = 1,
+                                        .stage = stage,
+                                        .phase = context.transition_phase()});
+  }
+  std::shared_ptr<DiscoverPrefixProbe> probe_;
+  std::unique_ptr<unsigned> sentinel_;
+  const unsigned* original_{};
 };
 
 class LifecycleClockRestartProbeOperator final : public Operator<> {
@@ -737,14 +800,18 @@ class LifecycleTargetBindingProbeOperator final : public Operator<> {
   explicit LifecycleTargetBindingProbeOperator(std::int32_t identity) : identity_(identity) {}
 
   void setup(OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.lifecycle().stage(LifecycleStage::kConfigure,
                            &LifecycleTargetBindingProbeOperator::configure);
   }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_});
+    result.trigger(
+        OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -756,7 +823,9 @@ class LifecycleTargetBindingProbeOperator final : public Operator<> {
   }
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
   std::int32_t identity_{};
 };
 
@@ -2342,6 +2411,77 @@ TEST(LifecycleControl, RestartForwardFailureRollsBackAndRestoresThePublishedLife
 }
 
 // REQ: RUNTIME-008
+// REQ: RUNTIME-060
+TEST(LifecycleControl, AllocateRollbackRetainsTheDiscoverOnlyPrefix) {
+  LifecycleControlProbeState::reset();
+  LifecycleControlProbeState::fail_lifecycle_once(
+      2, LifecycleStage::kWarmUp, LifecycleTransitionPhase::kRestartForward);
+  const auto probe = std::make_shared<DiscoverPrefixProbe>();
+  Graph graph{"retained-discover-prefix"};
+  const auto target = graph.op<DiscoverPrefixOperator>("prefix", probe);
+  const auto peer = graph.op<LifecycleControlProbeOperator>("peer", 2, ProbeAction::kNone);
+  graph.partition("prefix-worker").add(target);
+  graph.partition("peer-worker").add(peer);
+  graph.lifecycle().before(target, peer, LifecycleStage::kWarmUp).allow_external_restart(target);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  CompileOptions options;
+  options.lifecycle_transactions = ample_lifecycle_capacity();
+  options.deployment
+      .bind_thread_placement("prefix-worker", ThreadPlacement{.wake_mode = WakeMode::kBusyPoll})
+      .bind_thread_placement("peer-worker", ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  const auto plan = compile(graph, options);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto session = run_async(plan);
+  ASSERT_TRUE(LifecycleControlProbeState::wait_for_event(ProbeEventKind::kComputeEntered, 1));
+  const auto target_record =
+      std::ranges::find_if(plan.lifecycle_restart_targets(),
+                           [](const auto& row) { return row.external_control_allowed; });
+  ASSERT_NE(target_record, plan.lifecycle_restart_targets().end());
+  const auto target_run = session.operator_ref(target_record->target);
+  ASSERT_TRUE(target_run);
+  const std::array targets{*target_run};
+  auto control = session.lifecycle_control(
+      {.allowed_targets = targets, .allowed_from_stages = kForwardStages});
+  ASSERT_TRUE(control);
+  const auto receipt = control->request_restart(
+      *target_run, LifecycleRestartOptions{.from_stage = LifecycleStage::kAllocate});
+  ASSERT_TRUE(receipt);
+  const auto completed = control->await(*receipt, 5s);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->state, LifecycleTransactionState::kRolledBack);
+  EXPECT_EQ(probe->discoveries, 1U);
+  EXPECT_EQ(probe->releases, 0U);
+  probe->complete_after_rollback.store(true, std::memory_order_release);
+  const bool ended = session.wait_for(5s);
+  if (!ended)
+    session.request_stop();
+  session.wait();
+  ASSERT_TRUE(ended) << diagnostic_tokens(session);
+  EXPECT_EQ(session.termination(), RunTermination::kRequestedCompleted);
+  EXPECT_TRUE(probe->retained_compute);
+  EXPECT_EQ(probe->discoveries, 1U);
+  EXPECT_EQ(probe->releases, 1U);
+  const auto events = LifecycleControlProbeState::snapshot();
+  EXPECT_EQ(
+      event_count(events, 1, LifecycleStage::kDiscover, LifecycleTransitionPhase::kStartupForward),
+      1U);
+  EXPECT_EQ(event_count(
+                events, 1, LifecycleStage::kRelease, LifecycleTransitionPhase::kPreRestartTeardown),
+            1U);
+  EXPECT_EQ(
+      event_count(events, 1, LifecycleStage::kRelease, LifecycleTransitionPhase::kForwardRollback),
+      0U);
+  EXPECT_EQ(
+      event_count(events, 1, LifecycleStage::kDiscover, LifecycleTransitionPhase::kRestoreOld), 0U);
+  EXPECT_EQ(
+      event_count(events, 1, LifecycleStage::kRelease, LifecycleTransitionPhase::kShutdownTeardown),
+      1U);
+  EXPECT_EQ(
+      event_count(events, 2, LifecycleStage::kWarmUp, LifecycleTransitionPhase::kRestartForward),
+      1U);
+}
+
+// REQ: RUNTIME-008
 TEST(LifecycleControl, RestartRollbackFailurePreservesTheCandidateFailureSeparately) {
   LifecycleControlProbeState::reset();
   LifecycleControlProbeState::fail_lifecycle_once(
@@ -2994,26 +3134,30 @@ TEST(LifecycleControl, AuthorizedCrossTargetRequestFencesIdleTargetsPreRestartCa
   EXPECT_EQ(receipt_diagnostics.front().receipt.target, *second_run);
 }
 
-// REQ: RUNTIME-004
-// REQ: RUNTIME-008
-// REQ: RUNTIME-012
-TEST(LifecycleControl, CrossTargetRestartFencesFrozenCandidateBeforePublishingNewGeneration) {
+// Compare published and rolled-back clock candidates with the target paused before compute.
+void expect_cross_target_frozen_restart(bool rollback) {
   LifecycleControlProbeState::reset();
+  if (rollback) {
+    LifecycleControlProbeState::fail_lifecycle_once(
+        2, LifecycleStage::kConfigure, LifecycleTransitionPhase::kRestartForward);
+  }
   const ExecutionPlan base = make_lifecycle_clock_restart_plan();
   ASSERT_TRUE(base.ok()) << base.json();
   const OperatorRef second = plan_target(base, 1U);
   auto invocation_control = std::make_shared<detail::RuntimePreDispatchTestControl>(second.id);
-  const PreDispatchReleaseGuard invocation_release{invocation_control};
   const ExecutionPlan plan =
       detail::RuntimeTestPlanAccess::enable_pre_dispatch_interleaving(base, invocation_control);
   ASSERT_TRUE(plan.ok()) << plan.json();
 
   RunSession session = run_async(plan);
+  const PreDispatchReleaseGuard invocation_release{invocation_control};
   const ComputeReleaseGuard release_guard;
   ASSERT_TRUE(LifecycleControlProbeState::wait_for_event(ProbeEventKind::kComputeEntered, 1));
   ASSERT_TRUE(invocation_control->wait_until_paused()) << diagnostic_tokens(session);
   const auto second_run = session.operator_ref(second);
   ASSERT_TRUE(second_run);
+  // Key setup: the target's old clock candidate is frozen before the running requester
+  // submits restart; neither owner is released until acceptance is observed.
   LifecycleControlProbeState::set_cross_target(*second_run);
   ASSERT_TRUE(LifecycleControlProbeState::wait_for_request());
   ASSERT_TRUE(LifecycleControlProbeState::accepted());
@@ -3031,7 +3175,9 @@ TEST(LifecycleControl, CrossTargetRestartFencesFrozenCandidateBeforePublishingNe
   LifecycleControlProbeState::allow_compute_return();
   const auto completed = control->await(receipt, 5s);
   ASSERT_TRUE(completed);
-  EXPECT_EQ(completed->state, LifecycleTransactionState::kPublished);
+  EXPECT_EQ(
+      completed->state,
+      rollback ? LifecycleTransactionState::kRolledBack : LifecycleTransactionState::kPublished);
   ASSERT_TRUE(LifecycleControlProbeState::wait_for_event(ProbeEventKind::kComputeEntered, 2));
   session.request_stop();
   session.wait();
@@ -3044,8 +3190,10 @@ TEST(LifecycleControl, CrossTargetRestartFencesFrozenCandidateBeforePublishingNe
       target_tags.push_back(event.tag);
     }
   }
+  // Key assertion: one target activation keeps the original Tag on rollback, or uses
+  // the newly published generation after the old frozen candidate is retired.
   ASSERT_EQ(target_tags.size(), 1U);
-  EXPECT_EQ(target_tags.front(), (Tag{1U, 2U, 0U}));
+  EXPECT_EQ(target_tags.front(), (Tag{1U, rollback ? 1U : 2U, 0U}));
 
   const std::size_t requester_return =
       first_event_index(events, ProbeEventKind::kComputeReturned, 1);
@@ -3057,6 +3205,20 @@ TEST(LifecycleControl, CrossTargetRestartFencesFrozenCandidateBeforePublishingNe
   ASSERT_LT(target_compute, events.size());
   EXPECT_LT(requester_return, target_restart);
   EXPECT_LT(target_restart, target_compute);
+}
+
+// REQ: RUNTIME-008
+// REQ: RUNTIME-012
+// REQ: RUNTIME-024
+TEST(LifecycleControl, CrossTargetRestartFencesFrozenCandidateBeforePublishingNewGeneration) {
+  expect_cross_target_frozen_restart(false);
+}
+
+// REQ: RUNTIME-008
+// REQ: RUNTIME-012
+// REQ: RUNTIME-024
+TEST(LifecycleControl, CrossTargetRollbackPreservesFrozenClockCandidate) {
+  expect_cross_target_frozen_restart(true);
 }
 
 // REQ: RUNTIME-004
@@ -3208,6 +3370,1059 @@ TEST(LifecycleControl, UndeclaredCrossTargetRequestFailsWithoutCreatingReceipt) 
   LifecycleControlProbeState::allow_compute_return();
   session.wait();
   EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+}
+
+class ContinuationAdmissionSource final : public Operator<> {
+ public:
+  Output<std::uint32_t> output;
+  void setup(OperatorSpec& spec) override {
+    spec.output(output, "out");
+    spec.notification_source(source_, "source").capacity(2U).sender_reference_capacity(2U);
+    spec.lifecycle().stage(LifecycleStage::kConfigure, &ContinuationAdmissionSource::configure);
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnNotified{source_}).allow_continuation();
+    return result;
+  }
+  LifecycleStatus configure(LifecycleContext&) noexcept { return LifecycleStatus::kOk; }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+ private:
+  NotificationSource source_;
+};
+
+class ContinuationAdmissionSink final : public Operator<> {
+ public:
+  Input<std::uint32_t> input;
+  void setup(OperatorSpec& spec) override { spec.input(input, "in"); }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input}).allow_continuation();
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+class OrdinaryAdmissionSink final : public Operator<> {
+ public:
+  Input<std::uint32_t> input;
+  void setup(OperatorSpec& spec) override { spec.input(input, "in"); }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+ExecutionPlan continuation_admission_plan(bool allow_self_restart = false) {
+  Graph graph{"continuation-admission"};
+  const auto source = graph.op<ContinuationAdmissionSource>("source");
+  const auto sink = graph.op<ContinuationAdmissionSink>("sink");
+  graph.add_flow(source->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+  graph.partition("both").add(source).add(sink);
+  graph.lifecycle().allow_external_restart(source);
+  if (allow_self_restart)
+    graph.lifecycle().allow_self_restart(source);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  CompileOptions options;
+  options.lifecycle_transactions = ample_lifecycle_capacity();
+  return compile(graph, options);
+}
+
+class OrdinaryAdmissionSource final : public Operator<> {
+ public:
+  Output<std::uint32_t> output;
+  void setup(OperatorSpec& spec) override {
+    spec.output(output, "out");
+    spec.notification_source(source_, "source").capacity(1U);
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnNotified{source_});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+ private:
+  NotificationSource source_;
+};
+
+class ContinuationAdmissionRelay final : public Operator<> {
+ public:
+  Input<std::uint32_t> input;
+  Output<std::uint32_t> output;
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "in");
+    spec.output(output, "out");
+    spec.lifecycle().stage(LifecycleStage::kConfigure, &ContinuationAdmissionRelay::configure);
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input}).allow_continuation();
+    return result;
+  }
+  LifecycleStatus configure(LifecycleContext&) noexcept { return LifecycleStatus::kOk; }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+ExecutionPlan mixed_admission_plan() {
+  Graph graph{"mixed-admission"};
+  const auto upstream = graph.op<OrdinaryAdmissionSource>("upstream");
+  const auto relay = graph.op<ContinuationAdmissionRelay>("relay");
+  const auto sink = graph.op<OrdinaryAdmissionSink>("sink");
+  const auto unrelated = graph.op<ContinuationAdmissionSource>("unrelated");
+  const auto unrelated_sink = graph.op<OrdinaryAdmissionSink>("unrelated_sink");
+  graph.add_flow(upstream->output, relay->input, ConnectionOptions{.queue_depth = 1U});
+  graph.add_flow(relay->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+  graph.add_flow(unrelated->output, unrelated_sink->input, ConnectionOptions{.queue_depth = 1U});
+  graph.partition("upstream").add(upstream);
+  graph.partition("target").add(relay).add(sink);
+  graph.partition("unrelated").add(unrelated).add(unrelated_sink);
+  graph.lifecycle().allow_external_restart(relay);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  CompileOptions options;
+  options.lifecycle_transactions = ample_lifecycle_capacity();
+  return compile(graph, options);
+}
+
+VertexId admission_vertex(const detail::ExecutionPlanState& plan, std::string_view path) {
+  const auto parameter = std::ranges::find_if(
+      plan.operator_parameters, [&](const auto& row) { return row.operator_path == path; });
+  if (parameter == plan.operator_parameters.end())
+    return {};
+  const auto factory =
+      std::ranges::find_if(plan.executable_factories.operators,
+                           [&](const auto& row) { return row.operator_id == parameter->owner.id; });
+  return factory == plan.executable_factories.operators.end() ? VertexId{} : factory->vertex;
+}
+
+// REQ: RUNTIME-116
+// CONDITIONS: The ordinary upstream and downstream participate in an admitted continuation
+// restart. A second continuation component has no admitted restart target and stays unrelated.
+TEST(LifecycleContinuationAdmission, RelevanceIncludesOrdinaryDrainDomainButNotUnadmittedClosures) {
+  const auto plan = mixed_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto retained = detail::ExecutionPlanAccess::retain(plan);
+  detail::LifecycleControlState state{retained, 120U};
+  for (const auto path : {"upstream", "relay", "sink", "unrelated", "unrelated_sink"}) {
+    SCOPED_TRACE(path);
+    const auto owner = admission_vertex(*retained, path);
+    ASSERT_NE(owner, VertexId{});
+    const std::string_view name = path;
+    const bool relevant = name == "upstream" || name == "relay" || name == "sink";
+    EXPECT_EQ(state.requires_work_admission(owner), relevant);
+    auto lock = state.lock_work_admission();
+    ASSERT_TRUE(lock.owns_lock());
+    EXPECT_TRUE(state.claim_work_locked(owner));
+    // Relevant work retains a single live claim; unrelated work never creates a claim.
+    EXPECT_EQ(state.claim_work_locked(owner), !relevant);
+  }
+  EXPECT_FALSE(state.requires_work_admission(VertexId{}));
+  {
+    auto lock = state.lock_work_admission();
+    EXPECT_FALSE(state.claim_work_locked(VertexId{}));
+  }
+  for (const auto path : {"upstream", "relay", "sink", "unrelated", "unrelated_sink"})
+    state.release_work(admission_vertex(*retained, path));
+}
+
+struct ComputeSelfWorkEvidence {
+  bool exhaust_restart_error{};
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool requested{};
+  bool release{};
+  bool callback_returned{};
+  std::optional<LifecycleRestartReceipt> receipt;
+  Error error{ErrorCode::kSuccess};
+  LifecycleTransactionState inside_state{LifecycleTransactionState::kRejected};
+  std::atomic_size_t restart_calls{};
+  std::atomic_size_t compute_calls{};
+  bool restart_before_callback_return{};
+};
+
+// A real seeded callback holds its own live work claim while submitting a self restart.
+// Configure records whether publication crossed that callback's retirement boundary.
+class ComputeSelfWork final : public Operator<> {
+ public:
+  ComputeSelfWork(std::shared_ptr<ComputeSelfWorkEvidence> evidence, bool drain, bool end_source)
+      : evidence_(std::move(evidence)), drain_(drain), end_source_(end_source) {}
+  void setup(OperatorSpec& spec) override {
+    spec.notification_source(source_, "source").capacity(1U);
+    spec.lifecycle().stage(LifecycleStage::kConfigure, &ComputeSelfWork::configure);
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnNotified{source_}).allow_continuation().seed_on_run_start();
+    return result;
+  }
+  LifecycleStatus configure(LifecycleContext& context) noexcept {
+    if (context.transition_phase() == LifecycleTransitionPhase::kRestartForward) {
+      const std::lock_guard lock{evidence_->mutex};
+      evidence_->restart_before_callback_return = !evidence_->callback_returned;
+      evidence_->restart_calls.fetch_add(1U, std::memory_order_release);
+    }
+    return LifecycleStatus::kOk;
+  }
+  expected<void, Error> compute(ExecutionContext& context) override {
+    evidence_->compute_calls.fetch_add(1U, std::memory_order_relaxed);
+    const auto submit = [&] {
+      return drain_ ? context.request_restart_with_admission(
+                          {.restart = {.from_stage = LifecycleStage::kConfigure},
+                           .admission = LifecycleRestartAdmission::kDrainThenRestart,
+                           .drain_timeout = 5s})
+                    : context.request_restart();
+    };
+    auto requested = [&] {
+      if (evidence_->exhaust_restart_error) {
+        test::ScopedAllocationExhaustion exhaustion{0U};
+        return submit();
+      }
+      return submit();
+    }();
+    std::unique_lock lock{evidence_->mutex};
+    if (requested) {
+      evidence_->receipt = *requested;
+      const auto view = context.inspect_restart(*requested);
+      if (!view)
+        return make_unexpected(view.error());
+      evidence_->inside_state = view->receipt_view.state;
+    } else {
+      evidence_->error = std::move(requested).error();
+    }
+    evidence_->requested = true;
+    evidence_->condition.notify_all();
+    if (!evidence_->condition.wait_for(lock, 5s, [&] { return evidence_->release; }))
+      return make_unexpected(Error{ErrorCode::kTimeout});
+    auto action =
+        end_source_ ? context.request_source_end_of_stream() : context.complete_work_item();
+    evidence_->callback_returned = true;
+    return action;
+  }
+
+ private:
+  std::shared_ptr<ComputeSelfWorkEvidence> evidence_;
+  bool drain_{};
+  bool end_source_{};
+  NotificationSource source_;
+};
+
+// Key setup: one authorized continuation owner, real notification drain resources, and an
+// externally released callback. No synthetic claim or lifecycle execution is injected.
+void check_compute_self_work_restart(bool drain, bool end_source, bool exhaust_error = false) {
+  auto evidence = std::make_shared<ComputeSelfWorkEvidence>();
+  evidence->exhaust_restart_error = exhaust_error;
+  Graph graph{"compute-self-work-restart"};
+  const auto work = graph.op<ComputeSelfWork>("work", evidence, drain, end_source);
+  graph.lifecycle().allow_self_restart(work);
+  graph.lifecycle().allow_external_restart(work);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  CompileOptions options;
+  options.lifecycle_transactions = ample_lifecycle_capacity();
+  const auto plan = compile(graph, options);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto session = run_async(plan);
+  struct Cleanup {
+    RunSession& session;
+    ComputeSelfWorkEvidence& evidence;
+    ~Cleanup() {
+      {
+        const std::lock_guard lock{evidence.mutex};
+        evidence.release = true;
+      }
+      evidence.condition.notify_all();
+      session.request_stop();
+      session.wait();
+    }
+  };
+  const Cleanup cleanup{session, *evidence};
+  std::optional<LifecycleRestartReceipt> receipt;
+  {
+    std::unique_lock lock{evidence->mutex};
+    ASSERT_TRUE(evidence->condition.wait_for(lock, 2s, [&] { return evidence->requested; }));
+    receipt = evidence->receipt;
+    EXPECT_FALSE(evidence->callback_returned);
+    EXPECT_EQ(evidence->restart_calls.load(std::memory_order_acquire), 0U);
+    if (drain) {
+      ASSERT_TRUE(receipt.has_value());
+      EXPECT_EQ(evidence->inside_state, LifecycleTransactionState::kWaitingForDrain);
+      EXPECT_EQ(evidence->error.code, ErrorCode::kSuccess);
+    } else {
+      EXPECT_FALSE(receipt.has_value());
+      EXPECT_EQ(evidence->error.code, ErrorCode::kLifecycleRunState);
+      if (!exhaust_error)
+        EXPECT_NE(evidence->error.message.find("LIFECYCLE_RESTART_WORK_BUSY"), std::string::npos);
+    }
+  }
+  const auto records = plan.lifecycle_restart_targets();
+  const auto record = std::find_if(
+      records.begin(), records.end(), [](const auto& row) { return row.external_control_allowed; });
+  ASSERT_NE(record, records.end());
+  if (!drain && !exhaust_error) {
+    const auto retained = detail::ExecutionPlanAccess::retain(plan);
+    ASSERT_NE(retained, nullptr);
+    const auto parameters =
+        std::find_if(retained->operator_parameters.begin(),
+                     retained->operator_parameters.end(),
+                     [&](const auto& row) { return row.owner.id == record->target.id; });
+    ASSERT_NE(parameters, retained->operator_parameters.end());
+    ASSERT_FALSE(parameters->operator_path.empty());
+    EXPECT_NE(evidence->error.message.find("operator=" + parameters->operator_path),
+              std::string::npos);
+  }
+  const auto target = session.operator_ref(record->target);
+  ASSERT_TRUE(target);
+  const std::array targets{*target};
+  auto control = session.lifecycle_control(
+      {.allowed_targets = targets, .allowed_from_stages = kForwardStages});
+  ASSERT_TRUE(control);
+  if (receipt) {
+    const auto held = control->inspect(*receipt);
+    ASSERT_TRUE(held);
+    EXPECT_EQ(held->state, LifecycleTransactionState::kWaitingForDrain);
+  }
+  {
+    const std::lock_guard lock{evidence->mutex};
+    evidence->release = true;
+  }
+  evidence->condition.notify_all();
+  if (receipt) {
+    // Key assertion: settle the compute-owned receipt before test cleanup can request Stop.
+    // Drain publishes only after retirement; EOS cancels that same cut without restart entry.
+    const auto finished = control->await(*receipt, 3s);
+    ASSERT_TRUE(finished);
+    EXPECT_EQ(
+        finished->state,
+        end_source ? LifecycleTransactionState::kCanceled : LifecycleTransactionState::kPublished);
+  }
+  session.request_stop();
+  ASSERT_TRUE(session.wait_for(3s));
+  session.wait();
+  EXPECT_TRUE(session.diagnostics().empty());
+  EXPECT_NE(session.termination(), RunTermination::kFailed);
+  EXPECT_EQ(evidence->compute_calls.load(std::memory_order_relaxed), 1U);
+  EXPECT_EQ(evidence->restart_calls.load(std::memory_order_acquire),
+            drain && !end_source ? 1U : 0U);
+  EXPECT_FALSE(evidence->restart_before_callback_return);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, ComputeSelfDefaultRejectsItsOwnLiveWork) {
+  for (const bool exhaust_error : {false, true}) {
+    SCOPED_TRACE(exhaust_error);
+    check_compute_self_work_restart(false, false, exhaust_error);
+  }
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, ComputeSelfDrainRestartsAfterItsCallbackRetires) {
+  check_compute_self_work_restart(true, false);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, ComputeSelfDrainThenSourceEndCancelsWithoutRestart) {
+  check_compute_self_work_restart(true, true);
+}
+
+// REQ: RUNTIME-116
+// CONDITIONS: Work admission and default restart share one mutex; downstream persistent work is
+// busy, while merely queued data is deliberately outside this control-level busy accounting.
+TEST(LifecycleContinuationAdmission, DefaultBusyCoversAffectedDownstreamAndFencePrecedesNewWork) {
+  const auto plan = continuation_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  constexpr RunGenerationId run = 102U;
+  const auto retained = detail::ExecutionPlanAccess::retain(plan);
+  auto state = std::make_shared<detail::LifecycleControlState>(retained, run);
+  ASSERT_TRUE(state->work_admission_enabled());
+  ASSERT_TRUE(state->open_ingress());
+  const auto targets_plan = plan.lifecycle_restart_targets();
+  const auto admitted =
+      std::find_if(targets_plan.begin(), targets_plan.end(), [](const auto& record) {
+        return record.external_control_allowed;
+      });
+  ASSERT_NE(admitted, targets_plan.end());
+  auto target = admitted->target;
+  target.run_generation = run;
+  const auto input =
+      std::find_if(retained->ports.begin(), retained->ports.end(), [](const auto& port) {
+        return port.direction == PortDirection::kInput;
+      });
+  ASSERT_NE(input, retained->ports.end());
+  const std::array targets{target};
+  auto handle = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(handle) << static_cast<int>(handle.error().code);
+  {
+    auto admission = state->lock_work_admission();
+    ASSERT_TRUE(admission.owns_lock());
+    ASSERT_FALSE(state->work_blocked_locked(input->owner));
+    ASSERT_TRUE(state->claim_work_locked(input->owner));
+  }
+  auto busy = handle->request_restart(target, {});  // Existing {} source call stays unambiguous.
+  ASSERT_FALSE(busy);
+  EXPECT_EQ(busy.error().code, ErrorCode::kLifecycleRunState);
+  EXPECT_NE(busy.error().message.find("target_operator=source "), std::string::npos);
+  EXPECT_NE(busy.error().message.find("blocking_operator=sink "), std::string::npos);
+  EXPECT_NE(busy.error().message.find("blocking_role=affected_member "), std::string::npos);
+  EXPECT_FALSE(state->has_pending());
+  state->release_work(input->owner);
+  const auto accepted = handle->request_restart(target, {});
+  ASSERT_TRUE(accepted);
+  {
+    auto admission = state->lock_work_admission();
+    EXPECT_TRUE(state->work_blocked_locked(input->owner));
+    EXPECT_FALSE(state->claim_work_locked(input->owner));
+  }
+  state->finalize_close();
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, OrdinaryGraphDoesNotAcquireContinuationAdmissionLock) {
+  const auto plan = make_lifecycle_control_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto state = std::make_shared<detail::LifecycleControlState>(
+      detail::ExecutionPlanAccess::retain(plan), 103U);
+  EXPECT_FALSE(state->work_admission_enabled());
+  EXPECT_FALSE(state->lock_work_admission().owns_lock());
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, CommittedSourceEndRejectsBeforeRestartAcceptance) {
+  const auto plan = continuation_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto retained = detail::ExecutionPlanAccess::retain(plan);
+  auto state = std::make_shared<detail::LifecycleControlState>(retained, 104U);
+  ASSERT_TRUE(state->open_ingress());
+  const auto targets_plan = plan.lifecycle_restart_targets();
+  const auto admitted =
+      std::find_if(targets_plan.begin(), targets_plan.end(), [](const auto& record) {
+        return record.external_control_allowed;
+      });
+  ASSERT_NE(admitted, targets_plan.end());
+  auto target = admitted->target;
+  target.run_generation = 104U;
+  const auto output =
+      std::find_if(retained->ports.begin(), retained->ports.end(), [](const auto& port) {
+        return port.direction == PortDirection::kOutput;
+      });
+  ASSERT_NE(output, retained->ports.end());
+  state->mark_source_ended(output->owner);
+  const std::array targets{target};
+  auto handle = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(handle) << static_cast<int>(handle.error().code);
+  auto rejected = handle->request_restart(target);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kClosed);
+  EXPECT_FALSE(state->has_pending());
+  state->finalize_close();
+}
+
+struct ContinuationDrainProbe {
+  std::size_t cuts{};
+  std::size_t releases{};
+  bool ready{};
+  detail::LifecycleDrainBinding binding() {
+    return {
+        .state = this,
+        .cut = [](void* state,
+                  std::span<const VertexId>,
+                  LifecycleFenceId) noexcept -> expected<void, Error> {
+          ++static_cast<ContinuationDrainProbe*>(state)->cuts;
+          return {};
+        },
+        .drained = [](void* state, std::span<const VertexId>, LifecycleFenceId) noexcept
+            -> expected<bool, Error> { return static_cast<ContinuationDrainProbe*>(state)->ready; },
+        .release =
+            [](void* state, std::span<const VertexId>, LifecycleFenceId) noexcept {
+              ++static_cast<ContinuationDrainProbe*>(state)->releases;
+            },
+    };
+  }
+};
+
+// REQ: RUNTIME-116
+// CONDITIONS: An ordinary upstream callback holds the queued cut outside its entered phase.
+// The same relevance map must cover both the upstream gate and the later complete drain domain.
+TEST(LifecycleContinuationAdmission, MixedDomainRetainsQueuedAndEnteredDrainGates) {
+  const auto plan = mixed_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto retained = detail::ExecutionPlanAccess::retain(plan);
+  auto state = std::make_shared<detail::LifecycleControlState>(retained, 121U);
+  ContinuationDrainProbe probe;
+  state->bind_drain_resources(probe.binding());
+  ASSERT_TRUE(state->open_ingress());
+  const auto records = plan.lifecycle_restart_targets();
+  const auto record =
+      std::ranges::find_if(records, [](const auto& row) { return row.external_control_allowed; });
+  ASSERT_NE(record, records.end());
+  auto target = record->target;
+  target.run_generation = 121U;
+  const auto closures = plan.lifecycle_restart_closures();
+  const auto closure =
+      std::ranges::find_if(closures, [&](const auto& row) { return row.target.id == target.id; });
+  ASSERT_NE(closure, closures.end());
+  ASSERT_EQ(closure->closure.size(), 1U);
+  const std::array targets{target};
+  auto handle = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(handle);
+  const auto upstream = admission_vertex(*retained, "upstream");
+  const auto unrelated = admission_vertex(*retained, "unrelated");
+  {
+    auto lock = state->lock_work_admission();
+    ASSERT_TRUE(state->claim_work_locked(upstream));
+    ASSERT_TRUE(state->claim_work_locked(unrelated));
+  }
+  const auto receipt = handle->request_restart_with_admission(
+      target,
+      {.restart = {.from_stage = LifecycleStage::kConfigure},
+       .admission = LifecycleRestartAdmission::kDrainThenRestart,
+       .drain_timeout = 5s});
+  ASSERT_TRUE(receipt) << receipt.error().message;
+  {
+    auto lock = state->lock_work_admission();
+    EXPECT_TRUE(state->work_blocked_locked(upstream));
+    EXPECT_FALSE(state->work_blocked_locked(admission_vertex(*retained, "sink")));
+    EXPECT_FALSE(state->work_blocked_locked(unrelated));
+  }
+  EXPECT_EQ(probe.cuts, 1U);
+  EXPECT_FALSE(state->has_pending());
+  probe.ready = true;
+  state->progress_drains();
+  EXPECT_FALSE(state->has_pending());  // A live ordinary upstream claim still holds the cut.
+  state->release_work(upstream);
+  state->progress_drains();
+  EXPECT_TRUE(state->has_pending());
+  EXPECT_EQ(probe.cuts, 1U);
+  EXPECT_EQ(probe.releases, 0U);
+  {
+    auto lock = state->lock_work_admission();
+    for (const auto path : {"upstream", "relay", "sink"}) {
+      const auto owner = admission_vertex(*retained, path);
+      EXPECT_TRUE(state->requires_work_admission(owner));
+      EXPECT_TRUE(state->work_blocked_locked(owner));
+      EXPECT_FALSE(state->claim_work_locked(owner));
+    }
+    EXPECT_FALSE(state->work_blocked_locked(unrelated));
+    EXPECT_TRUE(state->claim_work_locked(unrelated));
+  }
+  state->release_work(unrelated);
+  state->clear_drain_resources();
+  state->finalize_close();
+}
+
+// REQ: RUNTIME-116
+// CONDITIONS: Fake resource binding isolates bounded receipt/admission semantics; actual channel
+// and notification cut/drain integration has separate end-to-end controls.
+TEST(LifecycleContinuationAdmission, QueuedContributionsShareDeadlineAndKeepWithdrawalAuthority) {
+  const auto plan = continuation_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto retained = detail::ExecutionPlanAccess::retain(plan);
+  auto state = std::make_shared<detail::LifecycleControlState>(retained, 105U);
+  ContinuationDrainProbe probe;
+  state->bind_drain_resources(probe.binding());
+  ASSERT_TRUE(state->open_ingress());
+  const auto targets_plan = plan.lifecycle_restart_targets();
+  const auto target_record =
+      std::find_if(targets_plan.begin(), targets_plan.end(), [](const auto& record) {
+        return record.external_control_allowed;
+      });
+  ASSERT_NE(target_record, targets_plan.end());
+  auto target = target_record->target;
+  target.run_generation = 105U;
+  const std::array targets{target};
+  auto first = state->make_handle({targets, kForwardStages});
+  auto second = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  const LifecycleRestartAdmissionOptions options{
+      .restart = {.from_stage = LifecycleStage::kConfigure},
+      .admission = LifecycleRestartAdmission::kDrainThenRestart,
+      .drain_timeout = 5s,
+  };
+  const auto one = first->request_restart_with_admission(target, options);
+  ASSERT_TRUE(one);
+  auto different_reason = options;
+  different_reason.restart.reason.stable_id = 83U;
+  const auto two = second->request_restart_with_admission(target, different_reason);
+  ASSERT_TRUE(two);
+  const auto view1 = first->inspect_restart(*one);
+  const auto view2 = second->inspect_restart(*two);
+  ASSERT_TRUE(view1);
+  ASSERT_TRUE(view2);
+  EXPECT_EQ(view1->receipt_view.state, LifecycleTransactionState::kWaitingForDrain);
+  EXPECT_EQ(view1->receipt_view.transaction_id, view2->receipt_view.transaction_id);
+  EXPECT_EQ(view1->effective_deadline, view2->effective_deadline);
+  EXPECT_EQ(probe.cuts, 1U);
+  EXPECT_FALSE(state->has_pending());
+  const auto forbidden = first->withdraw_restart(*two);
+  ASSERT_FALSE(forbidden);
+  EXPECT_EQ(forbidden.error().code, ErrorCode::kLifecycleRestartUnauthorized);
+  auto copy = *first;
+  ASSERT_TRUE(copy.withdraw_restart(*one));
+  EXPECT_EQ(probe.releases, 0U);
+  ASSERT_TRUE(second->withdraw_restart(*two));
+  EXPECT_EQ(probe.releases, 1U);
+  EXPECT_EQ(first->inspect(*one)->state, LifecycleTransactionState::kWithdrawn);
+  EXPECT_EQ(second->inspect(*two)->state, LifecycleTransactionState::kWithdrawn);
+  std::array<detail::RuntimeLifecycleReceiptDiagnostic, 8> diagnostics{};
+  ASSERT_EQ(state->copy_diagnostic_records(diagnostics), 2U);
+  EXPECT_EQ(diagnostics[0].reason.stable_id, 0U);
+  EXPECT_EQ(diagnostics[1].reason.stable_id, 83U);
+  state->clear_drain_resources();
+  state->finalize_close();
+}
+
+void check_continuation_survivor_gate(bool external_first, bool withdraw_external) {
+  const auto plan = continuation_admission_plan(true);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  ContinuationDrainProbe probe;
+  auto state = std::make_shared<detail::LifecycleControlState>(
+      detail::ExecutionPlanAccess::retain(plan), 107U);
+  struct Cleanup {
+    std::shared_ptr<detail::LifecycleControlState> control;
+    ~Cleanup() {
+      control->clear_drain_resources();
+      control->finalize_close();
+    }
+  };
+  const Cleanup cleanup{state};
+  state->bind_drain_resources(probe.binding());
+  ASSERT_TRUE(state->open_ingress());
+  const auto records = plan.lifecycle_restart_targets();
+  const auto admitted = std::find_if(records.begin(), records.end(), [](const auto& record) {
+    return record.external_control_allowed;
+  });
+  ASSERT_NE(admitted, records.end());
+  auto target = admitted->target;
+  target.run_generation = 107U;
+  const std::array targets{target};
+  auto control = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(control);
+  const LifecycleRestartAdmissionOptions options{
+      .restart = {.from_stage = LifecycleStage::kConfigure},
+      .admission = LifecycleRestartAdmission::kDrainThenRestart,
+      .drain_timeout = 5s,
+  };
+  const auto admit = [&](bool external) -> expected<LifecycleRestartReceipt, Error> {
+    return external ? control->request_restart_with_admission(target, options)
+                    : state->submit_admission(detail::LifecycleRuntimeRequestOrigin::kComputeSelf,
+                                              target,
+                                              target,
+                                              options,
+                                              nullptr);
+  };
+  const auto first = admit(external_first);
+  ASSERT_TRUE(first);
+  const auto second = admit(!external_first);
+  ASSERT_TRUE(second);
+  const auto first_view = control->inspect_restart(*first);
+  const auto second_view = control->inspect_restart(*second);
+  ASSERT_TRUE(first_view);
+  ASSERT_TRUE(second_view);
+  ASSERT_TRUE(first_view->effective_deadline.has_value());
+  EXPECT_EQ(first_view->effective_deadline, second_view->effective_deadline);
+  EXPECT_EQ(first_view->receipt_view.transaction_id, second_view->receipt_view.transaction_id);
+  EXPECT_EQ(first_view->receipt_view.fence_id, second_view->receipt_view.fence_id);
+  EXPECT_EQ(probe.cuts, 1U);
+  const auto withdrawn = external_first == withdraw_external ? *first : *second;
+  const auto survivor = external_first == withdraw_external ? *second : *first;
+  ASSERT_TRUE(withdraw_external ? control->withdraw_restart(withdrawn)
+                                : state->withdraw_compute(withdrawn, target));
+  const auto waiting = control->inspect_restart(survivor);
+  ASSERT_TRUE(waiting);
+  EXPECT_EQ(waiting->receipt_view.state, LifecycleTransactionState::kWaitingForDrain);
+  EXPECT_EQ(waiting->effective_deadline, first_view->effective_deadline);
+  EXPECT_EQ(waiting->receipt_view.fence_id, first_view->receipt_view.fence_id);
+  EXPECT_EQ(probe.releases, 0U);
+  EXPECT_FALSE(state->has_pending());
+  probe.ready = true;
+  state->progress_drains();
+  ASSERT_TRUE(state->has_pending());
+  struct ExecutionProbe {
+    std::size_t calls{};
+    LifecycleTransactionId transaction{};
+    OperatorRef target{};
+  } executed;
+  const std::atomic_bool stopped{false};
+  ASSERT_TRUE(state->process_pending(
+      [](void* opaque, const detail::LifecycleRestartExecutionRequest& request) noexcept {
+        auto& result = *static_cast<ExecutionProbe*>(opaque);
+        ++result.calls;
+        result.transaction = request.transaction;
+        result.target = request.target;
+        return detail::LifecycleRestartExecutionOutcome{
+            .disposition = detail::LifecycleRestartExecutionDisposition::kPublished};
+      },
+      &executed,
+      stopped));
+  EXPECT_EQ(executed.calls, 1U);
+  EXPECT_EQ(executed.transaction, first_view->receipt_view.transaction_id);
+  EXPECT_EQ(executed.target.id, target.id);
+  EXPECT_EQ(executed.target.run_generation, target.run_generation);
+  const auto completed = control->inspect_restart(survivor);
+  const auto tombstone = control->inspect_restart(withdrawn);
+  ASSERT_TRUE(completed);
+  ASSERT_TRUE(tombstone);
+  EXPECT_EQ(completed->receipt_view.state, LifecycleTransactionState::kPublished);
+  EXPECT_EQ(tombstone->receipt_view.state, LifecycleTransactionState::kWithdrawn);
+  EXPECT_EQ(completed->effective_deadline, first_view->effective_deadline);
+  EXPECT_EQ(tombstone->effective_deadline, first_view->effective_deadline);
+  EXPECT_EQ(completed->receipt_view.fence_id, first_view->receipt_view.fence_id);
+  EXPECT_EQ(probe.cuts, 1U);
+  EXPECT_EQ(probe.releases, 1U);
+  EXPECT_FALSE(state->has_pending());
+  state->clear_drain_resources();
+  EXPECT_EQ(probe.releases, 1U);  // A published drain has already released its cut.
+}
+
+// REQ: RUNTIME-116
+// CONDITIONS: Fake drain resources; real control admission, kernel gates and executor publication.
+TEST(LifecycleContinuationSurvivorGate, ExternalFirstWithdrawExternal) {
+  check_continuation_survivor_gate(true, true);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationSurvivorGate, ExternalFirstWithdrawCompute) {
+  check_continuation_survivor_gate(true, false);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationSurvivorGate, ComputeFirstWithdrawExternal) {
+  check_continuation_survivor_gate(false, true);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationSurvivorGate, ComputeFirstWithdrawCompute) {
+  check_continuation_survivor_gate(false, false);
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, InvalidDrainTimeoutCreatesNoCutOrReceipt) {
+  const auto plan = continuation_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto state = std::make_shared<detail::LifecycleControlState>(
+      detail::ExecutionPlanAccess::retain(plan), 106U);
+  ContinuationDrainProbe probe;
+  state->bind_drain_resources(probe.binding());
+  ASSERT_TRUE(state->open_ingress());
+  const auto records = plan.lifecycle_restart_targets();
+  const auto target_record = std::find_if(records.begin(), records.end(), [](const auto& record) {
+    return record.external_control_allowed;
+  });
+  ASSERT_NE(target_record, records.end());
+  auto target = target_record->target;
+  target.run_generation = 106U;
+  const std::array targets{target};
+  auto handle = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(handle);
+  for (const auto timeout : {0ns, -1ns, std::chrono::nanoseconds::max()}) {
+    const auto rejected = handle->request_restart_with_admission(
+        target,
+        {.admission = LifecycleRestartAdmission::kDrainThenRestart, .drain_timeout = timeout});
+    EXPECT_FALSE(rejected);
+  }
+  EXPECT_EQ(probe.cuts, 0U);
+  EXPECT_FALSE(state->has_pending());
+  state->clear_drain_resources();
+  state->finalize_close();
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, WithdrawalDistinguishesOrdinaryUnknownAndForeignReceipts) {
+  const auto plan = continuation_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto state = std::make_shared<detail::LifecycleControlState>(
+      detail::ExecutionPlanAccess::retain(plan), 107U);
+  ASSERT_TRUE(state->open_ingress());
+  const auto records = plan.lifecycle_restart_targets();
+  const auto record =
+      std::ranges::find_if(records, [](const auto& item) { return item.external_control_allowed; });
+  ASSERT_NE(record, records.end());
+  auto target = record->target;
+  target.run_generation = 107U;
+  const std::array targets{target};
+  auto handle = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(handle);
+  const auto ordinary = handle->request_restart(target);
+  ASSERT_TRUE(ordinary);
+  const auto rejected = handle->withdraw_restart(*ordinary);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_NE(rejected.error().message.find("cause=ordinary_restart_receipt "), std::string::npos);
+  // Permit the formatter's owning message, then exhaust allocation. Propagation through the
+  // noexcept control/handle chain must move it rather than allocate another Error copy.
+  expected<void, Error> constrained;
+  {
+    const test::ScopedAllocationExhaustion exhaustion{1U};
+    constrained = handle->withdraw_restart(*ordinary);
+  }
+  ASSERT_FALSE(constrained);
+  EXPECT_EQ(constrained.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_NE(constrained.error().message.find("cause=ordinary_restart_receipt "), std::string::npos);
+  auto unknown = *ordinary;
+  unknown.receipt_id = std::numeric_limits<decltype(unknown.receipt_id)>::max();
+  const auto absent = handle->withdraw_restart(unknown);
+  ASSERT_FALSE(absent);
+  EXPECT_EQ(absent.error().code, ErrorCode::kNotFound);
+  EXPECT_NE(absent.error().message.find("cause=unknown_receipt "), std::string::npos);
+  // A receipt ID alone is insufficient: all existing identity fields still have to match.
+  for (unsigned field = 0U; field < 3U; ++field) {
+    auto tampered = *ordinary;
+    if (field == 0U)
+      ++tampered.acceptance_sequence;
+    else if (field == 1U)
+      ++tampered.target.id;
+    else
+      tampered.requested_stage = LifecycleStage::kStart;
+    const auto refused = handle->withdraw_restart(tampered);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code, ErrorCode::kNotFound);
+  }
+  const auto inspected = handle->inspect(unknown);
+  ASSERT_FALSE(inspected);
+  EXPECT_EQ(inspected.error().code, ErrorCode::kCrossSessionOperatorRef);
+  auto foreign = *ordinary;
+  ++foreign.target.run_generation;
+  const auto outside = handle->withdraw_restart(foreign);
+  ASSERT_FALSE(outside);
+  EXPECT_EQ(outside.error().code, ErrorCode::kCrossSessionOperatorRef);
+  state->finalize_close();
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, OrdinaryBlockerIdentityOutlivesPlanAndBoundsUtf8) {
+  std::shared_ptr<detail::LifecycleControlState> state;
+  std::optional<LifecycleControlHandle> handle;
+  OperatorRef target;
+  VertexId blocker;
+  {
+    Graph graph{"ordinary-admission-blocker"};
+    const auto source = graph.op<ContinuationAdmissionSource>("producer");
+    const auto sink = graph.op<OrdinaryAdmissionSink>("ordinary");
+    graph.add_flow(source->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+    graph.partition("both").add(source).add(sink);
+    graph.lifecycle().allow_external_restart(source);
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    CompileOptions options;
+    options.lifecycle_transactions = ample_lifecycle_capacity();
+    const auto plan = compile(graph, options);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    auto retained =
+        std::make_shared<detail::ExecutionPlanState>(*detail::ExecutionPlanAccess::retain(plan));
+    const auto input = std::ranges::find_if(
+        retained->ports, [](const auto& port) { return port.direction == PortDirection::kInput; });
+    ASSERT_NE(input, retained->ports.end());
+    blocker = input->owner;
+    const auto factory =
+        std::ranges::find_if(retained->executable_factories.operators,
+                             [&](const auto& item) { return item.vertex == blocker; });
+    ASSERT_NE(factory, retained->executable_factories.operators.end());
+    ASSERT_TRUE(std::ranges::none_of(retained->operator_continuations, [&](const auto& item) {
+      return item.owner.id == factory->operator_id;
+    }));
+    const auto catalog = std::ranges::find_if(
+        retained->lifecycle_restart_targets,
+        [&](const auto& item) { return item.target.id == factory->operator_id; });
+    ASSERT_NE(catalog, retained->lifecycle_restart_targets.end());
+    ASSERT_EQ(catalog->disposition, LifecycleRestartTargetDisposition::kNotRequested);
+    ASSERT_FALSE(catalog->external_control_allowed);
+    ASSERT_FALSE(catalog->self_allowed);
+    for (auto& parameter : retained->operator_parameters)
+      if (parameter.owner.id == factory->operator_id)
+        parameter.operator_path = std::string(127U, 'b') + "\xc3\xa9-tail";
+    const auto record =
+        std::ranges::find_if(retained->lifecycle_restart_targets,
+                             [](const auto& item) { return item.external_control_allowed; });
+    ASSERT_NE(record, retained->lifecycle_restart_targets.end());
+    target = record->target;
+    target.run_generation = 109U;
+    state = std::make_shared<detail::LifecycleControlState>(retained, 109U);
+    ASSERT_TRUE(state->open_ingress());
+    const std::array targets{target};
+    auto created = state->make_handle({targets, kForwardStages});
+    ASSERT_TRUE(created);
+    handle.emplace(std::move(*created));
+    auto lock = state->lock_work_admission();
+    ASSERT_TRUE(lock.owns_lock());
+    ASSERT_TRUE(state->claim_work_locked(blocker));
+  }
+  // Graph, ExecutionPlan and its copied backing have all been destroyed.
+  const auto rejected = handle->request_restart(target);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kLifecycleRunState);
+  EXPECT_NE(rejected.error().message.find("target_operator=producer "), std::string::npos);
+  EXPECT_NE(rejected.error().message.find("blocking_operator=" + std::string(127U, 'b') + " "),
+            std::string::npos);
+  EXPECT_NE(rejected.error().message.find("blocking_operator_path_truncated=true "),
+            std::string::npos);
+  EXPECT_EQ(rejected.error().message.find('\xc3'), std::string::npos);
+  expected<LifecycleRestartReceipt, Error> exhausted = make_unexpected(Error{ErrorCode::kFailure});
+  {
+    const test::ScopedAllocationExhaustion exhaustion{0U};
+    exhausted = handle->request_restart(target);
+  }
+  ASSERT_FALSE(exhausted);
+  EXPECT_EQ(exhausted.error().code, ErrorCode::kLifecycleRunState);
+  EXPECT_TRUE(exhausted.error().message.empty());
+  state->release_work(blocker);
+  state->finalize_close();
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, AcceptedOverlapIdentifiesConflictingRestartTarget) {
+  const auto plan = continuation_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto state = std::make_shared<detail::LifecycleControlState>(
+      detail::ExecutionPlanAccess::retain(plan), 110U);
+  ContinuationDrainProbe probe;
+  state->bind_drain_resources(probe.binding());
+  ASSERT_TRUE(state->open_ingress());
+  const auto records = plan.lifecycle_restart_targets();
+  const auto record =
+      std::ranges::find_if(records, [](const auto& item) { return item.external_control_allowed; });
+  ASSERT_NE(record, records.end());
+  auto target = record->target;
+  target.run_generation = 110U;
+  const std::array targets{target};
+  auto handle = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(handle);
+  ASSERT_TRUE(handle->request_restart(target));
+  const auto rejected = handle->request_restart_with_admission(
+      target, {.admission = LifecycleRestartAdmission::kDrainThenRestart, .drain_timeout = 1s});
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kLifecycleRunState);
+  EXPECT_NE(rejected.error().message.find("LIFECYCLE_RESTART_ACCEPTED_OVERLAP"), std::string::npos);
+  EXPECT_NE(rejected.error().message.find("blocking_role=conflicting_restart_target "),
+            std::string::npos);
+  EXPECT_NE(rejected.error().message.find("blocking_operator=source "), std::string::npos);
+  EXPECT_EQ(probe.cuts, 0U);
+  state->clear_drain_resources();
+  state->finalize_close();
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, DrainRejectionNamesMissingResourceBinding) {
+  const auto plan = continuation_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto state = std::make_shared<detail::LifecycleControlState>(
+      detail::ExecutionPlanAccess::retain(plan), 108U);
+  ASSERT_TRUE(state->open_ingress());
+  const auto records = plan.lifecycle_restart_targets();
+  const auto record =
+      std::ranges::find_if(records, [](const auto& item) { return item.external_control_allowed; });
+  ASSERT_NE(record, records.end());
+  auto target = record->target;
+  target.run_generation = 108U;
+  const std::array targets{target};
+  auto handle = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(handle);
+  const auto rejected = handle->request_restart_with_admission(
+      target, {.admission = LifecycleRestartAdmission::kDrainThenRestart, .drain_timeout = 1s});
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kNotSupported);
+  EXPECT_NE(rejected.error().message.find("cause=drain_resource_binding_unavailable "),
+            std::string::npos);
+  EXPECT_FALSE(state->has_pending());
+  state->finalize_close();
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, DrainRejectionNamesConcreteChannelCause) {
+  for (const bool connected : {false, true}) {
+    SCOPED_TRACE(connected);
+    Graph graph{"unsupported-drain-route"};
+    const auto source = graph.op<ContinuationAdmissionSource>("source");
+    if (connected) {
+      const auto sink = graph.op<OrdinaryAdmissionSink>("sink");
+      graph.add_flow(
+          source->output,
+          sink->input,
+          ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 1U});
+      graph.partition("both").add(source).add(sink);
+    } else {
+      graph.partition("source").add(source);
+    }
+    graph.lifecycle().allow_external_restart(source);
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    CompileOptions options;
+    options.lifecycle_transactions = ample_lifecycle_capacity();
+    const auto plan = compile(graph, options);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    auto state = std::make_shared<detail::LifecycleControlState>(
+        detail::ExecutionPlanAccess::retain(plan), 111U);
+    ContinuationDrainProbe probe;
+    state->bind_drain_resources(probe.binding());
+    ASSERT_TRUE(state->open_ingress());
+    const auto records = plan.lifecycle_restart_targets();
+    const auto record = std::ranges::find_if(
+        records, [](const auto& item) { return item.external_control_allowed; });
+    ASSERT_NE(record, records.end());
+    auto target = record->target;
+    target.run_generation = 111U;
+    const std::array targets{target};
+    auto handle = state->make_handle({targets, kForwardStages});
+    ASSERT_TRUE(handle);
+    const auto rejected = handle->request_restart_with_admission(
+        target, {.admission = LifecycleRestartAdmission::kDrainThenRestart, .drain_timeout = 1s});
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kNotSupported);
+    EXPECT_NE(rejected.error().message.find(connected ? "cause=channel_queue_not_blocking "
+                                                      : "cause=output_recipient_count_not_one "),
+              std::string::npos);
+    EXPECT_FALSE(state->has_pending());
+    EXPECT_EQ(probe.cuts, 0U);
+    state->clear_drain_resources();
+    state->finalize_close();
+  }
+}
+
+// REQ: RUNTIME-116
+TEST(LifecycleContinuationAdmission, EnteredDrainPreservesWithdrawalAuthorityPrecedence) {
+  const auto plan = continuation_admission_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto state = std::make_shared<detail::LifecycleControlState>(
+      detail::ExecutionPlanAccess::retain(plan), 112U);
+  ContinuationDrainProbe probe;
+  state->bind_drain_resources(probe.binding());
+  ASSERT_TRUE(state->open_ingress());
+  const auto records = plan.lifecycle_restart_targets();
+  const auto record =
+      std::ranges::find_if(records, [](const auto& item) { return item.external_control_allowed; });
+  ASSERT_NE(record, records.end());
+  auto target = record->target;
+  target.run_generation = 112U;
+  const std::array targets{target};
+  auto owner = state->make_handle({targets, kForwardStages});
+  auto observer = state->make_handle({targets, kForwardStages});
+  ASSERT_TRUE(owner);
+  ASSERT_TRUE(observer);
+  const auto receipt = owner->request_restart_with_admission(
+      target, {.admission = LifecycleRestartAdmission::kDrainThenRestart, .drain_timeout = 1s});
+  ASSERT_TRUE(receipt);
+  probe.ready = true;
+  state->progress_drains();
+  ASSERT_TRUE(state->has_pending());
+  const auto unauthorized = observer->withdraw_restart(*receipt);
+  ASSERT_FALSE(unauthorized);
+  EXPECT_EQ(unauthorized.error().code, ErrorCode::kLifecycleRestartUnauthorized);
+  const auto entered = owner->withdraw_restart(*receipt);
+  ASSERT_FALSE(entered);
+  EXPECT_EQ(entered.error().code, ErrorCode::kLifecycleRunState);
+  EXPECT_EQ(probe.releases, 0U);
+  state->request_stop_ingress();
+  state->clear_drain_resources();
+  EXPECT_EQ(probe.cuts, 1U);
+  EXPECT_EQ(probe.releases, 1U);
+  state->finalize_close();
+  const auto canceled = owner->inspect_restart(*receipt);
+  ASSERT_TRUE(canceled);
+  EXPECT_EQ(canceled->receipt_view.state, LifecycleTransactionState::kCanceled);
+  state->clear_drain_resources();
+  state->progress_drains();
+  static_cast<void>(state->has_pending());
+  EXPECT_EQ(probe.cuts, 1U);
+  EXPECT_EQ(probe.releases, 1U);  // Teardown is idempotent and no callback survives the binding.
 }
 
 }  // namespace

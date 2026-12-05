@@ -290,8 +290,9 @@ TEST(RuntimeChannelBinding,
     const auto connection_deadline = std::chrono::steady_clock::now() + 2s;
     bool connected = false;
     while (std::chrono::steady_clock::now() < connection_deadline) {
-      ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = age_clock->timestamp(),
-                                             .clock_id = selection->reference_clock}));
+      ASSERT_TRUE((*binding)->poll(
+          TimePoint{.timestamp_ns = age_clock->timestamp(), .clock_id = selection->reference_clock},
+          nullptr));
       auto refreshed = publisher->update_connections();
       ASSERT_TRUE(refreshed) << runtime_error_message(refreshed.error());
       if (publisher->has_subscribers()) {
@@ -324,8 +325,9 @@ TEST(RuntimeChannelBinding,
     const auto health_deadline = std::chrono::steady_clock::now() + 2s;
     while (receiver->state().report_sequence != 2U &&
            std::chrono::steady_clock::now() < health_deadline) {
-      ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = age_clock->timestamp(),
-                                             .clock_id = selection->reference_clock}));
+      ASSERT_TRUE((*binding)->poll(
+          TimePoint{.timestamp_ns = age_clock->timestamp(), .clock_id = selection->reference_clock},
+          nullptr));
       std::this_thread::sleep_for(1ms);
     }
     ASSERT_EQ(receiver->state().report_sequence, 2U);
@@ -333,12 +335,13 @@ TEST(RuntimeChannelBinding,
     EXPECT_EQ(receiver->state().health_generation, 3U);
 
     for (std::size_t attempt = 0U; attempt < 8U; ++attempt) {
-      ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = age_clock->timestamp(),
-                                             .clock_id = selection->reference_clock}));
+      ASSERT_TRUE((*binding)->poll(
+          TimePoint{.timestamp_ns = age_clock->timestamp(), .clock_id = selection->reference_clock},
+          nullptr));
       std::this_thread::sleep_for(1ms);
     }
     RuntimeEvent blocked_event;
-    auto blocked_count = (*binding)->drain(std::span<RuntimeEvent>{&blocked_event, 1U});
+    auto blocked_count = (*binding)->drain(std::span<RuntimeEvent>{&blocked_event, 1U}, nullptr);
     ASSERT_TRUE(blocked_count);
     EXPECT_EQ(*blocked_count, 0U);
     EXPECT_TRUE((*session)->temporal_sample(first_event->port, first_event->source_sequence));
@@ -350,8 +353,10 @@ TEST(RuntimeChannelBinding,
     ASSERT_TRUE((*session)->retire_samples(sink_input, first_record));
     EXPECT_TRUE((*session)->temporal_sample(first_event->port, first_event->source_sequence));
     ASSERT_TRUE((*binding)->poll(
-        TimePoint{.timestamp_ns = age_clock->timestamp(), .clock_id = selection->reference_clock}));
-    auto still_blocked_count = (*binding)->drain(std::span<RuntimeEvent>{&blocked_event, 1U});
+        TimePoint{.timestamp_ns = age_clock->timestamp(), .clock_id = selection->reference_clock},
+        nullptr));
+    auto still_blocked_count =
+        (*binding)->drain(std::span<RuntimeEvent>{&blocked_event, 1U}, nullptr);
     ASSERT_TRUE(still_blocked_count);
     EXPECT_EQ(*still_blocked_count, 0U);
 
@@ -499,8 +504,9 @@ TEST(RuntimeChannelBinding,
     const auto replacement_connection_deadline = std::chrono::steady_clock::now() + 2s;
     bool replacement_connected = false;
     while (std::chrono::steady_clock::now() < replacement_connection_deadline) {
-      ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = age_clock->timestamp(),
-                                             .clock_id = selection->reference_clock}));
+      ASSERT_TRUE((*binding)->poll(
+          TimePoint{.timestamp_ns = age_clock->timestamp(), .clock_id = selection->reference_clock},
+          nullptr));
       ASSERT_TRUE(replacement->update_connections());
       if (replacement->has_subscribers()) {
         replacement_connected = true;
@@ -795,11 +801,11 @@ TEST(RuntimeChannelBinding, OutputSequenceSurvivesEveryCutoverAndOrderedClose) {
         EXPECT_EQ(terminal->kind, RuntimeEventKind::kInputEndOfStream);
         ASSERT_TRUE((*binding)->retire(terminal->source_sequence));
         ASSERT_TRUE((*session)->close_owner_outputs(VertexId{1U}));
-        auto terminal_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
+        auto terminal_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
         ASSERT_FALSE(terminal_poll);
         EXPECT_EQ(terminal_poll.error().code, ErrorCode::kClosed);
         RuntimeEvent duplicate;
-        auto drained = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U});
+        auto drained = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U}, nullptr);
         ASSERT_TRUE(drained);
         EXPECT_EQ(*drained, 0U);
         (*session)->cancel();
@@ -1772,78 +1778,163 @@ TEST(RuntimeChannelBinding, SourceScopedResetPurgesDownstreamReuseLastStorage) {
 // REQ: RUNTIME-017
 // REQ: RUNTIME-020
 // REQ: RUNTIME-024
+// REQ: RUNTIME-052
+// REQ: CHAN-136
 TEST(RuntimeChannelBinding, EscapedReadClaimFencesResetAndRestartBeforeMutation) {
   enum class ResetKind : std::uint8_t { kFull, kSourceScoped, kRestart };
-  for (const ResetKind kind : {ResetKind::kFull, ResetKind::kSourceScoped, ResetKind::kRestart}) {
-    SCOPED_TRACE(static_cast<std::uint32_t>(kind));
-    SessionFixture fixture;
-    auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
-    ASSERT_TRUE(session) << runtime_error_message(session.error());
-    auto binding =
-        (*session)->create_readiness_binding(VertexId{2U},
-                                             RuntimePortBindingRequest{
-                                                 .plan_generation = fixture.plan.plan_generation,
-                                                 .run_generation = 1U,
-                                                 .kind = RuntimeEventKind::kInputArrival,
-                                                 .source = make_source_id(1U),
-                                                 .source_clock = ClockId{1U},
-                                                 .reference_clock = ClockId{1U},
-                                                 .capacity = 8U,
-                                             });
-    ASSERT_TRUE(binding) << runtime_error_message(binding.error());
-    ASSERT_TRUE((*session)->refresh_connections());
-    ASSERT_TRUE((*session)->arm());
-    ASSERT_TRUE((*session)->prepare_activation(VertexId{1U}, 1U, {}));
-    ASSERT_TRUE(fixture.source.output.emit(std::int32_t{47}));
-    ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
-    auto event = wait_for_event(**session, **binding);
-    ASSERT_TRUE(event) << runtime_error_message(event.error());
-    auto temporal = (*session)->temporal_sample(event->port, event->source_sequence);
-    ASSERT_TRUE(temporal) << runtime_error_message(temporal.error());
-    const std::array records{*temporal};
-    const std::array selected{RuntimeChannelActivationSelection{
-        .port = PortId{2U},
-        .selection = {InputState::kSelected, SelectionReason::kNone},
-        .samples = records,
-        .destructive = true,
-    }};
-    ASSERT_TRUE((*session)->prepare_activation(VertexId{2U}, 1U, selected));
-    auto received = fixture.sink.input.receive();
-    ASSERT_TRUE(received) << runtime_error_message(received.error());
-    // Key setup: escape the received sample so its read claim outlives the activation boundary.
-    std::optional<Sample<std::int32_t>> escaped{std::move(*received)};
-    ASSERT_TRUE((*binding)->retire(event->source_sequence));
-    ASSERT_TRUE((*session)->retire_activation(VertexId{2U}, 1U, true));
-    (*session)->cancel();
-    ASSERT_TRUE((*session)->join());
-
-    const std::array affected{VertexId{1U}, VertexId{2U}};
-    const auto apply_reset = [&]() -> expected<void, Error> {
-      switch (kind) {
-        case ResetKind::kFull:
-          return (*session)->reset();
-        case ResetKind::kSourceScoped:
-          return (*session)->reset(VertexId{1U});
-        case ResetKind::kRestart:
-          return (*session)->commit_restart(VertexId{1U}, affected);
+  // Source --[one-slot blocking/drop-oldest, direct/HoloMQ]--> sink --escaped read claim-->
+  for (const auto& [direct, policy] : std::array{std::pair{true, QueuePolicy::kBlocking},
+                                                 std::pair{true, QueuePolicy::kDropOldest},
+                                                 std::pair{false, QueuePolicy::kBlocking},
+                                                 std::pair{false, QueuePolicy::kDropOldest}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "direct=" << direct << " policy=" << static_cast<unsigned>(policy));
+    for (const ResetKind kind : {ResetKind::kFull, ResetKind::kSourceScoped, ResetKind::kRestart}) {
+      SCOPED_TRACE(static_cast<std::uint32_t>(kind));
+      SessionFixture fixture;
+      if (direct) {
+        fixture.use_one_slot_direct_retained_delivery();
+      } else {
+        fixture.use_one_slot_blocking_transport();
       }
-      return make_unexpected(Error{ErrorCode::kProtocolError});
-    };
-    auto before = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
-    ASSERT_TRUE(before) << runtime_error_message(before.error());
-    auto fenced = apply_reset();
-    // Key assertion: all reset/restart forms are backpressured while the read claim is live.
-    ASSERT_FALSE(fenced);
-    EXPECT_EQ(fenced.error().code, ErrorCode::kBackpressured);
-    auto after = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
-    ASSERT_TRUE(after) << runtime_error_message(after.error());
-    EXPECT_EQ(after->active_generation, before->active_generation);
-    EXPECT_EQ(after->view_generation, before->view_generation);
-    EXPECT_EQ(after->producer_epoch, before->producer_epoch);
-    EXPECT_EQ(after->occupied_samples, before->occupied_samples);
+      if (policy == QueuePolicy::kDropOldest)
+        fixture.use_drop_oldest_queue_policy();
+      // Match restart-authorized plans, which materialization runs without publication credits.
+      // This fixture drives the cutovers directly instead of declaring lifecycle authority.
+      fixture.disable_publication_credits();
+      auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+      ASSERT_TRUE(session) << runtime_error_message(session.error());
+      auto binding =
+          (*session)->create_readiness_binding(VertexId{2U},
+                                               RuntimePortBindingRequest{
+                                                   .plan_generation = fixture.plan.plan_generation,
+                                                   .run_generation = 1U,
+                                                   .kind = RuntimeEventKind::kInputArrival,
+                                                   .source = make_source_id(1U),
+                                                   .source_clock = ClockId{1U},
+                                                   .reference_clock = ClockId{1U},
+                                                   .capacity = 8U,
+                                               });
+      ASSERT_TRUE(binding) << runtime_error_message(binding.error());
+      ASSERT_TRUE((*session)->refresh_connections());
+      ASSERT_TRUE((*session)->arm());
+      ASSERT_TRUE((*session)->prepare_activation(VertexId{1U}, 1U, {}));
+      ASSERT_TRUE(fixture.source.output.emit(std::int32_t{47}));
+      ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
+      auto event = wait_for_event(**session, **binding);
+      ASSERT_TRUE(event) << runtime_error_message(event.error());
+      auto temporal = (*session)->temporal_sample(event->port, event->source_sequence);
+      ASSERT_TRUE(temporal) << runtime_error_message(temporal.error());
+      const std::array records{*temporal};
+      const std::array selected{RuntimeChannelActivationSelection{
+          .port = PortId{2U},
+          .selection = {InputState::kSelected, SelectionReason::kNone},
+          .samples = records,
+          .destructive = true,
+      }};
+      ASSERT_TRUE((*session)->prepare_activation(VertexId{2U}, 1U, selected));
+      auto received = fixture.sink.input.receive();
+      ASSERT_TRUE(received) << runtime_error_message(received.error());
+      // Key setup: escape the received sample so its read claim outlives the activation boundary.
+      std::optional<Sample<std::int32_t>> escaped{std::move(*received)};
+      ASSERT_TRUE((*binding)->retire(event->source_sequence));
+      ASSERT_TRUE((*session)->retire_activation(VertexId{2U}, 1U, true));
+      (*session)->cancel();
+      ASSERT_TRUE((*session)->join());
 
-    escaped.reset();
-    ASSERT_TRUE(apply_reset());
+      const std::array affected{VertexId{1U}, VertexId{2U}};
+      const auto apply_reset = [&]() -> expected<void, Error> {
+        switch (kind) {
+          case ResetKind::kFull:
+            return (*session)->reset();
+          case ResetKind::kSourceScoped:
+            return (*session)->reset(VertexId{1U});
+          case ResetKind::kRestart:
+            return (*session)->commit_restart(VertexId{1U}, affected);
+        }
+        return make_unexpected(Error{ErrorCode::kProtocolError});
+      };
+      auto before = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
+      ASSERT_TRUE(before) << runtime_error_message(before.error());
+      auto fenced = apply_reset();
+      // Key assertion: all reset/restart forms are backpressured while the read claim is live.
+      ASSERT_FALSE(fenced);
+      EXPECT_EQ(fenced.error().code, ErrorCode::kBackpressured);
+      auto after = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
+      ASSERT_TRUE(after) << runtime_error_message(after.error());
+      EXPECT_EQ(after->active_generation, before->active_generation);
+      EXPECT_EQ(after->view_generation, before->view_generation);
+      EXPECT_EQ(after->producer_epoch, before->producer_epoch);
+      EXPECT_EQ(after->occupied_samples, before->occupied_samples);
+      EXPECT_EQ(escaped->data, 47);
+      EXPECT_EQ(escaped->metadata.sequence, event->source_sequence);
+
+      escaped.reset();
+      ASSERT_TRUE(apply_reset());
+      auto recovered_state =
+          RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
+      ASSERT_TRUE(recovered_state);
+      EXPECT_EQ(recovered_state->occupied_samples, 0U);
+      EXPECT_GT(recovered_state->producer_epoch, before->producer_epoch);
+      auto source_generation =
+          RuntimeChannelSessionTestAccess::output_active_generation(**session, PortId{1U});
+      ASSERT_TRUE(source_generation);
+      ASSERT_TRUE((*session)->refresh_connections());
+      ASSERT_TRUE((*session)->arm());
+      // More publications than the one-slot bound prove that reset returned finite read claims.
+      for (std::int32_t value = 50; value < 55; ++value) {
+        ASSERT_TRUE((*session)->prepare_activation(VertexId{1U}, *source_generation, {}));
+        auto emitted = fixture.source.output.emit(value);
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!emitted &&
+               (emitted.error().code == ErrorCode::kNotReady ||
+                emitted.error().code == ErrorCode::kBackpressured) &&
+               std::chrono::steady_clock::now() < deadline) {
+          ASSERT_TRUE((*session)->refresh_connections());
+          std::this_thread::yield();
+          emitted = fixture.source.output.emit(value);
+        }
+        ASSERT_TRUE(emitted) << runtime_error_message(emitted.error());
+        ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, *source_generation, true));
+        auto fresh_event = wait_for_event(**session, **binding);
+        ASSERT_TRUE(fresh_event) << runtime_error_message(fresh_event.error());
+        EXPECT_EQ(fresh_event->source_sequence,
+                  event->source_sequence + static_cast<std::uint64_t>(value - 49));
+        auto fresh_record =
+            (*session)->temporal_sample(fresh_event->port, fresh_event->source_sequence);
+        ASSERT_TRUE(fresh_record);
+        EXPECT_GT(fresh_record->producer_epoch, temporal->producer_epoch);
+        const std::array fresh_records{*fresh_record};
+        const std::array fresh_selection{RuntimeChannelActivationSelection{
+            .port = PortId{2U},
+            .selection = {InputState::kSelected, SelectionReason::kNone},
+            .samples = fresh_records,
+            .destructive = true,
+        }};
+        ASSERT_TRUE((*session)->prepare_activation(
+            VertexId{2U}, recovered_state->active_generation, fresh_selection));
+        {
+          auto fresh = fixture.sink.input.receive();
+          ASSERT_TRUE(fresh);
+          EXPECT_EQ(fresh->data, value);
+          EXPECT_EQ(fresh->metadata.sequence, fresh_event->source_sequence);
+        }
+        ASSERT_TRUE((*binding)->retire(fresh_event->source_sequence));
+        ASSERT_TRUE(
+            (*session)->retire_activation(VertexId{2U}, recovered_state->active_generation, true));
+        ASSERT_TRUE((*session)->retire_samples(PortId{2U}, fresh_records));
+      }
+      ASSERT_TRUE((*session)->close_owner_outputs(VertexId{1U}));
+      auto terminal = wait_for_event(**session, **binding);
+      ASSERT_TRUE(terminal) << runtime_error_message(terminal.error());
+      EXPECT_EQ(terminal->kind, RuntimeEventKind::kInputEndOfStream);
+      ASSERT_TRUE((*binding)->retire(terminal->source_sequence));
+      auto retired = (*session)->retire_terminal_input_generation(VertexId{2U});
+      ASSERT_TRUE(retired) << runtime_error_message(retired.error());
+      EXPECT_TRUE(*retired);
+      (*session)->cancel();
+      ASSERT_TRUE((*session)->join());
+    }
   }
 }
 

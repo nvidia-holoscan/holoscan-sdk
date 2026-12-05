@@ -5,6 +5,7 @@
 
 #include <holoscan/memory/tensor_storage.hpp>
 
+#include "core/domain/dlpack_metadata_cache.hpp"
 #include "core/domain/tensor_access.hpp"
 
 #include <atomic>
@@ -318,6 +319,7 @@ expected<void, Error> attach_tensor_context(Tensor& tensor, TensorShapeView shap
   dl_tensor.byte_offset = 0;
   ctx->tensor.manager_ctx = nullptr;
   ctx->tensor.deleter = nullptr;
+  detail::cache_implicit_dlpack_strides(*ctx);
 
   detail::TensorAccess::replace_context(
       tensor, std::move(ctx), detail::TensorAuthority::kLocalWritable);
@@ -562,6 +564,7 @@ expected<Tensor, Error> make_tensor(TensorShapeView shape, DLDataType dtype,
   dl_tensor.byte_offset = 0;
   ctx->tensor.manager_ctx = nullptr;
   ctx->tensor.deleter = nullptr;
+  detail::cache_implicit_dlpack_strides(*ctx);
 
   return Tensor(std::move(ctx));
 }

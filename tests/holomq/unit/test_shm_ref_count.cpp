@@ -259,19 +259,24 @@ TEST(ShmRefCountTest, RefCountSegmentCacheMapsAndRejectsOutOfRangeSlot) {
       make_device_ref_count_handle(created.owner_pid(), created.shm_ref_count_id(), 0U);
   ASSERT_TRUE(valid_handle);
 
-  const auto ref_count_mapping_or = cache.map(valid_handle);
+  const auto valid_key = holomq::ref_count_key(valid_handle);
+  ASSERT_TRUE(valid_key.has_value());
+
+  const auto ref_count_mapping_or = cache.map(valid_key.value(), 0U);
   ASSERT_TRUE(ref_count_mapping_or.has_value());
   const holomq::ShmRefCountMappingPtr& ref_count_mapping = ref_count_mapping_or.value();
   EXPECT_EQ(ref_count_mapping->table().buffer_count(), kBufferCount);
 
-  const auto cached_or = cache.map(valid_handle);
+  const auto cached_or = cache.map(valid_key.value(), 0U);
   ASSERT_TRUE(cached_or.has_value());
   EXPECT_EQ(cached_or.value(), ref_count_mapping);
 
   const holomq::BufferHandle out_of_range_handle = make_device_ref_count_handle(
       created.owner_pid(), created.shm_ref_count_id(), kBufferCount, kBufferCount + 4U);
   ASSERT_TRUE(out_of_range_handle);
-  EXPECT_FALSE(cache.map(out_of_range_handle));
+  const auto out_of_range_key = holomq::ref_count_key(out_of_range_handle);
+  ASSERT_TRUE(out_of_range_key.has_value());
+  EXPECT_FALSE(cache.map(out_of_range_key.value(), kBufferCount));
 }
 
 TEST(ShmRefCountTest, RefCountSegmentCacheConcurrentMapReturnsSameOwner) {
@@ -284,6 +289,8 @@ TEST(ShmRefCountTest, RefCountSegmentCacheConcurrentMapReturnsSameOwner) {
   const holomq::BufferHandle valid_handle =
       make_device_ref_count_handle(created.owner_pid(), created.shm_ref_count_id(), 0U);
   ASSERT_TRUE(valid_handle);
+  const auto valid_key = holomq::ref_count_key(valid_handle);
+  ASSERT_TRUE(valid_key.has_value());
 
   constexpr int kThreadCount = 8;
   std::vector<std::thread> threads;
@@ -295,7 +302,7 @@ TEST(ShmRefCountTest, RefCountSegmentCacheConcurrentMapReturnsSameOwner) {
       ready_count.fetch_add(1, std::memory_order_release);
       while (ready_count.load(std::memory_order_acquire) < kThreadCount) {
       }
-      const auto mapped_or = cache.map(valid_handle);
+      const auto mapped_or = cache.map(valid_key.value(), 0U);
       if (mapped_or.has_value()) {
         results[static_cast<std::size_t>(thread_index)] = mapped_or.value();
       }

@@ -79,10 +79,18 @@ template <typename T>
 /// length has to agree with the claimed length before either bounds the decoded span.
 [[nodiscard]] inline expected<std::size_t, Error> admitted_schema_frame(
     const InlinePayloadReceiveResult& received, const std::size_t scratch_capacity) noexcept {
-  if (received.metadata.byte_size == 0U || received.metadata.byte_size > scratch_capacity ||
-      received.payload_size != received.metadata.byte_size) {
+  if (received.metadata.byte_size == 0U) {
+    return make_unexpected(Error{ErrorCode::kProtocolError, "received schema byte size is zero"});
+  }
+  // This is also a defensive bound: the transport cannot write beyond scratch_capacity.
+  if (received.metadata.byte_size > scratch_capacity) {
     return make_unexpected(
         Error{ErrorCode::kProtocolError, "received schema byte size exceeds its package bound"});
+  }
+  if (received.payload_size != received.metadata.byte_size) {
+    return make_unexpected(
+        Error{ErrorCode::kProtocolError,
+              "received schema claimed length disagrees with received frame length"});
   }
   return expected<std::size_t, Error>{received.payload_size};
 }

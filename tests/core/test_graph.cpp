@@ -24,12 +24,15 @@
 #include <utility>
 #include <vector>
 
+#include <holoscan/core/compile.hpp>
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/graph.hpp>
+#include <holoscan/core/run.hpp>
 #include <holoscan/time/manual_clock.hpp>
 
 #include "core/graph_compiler_access.hpp"
 #include "core/operator_spec_test_access.hpp"
+#include "runtime/runtime_test_access.hpp"
 
 #include "graph_test_support.hpp"
 
@@ -339,18 +342,18 @@ class SharedCaptureOp final : public Operator<> {
   std::shared_ptr<SharedCaptureState> state_;
 };
 
-// Declares a ReadableSource (deployment-selected wake) and a SpinSource (busy-poll wake).
-// Used to verify readiness snapshot provenance and wake-requirement propagation.
+// Declares a ReadableSource (deployment-selected wake) and a ReadableSource (deployment-selected
+// wake). Used to verify readiness snapshot provenance and wake-requirement propagation.
 // Representative test: ReadinessSnapshotCarriesStableProvenanceAndWakeRequirement.
 class ReadinessOp : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
     spec.readable_source(readable, "readable");
-    spec.spin_source(spin, "spin");
+    spec.readable_source(spin, "spin");
   }
   expected<void, Error> compute(ExecutionContext&) override { return {}; }
   ReadableSource readable;
-  SpinSource spin;
+  ReadableSource spin;
 };
 
 // Declares a NotificationSource and a DoorbellSource with explicit capacity,
@@ -403,6 +406,165 @@ class ParamOp : public Operator<GraphParams> {
   Input<std::uint32_t> input;
   Output<std::uint32_t> output;
   Output<std::uint32_t> extra;
+};
+
+// Binds constructor Params unchanged for ConstructorAggregateIsTheFactoryParameterBaseline.
+class ConstructorParamOp final : public ParamOp {
+ public:
+  explicit ConstructorParamOp(GraphParams params) {
+    auto bound = detail::GraphOperatorAccess::bind(*this, std::move(params));
+    if (!bound) {
+      throw std::runtime_error(bound.error().message);
+    }
+  }
+};
+
+// REQ: GRAPH-052
+TEST(Graph, ConstructorAggregateIsTheFactoryParameterBaseline) {
+  // Key setup: capture a nondefault aggregate as the factory's sole constructor argument.
+  detail::OperatorFactoryModel<ConstructorParamOp, GraphParams> factory(GraphParams{42U});
+  // Key assertions: compilation sees the captured value as an explicit parameter baseline.
+  ASSERT_TRUE(factory.has_explicit_parameter_baseline());
+  EXPECT_EQ(static_cast<const GraphParams*>(factory.initial_parameter_value())->value, 42U);
+  auto replayed = factory.create(nullptr);
+  ASSERT_TRUE(replayed);
+  // Key assertion: replay constructs an operator with the same captured value.
+  EXPECT_EQ(static_cast<const ConstructorParamOp&>(**replayed).params().value, 42U);
+  // Key setup: replace the whole aggregate with a value distinct from the capture.
+  const GraphParams replacement{7U};
+  auto replaced = factory.clone_with_params(&replacement,
+                                            param_type_descriptor<GraphParams>().local_type_token);
+  ASSERT_TRUE(replaced);
+  // Key assertion: the explicit replacement takes precedence over the constructor capture.
+  EXPECT_EQ(static_cast<const GraphParams*>((*replaced)->initial_parameter_value())->value, 7U);
+}
+
+// Observe parameter replay through output, lifecycle stage order, and a cross-operator fact.
+// Representative test:
+// ParameterReplacementPreservesReadinessAndLifecycleAndRejectsDeclarationDrift.
+struct ReplacementProbe {
+  std::vector<std::uint32_t> outputs;
+  std::vector<LifecycleStage> stages;
+  std::uint32_t allocated_value{};
+  std::vector<std::uint32_t> fact_values;
+};
+
+// Values 100..115 drift one readiness or lifecycle property, including count and capacity.
+// Representative test:
+// ParameterReplacementPreservesReadinessAndLifecycleAndRejectsDeclarationDrift.
+class ReadinessLifecycleParamOp final : public Operator<GraphParams> {
+ public:
+  explicit ReadinessLifecycleParamOp(std::shared_ptr<ReplacementProbe> probe)
+      : probe_(std::move(probe)) {}
+  void setup(OperatorSpec& spec) override {
+    spec.output(output, "output");
+    if (params().value == 106U) {
+      spec.doorbell_source(doorbell_, "activation").capacity(1U);
+    } else if (params().value != 108U) {
+      spec.spin_source(spin_, params().value == 100U ? "other_activation" : "activation")
+          .capacity(1U)
+          .clock(params().value == 101U ? ClockKey::named("other") : ClockKey::named("clock"));
+    }
+    if (params().value == 107U)
+      spec.spin_source(extra_spin_, "extra").capacity(1U);
+    auto& lifecycle = spec.lifecycle();
+    lifecycle.stage(LifecycleStage::kAllocate, &ReadinessLifecycleParamOp::allocate);
+    if (params().value != 110U) {
+      lifecycle.stage(params().value == 111U ? LifecycleStage::kWarmUp : LifecycleStage::kArm,
+                      &ReadinessLifecycleParamOp::arm);
+    }
+    if (params().value == 112U)
+      lifecycle.stage(LifecycleStage::kDiscover, &ReadinessLifecycleParamOp::arm);
+    const auto fact_stage =
+        params().value == 103U ? LifecycleStage::kConfigure : LifecycleStage::kAllocate;
+    const LifecycleDependencyKey fact{params().value == 102U ? "holoscan.test.other"
+                                                             : "holoscan.test.ready"};
+    if (params().value == 113U) {
+      lifecycle.requires_dependency(fact_stage, fact);
+    } else if (params().value != 114U) {
+      lifecycle.produces(fact_stage, fact);
+    }
+    if (params().value == 115U)
+      lifecycle.produces(LifecycleStage::kAllocate, LifecycleDependencyKey{"holoscan.test.extra"});
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnSpin{.event = spin_}).complete_after(ComputeCalls{.limit = 1U});
+    return result;
+  }
+  LifecycleStatus allocate(LifecycleContext&) noexcept {
+    probe_->stages.push_back(LifecycleStage::kAllocate);
+    probe_->allocated_value = params().value;
+    return LifecycleStatus::kOk;
+  }
+  LifecycleStatus arm(LifecycleContext&) noexcept {
+    probe_->stages.push_back(LifecycleStage::kArm);
+    return LifecycleStatus::kOk;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return output.emit(params().value); }
+  Output<std::uint32_t> output{"output"};
+
+ private:
+  std::shared_ptr<ReplacementProbe> probe_;
+  SpinSource spin_;
+  SpinSource extra_spin_;
+  DoorbellSource doorbell_;
+};
+
+// Consume replayed output only after its allocate-stage dependency observes the source fact.
+// Representative test:
+// ParameterReplacementPreservesReadinessAndLifecycleAndRejectsDeclarationDrift.
+class ReplacementSink final : public Operator<> {
+ public:
+  explicit ReplacementSink(std::shared_ptr<ReplacementProbe> probe) : probe_(std::move(probe)) {}
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input");
+    spec.lifecycle()
+        .stage(LifecycleStage::kAllocate, &ReplacementSink::allocate)
+        .requires_dependency(LifecycleStage::kAllocate,
+                             LifecycleDependencyKey{"holoscan.test.ready"});
+  }
+  LifecycleStatus allocate(LifecycleContext&) noexcept {
+    probe_->fact_values.push_back(probe_->allocated_value);
+    return LifecycleStatus::kOk;
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(std::move(sample).error());
+    probe_->outputs.push_back(sample->data);
+    return {};
+  }
+  Input<std::uint32_t> input{"input"};
+
+ private:
+  std::shared_ptr<ReplacementProbe> probe_;
+};
+
+// Exercise counted-source capacity and sender-reference bounds through whole-aggregate replay.
+// Representative test:
+// ParameterReplacementPreservesReadinessAndLifecycleAndRejectsDeclarationDrift.
+class NotificationReplacementOp final : public Operator<GraphParams> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.notification_source(notification_, "activation")
+        .capacity(params().value == 104U ? 2U : 1U)
+        .sender_reference_capacity(params().value == 105U ? 2U : 1U);
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnNotified{.event = notification_});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+ private:
+  NotificationSource notification_;
 };
 
 // A test-only malformed candidate keeps its POD token and semantic identity but changes the
@@ -1110,6 +1272,71 @@ TEST(GraphComposition, ExceptionContextIsSanitizedBoundedAndSticky) {
   EXPECT_FALSE(diagnostic->cause);
 }
 
+// Declare either port direction with a caller-owned name to exercise admission rollback.
+// Representative test: NamesRejectUnicodeControlsAtAdmissionAndPreserveValidGraphs.
+class NamedPortAdmissionOp final : public Operator<> {
+ public:
+  NamedPortAdmissionOp(std::string name, bool input) : name_(std::move(name)), input_(input) {}
+  void setup(OperatorSpec& spec) override {
+    if (input_)
+      spec.input(input, name_);
+    else
+      spec.output(output, name_);
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<std::uint32_t> input;
+  Output<std::uint32_t> output;
+
+ private:
+  std::string name_;
+  bool input_;
+};
+
+// REQ: GRAPH-047
+TEST(GraphComposition, NamesRejectUnicodeControlsAtAdmissionAndPreserveValidGraphs) {
+  // Key setup: Place each control inside a name, away from Unicode whitespace edge checks.
+  // Graph: existing PassOp (input, output); each rejected declaration leaves it intact.
+  for (const auto* control : {"\xC2\x80", "\xC2\x85", "\xC2\x9B", "\xC2\x9F"}) {
+    const std::string name = std::string("before") + control + "after";
+    SCOPED_TRACE(name);
+    Graph graph{"name-admission"};
+    auto existing = graph.op<PassOp>("existing");
+    const auto accepted = graph.view();
+    const auto operator_error = graph_error_from([&] { (void)graph.op<PassOp>(name); });
+    EXPECT_EQ(operator_error.code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(operator_error.message, "GRAPH_OPERATOR_NAME_INVALID");
+    for (const bool input : {false, true}) {
+      SCOPED_TRACE(input);
+      const auto port_error = graph_error_from([&] {
+        (void)graph.op<NamedPortAdmissionOp>(input ? "bad-input" : "bad-output", name, input);
+      });
+      EXPECT_EQ(port_error.code, ErrorCode::kInvalidArgument);
+      EXPECT_EQ(port_error.message, "GRAPH_PORT_NAME_INVALID");
+      // Key assertion: Rejected authoring names leave the accepted graph and handles intact.
+      EXPECT_EQ(graph.view().identity(), accepted.identity());
+      EXPECT_TRUE(existing.graph_valid());
+    }
+    // Key assertion: Clock rejection also preserves identity before valid clock admission.
+    const auto clock_error =
+        graph_error_from([&] { (void)graph.add_clock<ManualClock>(name, std::int64_t{0}); });
+    EXPECT_EQ(clock_error.code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(clock_error.message, "GRAPH_CLOCK_NAME_INVALID");
+    EXPECT_EQ(graph.view().identity(), accepted.identity());
+    (void)graph.add_clock<ManualClock>("valid-clock", std::int64_t{0});
+    const std::string valid =
+        "before\xC2\xA0\xE6\x96\xB0"
+        "after";
+    (void)graph.op<NamedPortAdmissionOp>("valid-input", valid, true);
+    (void)graph.op<NamedPortAdmissionOp>("valid-output", valid, false);
+    const auto recovered = graph.view();
+    EXPECT_EQ(recovered.vertices().size(), 3U);
+    EXPECT_EQ(recovered.ports().size(), 4U);
+    ASSERT_EQ(recovered.clocks().size(), 1U);
+    EXPECT_EQ(recovered.clocks().front().key.name(), "valid-clock");
+    EXPECT_TRUE(existing.graph_valid());
+  }
+}
+
 // REQ: GRAPH-002
 // REQ: GRAPH-003
 //   operator_graph / boundary_graph
@@ -1636,6 +1863,113 @@ TEST(GraphComposition, ParameterReplacementRemapsPortsAtomicallyAndFlowHandlesRe
   EXPECT_EQ(graph.view().generation(), before_failure.generation());
   EXPECT_NO_THROW((void)flow.source());
   EXPECT_NO_THROW((void)flow.target());
+}
+
+// REQ: GRAPH-005
+// REQ: GRAPH-046
+// Graph: source --uint32--> sink; source allocate --holoscan.test.ready--> sink allocate
+TEST(GraphComposition,
+     ParameterReplacementPreservesReadinessAndLifecycleAndRejectsDeclarationDrift) {
+  // Key setup: Keep a readiness trigger, lifecycle callbacks, and a fact dependency across
+  // replacement.
+  auto probe = std::make_shared<ReplacementProbe>();
+  probe->stages.reserve(10U);
+  probe->fact_values.reserve(1U);
+  Graph graph{"readiness-lifecycle-replacement"};
+  auto sink = graph.op<ReplacementSink>("sink", probe);
+  auto source = graph.op<ReadinessLifecycleParamOp>("source", probe);
+  auto flow = graph.add_flow(source->output, sink->input);
+  graph.partition("worker").add(sink).add(source);
+  graph.set_default_clock(graph.add_clock<ManualClock>("clock"));
+  CompileOptions options;
+  options.deployment.bind_thread_placement("worker",
+                                           ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+
+  source.set_params(GraphParams{.value = 7U});
+  for (const auto value :
+       {100U, 101U, 102U, 103U, 106U, 107U, 108U, 110U, 111U, 112U, 113U, 114U, 115U}) {
+    SCOPED_TRACE(value);
+    const auto before = graph.view();
+    const auto* original = &source->output;
+    const auto canonical_before = detail::GraphCompilerAccess::canonical_snapshot(graph);
+    const Error rejected =
+        graph_error_from([&] { source.set_params(GraphParams{.value = value}); });
+    EXPECT_EQ(rejected.code, ErrorCode::kIncompatible);
+    EXPECT_EQ(rejected.message,
+              value <= 101U || (value >= 106U && value <= 108U)
+                  ? "GRAPH_PARAMETER_SOURCE_SHAPE_CHANGED"
+                  : "GRAPH_PARAMETER_LIFECYCLE_SHAPE_CHANGED");
+    // Key assertion: Failed replay preserves the original identity and executable declarations.
+    EXPECT_EQ(graph.view().identity(), before.identity());
+    EXPECT_EQ(&source->output, original);
+    EXPECT_EQ(source->params().value, 7U);
+    EXPECT_EQ(&flow.source(), &source->output);
+    EXPECT_EQ(&flow.target(), &sink->input);
+    const auto canonical_after = detail::GraphCompilerAccess::canonical_snapshot(graph);
+    // Exact graph identity pins all declaration fields; these spot checks aid failure diagnosis.
+    ASSERT_EQ(canonical_after->readiness_sources.size(), 1U);
+    EXPECT_EQ(canonical_after->readiness_sources.size(),
+              canonical_before->readiness_sources.size());
+    ASSERT_EQ(canonical_after->lifecycle_facts.size(), 2U);
+    EXPECT_EQ(canonical_after->lifecycle_facts[0].stable_name,
+              canonical_before->lifecycle_facts[0].stable_name);
+    probe->outputs.clear();
+    probe->stages.clear();
+    probe->allocated_value = 0U;
+    probe->fact_values.clear();
+    // Rejection must leave an executable original, including its readiness trigger and hooks.
+    const auto plan = detail::RuntimeTestPlanAccess::enable_direct_once(compile(graph, options));
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    auto session = run_async(plan);
+    session.wait();
+    EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+    EXPECT_EQ(probe->outputs, (std::vector<std::uint32_t>{7U}));
+    EXPECT_EQ(probe->stages,
+              (std::vector<LifecycleStage>{LifecycleStage::kAllocate, LifecycleStage::kArm}));
+    EXPECT_EQ(probe->fact_values, (std::vector<std::uint32_t>{7U}));
+  }
+  probe->outputs.clear();
+  probe->stages.clear();
+  probe->fact_values.clear();
+  probe->allocated_value = 0U;
+  source.set_params(GraphParams{.value = 9U});
+  EXPECT_EQ(&flow.source(), &source->output);
+  EXPECT_EQ(&flow.target(), &sink->input);
+  const auto plan = detail::RuntimeTestPlanAccess::enable_direct_once(compile(graph, options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto session = run_async(plan);
+  session.wait();
+  EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+  EXPECT_EQ(probe->outputs, (std::vector<std::uint32_t>{9U}));
+  EXPECT_EQ(probe->fact_values, (std::vector<std::uint32_t>{9U}));
+  EXPECT_EQ(probe->stages,
+            (std::vector<LifecycleStage>{LifecycleStage::kAllocate, LifecycleStage::kArm}));
+  // Counted bounds use a single Notification declaration. Runtime direct triggers admit one source
+  // per Operator, so capacity drift does not add an unused source to the executable Spin fixture.
+  Graph counted{"counted-readiness-replacement"};
+  auto notification = counted.op<NotificationReplacementOp>("notification");
+  counted.set_default_clock(counted.add_clock<ManualClock>("clock"));
+  notification.set_params(GraphParams{.value = 7U});
+  for (const auto value : {104U, 105U}) {
+    SCOPED_TRACE(value);
+    const auto before = counted.view();
+    const auto error =
+        graph_error_from([&] { notification.set_params(GraphParams{.value = value}); });
+    EXPECT_EQ(error.code, ErrorCode::kIncompatible);
+    EXPECT_EQ(error.message, "GRAPH_PARAMETER_SOURCE_SHAPE_CHANGED");
+    EXPECT_EQ(counted.view().identity(), before.identity());
+    EXPECT_EQ(notification->params().value, 7U);
+    const auto frozen = detail::GraphCompilerAccess::canonical_snapshot(counted);
+    ASSERT_EQ(frozen->readiness_sources.size(), 1U);
+    EXPECT_EQ(frozen->readiness_sources.front().requested_capacity, 1U);
+    EXPECT_EQ(frozen->readiness_sources.front().requested_sender_reference_capacity, 1U);
+    const auto preserved = compile(counted);
+    ASSERT_TRUE(preserved.ok()) << preserved.json();
+  }
+  notification.set_params(GraphParams{.value = 9U});
+  const auto replaced = compile(counted);
+  EXPECT_TRUE(replaced.ok()) << replaced.json();
+  EXPECT_EQ(notification->params().value, 9U);
 }
 
 // REQ: GRAPH-005
@@ -3043,12 +3377,13 @@ TEST(GraphComposition, CompoundMutationFaultsRollbackEveryLogicalCommit) {
 
 // REQ: GRAPH-009
 // REQ: GRAPH-019
+// REQ: GRAPH-050
 //   graph
 //   `-- ready(ReadinessOp)
 //       |-- readable(ReadableSource)
-//       `-- spin(SpinSource)
+//       `-- spin(ReadableSource)
 TEST(GraphComposition, ReadinessSnapshotCarriesStableProvenanceAndWakeRequirement) {
-  // Key setup: Capture deployment-selected and busy-poll readiness sources from one Operator.
+  // Key setup: Capture two independently declared readable sources from one Operator.
   Graph graph;
   auto op = graph.op<ReadinessOp>("ready");
   (void)op;
@@ -3062,11 +3397,12 @@ TEST(GraphComposition, ReadinessSnapshotCarriesStableProvenanceAndWakeRequiremen
   EXPECT_EQ(view.readiness_sources()[0].wake_requirement,
             ReadinessWakeRequirement::kDeploymentSelected);
   EXPECT_EQ(view.readiness_sources()[1].wake_requirement,
-            ReadinessWakeRequirement::kBusyPollRequired);
+            ReadinessWakeRequirement::kDeploymentSelected);
 }
 
 // REQ: GRAPH-009
 // REQ: GRAPH-019
+// REQ: GRAPH-050
 //   graph
 //   `-- counted(CountedReadinessOp)
 //       |-- notification(NotificationSource)

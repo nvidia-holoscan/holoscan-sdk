@@ -4,6 +4,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <holoscan/time/realtime_clock.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -72,6 +73,9 @@ TEST(CompilePhysicalPlanArtifact, NormalizesEmptyLargeAndMalformedJsonWithoutOut
 // REQ: COMPILE-096
 // REQ: COMPILE-099
 // REQ: COMPILE-100
+// REQ: COMPILE-125
+// REQ: COMPILE-130
+// REQ: COMPILE-137
 TEST(CompilePhysicalPlanArtifact, SupportThreadAffinityIsCanonicalAndFailsClosed) {
   const ThreadPlacement affinity{
       .affinity = CPUAffinity{3U, 7U},
@@ -308,6 +312,7 @@ static_assert(std::is_trivially_copyable_v<OperatorCompletionPlanRecord>);
 // The pointer-free value record participates in plan equality by all three semantic fields.
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompilePhysicalPlanArtifact, OperatorCompletionRecordEqualityIncludesOwnerKindAndLimit) {
   const OperatorCompletionPlanRecord baseline = completion_rule(3U, PlanGenerationId{7U}, 11U);
   EXPECT_EQ(baseline, completion_rule(3U, PlanGenerationId{7U}, 11U));
@@ -329,6 +334,7 @@ TEST(CompilePhysicalPlanArtifact, OperatorCompletionRecordEqualityIncludesOwnerK
 // canonical JSON and plan identity without extending the temporal-record v1 schema.
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompilePhysicalPlanArtifact, SerializesOperatorCompletionRulesCanonically) {
   auto rule_free = physical_artifact_state();
   const auto rule_free_finalized = finalize_plan_artifact(rule_free);
@@ -372,6 +378,7 @@ TEST(CompilePhysicalPlanArtifact, SerializesOperatorCompletionRulesCanonically) 
 // unique and canonical, and each rule must have exactly one matching authored source trigger.
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompilePhysicalPlanArtifact, RejectsMalformedOperatorCompletionRulesBeforeSerialization) {
   const auto expect_rejection = [](auto mutate) {
     auto candidate = physical_artifact_state();
@@ -436,6 +443,7 @@ TEST(CompilePhysicalPlanArtifact, RejectsMalformedOperatorCompletionRulesBeforeS
 // the trigger family, and be both referenced and materialized.
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 TEST(CompilePhysicalPlanArtifact, RejectsMalformedCompletionReadinessSourceBeforeSerialization) {
   const auto expect_rejection = [](auto mutate) {
     auto candidate = physical_artifact_state();
@@ -1834,7 +1842,7 @@ TEST(CompilePhysicalPlanManifest, DeduplicatesSharedServiceCapacityProjection) {
   manifest.requested_profile = Profile::kStandard;
   manifest.effective_graph_profile = Profile::kStandard;
   manifest.profile_policy_id = profile_policy_id_v1();
-  manifest.plan_schema_version = "holoscan.execution_plan.private.v9";
+  manifest.plan_schema_version = "holoscan.execution_plan.private.v14";
   manifest.runtime_abi_version = "holoscan.runtime_abi.v1";
   manifest.target_triple = std::string(compile_target_triple());
 
@@ -1874,6 +1882,141 @@ TEST(CompilePhysicalPlanManifest, DeduplicatesSharedServiceCapacityProjection) {
                                    item.strategy_id == "holoscan.runtime.channel_service_attach/v1";
                           }),
             1);
+}
+
+class ArtifactConditionSource final : public Operator<> {
+ public:
+  explicit ArtifactConditionSource(bool omit_period = false) : omit_period_(omit_period) {}
+  static inline unsigned evaluations{};
+  static inline unsigned lifecycle_calls{};
+  static inline unsigned computes{};
+
+  void setup(OperatorSpec& spec) override {
+    spec.lifecycle().stage(LifecycleStage::kConfigure, &ArtifactConditionSource::configure);
+  }
+  Contract contract() const override {
+    using namespace std::chrono_literals;
+    ConditionOptions options{.poll_period = 1ms, .invocation_budget = 1us};
+    if (omit_period_)
+      options.poll_period.reset();
+    return Contract{}.trigger(
+        OnCondition{condition("ready", &ArtifactConditionSource::ready, options),
+                    ConditionFiring::kRisingEdge});
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    ++computes;
+    return {};
+  }
+
+ private:
+  expected<bool, Error> ready() const noexcept {
+    ++evaluations;
+    return true;
+  }
+  LifecycleStatus configure(LifecycleContext&) noexcept {
+    ++lifecycle_calls;
+    return LifecycleStatus::kOk;
+  }
+  bool omit_period_{};
+};
+
+// REQ: COMPILE-128
+// REQ: COMPILE-135
+TEST(CompilePhysicalPlanArtifact, RejectsMalformedConditionBeforeSerialization) {
+  using namespace std::chrono_literals;
+  ArtifactConditionSource::evaluations = 0U;
+  ArtifactConditionSource::lifecycle_calls = 0U;
+  ArtifactConditionSource::computes = 0U;
+  Graph graph{"condition-artifact-shapes"};
+  graph.op<ArtifactConditionSource>("condition");
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const ExecutionPlan plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto baseline = ExecutionPlanAccess::retain(plan);
+  ASSERT_TRUE(baseline);
+  ASSERT_EQ(baseline->readiness.size(), 1U);
+  ASSERT_EQ(baseline->readiness.front().kind, ReadinessSourceKind::kCondition);
+  ASSERT_TRUE(baseline->readiness.front().condition);
+  auto valid = *baseline;
+  valid.json.clear();
+  ASSERT_TRUE(finalize_plan_artifact(valid));
+  EXPECT_FALSE(valid.json.empty());
+
+  const auto expect_rejection = [&](std::string_view label, auto mutate) {
+    SCOPED_TRACE(label);
+    auto candidate = *baseline;
+    candidate.json.clear();
+    mutate(candidate.readiness.front());
+    const auto finalized = finalize_plan_artifact(candidate);
+    EXPECT_FALSE(finalized);
+    if (!finalized) {
+      EXPECT_EQ(finalized.error().code, ErrorCode::kInvalidArgument);
+      EXPECT_EQ(finalized.error().message, "CONDITION_PLAN_RECORD_INVALID");
+    }
+    EXPECT_TRUE(candidate.json.empty());
+  };
+  expect_rejection("missing Condition", [](auto& row) { row.condition.reset(); });
+  expect_rejection("spurious Condition",
+                   [](auto& row) { row.kind = ReadinessSourceKind::kReadable; });
+  expect_rejection("unknown firing",
+                   [](auto& row) { row.condition->firing = unknown_enum<ConditionFiring>(); });
+  expect_rejection("invalid budget",
+                   [](auto& row) { row.condition->options.invocation_budget = 0ns; });
+  expect_rejection("invalid period", [](auto& row) { row.condition->options.poll_period = 0ns; });
+  expect_rejection("invalid overrun limit",
+                   [](auto& row) { row.condition->options.max_consecutive_overruns = 0U; });
+  expect_rejection("missing name", [](auto& row) { row.condition->name.clear(); });
+  expect_rejection("resource without type", [](auto& row) { row.condition->resource = "backend"; });
+  expect_rejection("type without resource",
+                   [](auto& row) { row.condition->resource_type = "holoscan.test.RecordBackend"; });
+  expect_rejection("flag with resource", [](auto& row) {
+    row.condition->resource = "backend";
+    row.condition->resource_type = "holoscan.test.RecordBackend";
+    row.condition->external_flag = true;
+  });
+  expect_rejection("contradictory name", [](auto& row) { row.condition->name = "other"; });
+  expect_rejection("wrong Condition binding family",
+                   [](auto& row) { row.binding.family = ReadinessBindingFamily::kFD; });
+  expect_rejection("native Condition with external supply",
+                   [](auto& row) { row.binding.supply = BindingSupply::kExternalRequired; });
+  expect_rejection("flag Condition with operator supply",
+                   [](auto& row) { row.condition->external_flag = true; });
+  expect_rejection("orphan Condition binding family", [](auto& row) {
+    row.kind = ReadinessSourceKind::kReadable;
+    row.condition.reset();
+  });
+  EXPECT_EQ(ArtifactConditionSource::evaluations, 0U);
+  EXPECT_EQ(ArtifactConditionSource::lifecycle_calls, 0U);
+  EXPECT_EQ(ArtifactConditionSource::computes, 0U);
+}
+
+// REQ: COMPILE-132
+TEST(CompilePhysicalPlanArtifact, RetainsRejectedConditionPlacementDiagnostics) {
+  ArtifactConditionSource::evaluations = 0U;
+  ArtifactConditionSource::lifecycle_calls = 0U;
+  ArtifactConditionSource::computes = 0U;
+  Graph graph{"rejected-condition-artifact"};
+  graph.op<ArtifactConditionSource>("condition", true);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const auto plan = compile(graph);
+  ASSERT_FALSE(plan.ok());
+  ASSERT_TRUE(std::ranges::any_of(plan.diagnostics(), [](const auto& diagnostic) {
+    return diagnostic.token == "CONDITION_POLL_PLACEMENT_INVALID";
+  })) << plan.json();
+  const auto baseline = ExecutionPlanAccess::retain(plan);
+  ASSERT_TRUE(baseline);
+  ASSERT_EQ(baseline->readiness.size(), 1U);
+  ASSERT_TRUE(baseline->readiness.front().condition);
+  EXPECT_FALSE(baseline->readiness.front().condition->options.poll_period);
+  auto retained = *baseline;
+  retained.json.clear();
+  const auto finalized = finalize_plan_artifact(retained);
+  ASSERT_TRUE(finalized) << finalized.error().message;
+  EXPECT_EQ(retained.json, plan.json());
+  EXPECT_NE(retained.json.find("CONDITION_POLL_PLACEMENT_INVALID"), std::string::npos);
+  EXPECT_EQ(ArtifactConditionSource::evaluations, 0U);
+  EXPECT_EQ(ArtifactConditionSource::lifecycle_calls, 0U);
+  EXPECT_EQ(ArtifactConditionSource::computes, 0U);
 }
 
 }  // namespace

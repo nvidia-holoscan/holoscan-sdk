@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "../compiler/cuda_execution_plan_validation.hpp"
 #include "../compiler/execution_plan_state.hpp"
 #include "runtime_tensor_output_pool.hpp"
 #include "runtime_tensor_resource_materialization.hpp"

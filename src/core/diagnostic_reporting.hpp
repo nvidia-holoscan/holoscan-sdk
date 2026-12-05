@@ -32,15 +32,15 @@ void report_automatic_diagnostic(LogLevel severity, const Report& report) noexce
 }  // namespace holoscan::detail
 
 #if HOLOSCAN_LOG_ACTIVE_LEVEL <= HOLOSCAN_LOG_LEVEL_ERROR
-#define HOLOSCAN_LOG_AUTOMATIC_ERROR(...)                                         \
-  ::holoscan::detail::report_automatic_diagnostic(                                \
-      ::holoscan::LogLevel::ERROR,                                                \
-      [&, diagnostic_log_location = std::source_location::current()] {            \
-        ::holoscan::Logger::log(diagnostic_log_location.file_name(),              \
-                                static_cast<int>(diagnostic_log_location.line()), \
-                                diagnostic_log_location.function_name(),          \
-                                ::holoscan::LogLevel::ERROR,                      \
-                                __VA_ARGS__);                                     \
+#define HOLOSCAN_LOG_AUTOMATIC_ERROR(...)                                                    \
+  ::holoscan::detail::report_automatic_diagnostic(                                           \
+      static_cast<::holoscan::LogLevel>(HOLOSCAN_LOG_LEVEL_ERROR),                           \
+      [&, diagnostic_log_location = std::source_location::current()] {                       \
+        ::holoscan::Logger::log(diagnostic_log_location.file_name(),                         \
+                                static_cast<int>(diagnostic_log_location.line()),            \
+                                diagnostic_log_location.function_name(),                     \
+                                static_cast<::holoscan::LogLevel>(HOLOSCAN_LOG_LEVEL_ERROR), \
+                                __VA_ARGS__);                                                \
       })
 #else
 #define HOLOSCAN_LOG_AUTOMATIC_ERROR(...) (void)0

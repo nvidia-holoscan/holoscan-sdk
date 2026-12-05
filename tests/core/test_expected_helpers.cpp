@@ -495,6 +495,7 @@ static_assert(HOLOSCAN_HAS_TRY_EXPR == 0,
 // REQ: EXPECTED-027
 // REQ: EXPECTED-028
 // REQ: EXPECTED-031
+// REQ: EXPECTED-036
 // REQ: COMPILE-051
 // REQ: COMPILE-068
 // REQ: COMPILE-069
@@ -504,6 +505,8 @@ static_assert(HOLOSCAN_HAS_TRY_EXPR == 0,
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
 // REQ: RUNTIME-027
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
@@ -515,6 +518,10 @@ static_assert(HOLOSCAN_HAS_TRY_EXPR == 0,
 // REQ: COMPILE-093
 // REQ: COMPILE-094
 // REQ: COMPILE-102
+// REQ: EXPECTED-038
+// REQ: COMPILE-136
+// REQ: EXPECTED-037
+// REQ: EXPECTED-039
 TEST(StructuralDiagnosticRegistry, OwnsUniqueStableTokensAndTypedSchemas) {
   using detail::DiagnosticPayloadField;
   using detail::DiagnosticSeverity;
@@ -1065,6 +1072,10 @@ TEST(StructuralDiagnosticRegistry, OwnsUniqueStableTokensAndTypedSchemas) {
        "SPIN_UNPLACED",
        DiagnosticSeverity::kError,
        detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kConditionPollPlacementInvalid,
+       "CONDITION_POLL_PLACEMENT_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
       {StructuralDiagnosticId::kPartitionResourceRealizationFailed,
        "PARTITION_RESOURCE_REALIZATION_FAILED",
        DiagnosticSeverity::kError,
@@ -1484,6 +1495,10 @@ TEST(StructuralDiagnosticRegistry, OwnsUniqueStableTokensAndTypedSchemas) {
        {}},
       {StructuralDiagnosticId::kRuntimeLaneDispatchInvalid,
        "RUNTIME_LANE_DISPATCH_INVALID",
+       DiagnosticSeverity::kError,
+       {}},
+      {StructuralDiagnosticId::kRuntimeLaneGPUResidentWaitFailed,
+       "RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED",
        DiagnosticSeverity::kError,
        {}},
       {StructuralDiagnosticId::kRuntimeLaneJoinFailed,
@@ -1922,6 +1937,7 @@ TEST(StructuralDiagnosticRegistry, OwnsUniqueStableTokensAndTypedSchemas) {
                            DiagnosticPayloadField::kOwnerGeneration>},
       // REQ: CONTRACT-020
       // REQ: CONTRACT-024
+      // REQ: CONTRACT-034
       {StructuralDiagnosticId::kOperatorCompletionPlacementUnsupported,
        "OPERATOR_COMPLETION_PLACEMENT_UNSUPPORTED",
        DiagnosticSeverity::kError,
@@ -2335,6 +2351,18 @@ TEST(StructuralDiagnosticRegistry, OwnsUniqueStableTokensAndTypedSchemas) {
        DiagnosticSeverity::kError,
        diagnostic_fields_v<DiagnosticPayloadField::kAffectedObject,
                            DiagnosticPayloadField::kAffectedRegion>},
+      {StructuralDiagnosticId::kCUDAGraphGPUResidentExecutionFailed,
+       "CUDA_GRAPH_GPU_RESIDENT_EXECUTION_FAILED",
+       DiagnosticSeverity::kError,
+       {}},
+      {StructuralDiagnosticId::kCUDAGraphGPUResidentLazyLoading,
+       "CUDA_GRAPH_GPU_RESIDENT_LAZY_LOADING",
+       DiagnosticSeverity::kWarning,
+       {}},
+      {StructuralDiagnosticId::kCUDAGraphGPUResidentFallback,
+       "CUDA_GRAPH_GPU_RESIDENT_FALLBACK",
+       DiagnosticSeverity::kWarning,
+       {}},
       {StructuralDiagnosticId::kCUDAGraphRuntimeQuiesceFailed,
        "CUDA_GRAPH_RUNTIME_QUIESCE_FAILED",
        DiagnosticSeverity::kError,
@@ -2446,6 +2474,122 @@ TEST(StructuralDiagnosticRegistry, OwnsUniqueStableTokensAndTypedSchemas) {
        "CHANNEL_SCHEMA_DESCRIPTOR_ENVELOPE_CAPACITY_EXCEEDED",
        DiagnosticSeverity::kError,
        detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPortContractUnresolved,
+       "PORT_CONTRACT_UNRESOLVED",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields |
+           diagnostic_fields_v<DiagnosticPayloadField::kRequiredEvidence,
+                               DiagnosticPayloadField::kObservedEvidence>},
+      {StructuralDiagnosticId::kPortContractRelaxed,
+       "PORT_CONTRACT_RELAXED",
+       DiagnosticSeverity::kWarning,
+       detail::kCompileLoweringCommonFields |
+           diagnostic_fields_v<DiagnosticPayloadField::kRequiredEvidence,
+                               DiagnosticPayloadField::kObservedEvidence>},
+      {StructuralDiagnosticId::kMissingEvidencePolicyInvalid,
+       "MISSING_EVIDENCE_POLICY_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPortContractCheckerLimit,
+       "PORT_CONTRACT_CHECKER_LIMIT",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields |
+           diagnostic_fields_v<DiagnosticPayloadField::kRequiredEvidence,
+                               DiagnosticPayloadField::kObservedEvidence>},
+      {StructuralDiagnosticId::kPhysicalTensorDtypeDerivationInvalid,
+       "PHYSICAL_TENSOR_DTYPE_DERIVATION_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalTensorDtypeDependencyInvalid,
+       "PHYSICAL_TENSOR_DTYPE_DEPENDENCY_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalTensorDtypeParameterMutabilityInvalid,
+       "PHYSICAL_TENSOR_DTYPE_PARAMETER_MUTABILITY_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalTensorDtypeParameterTypeInvalid,
+       "PHYSICAL_TENSOR_DTYPE_PARAMETER_TYPE_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalTensorDtypeMappingInvalid,
+       "PHYSICAL_TENSOR_DTYPE_MAPPING_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalTensorDtypeValueInvalid,
+       "PHYSICAL_TENSOR_DTYPE_VALUE_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalTensorDtypeContractConflict,
+       "PHYSICAL_TENSOR_DTYPE_CONTRACT_CONFLICT",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kTensorDtypeDerivationPlanInvalid,
+       "TENSOR_DTYPE_DERIVATION_PLAN_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPortContractPreservationConflict,
+       "PORT_CONTRACT_PRESERVATION_CONFLICT",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields |
+           diagnostic_fields_v<DiagnosticPayloadField::kRequiredEvidence,
+                               DiagnosticPayloadField::kObservedEvidence>},
+      {StructuralDiagnosticId::kPhysicalFieldDerivationInvalid,
+       "PHYSICAL_FIELD_DERIVATION_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalFieldDependencyInvalid,
+       "PHYSICAL_FIELD_DEPENDENCY_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalFieldParameterMutabilityInvalid,
+       "PHYSICAL_FIELD_PARAMETER_MUTABILITY_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalFieldParameterTypeInvalid,
+       "PHYSICAL_FIELD_PARAMETER_TYPE_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalFieldMappingInvalid,
+       "PHYSICAL_FIELD_MAPPING_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalFieldValueInvalid,
+       "PHYSICAL_FIELD_VALUE_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPhysicalFieldContractConflict,
+       "PHYSICAL_FIELD_CONTRACT_CONFLICT",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPortContractFieldMismatch,
+       "PORT_CONTRACT_FIELD_MISMATCH",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields |
+           diagnostic_fields_v<DiagnosticPayloadField::kRequiredEvidence,
+                               DiagnosticPayloadField::kObservedEvidence>},
+      {StructuralDiagnosticId::kPortContractLifecycleCrossProcessUnsupported,
+       "PORT_CONTRACT_LIFECYCLE_CROSS_PROCESS_UNSUPPORTED",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields |
+           diagnostic_fields_v<DiagnosticPayloadField::kRequiredEvidence,
+                               DiagnosticPayloadField::kObservedEvidence>},
+      {StructuralDiagnosticId::kPortTensorBindNotAuthorized,
+       "PORT_TENSOR_BIND_NOT_AUTHORIZED",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPortTensorBindingInvalid,
+       "PORT_TENSOR_BINDING_INVALID",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPortTensorBindingConflict,
+       "PORT_TENSOR_BINDING_CONFLICT",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
+      {StructuralDiagnosticId::kPortContractBindingMismatch,
+       "PORT_CONTRACT_BINDING_MISMATCH",
+       DiagnosticSeverity::kError,
+       detail::kCompileLoweringCommonFields},
   });
 
   static_assert(detail::structural_diagnostic_registry_is_unique());
@@ -2497,6 +2641,48 @@ TEST(StructuralDiagnosticRegistry, OwnsUniqueStableTokensAndTypedSchemas) {
   EXPECT_FALSE(detail::requires_field(*install_failed, DiagnosticPayloadField::kSignal));
   EXPECT_TRUE(detail::requires_field(*escalated, DiagnosticPayloadField::kSignal));
   EXPECT_TRUE(detail::requires_field(*escalated, DiagnosticPayloadField::kOccurrence));
+}
+
+// REQ: EXPECTED-036
+// REQ: EXPECTED-038
+// REQ: EXPECTED-037
+// REQ: EXPECTED-039
+TEST(StructuralDiagnosticRegistry, SpinAndConditionRetainDistinctShippedDiagnosticIdentities) {
+  using detail::StructuralDiagnosticId;
+  EXPECT_EQ(detail::kStructuralDiagnosticRegistry.size(), 455U);
+  EXPECT_EQ(static_cast<std::uint32_t>(StructuralDiagnosticId::kSpinUnplaced), 103U);
+  const auto* spin = detail::find_structural_diagnostic(StructuralDiagnosticId::kSpinUnplaced);
+  ASSERT_NE(spin, nullptr);
+  EXPECT_EQ(spin->token, "SPIN_UNPLACED");
+  EXPECT_EQ(spin->severity, detail::DiagnosticSeverity::kError);
+  EXPECT_EQ(spin->required_fields, detail::kCompileLoweringCommonFields);
+  EXPECT_EQ(detail::diagnostic_id("SPIN_UNPLACED"), DiagnosticId{103U});
+  EXPECT_EQ(detail::find_structural_diagnostic(static_cast<StructuralDiagnosticId>(0U)), nullptr);
+  EXPECT_EQ(detail::find_structural_diagnostic(StructuralDiagnosticId::kCount), nullptr);
+  EXPECT_EQ(detail::diagnostic_id(""), DiagnosticId{});
+  EXPECT_EQ(
+      static_cast<std::uint32_t>(StructuralDiagnosticId::kSchemaDescriptorEnvelopeCapacityExceeded),
+      424U);
+  EXPECT_EQ(detail::diagnostic_id("CHANNEL_SCHEMA_DESCRIPTOR_ENVELOPE_CAPACITY_EXCEEDED"),
+            DiagnosticId{424U});
+  EXPECT_EQ(detail::diagnostic_id("PORT_CONTRACT_UNRESOLVED"), DiagnosticId{425U});
+  EXPECT_EQ(detail::diagnostic_id("MISSING_EVIDENCE_POLICY_INVALID"), DiagnosticId{427U});
+  EXPECT_EQ(detail::diagnostic_id("MISSING_PORT_EVIDENCE_POLICY_INVALID"), DiagnosticId{});
+  const auto* condition =
+      detail::find_structural_diagnostic(StructuralDiagnosticId::kConditionPollPlacementInvalid);
+  ASSERT_NE(condition, nullptr);
+  EXPECT_EQ(condition->severity, detail::DiagnosticSeverity::kError);
+  EXPECT_EQ(condition->required_fields, detail::kCompileLoweringCommonFields);
+  EXPECT_EQ(detail::diagnostic_id("CONDITION_POLL_PLACEMENT_INVALID"), DiagnosticId{451U});
+  EXPECT_EQ(detail::diagnostic_id("CUDA_GRAPH_GPU_RESIDENT_FALLBACK"), DiagnosticId{452U});
+  EXPECT_EQ(detail::diagnostic_id("CUDA_GRAPH_GPU_RESIDENT_LAZY_LOADING"), DiagnosticId{453U});
+  EXPECT_EQ(detail::diagnostic_id("CUDA_GRAPH_GPU_RESIDENT_EXECUTION_FAILED"), DiagnosticId{454U});
+  EXPECT_EQ(detail::diagnostic_id("RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED"), DiagnosticId{455U});
+  for (const auto& descriptor : detail::kStructuralDiagnosticRegistry) {
+    EXPECT_NE(static_cast<std::uint32_t>(descriptor.id), 0U);
+    EXPECT_LE(static_cast<std::uint32_t>(descriptor.id), 455U);
+    EXPECT_FALSE(descriptor.token.empty());
+  }
 }
 
 }  // namespace

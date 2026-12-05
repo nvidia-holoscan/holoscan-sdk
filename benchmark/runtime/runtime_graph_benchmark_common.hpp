@@ -61,6 +61,7 @@ enum class SupportThreadRole : std::uint8_t {
   kController = 0,
   kChannelPump = 1,
   kNotificationDriver = 2,
+  kPublisherMaintenance = 3,
 };
 
 struct SupportThreadBinding {
@@ -342,6 +343,8 @@ class PreinitializedTensorStorage final : public TensorMemoryReference {
       return "channel_pump";
     case SupportThreadRole::kNotificationDriver:
       return "notification_driver";
+    case SupportThreadRole::kPublisherMaintenance:
+      return "publisher_maintenance";
   }
   return "unknown";
 }
@@ -372,6 +375,10 @@ class BenchmarkSupportThreadControl final : public detail::RuntimeSupportThreadC
     }
     return make_unexpected(
         Error{ErrorCode::kInvalidArgument, "unknown Runtime support-thread role"});
+  }
+
+  [[nodiscard]] expected<void, Error> enter_publisher_maintenance() override {
+    return enter_role(SupportThreadRole::kPublisherMaintenance);
   }
 
   [[nodiscard]] expected<void, Error> enter_notification_driver() {
@@ -804,6 +811,8 @@ inline void emit_runtime_diagnostics(std::ostream& output,
       return "channel_pump";
     case detail::RuntimeThreadUsageRole::kNotificationDriver:
       return "notification_driver";
+    case detail::RuntimeThreadUsageRole::kPublisherMaintenance:
+      return "publisher_maintenance";
     case detail::RuntimeThreadUsageRole::kCount:
       break;
   }

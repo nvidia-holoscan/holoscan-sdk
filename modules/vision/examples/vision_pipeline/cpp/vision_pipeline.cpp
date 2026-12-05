@@ -262,6 +262,10 @@ class PipelineSource final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
     spec.output(image, "image")
+        .produces_field(holoscan::schema::ImageFields::encoding,
+                        {holoscan::schema::ImageEncoding_RGB8})
+        .produces_field(holoscan::schema::ImageFields::color_space,
+                        {holoscan::schema::ColorSpace_SRGB})
         .tensor_field(holoscan::schema::ImageTensorFields::data)
         .produces_tensor(holoscan::TensorOutputSpec{
             .representation = kImageTensorRepresentation,

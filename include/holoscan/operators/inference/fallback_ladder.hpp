@@ -56,6 +56,8 @@ enum class FallbackReason : uint8_t {
   kNonTrtBackend,
   /// `parallel_inference=true` was requested but a sequential dispatch kind was selected.
   kParallelRequestedSerialSelected,
+  /// Host-resident model outputs (`output_on_cuda=false`) with more than one model.
+  kHostOutputs,
 };
 
 /// @brief Log severity a fallback step is emitted at. Informational degradations (the config is
@@ -89,6 +91,8 @@ inline const char* reason_key(FallbackReason reason) {
       return "J_NON_TRT_BACKEND";
     case FallbackReason::kParallelRequestedSerialSelected:
       return "K_PARALLEL_REQUESTED_SERIAL_SELECTED";
+    case FallbackReason::kHostOutputs:
+      return "L_HOST_OUTPUTS";
     case FallbackReason::kNone:
     default:
       return "NONE";
@@ -96,11 +100,12 @@ inline const char* reason_key(FallbackReason reason) {
 }
 
 /// @brief Default severity for a reason: most rungs warn; informational-only rungs (blocking
-/// stream swap, host inputs, non-TRT backend) inform.
+/// stream swap, host inputs, host outputs, non-TRT backend) inform.
 inline FallbackSeverity default_severity(FallbackReason reason) {
   switch (reason) {
     case FallbackReason::kBlockingStreamSwapped:
     case FallbackReason::kHostInputs:
+    case FallbackReason::kHostOutputs:
     case FallbackReason::kNonTrtBackend:
       return FallbackSeverity::kInfo;
     default:
@@ -200,6 +205,7 @@ struct FallbackContext {
   std::string backend{"trt"};
   std::map<std::string, std::string> backend_map;
   bool input_on_cuda = true;
+  bool output_on_cuda = true;
   bool dynamic_input_dims = false;
   bool parallel_inference = true;
   bool enable_cuda_graphs = true;
@@ -290,9 +296,9 @@ inline std::vector<std::string> chained_pairs(
  *    emit one log block per rung (see emit_fallback_decision()).
  *
  * Rung order (see the README table): the static eligibility blockers (non-TRT backend, host
- * inputs, chained models) -> stream pool insufficiency -> kDynParFast + graphs with no green
- * context -> too few green-context partitions -> a summary warning that parallelism was
- * requested but not obtained.
+ * inputs, multi-model host outputs, chained models) -> stream pool insufficiency -> kDynParFast +
+ * graphs with no green context -> too few green-context partitions -> a summary warning that
+ * parallelism was requested but not obtained.
  *
  * @param ctx Operator configuration plus resolved resource capabilities.
  * @return The final safe dispatch configuration and the full degradation chain.
@@ -312,18 +318,20 @@ inline FallbackDecision resolve_dispatch_with_fallback(const FallbackContext& ct
                                               ctx.backend,
                                               ctx.backend_map,
                                               ctx.input_on_cuda,
+                                              ctx.output_on_cuda,
                                               ctx.dynamic_input_dims,
                                               ctx.parallel_inference);
   decision.fast_single_model_name = selection.fast_single_model_name;
 
-  // What it WOULD have resolved to with every static blocker removed (all-TRT, device inputs, no
-  // chaining) — this is the "requested" side of the log line for cases H/I/J.
+  // What it WOULD have resolved to with every static blocker removed (all-TRT, device inputs and
+  // outputs, no chaining) — this is the "requested" side of the log line for cases H/I/J/L.
   const auto ideal = select_dispatch_kind(ctx.model_path_map,
                                           {},
                                           {},
                                           "trt",
                                           {},
                                           /*input_on_cuda=*/true,
+                                          /*output_on_cuda=*/true,
                                           ctx.dynamic_input_dims,
                                           ctx.parallel_inference)
                          .kind;
@@ -339,8 +347,8 @@ inline FallbackDecision resolve_dispatch_with_fallback(const FallbackContext& ct
   bool green_isolation_available = ctx.green_context_pool_present;
 
   if (selection.kind == DispatchKind::kStandard) {
-    // Static eligibility blockers: non-TRT backend, host inputs, chained models. All are
-    // reported (a config can trip several), and all land on kStandard.
+    // Static eligibility blockers: non-TRT backend, host inputs, multi-model host outputs, chained
+    // models. All are reported (a config can trip several), and all land on kStandard.
     const auto offenders = detail::non_trt_models(ctx.model_path_map, ctx.backend, ctx.backend_map);
     if (!offenders.empty()) {
       FallbackStep step;
@@ -366,6 +374,22 @@ inline FallbackDecision resolve_dispatch_with_fallback(const FallbackContext& ct
           "fast paths disabled — host inputs require kStandard staging (the fast paths dispatch "
           "straight to TensorRT on the caller's stream and never stage host<->device buffers)";
       step.fix = "set input_on_cuda=true and feed device-resident tensors";
+      decision.chain.push_back(step);
+    }
+    if (!ctx.output_on_cuda && n_models > 1U) {
+      FallbackStep step;
+      step.reason = FallbackReason::kHostOutputs;
+      step.from = ideal;
+      step.to = DispatchKind::kStandard;
+      step.from_protection = decision.primary_protection;
+      step.severity = default_severity(step.reason);
+      step.reason_detail =
+          "multi-model fast paths disabled — host model outputs require kStandard staging (the "
+          "multi-model fast paths dispatch straight to TensorRT on the caller's stream and never "
+          "copy device outputs into the host output buffers)";
+      step.fix =
+          "set output_on_cuda=true; transmit_on_cuda=false still emits host tensors from device "
+          "model outputs";
       decision.chain.push_back(step);
     }
     const auto pairs = detail::chained_pairs(ctx.input_map, ctx.output_map);

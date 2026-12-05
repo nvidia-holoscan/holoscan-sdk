@@ -14,8 +14,6 @@
 #include <memory>
 #include <utility>
 
-#include <sys/stat.h>
-
 namespace holomq {
 
 namespace {
@@ -74,26 +72,27 @@ auto HostBackingSegmentCache::attach(const std::uint64_t owner_pid, const std::u
       }
     }
 
-    SharedMemory shm(ShmHostBufferPoolMemory::shm_name(owner_pid, shm_pool_id), false);
+    SharedMemory shm =
+        SharedMemory::open(ShmHostBufferPoolMemory::shm_name(owner_pid, shm_pool_id));
     if (!shm) {
-      HOLOMQ_LOG_ERROR("host backing segment attach failed: shm_open failed");
+      HOLOMQ_LOG_ERROR("host backing segment attach failed: {}", shm.error().message());
       return std::nullopt;
     }
 
-    struct ::stat st{};
-    if (::fstat(shm.fd_get(), &st) != 0 || st.st_size <= 0) {
-      HOLOMQ_LOG_ERROR("host backing segment attach failed: fstat failed");
+    std::uint64_t segment_bytes = 0U;
+    if (!shm.size_bytes(&segment_bytes)) {
+      HOLOMQ_LOG_ERROR("host backing segment size failed: {}", shm.error().message());
       return std::nullopt;
     }
 
-    const std::size_t mapped_size = static_cast<std::size_t>(st.st_size);
+    const std::size_t mapped_size = static_cast<std::size_t>(segment_bytes);
     if (mapped_size < expected_size_bytes) {
       HOLOMQ_LOG_ERROR("host backing segment attach failed: segment smaller than expected size");
       return std::nullopt;
     }
 
-    if (!shm.map(mapped_size)) {
-      HOLOMQ_LOG_ERROR("host backing segment attach failed: mmap failed");
+    if (!shm.map_and_seal(mapped_size)) {
+      HOLOMQ_LOG_ERROR("host backing segment mapping failed: {}", shm.error().message());
       return std::nullopt;
     }
 

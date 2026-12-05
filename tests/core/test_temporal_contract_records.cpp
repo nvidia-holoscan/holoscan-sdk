@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -14,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <holoscan/core/temporal_contract_records.hpp>
+#include "../../src/core/source_id_internal.hpp"
 
 namespace holoscan::test {
 namespace {
@@ -65,7 +69,11 @@ template <typename Enum>
 // REQ: CONTRACT-015
 // REQ: CONTRACT-020
 // REQ: CONTRACT-023
+// REQ: CONTRACT-027
+// REQ: CONTRACT-036
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
+// REQ: CONTRACT-037
 TEST(TemporalContractRecords, SerializationMatchesVersionedCanonicalGolden) {
   // Key setup: minimal contract with zero edges; two independent calls must produce byte-identical
   //            output, confirming that serialization is deterministic.
@@ -93,13 +101,139 @@ TEST(TemporalContractRecords, SerializationMatchesVersionedCanonicalGolden) {
       "\"predicate\":null,\"max_start_delay_ns\":null,\"violation\":null,\"provenance\":{"
       "\"source\":\"operator.contract\",\"declaration_order\":0}},\"edges\":[]}";
   EXPECT_EQ(*first, kExpected);
+  EXPECT_EQ(first->find("\"condition\":"), std::string::npos);
   // Operator completion is a separate physical-plan record family. A candidate count key must
   // not silently extend or version-skew the temporal-record artifact.
   EXPECT_EQ(first->find("\"count\""), std::string::npos);
 }
 
 // REQ: CONTRACT-015
+// REQ: CONTRACT-036
+// REQ: CONTRACT-029
+// REQ: CONTRACT-037
+TEST(TemporalContractRecords, PriorAggregatePrefixAndConditionPreserveVersionTwo) {
+  // This pre-Condition positional aggregate prefix must continue to compile unchanged.
+  const ContractRecord legacy{kTemporalRecordVersion, "legacy"};
+  EXPECT_EQ(legacy.version, 2U);
+  EXPECT_EQ(legacy.operator_name, "legacy");
+  EXPECT_FALSE(legacy.condition);
+  static_assert(static_cast<unsigned>(TemporalRecordTriggerKind::kSpin) == 6U);
+  static_assert(static_cast<unsigned>(TemporalRecordTriggerKind::kPredicate) == 9U);
+  static_assert(static_cast<unsigned>(TemporalRecordTriggerKind::kCondition) == 10U);
+  auto condition = any_input_contract();
+  condition.trigger = TemporalRecordTriggerKind::kCondition;
+  condition.trigger_pins.clear();
+  condition.trigger_source = detail::make_source_id(1U);
+  condition.source_provenance = "operator.condition";
+  condition.condition = ConditionRecord{
+      .name = "ready",
+      .options = {.invocation_budget = std::chrono::microseconds{1}},
+      .firing = ConditionFiring::kRisingEdge,
+  };
+  const auto bytes = serialize_temporal_records(condition, {});
+  ASSERT_TRUE(bytes) << bytes.error().message;
+  EXPECT_NE(bytes->find("\"version\":2"), std::string::npos);
+  EXPECT_NE(bytes->find("\"condition\":{\"name\":\"ready\""), std::string::npos);
+}
+
+// REQ: CONTRACT-015
+// REQ: CONTRACT-025
+TEST(TemporalContractRecords, RuntimeMultibyteTextPreservesCanonicalSerialization) {
+  // Key setup: Place multibyte UTF-8 in public record identities and provenance.
+  constexpr std::array suffixes{"\xC2\xA0",
+                                "\xDF\xBF",
+                                "\xE0\xA0\x80",
+                                "\xED\x9F\xBF",
+                                "\xEE\x80\x80",
+                                "\xF0\x90\x80\x80",
+                                "\xF4\x8F\xBF\xBF"};
+  for (const auto* suffix : suffixes) {
+    auto contract = any_input_contract();
+    contract.operator_name = "op-";
+    contract.operator_name.append(suffix);
+    contract.trigger_pins[0].input_name = "in-";
+    contract.trigger_pins[0].input_name.append(suffix);
+    contract.provenance.source = "author-";
+    contract.provenance.source.append(suffix);
+    auto edge = exact_edge(contract.trigger_pins[0].input_name, 1U);
+    edge.missing = TemporalRecordMissingKind::kSkip;
+    const std::vector edges{std::move(edge)};
+
+    const auto first = serialize_temporal_records(contract, edges);
+    ASSERT_TRUE(first) << first.error().message;
+    const auto second = serialize_temporal_records(contract, edges);
+    ASSERT_TRUE(second) << second.error().message;
+    // Key assertion: Equivalent records retain deterministic canonical bytes.
+    EXPECT_EQ(*first, *second);
+    EXPECT_NE(first->find("\"operator_name\":\"" + contract.operator_name + "\""),
+              std::string::npos);
+    EXPECT_NE(first->find("\"input_name\":\"" + edges[0].input_name + "\""), std::string::npos);
+    EXPECT_NE(first->find("\"source\":\"" + contract.provenance.source + "\""), std::string::npos);
+  }
+}
+
+// REQ: CONTRACT-015
+// REQ: CONTRACT-025
+TEST(TemporalContractRecords, MalformedTextRejectsWithoutContaminatingLaterSerialization) {
+  // Key setup: Mutate one text field at a time while retaining a known valid record set.
+  constexpr std::array malformed{std::string_view{"\xC2"},
+                                 std::string_view{"\xE0\xA0"},
+                                 std::string_view{"\xF0\x90\x80"},
+                                 std::string_view{"\xC0\xAF"},
+                                 std::string_view{"\xE0\x80\xAF"},
+                                 std::string_view{"\xF0\x80\x80\xAF"},
+                                 std::string_view{"\xED\xA0\x80"},
+                                 std::string_view{"\xF4\x90\x80\x80"},
+                                 std::string_view{"\xF5\x80\x80\x80"},
+                                 std::string_view{"\x80"},
+                                 std::string_view{"\xE2(\xA1"},
+                                 std::string_view{"\n"},
+                                 std::string_view{"\x7F"},
+                                 std::string_view{"\xC2\x80"},
+                                 std::string_view{"\xC2\x9B"},
+                                 std::string_view{"\xC2\x9F"},
+                                 std::string_view{"a\0b", 3U}};
+  const auto valid_contract = any_input_contract();
+  auto valid_edge = exact_edge("in", 1U);
+  valid_edge.missing = TemporalRecordMissingKind::kSkip;
+  const std::vector valid_edges{std::move(valid_edge)};
+  const auto canonical = serialize_temporal_records(valid_contract, valid_edges);
+  ASSERT_TRUE(canonical);
+  for (std::size_t field = 0U; field < 3U; ++field) {
+    SCOPED_TRACE(field);
+    for (const auto bytes : malformed) {
+      SCOPED_TRACE(testing::PrintToString(std::string{bytes}));
+      auto contract = valid_contract;
+      auto edges = valid_edges;
+      if (field == 0U) {
+        contract.operator_name.assign(bytes);
+      } else if (field == 1U) {
+        contract.trigger_pins[0].input_name.assign(bytes);
+      } else {
+        edges[0].provenance.source.assign(bytes);
+      }
+      const auto rejected = serialize_temporal_records(contract, edges);
+      ASSERT_FALSE(rejected);
+      // Key assertion: Each rejected text field leaves subsequent valid serialization unchanged.
+      EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+      constexpr std::array expected_messages{
+          "contract operator name must be valid UTF-8 without control characters",
+          "trigger pin input name must be valid UTF-8 without control characters",
+          "edge requires stable UTF-8 provenance"};
+      EXPECT_EQ(rejected.error().message, expected_messages[field]);
+
+      const auto recovered = serialize_temporal_records(valid_contract, valid_edges);
+      ASSERT_TRUE(recovered);
+      EXPECT_EQ(*recovered, *canonical);
+    }
+  }
+}
+
+// REQ: CONTRACT-015
 // REQ: CONTRACT-023
+// REQ: CONTRACT-027
+// REQ: CONTRACT-036
+// REQ: CONTRACT-037
 TEST(TemporalContractRecords, RejectsLegacyVersionOneContractAndEdge) {
   auto contract = any_input_contract();
   contract.version = 1U;
@@ -591,5 +725,205 @@ TEST(TemporalContractRecords, PresenceSetRequiresMissingOnlyForFailureCapableEdg
   EXPECT_TRUE(serialize_temporal_records(aligned, std::vector{first, second, extra}).has_value());
 }
 
+// REQ: CONTRACT-015
+TEST(TemporalContractRecords, ConditionRecordsRejectMalformedClosedShapes) {
+  using namespace std::chrono_literals;
+  auto baseline = any_input_contract();
+  baseline.trigger = TemporalRecordTriggerKind::kCondition;
+  baseline.trigger_pins.clear();
+  baseline.trigger_source = detail::make_source_id(1U);
+  baseline.source_provenance = "operator.contract";
+  baseline.condition = ConditionRecord{
+      .name = "ready",
+      .options = {.poll_period = 1ms, .invocation_budget = 1us},
+      .firing = ConditionFiring::kRisingEdge,
+  };
+
+  // Operator member, resource member and external flag are three distinct closed shapes.
+  // Rising-edge zero and both valid period representations must survive serialization.
+  for (const unsigned receiver : {0U, 1U, 2U}) {
+    for (const auto firing : {ConditionFiring::kRisingEdge, ConditionFiring::kLevelTriggered}) {
+      for (const bool declared_period : {false, true}) {
+        auto valid = baseline;
+        if (receiver == 1U) {
+          valid.condition->resource = "backend";
+          valid.condition->resource_type = "holoscan.test.RecordBackend";
+        }
+        valid.condition->external_flag = receiver == 2U;
+        valid.condition->firing = firing;
+        if (!declared_period) {
+          valid.condition->options.poll_period.reset();
+        }
+        const auto checked = validate_temporal_record(valid);
+        ASSERT_TRUE(checked) << checked.error().message;
+        const auto serialized = serialize_temporal_records(valid, {});
+        ASSERT_TRUE(serialized) << serialized.error().message;
+        EXPECT_NE(serialized->find("\"source_provenance\":\"operator.contract\""),
+                  std::string::npos);
+      }
+    }
+  }
+
+  const auto expect_rejection = [&](std::string_view label, auto mutate) {
+    SCOPED_TRACE(label);
+    auto candidate = baseline;
+    mutate(candidate);
+    const auto checked = validate_temporal_record(candidate);
+    EXPECT_FALSE(checked);
+    if (!checked) {
+      EXPECT_EQ(checked.error().code, ErrorCode::kInvalidArgument);
+    }
+    EXPECT_FALSE(serialize_temporal_records(candidate, {}));
+  };
+  expect_rejection("missing Condition", [](auto& row) { row.condition.reset(); });
+  expect_rejection("spurious Condition",
+                   [](auto& row) { row.trigger = TemporalRecordTriggerKind::kNotified; });
+  expect_rejection("unknown firing",
+                   [](auto& row) { row.condition->firing = unknown_enum<ConditionFiring>(); });
+  expect_rejection("invalid budget",
+                   [](auto& row) { row.condition->options.invocation_budget = 0ns; });
+  expect_rejection("invalid period", [](auto& row) { row.condition->options.poll_period = 0ns; });
+  expect_rejection("invalid overrun limit",
+                   [](auto& row) { row.condition->options.max_consecutive_overruns = 0U; });
+  expect_rejection("missing name", [](auto& row) { row.condition->name.clear(); });
+  expect_rejection("invalid version", [](auto& row) { row.version = 0U; });
+  expect_rejection("missing source", [](auto& row) { row.trigger_source = {}; });
+  expect_rejection("missing source provenance", [](auto& row) { row.source_provenance.clear(); });
+  expect_rejection("missing contract provenance", [](auto& row) { row.provenance.source.clear(); });
+  expect_rejection("resource without type", [](auto& row) { row.condition->resource = "backend"; });
+  expect_rejection("type without resource",
+                   [](auto& row) { row.condition->resource_type = "holoscan.test.RecordBackend"; });
+  expect_rejection("flag with resource", [](auto& row) {
+    row.condition->resource = "backend";
+    row.condition->resource_type = "holoscan.test.RecordBackend";
+    row.condition->external_flag = true;
+  });
+}
+
+// REQ: CONTRACT-025
+TEST(TemporalContractRecords, ConditionIdentitiesRejectC1AndPreserveValidUtf8) {
+  using namespace std::chrono_literals;
+  auto baseline = any_input_contract();
+  baseline.trigger = TemporalRecordTriggerKind::kCondition;
+  baseline.trigger_pins.clear();
+  baseline.trigger_source = detail::make_source_id(1U);
+  baseline.source_provenance = "operator.contract";
+  baseline.condition = ConditionRecord{
+      .name = "ready",
+      .options = {.poll_period = 1ms, .invocation_budget = 1us},
+      .firing = ConditionFiring::kRisingEdge,
+      .resource = "backend",
+      .resource_type = "holoscan.test.RecordBackend",
+  };
+  ASSERT_TRUE(validate_temporal_record(baseline));
+  const auto canonical = serialize_temporal_records(baseline, {});
+  ASSERT_TRUE(canonical) << canonical.error().message;
+  constexpr std::array fields{
+      &ConditionRecord::name, &ConditionRecord::resource, &ConditionRecord::resource_type};
+  for (unsigned code_point = 0x80U; code_point <= 0x9fU; ++code_point) {
+    SCOPED_TRACE(code_point);
+    for (std::size_t field = 0; field < fields.size(); ++field) {
+      SCOPED_TRACE(field);
+      auto invalid = baseline;
+      invalid.condition.value().*fields[field] = std::string("before-") + static_cast<char>(0xc2U) +
+                                                 static_cast<char>(code_point) + "-after";
+      const auto checked = validate_temporal_record(invalid);
+      EXPECT_FALSE(checked);
+      if (!checked) {
+        EXPECT_EQ(checked.error().code, ErrorCode::kInvalidArgument);
+      }
+      const auto serialized = serialize_temporal_records(invalid, {});
+      EXPECT_FALSE(serialized);
+      if (!serialized) {
+        EXPECT_EQ(serialized.error().code, ErrorCode::kInvalidArgument);
+      }
+    }
+  }
+  for (const std::string_view identity : {"ready-~",
+                                          "ready-\xc2\xa0",
+                                          "ready-\xc3\xa9",
+                                          "ready-\xe2\x82\xac",
+                                          "ready-\xf0\x9f\x98\x80"}) {
+    for (const auto field : fields) {
+      auto valid = baseline;
+      valid.condition.value().*field = identity;
+      ASSERT_TRUE(validate_temporal_record(valid));
+      const auto serialized = serialize_temporal_records(valid, {});
+      ASSERT_TRUE(serialized) << serialized.error().message;
+      EXPECT_NE(serialized.value().find(identity), std::string::npos);
+    }
+  }
+  const auto recovered = serialize_temporal_records(baseline, {});
+  ASSERT_TRUE(recovered) << recovered.error().message;
+  EXPECT_EQ(recovered.value(), canonical.value());
+}
+
 }  // namespace
+// REQ: CONTRACT-015
+// REQ: CONTRACT-015
+// REQ: CONTRACT-029
+TEST(TemporalContractRecords, SpinAndConditionRetainDistinctClosedRecordShapes) {
+  using namespace std::chrono_literals;
+  auto spin = any_input_contract();
+  spin.trigger = TemporalRecordTriggerKind::kSpin;
+  spin.trigger_pins.clear();
+  spin.trigger_source = detail::make_source_id(1U);
+  spin.source_provenance = "operator.spin";
+  ASSERT_TRUE(validate_temporal_record(spin));
+  const auto first = serialize_temporal_records(spin, {});
+  const auto second = serialize_temporal_records(spin, {});
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(*first, *second);
+  EXPECT_NE(first->find("\"trigger\":\"spin\""), std::string::npos);
+
+  auto condition = spin;
+  condition.trigger = TemporalRecordTriggerKind::kCondition;
+  condition.condition = ConditionRecord{
+      .name = "ready",
+      .options = {.poll_period = 1ms, .invocation_budget = 1us},
+      .firing = ConditionFiring::kRisingEdge,
+  };
+  ASSERT_TRUE(validate_temporal_record(condition));
+  ASSERT_TRUE(serialize_temporal_records(condition, {}));
+  const auto expect_rejection = [](const ContractRecord& candidate) {
+    const auto checked = validate_temporal_record(candidate);
+    EXPECT_FALSE(checked);
+    if (!checked) {
+      EXPECT_EQ(checked.error().code, ErrorCode::kInvalidArgument);
+    }
+    EXPECT_FALSE(serialize_temporal_records(candidate, {}));
+  };
+  auto mixed = condition;
+  mixed.trigger = TemporalRecordTriggerKind::kSpin;
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.trigger = TemporalRecordTriggerKind::kCondition;
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.trigger_input = "not-a-Spin-input";
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.period_ns = 1;
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.phase = TimePoint{1, ClockId{1U}};
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.trigger_clock = {.is_default = false, .name = "not-a-Spin-trigger-clock"};
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.operator_name.clear();
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.trigger_source = {};
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.source_provenance.clear();
+  expect_rejection(mixed);
+  mixed = spin;
+  mixed.trigger = unknown_enum<TemporalRecordTriggerKind>();
+  expect_rejection(mixed);
+}
+
 }  // namespace holoscan::test

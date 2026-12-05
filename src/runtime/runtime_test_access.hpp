@@ -50,6 +50,8 @@ class RuntimeTestPlanAccess {
     kReadinessSource,
     kReadinessClock,
     kEdge,
+    // Lifecycle transaction capacity, which closed-island derivation never admits.
+    kLifecycleCapacity,
   };
 
   /// @brief Identify one deliberately malformed lifecycle record used by startup tests.
@@ -267,6 +269,17 @@ class RuntimeTestPlanAccess {
     return ExecutionPlanAccess::make(std::move(state));
   }
 
+  /// Copy one accepted plan with a cold native-resource lifecycle observer/fault.
+  [[nodiscard]] static ExecutionPlan with_resource_lifecycle_test_control(
+      const ExecutionPlan& plan, std::shared_ptr<RuntimeResourceLifecycleTestControl> control) {
+    const auto source = ExecutionPlanAccess::retain(plan);
+    if (!source || !control)
+      return {};
+    auto state = std::make_shared<ExecutionPlanState>(*source);
+    state->executable_factories.test_resource_lifecycle_control = std::move(control);
+    return ExecutionPlanAccess::make(std::move(state));
+  }
+
   /// @brief Copy one accepted plan and attach one non-installed Runtime binding factory.
   [[nodiscard]] static ExecutionPlan with_port_binding_factory(
       const ExecutionPlan& plan, std::shared_ptr<RuntimePortBindingFactory> factory) {
@@ -470,6 +483,18 @@ class RuntimeTestPlanAccess {
     return ExecutionPlanAccess::make(std::move(state));
   }
 
+  /// Attach a nonblocking, preallocated observer of actual native descriptor waits.
+  [[nodiscard]] static ExecutionPlan with_external_wait_observer(
+      const ExecutionPlan& plan, std::shared_ptr<RuntimeExternalWaitObserver> observer) {
+    const auto source = ExecutionPlanAccess::retain(plan);
+    if (!source) {
+      return {};
+    }
+    auto state = std::make_shared<ExecutionPlanState>(*source);
+    state->executable_factories.test_external_wait_observer = std::move(observer);
+    return ExecutionPlanAccess::make(std::move(state));
+  }
+
   /// @brief Copy one plan and replace the cap on an owner's long park.
   /// @param plan Source plan whose immutable state is copied.
   /// @param cap Positive cap; tests lower it to keep fallback scans, or raise it so a missed wake
@@ -641,6 +666,9 @@ class RuntimeTestPlanAccess {
       case ClosedIslandMutation::kEdge:
         record.edge = {};
         break;
+      case ClosedIslandMutation::kLifecycleCapacity:
+        state->lifecycle_transaction_capacity = LifecycleTransactionCapacityPlanRecord{};
+        break;
     }
     return ExecutionPlanAccess::make(std::move(state));
   }
@@ -712,6 +740,27 @@ class RuntimeTestPlanAccess {
     return ExecutionPlanAccess::make(std::move(state));
   }
 
+  static ExecutionPlan with_continuation_capacity_control(
+      const ExecutionPlan& plan, std::shared_ptr<RuntimeContinuationCapacityTestControl> control) {
+    const auto source = ExecutionPlanAccess::retain(plan);
+    if (!source || !control)
+      return {};
+    auto state = std::make_shared<ExecutionPlanState>(*source);
+    state->executable_factories.test_continuation_capacity_control = std::move(control);
+    return ExecutionPlanAccess::make(std::move(state));
+  }
+
+  /// @brief Hold an opted-in continuation owner before its next readiness scan.
+  static ExecutionPlan with_continuation_scan_control(
+      const ExecutionPlan& plan, std::shared_ptr<RuntimeContinuationScanTestControl> control) {
+    const auto source = ExecutionPlanAccess::retain(plan);
+    if (!source || !control)
+      return {};
+    auto state = std::make_shared<ExecutionPlanState>(*source);
+    state->executable_factories.test_continuation_scan_control = std::move(control);
+    return ExecutionPlanAccess::make(std::move(state));
+  }
+
   /// @brief Copy one injected plan and hold a singleton partition before Dispatcher selection.
   [[nodiscard]] static ExecutionPlan enable_pre_dispatch_interleaving(
       const ExecutionPlan& plan, std::shared_ptr<RuntimePreDispatchTestControl> control) {
@@ -743,6 +792,18 @@ class RuntimeTestPlanAccess {
     }
     auto state = std::make_shared<ExecutionPlanState>(*source);
     state->executable_factories.test_late_readiness_drain_control = std::move(control);
+    return ExecutionPlanAccess::make(std::move(state));
+  }
+
+  /// @brief Copy one plan and hold accepted callback failure before managed cause publication.
+  [[nodiscard]] static ExecutionPlan with_callback_failure_test_control(
+      const ExecutionPlan& plan, std::shared_ptr<RuntimeCallbackFailureTestControl> control) {
+    const auto source = ExecutionPlanAccess::retain(plan);
+    if (!source || !control) {
+      return {};
+    }
+    auto state = std::make_shared<ExecutionPlanState>(*source);
+    state->executable_factories.test_callback_failure_control = std::move(control);
     return ExecutionPlanAccess::make(std::move(state));
   }
 

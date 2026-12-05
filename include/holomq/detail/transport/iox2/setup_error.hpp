@@ -118,6 +118,9 @@ namespace holomq::detail::transport {
       return make_setup_error(holomq::ErrorCode::kResourceExhausted,
                               "publish-subscribe service node capacity is exhausted");
     case IoxError::HangsInCreation:
+      return make_setup_error(holomq::ErrorCode::kNotReady,
+                              "publish-subscribe service stayed in creation or retirement past "
+                              "the backend creation timeout (iceoryx2 HangsInCreation)");
     case IoxError::IsMarkedForDestruction:
       return make_setup_error(holomq::ErrorCode::kNotReady,
                               "publish-subscribe service is transitioning; retry later");
@@ -227,6 +230,9 @@ namespace holomq::detail::transport {
       return make_setup_error(holomq::ErrorCode::kResourceExhausted,
                               "event service node capacity is exhausted");
     case IoxError::OpenHangsInCreation:
+      return make_setup_error(holomq::ErrorCode::kNotReady,
+                              "event service stayed in creation or retirement past the backend "
+                              "creation timeout (iceoryx2 OpenHangsInCreation)");
     case IoxError::OpenIsMarkedForDestruction:
     case IoxError::CreateIsBeingCreatedByAnotherInstance:
     case IoxError::CreateAlreadyExists:
@@ -248,6 +254,11 @@ namespace holomq::detail::transport {
     case IoxError::OpenDoesNotExist:
     case IoxError::OpenServiceInCorruptedState:
     case IoxError::OpenIsMarkedForDestruction:
+    // File removal changes the static-storage permissions before unlinking it. An opener
+    // holding that inode can mistake removal for unfinished creation until its backend timeout.
+    // Reopening starts from the current pathname; a genuinely unfinished service still exhausts
+    // the bounded attempt limit.
+    case IoxError::OpenHangsInCreation:
     case IoxError::CreateServiceInCorruptedState:
     case IoxError::CreateOldConnectionsStillActive:
       return true;

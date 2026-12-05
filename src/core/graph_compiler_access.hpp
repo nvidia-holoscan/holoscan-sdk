@@ -34,6 +34,8 @@ struct PendingOperatorFactory {
   std::optional<std::size_t> root_operator_index;
   std::shared_ptr<const ParameterInputEvidenceState> parameter_input_evidence;
   std::vector<ExecutableLocalEnumPortRecord> local_enum_ports;
+  std::shared_ptr<const void> authoring_registration;
+  std::vector<std::shared_ptr<const ResourceDeclarationDescriptor>> resource_bindings;
 };
 
 }  // namespace graph_compiler_access_detail
@@ -138,12 +140,24 @@ class GraphCompilerAccess {
                                 state->embedded_operator_mappings_.size());
       for (std::size_t index = 0U; index < state->operators_.size(); ++index) {
         const auto& op = state->operators_[index];
-        pending_operators.push_back(graph_compiler_access_detail::PendingOperatorFactory{
-            op.vertex, op.factory, index, op.parameter_input_evidence, {}});
+        pending_operators.push_back(
+            graph_compiler_access_detail::PendingOperatorFactory{op.vertex,
+                                                                 op.factory,
+                                                                 index,
+                                                                 op.parameter_input_evidence,
+                                                                 {},
+                                                                 op.handle_identity,
+                                                                 op.resource_bindings});
       }
       for (const auto& mapping : state->embedded_operator_mappings_) {
-        pending_operators.push_back(graph_compiler_access_detail::PendingOperatorFactory{
-            mapping.vertex, mapping.factory, std::nullopt, mapping.parameter_input_evidence, {}});
+        pending_operators.push_back(
+            graph_compiler_access_detail::PendingOperatorFactory{mapping.vertex,
+                                                                 mapping.factory,
+                                                                 std::nullopt,
+                                                                 mapping.parameter_input_evidence,
+                                                                 {},
+                                                                 mapping.authoring_registration,
+                                                                 mapping.resource_bindings});
       }
       for (auto& pending : pending_operators) {
         for (const auto& port : state->ports_) {
@@ -245,6 +259,8 @@ class GraphCompilerAccess {
           .lifecycle_callbacks = std::move(lifecycle_callbacks),
           .root_operator_index = pending.root_operator_index,
           .local_enum_ports = std::move(pending.local_enum_ports),
+          .authoring_registration = std::move(pending.authoring_registration),
+          .resource_bindings = std::move(pending.resource_bindings),
       });
     }
     std::ranges::sort(result.operators, [](const auto& lhs, const auto& rhs) {

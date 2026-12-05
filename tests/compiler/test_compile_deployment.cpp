@@ -221,6 +221,9 @@ TEST(CompileDeployment, RejectsForbiddenCpuAndPartialMaskInRestrictedCgroup) {
 // REQ: COMPILE-096
 // REQ: COMPILE-099
 // REQ: COMPILE-100
+// REQ: COMPILE-125
+// REQ: COMPILE-130
+// REQ: COMPILE-137
 TEST(CompileDeployment, LowersSupportThreadAffinityWithOneCanonicalAffinityOnlyContract) {
   Graph graph{"support-thread-affinity"};
   (void)graph.op<test::CompileTestOperator>("operator");
@@ -263,6 +266,8 @@ TEST(CompileDeployment, LowersSupportThreadAffinityWithOneCanonicalAffinityOnlyC
 
 // REQ: COMPILE-096
 // REQ: COMPILE-099
+// REQ: COMPILE-130
+// REQ: COMPILE-137
 TEST(CompileDeployment, PublicSupportThreadAffinityRetainsAcceptedPlanEvidenceAndIdentity) {
 #if defined(__linux__)
   const auto compiling_thread = detail::LinuxThreadController::snapshot();
@@ -313,6 +318,8 @@ TEST(CompileDeployment, PublicSupportThreadAffinityRetainsAcceptedPlanEvidenceAn
 
 // REQ: COMPILE-096
 // REQ: COMPILE-099
+// REQ: COMPILE-130
+// REQ: COMPILE-137
 TEST(CompileDeployment, RejectsConflictingControllerAndSolePartitionAffinity) {
 #if defined(__linux__)
   const auto compiling_thread = detail::LinuxThreadController::snapshot();
@@ -359,6 +366,8 @@ TEST(CompileDeployment, RejectsConflictingControllerAndSolePartitionAffinity) {
 
 // REQ: COMPILE-096
 // REQ: COMPILE-099
+// REQ: COMPILE-130
+// REQ: COMPILE-137
 TEST(CompileDeployment, RejectsInvalidDuplicateAndUnavailableSupportThreadAffinity) {
   Graph graph{"invalid-support-thread-affinity"};
   (void)graph.op<test::CompileTestOperator>("operator");
@@ -433,6 +442,8 @@ TEST(CompileDeployment, RejectsInvalidDuplicateAndUnavailableSupportThreadAffini
 
 // REQ: COMPILE-096
 // REQ: COMPILE-099
+// REQ: COMPILE-130
+// REQ: COMPILE-137
 TEST(CompileDeployment, RetainsDistinctSupportThreadRoleDiagnostics) {
   Graph empty_graph{"distinct-empty-support-thread-affinity"};
   (void)empty_graph.op<test::CompileTestOperator>("operator");
@@ -492,6 +503,8 @@ TEST(CompileDeployment, RetainsDistinctSupportThreadRoleDiagnostics) {
 
 // REQ: COMPILE-096
 // REQ: COMPILE-099
+// REQ: COMPILE-130
+// REQ: COMPILE-137
 TEST(CompileDeployment, PublishesActionableSupportThreadAffinityFailureWithoutChangingToken) {
   Graph graph{"invalid-support-thread-affinity-detail"};
   (void)graph.op<test::CompileTestOperator>("operator");
@@ -538,6 +551,143 @@ TEST(CompileDeployment, ResolvesExactManualPartitionPlacement) {
   EXPECT_EQ(placement.disposition, PlanDisposition::kAccepted);
   ASSERT_EQ(plan.execution_lanes().size(), 1U);
   EXPECT_EQ(plan.execution_lanes().front().partition, placement.partition);
+}
+
+// REQ: COMPILE-101
+TEST(CompileDeployment, AdmitsNeutralPlacementWithoutClaimingOsConstraints) {
+  for (const auto wake_mode : {WakeMode::kSleepingWaitset, WakeMode::kBusyPoll}) {
+    for (const auto failure_policy :
+         {ProbeFailurePolicy::kWarnAndRecordFallback, ProbeFailurePolicy::kFailAdmission}) {
+      Graph graph{"neutral-partition-placement"};
+      const auto op = graph.op<test::CompileTestOperator>("operator");
+      graph.partition("worker").add(op);
+      CompileOptions options;
+      options.deployment.bind_thread_placement(
+          "worker",
+          ThreadPlacement{.wake_mode = wake_mode, .probe_failure_policy = failure_policy});
+
+      const ExecutionPlan plan = compile(graph, options);
+      ASSERT_TRUE(plan.ok()) << plan.json();
+      ASSERT_EQ(plan.partition_placements().size(), 1U);
+      const auto& record = plan.partition_placements().front();
+      ASSERT_TRUE(record.accepted.has_value());
+      EXPECT_EQ(record.disposition, PlanDisposition::kAccepted);
+      EXPECT_FALSE(record.accepted->affinity.has_value());
+      EXPECT_EQ(record.accepted->scheduling.policy, SchedulingPolicy::kOther);
+      EXPECT_FALSE(record.accepted->scheduling.priority.has_value());
+      EXPECT_FALSE(record.accepted->scheduling.deadline.has_value());
+      EXPECT_EQ(record.accepted->wake_mode, wake_mode);
+      EXPECT_EQ(record.accepted->irq_isolation, IRQIsolation::kNotRequested);
+      EXPECT_EQ(record.accepted->probe_failure_policy, failure_policy);
+      ASSERT_EQ(plan.execution_lanes().size(), 1U);
+      EXPECT_EQ(plan.execution_lanes().front().accepted_placement.wake_mode, wake_mode);
+#ifndef __linux__
+      const auto probe = std::ranges::find(plan.placement_probes(),
+                                           "holoscan.placement.platform/v1",
+                                           &PlacementProbePlanRecord::probe_id);
+      ASSERT_NE(probe, plan.placement_probes().end());
+      EXPECT_EQ(probe->status, PlacementProbeStatus::kPassed);
+      EXPECT_EQ(probe->evidence_id, "holoscan.platform.neutral.thread_placement/v1");
+#endif
+      EXPECT_FALSE(std::ranges::any_of(plan.placement_probes(), [](const auto& probe) {
+        return probe.status == PlacementProbeStatus::kFallbackRecorded;
+      }));
+    }
+  }
+}
+
+// REQ: COMPILE-125
+// REQ: COMPILE-101
+TEST(CompileDeployment, RejectsUnsupportedOsPlacementOnNonLinux) {
+#ifndef __linux__
+  enum class RejectionStage { kShapeValidation, kPlatformProbe };
+  struct RequestCase {
+    ThreadPlacement request;
+    RejectionStage expected_stage;
+  };
+  const std::vector<RequestCase> cases{
+      {ThreadPlacement{.affinity = CPUAffinity{0U}}, RejectionStage::kPlatformProbe},
+      {ThreadPlacement{.scheduling = {.policy = SchedulingPolicy::kFIFO, .priority = 1}},
+       RejectionStage::kShapeValidation},
+      {ThreadPlacement{.scheduling = {.policy = SchedulingPolicy::kRoundRobin, .priority = 1}},
+       RejectionStage::kShapeValidation},
+      {ThreadPlacement{.scheduling = {.policy = SchedulingPolicy::kDeadline,
+                                      .deadline = DeadlineScheduling{1U, 2U, 3U}}},
+       RejectionStage::kShapeValidation},
+      {ThreadPlacement{.irq_isolation = IRQIsolation::kPreferIsolated},
+       RejectionStage::kPlatformProbe},
+      {ThreadPlacement{.irq_isolation = IRQIsolation::kRequireIsolated},
+       RejectionStage::kPlatformProbe}};
+  for (const auto& [request, expected_stage] : cases) {
+    const auto validation = request.validate();
+    if (expected_stage == RejectionStage::kShapeValidation) {
+      ASSERT_FALSE(validation.has_value());
+      EXPECT_EQ(validation.error().code, ErrorCode::kInvalidArgument);
+    } else {
+      ASSERT_TRUE(validation.has_value());
+    }
+    Graph graph{"unsupported-partition-placement"};
+    const auto op = graph.op<test::CompileTestOperator>("operator");
+    graph.partition("worker").add(op);
+    CompileOptions options;
+    options.deployment.bind_thread_placement("worker", request);
+
+    const ExecutionPlan plan = compile(graph, options);
+    SCOPED_TRACE(plan.json());
+    ASSERT_FALSE(plan.ok());
+    EXPECT_TRUE(test::has_diagnostic(plan, "THREAD_PLACEMENT_REJECTED"));
+    ASSERT_EQ(plan.partition_placements().size(), 1U);
+    EXPECT_FALSE(plan.partition_placements().front().accepted.has_value());
+    const auto rejection = std::ranges::find(
+        plan.diagnostics(), std::string{"THREAD_PLACEMENT_REJECTED"}, &Diagnostic::token);
+    ASSERT_NE(rejection, plan.diagnostics().end());
+    if (expected_stage == RejectionStage::kShapeValidation) {
+      EXPECT_FALSE(rejection->detail.has_value());
+      EXPECT_TRUE(plan.placement_probes().empty());
+      continue;
+    }
+    ASSERT_TRUE(rejection->detail.has_value());
+    EXPECT_EQ(rejection->detail->operation, DiagnosticOperation::kCompile);
+    EXPECT_EQ(rejection->detail->error.code, ErrorCode::kNotImplemented);
+    EXPECT_EQ(rejection->detail->operator_path, "partition/worker");
+  }
+
+  Graph graph{"unsupported-support-thread-affinity"};
+  (void)graph.op<test::CompileTestOperator>("operator");
+  CompileOptions options;
+  options.deployment.bind_support_thread_affinity(SupportThreadRole::kController, CPUAffinity{0U});
+  const ExecutionPlan plan = compile(graph, options);
+  EXPECT_FALSE(plan.ok()) << plan.json();
+  EXPECT_TRUE(test::has_diagnostic(plan, "THREAD_PLACEMENT_REJECTED"));
+  ASSERT_EQ(plan.support_thread_affinities().size(), 1U);
+  EXPECT_FALSE(plan.support_thread_affinities().front().accepted.has_value());
+#else
+  GTEST_SKIP() << "Non-Linux placement capability boundary is required";
+#endif
+}
+
+// REQ: COMPILE-101
+TEST(CompileDeployment, RejectsMalformedNeutralPlacementBeforePlatformProbing) {
+  // NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange)
+  for (const auto& request :
+       {ThreadPlacement{.wake_mode = static_cast<WakeMode>(255U)},
+        ThreadPlacement{.probe_failure_policy = static_cast<ProbeFailurePolicy>(255U)},
+        ThreadPlacement{.scheduling = {.priority = 1}},
+        ThreadPlacement{.scheduling = {.deadline = DeadlineScheduling{1U, 2U, 3U}}}}) {
+    Graph graph{"malformed-neutral-placement"};
+    const auto op = graph.op<test::CompileTestOperator>("operator");
+    graph.partition("worker").add(op);
+    CompileOptions options;
+    options.deployment.bind_thread_placement("worker", request);
+
+    const ExecutionPlan plan = compile(graph, options);
+    EXPECT_FALSE(plan.ok()) << plan.json();
+    EXPECT_TRUE(test::has_diagnostic(plan, "THREAD_PLACEMENT_REJECTED"));
+    ASSERT_EQ(plan.partition_placements().size(), 1U);
+    EXPECT_FALSE(plan.partition_placements().front().accepted.has_value());
+    EXPECT_TRUE(plan.placement_probes().empty());
+  }
+  // NOLINTEND(clang-analyzer-optin.core.EnumCastOutOfRange)
 }
 
 // REQ: COMPILE-002

@@ -261,12 +261,16 @@ static_assert(detail::operator_spec_payload_kind<std::uint32_t>() == PayloadKind
 static_assert(detail::operator_spec_payload_kind<OperatorSpecSchemaPayload>() ==
               PayloadKind::kSerializedBytes);
 static_assert(detail::operator_spec_payload_kind<Tensor>() == PayloadKind::kDescriptorBacked);
-static_assert(!detail::operator_spec_schema_identity<std::uint32_t>().has_value());
-static_assert(!detail::operator_spec_schema_identity<Tensor>().has_value());
-static_assert(
-    detail::operator_spec_schema_identity<OperatorSpecSchemaPayload>()->compatibility_epoch == 7);
-static_assert(detail::operator_spec_schema_identity<OperatorSpecSchemaPayload>()->canonical_name ==
-              "holoscan.test.OperatorSpecSchemaPayload");
+// Bound to named constants first because MSVC fails to constant-evaluate a member access
+// applied directly to the optional returned by a consteval call.
+constexpr auto kScalarSchemaIdentity = detail::operator_spec_schema_identity<std::uint32_t>();
+constexpr auto kTensorSchemaIdentity = detail::operator_spec_schema_identity<Tensor>();
+constexpr auto kPayloadSchemaIdentity =
+    detail::operator_spec_schema_identity<OperatorSpecSchemaPayload>();
+static_assert(!kScalarSchemaIdentity.has_value());
+static_assert(!kTensorSchemaIdentity.has_value());
+static_assert(kPayloadSchemaIdentity->compatibility_epoch == 7);
+static_assert(kPayloadSchemaIdentity->canonical_name == "holoscan.test.OperatorSpecSchemaPayload");
 static_assert(&detail::kOperatorSpecLocalTypeToken<std::uint32_t> !=
               &detail::kOperatorSpecLocalTypeToken<std::int32_t>);
 static_assert(&detail::kOperatorSpecLocalTypeToken<OperatorSpecSchemaPayload> !=
@@ -388,8 +392,9 @@ class DuplicatePortAndReadinessNameOperator final : public Operator<> {
 };
 
 // Operator with a clean, non-conflicting set of declarations (one input, one output,
-// one readable source, one spin source).  Used by FreshSpecsAcceptTheSameStableDeclarations
-// to verify that the same operator can be declared into multiple fresh specs without error.
+// one readable source, one Spin source).  Used by
+// FreshSpecsAcceptTheSameStableDeclarations to verify that the same operator can be declared into
+// multiple fresh specs without error.
 class ValidDeclarationsOperator final : public Operator<> {
  public:
   Input<std::uint32_t> input_{"input"};
@@ -1358,6 +1363,7 @@ TEST(OperatorSpec, RejectsDuplicateNamesAcrossPortAndReadinessKinds) {
 }
 
 // REQ: OPERATOR-004
+// REQ: OPERATOR-091
 TEST(OperatorSpec, FreshSpecsAcceptTheSameStableDeclarations) {
   ValidDeclarationsOperator op;
   EXPECT_TRUE(declare_once(op));
@@ -1415,6 +1421,8 @@ TEST(OperatorSpec, AdmittedPayloadFamiliesRetainDistinctColdTypeMetadata) {
 }
 
 // REQ: OPERATOR-006
+// REQ: OPERATOR-080
+// REQ: OPERATOR-091
 TEST(OperatorSpec, InterleavedReadinessKindsRetainTheirExactBuilderFamilies) {
   InterleavedReadinessDeclarationsOperator op;
   OperatorSpec spec;

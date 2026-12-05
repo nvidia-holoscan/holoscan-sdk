@@ -14,7 +14,52 @@ Paths in this README use the public repository layout (`docs/`). The
 `build_holoscan_docs.py` helper script also detects the internal source layout
 (`public/docs/`).
 
+## Keep example listings and excerpts synchronized
+
+Mark a complete C++ or Python listing immediately before its fence with an MDX
+comment, for example `{/* example-source: examples/first_pipeline/cpp/first_pipeline.cpp */}`.
+Without a suffix, the listing must match the entire source file, allowing the
+enclosing MDX indentation. To show a checked excerpt, append `#operators`, for
+example `{/* example-source: examples/first_pipeline/cpp/first_pipeline.cpp#operators */}`.
+Put exactly one matching pair of markers at column 0 in the source:
+
+```cpp
+// [docs:begin operators]
+// Code displayed in the listing.
+// [docs:end operators]
+```
+
+Python uses `# [docs:begin operators]` and `# [docs:end operators]`. The listing
+contains the lines between the markers, excluding the markers and surrounding
+blank lines. Region names must match exactly; duplicate, missing, indented or
+reversed markers are errors. Multiple named regions can select different excerpts
+from one file.
+
+The examples' SDK CTest paths compile/run the actual sources; the listing check
+makes those programs the displayed guide code. It checks drift, not execution of
+every code fence.
+
+```bash
+python3 docs/scripts/check_example_listings.py
+python3 -m unittest discover -s docs/scripts/tests -p test_check_example_listings.py
+```
+
+The Fern pipeline and pre-commit run the listing check. Updating the example or
+its page must update the other copy in the same change.
+
 ## Edit documentation
+
+Describe enduring SDK behavior without a minor-release number. Use release
+numbers for version-specific changes, migration guidance, and history. Use
+three-component SDK release versions in public installation examples, such as
+5.1.0<!-- holoscan-version-sync -->. Mark current SDK versions in prose and
+commands with `holoscan-version-sync` so the pre-commit hook updates them from
+`VERSION`. Keep historical versions and independent schema, ABI, and dependency
+versions outside the markers.
+
+In MDX, put `{/* holoscan-version-sync */}` immediately after the version. To
+mark a block, put `{/* holoscan-version-sync:begin */}` and
+`{/* holoscan-version-sync:end */}` on separate lines around it.
 
 1. Change `*.mdx` files here (and images alongside them).
 2. Update sidebar entries in `fern/index.yml` when adding or renaming pages.
@@ -58,18 +103,18 @@ The wrapper commands resolve the helper relative to the checkout. In the
 internal source layout, run the same commands as `./public/run build_docs` and
 `./public/run live_docs` from the repository root.
 
-For these zero-argument commands, a nonempty `FERN_TOKEN` opts in to automatic
-library API generation. When the variable is empty or unset, the wrapper selects
-`--skip-library-mdx`: an existing generated tree is still post-processed and
-included, while a clean checkout temporarily omits both configured libraries and
-API-reference navigation blocks for the local validation or preview. The
-checked-in Fern configuration is never changed, and the temporary project is
-removed when the command exits or is interrupted.
+By default, both the wrapper and the Python helper reuse an existing generated
+API tree, regardless of `FERN_TOKEN` or cached Fern login credentials. The tree
+is still post-processed and included. A clean checkout temporarily omits both
+configured libraries and API-reference navigation blocks for local validation or
+preview. The checked-in Fern configuration is never changed, and the temporary
+project is removed when the command exits or is interrupted.
 
-Any explicit option suppresses that wrapper default and is forwarded unchanged.
-Use `--with-library-mdx` to explicitly generate the API reference with either
-`FERN_TOKEN` or host `fern login` credentials, or `--skip-library-mdx` to reuse
-a prepared local tree. Use `--no-docker` to run on the host instead of the docs
+Options are forwarded unchanged.
+Use `--with-library-mdx` to explicitly generate the API reference locally through
+Docker without Fern login, or `--skip-library-mdx` to reuse a prepared local tree.
+`--skip-library-mdx` takes precedence when both flags are passed.
+Use `--no-docker` to run on the host instead of the docs
 container. Pass `--skip-fern-check` to run the pipeline only (no Fern
 validation), or `--skip-link-check` to bypass internal link validation. Remote
 preview and production publication retain their authentication and generated-
@@ -136,15 +181,15 @@ NODE_OPTIONS="--max-old-space-size=2048" \
   python3 docs/scripts/build_holoscan_docs.py --skip-library-mdx --preview
 ```
 
-In Docker mode the helper reuses your host Fern authentication: if `FERN_TOKEN` is set
-it is passed into the container, otherwise only the host `~/.fern/token` and `~/.fern/id`
-files (from `fern login`) are bind-mounted so the containerized Fern CLI does not prompt
-for an interactive login. Run `fern login` once on the host beforehand.
+Remote preview and production publication require Fern authentication. In Docker
+mode, `FERN_TOKEN` is passed into the container when set; otherwise only the host
+`~/.fern/token` and `~/.fern/id` files (from `fern login`) are bind-mounted. Local
+library API generation and validation run without Fern login.
 
 CI publishes remote Fern previews instead of running `fern check --local`:
 
 - **Merge pipeline** (MR with the `scope::docs` label): runs
-  `build_holoscan_docs.py --publish-preview --preview-id <source-branch>
+  `build_holoscan_docs.py --with-library-mdx --publish-preview --preview-id <source-branch>
   --force`. The helper script writes the resolved preview URL to the ignored
   `fern/.fern-preview-url` handoff file, which CI reads to post the MR comment.
 - **Push pipeline** (merge to `main` or a release target branch): deletes the
@@ -154,8 +199,8 @@ CI publishes remote Fern previews instead of running `fern check --local`:
 The `build_holoscan_docs.py` helper script builds the Docker image containing the
 pinned Fern CLI, runs the pipeline in that container, generates and post-processes
 the C++ and Python API MDX, and asks Fern to publish the preview. Set `FERN_TOKEN` in Jenkins
-(Secret text credential ID `FERN_TOKEN`) so generation and preview publication can
-authenticate.
+(Secret text credential ID `FERN_TOKEN`) for preview publication. Library API
+generation uses the local Docker parser without Fern authentication.
 
 The preview ID names the Fern deployment; it does not select a Git revision for
 either library input. The current `fern/docs.yml` points at the selected checkout's
@@ -218,6 +263,20 @@ After API generation, when reusing complete API trees, and before remote publica
 the check also requires every navigation folder to contain MDX pages. Source-only
 local checks continue to allow absent generated output.
 
+The checker also validates literal `CodeBlock links={{...}}` maps on authored
+and generated pages. It resolves relative targets from the published page route
+and checks SDK-local destinations and fragments. Unsupported expressions fail
+validation; the checker does not execute JavaScript. During archive assembly,
+unversioned SDK targets in these maps receive the archive version prefix.
+Strict archive checks reject targets that leave that version, including links
+back to the current guide or another archive. External URL availability is not
+checked.
+
+For an archive qualification, run the archive publisher's local validation mode
+with complete generated API trees. A source-only check cannot validate omitted
+API pages. The static checks establish route and anchor consistency; also use
+the hydrated-browser checks below to verify Fern's rendered token behavior.
+
 Fern initially nests the Python package under its library ID
 (`python/holoscan-python/holoscan`). Post-processing flattens this to
 `python/holoscan`, matching `cpp/holoscan` and the configured navigation folders.
@@ -261,7 +320,12 @@ the initial HTTP response. For each representative change:
    `<a class="fern-code-link">` element with the expected `href`, then follow the
    link and verify the destination page or anchor.
 4. For a removed link, confirm that the syntax-colored token remains visible
-   but is not inside an anchor.
+   but is not inside an anchor. Check the whole token: a linked substring can
+   still produce an incorrect partial link.
+5. Repeat representative positive, removed, and same-page links in the archived
+   version. After following each link, confirm the version prefix, destination
+   page, and fragment in the live DOM. An HTTP 200 alone is insufficient because
+   a missing route can fall back to the homepage.
 
 For example, a successfully hydrated generated-type link has this form:
 
@@ -280,7 +344,7 @@ not the final interactive DOM used by readers.
 Install the pinned CLI version (matches `fern/fern.config.json`):
 
 ```bash
-npm install -g fern-api@5.89.3
+npm install -g fern-api@5.168.0
 ```
 
 Keep this Fern pin aligned with `fern/fern.config.json`, the docs Dockerfile,
@@ -324,15 +388,17 @@ fern check --local --warnings
 fern docs dev
 ```
 
-Or use the build script from the repo root (Docker or `--no-docker`).
+Or use the build script from the repo root (Docker or `--no-docker`). Pass
+`--with-library-mdx` to generate fresh API pages, independently of Fern credentials.
 
 ## Publish preview
 
-Remote preview (requires login):
+From the repository root, generate fresh APIs and publish a remote preview
+(requires Fern login):
 
 ```bash
-cd docs
-fern generate --docs --preview
+python3 docs/scripts/build_holoscan_docs.py --with-library-mdx \
+  --publish-preview --preview-id my-branch --force
 ```
 
 ## Publish the production user guide
@@ -379,7 +445,7 @@ python3 /path/to/holoscan-sdk/docs/scripts/build_holoscan_docs.py \
 
 The builder imports registered modules under **Holoscan Modules** in the SDK
 guide. Module repositories maintain their own Markdown or MDX and a navigation
-fragment at `docs/fern/index.yml`. Camera is currently the only registered module;
+fragment at `docs/fern/index.yml`. Camera and Multimedia are registered;
 unknown module names fail until their source contract and metadata are added.
 
 From the SDK source root, select a local checkout with `--module-source NAME=PATH`.
@@ -415,6 +481,30 @@ inside the module checkout; relative links to other source files use the module
 source-link target described below. Generated API output and imported pages are
 temporary; authored SDK navigation and module checkouts stay unchanged.
 The preview URL handoff is retained at the original output location.
+
+The selected SDK's `docs/holoscan_modules.mdx` can carry a temporary availability
+notice for any registered module between standalone MDX comments:
+
+```mdx
+{/* holoscan-module-availability:<module-name>:begin */}
+...module availability notice...
+{/* holoscan-module-availability:<module-name>:end */}
+```
+
+Replace `<module-name>` with the registered name, such as `camera`. After a
+successful import, the shared importer removes that module's marked block from
+the assembled overview and adds its navigation, including when the SDK snapshot
+omits the module repository link. Notices for omitted modules stay unchanged.
+Each selected module's markers must form one ordered pair; malformed or duplicate
+markers block assembly. Snapshots without a marked notice remain supported.
+
+The marker is derived from the module's registered name, so adding a module uses
+the same cleanup implementation. Follow [Registering another module](#registering-another-module)
+for its metadata and navigation contract. For example, Camera uses
+`{/* holoscan-module-availability:camera:begin */}` and the corresponding `end`
+marker. Only the temporary documentation tree changes, so newer tooling can
+assemble module docs with an older SDK release checkout while preserving both
+sources.
 
 Add `--preview` for a local preview. With Camera selected, open
 `http://localhost:3000/holoscan/sdk-user-guide/modules/camera/overview`.
@@ -484,9 +574,9 @@ repository and resolved commit, including when a branch or tag was requested.
 For a fetch using another transport, supply an explicit source browser/ref pair.
 The selected revision must contain
 `docs/fern/index.yml` and its referenced READMEs or MDX pages; an older revision fails with an actionable
-error. Until the Camera documentation integration is available at the SDK dependency pin,
-ordinary builds retain the Camera repository link. Enable inclusion explicitly
-when that prerequisite is met.
+error. Ordinary builds retain the selected SDK snapshot's navigation and availability
+notice. Enable inclusion explicitly when the selected Camera revision has the
+required documentation and is appropriate for the publication channel.
 
 For a coordinated documentation change, use `--camera-source-dir /path/to/camera`
 to assemble a local checkout without fetching, or `--camera-ref <commit>` to fetch
@@ -509,6 +599,38 @@ default Docker build. The checkout is mounted read-only; the builder does not
 forward host Git credentials into Docker. `--camera-source-dir` is mutually
 exclusive with the repository and revision overrides.
 
+### Fetching Multimedia documentation
+
+Multimedia documentation uses the same importer and availability-marker cleanup
+as Camera. Select a local checkout with
+`--module-source multimedia=/path/to/holoscan-multimedia`, or fetch a reviewed
+revision automatically:
+
+```bash
+python3 docs/scripts/build_holoscan_docs.py --no-docker --skip-library-mdx \
+  --with-multimedia-docs \
+  --multimedia-repository <multimedia-git-url> \
+  --multimedia-ref <full-multimedia-commit-sha> \
+  --module-source-browser-url multimedia=<https-source-browser-url> \
+  --module-source-ref multimedia=<full-multimedia-commit-sha>
+```
+
+Both fetch inputs are required until a public revision is qualified. The source
+browser/ref pair is required for SSH fetch URLs; HTTPS fetches can derive it from
+the fetched repository and resolved commit. Use a source browser that contains
+the selected commit. The registered public repository is a source-link default
+for local checkouts, not evidence that an unmerged commit is publicly available.
+The selected revision must provide `docs/fern/index.yml` and its listed pages.
+
+`cmake/external/HoloscanMultimediaDependency.cmake` fetches sources in script mode
+without configuring or building Multimedia. Its inputs are
+`HOLOSCAN_MULTIMEDIA_GIT_REPOSITORY` and `HOLOSCAN_MULTIMEDIA_GIT_TAG`. Docker
+forwards the selected fetch inputs; local sources are mounted read-only. Fetching
+private sources inside Docker requires credentials in that environment; use a
+host checkout and `--module-source` when host Git authentication is needed.
+Ordinary SDK documentation builds retain the Multimedia placeholder unless its
+documentation is selected.
+
 ### Module content processing
 
 The public builder implements this processing in `docs/scripts/modules_docs.py`.
@@ -527,6 +649,7 @@ The same rules apply to every registered module in local and CI builds.
 | Relative PNG, JPG, JPEG, GIF, SVG, WebP or PDF link | Copy the file from inside the checkout and rewrite its relative asset path. | Assets can live beside component READMEs or under `docs/`. |
 | Same-page fragment or site-absolute path | Leave it unchanged. | Internal destinations are checked during combined-guide validation. |
 | Marked `holoscan-module-internal` blocks in Markdown | Remove the entire block before normalizing prose or rewriting links. | Internal setup content is excluded; malformed or unbalanced markers fail assembly. |
+| Marked `holoscan-markdown-only` blocks in Markdown | Remove the entire block from the integrated SDK guide before rewriting links. | Applies to any imported `.md` page, including READMEs, operator guides and benchmarks; content remains visible in source and public exports; use standalone `<!-- holoscan-markdown-only:begin -->` / `<!-- holoscan-markdown-only:end -->` markers around standalone setup instructions. Markers must be balanced. Link remaining guide content to the SDK installation page rather than an omitted heading. |
 | Markdown HTML comments, prose braces and `<br>` tags | Omit comments, escape braces and make line-break tags self-closing. | This normalization applies to Markdown prose, not authored MDX pages. |
 | Fenced examples and inline code | Preserve them during conversion and link rewriting. | Example links and code are not rewritten or executed. |
 | Reference-style links, HTML `href`/`src` and other markup | No dedicated link conversion. | Use supported inline Markdown for relative repository links; other markup must be MDX compatible. |
@@ -607,12 +730,12 @@ remain unchanged. SDK version-sync blocks use `module-docs:sdk-source` markers;
 these comments remain in the maintained README and are removed from generated
 MDX. Complete `holoscan-module-internal` blocks are excluded before link processing.
 
-To add Multimedia, first provide its navigation fragment and confirm that its
+To add a future module, first provide its navigation fragment and confirm that its
 sources fit this contract. Then register its reviewed metadata and SDK dependency
-helper, and validate its real pages together with Camera. If its source layout
-needs a new mapping, add that mapping and tests before registration. Camera is
-the only registered module today; the second-module tests use a synthetic fixture
-and do not qualify Multimedia documentation or builds.
+helper, and validate its real pages alongside the registered modules. If its source
+layout needs a new mapping, add that mapping and tests before registration. Camera
+and Multimedia are registered; synthetic isolation tests alone do not qualify a
+new module's documentation or builds.
 
 ### Validation from a module's CI
 

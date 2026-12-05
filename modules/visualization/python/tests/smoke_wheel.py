@@ -10,6 +10,15 @@ import sys
 import sysconfig
 from pathlib import Path
 
+# Operators beyond HolovizOp, one per holoscan_visualization_add_operator_library() call:
+# facade name -> the library it loads. Adding an operator adds one entry here.
+OPERATOR_LIBRARIES = {
+    "DirectDisplayOp": "libholoscan_op_direct_display.so",
+    "WindowDisplayOp": "libholoscan_op_window_display.so",
+    "FullscreenWindowDisplayOp": "libholoscan_op_fullscreen_window_display.so",
+    "CompositorOp": "libholoscan_op_compositor.so",
+}
+
 
 def _check_loaded_runtime(package: Path, library_names: tuple[str, ...]) -> None:
     mapped_paths = set()
@@ -52,6 +61,8 @@ def main() -> None:
     assert importlib.import_module("holoscan.visualization._visualization") is extension
     assert extension.__file__.endswith("/_visualization.abi3.so")
     assert operators.HolovizOp.name == "holoscan.visualization.HolovizOp"
+    for name in OPERATOR_LIBRARIES:
+        assert getattr(operators, name).name == f"holoscan.visualization.{name}"
     typed_layer = operators.ImageLayer(port_name="video", max_width=1, max_height=1)
     assert typed_layer.kind == "image"
     assert operators.ImageFormat.RGBA8_UNORM == "rgba8_unorm"
@@ -66,7 +77,9 @@ def main() -> None:
             "operators/__init__.pyi",
         ):
             assert (package / relative).is_file(), relative
-    _check_loaded_runtime(package, ("libholoviz.so", "libholoscan_op_holoviz.so"))
+    _check_loaded_runtime(
+        package, ("libholoviz.so", "libholoscan_op_holoviz.so", *OPERATOR_LIBRARIES.values())
+    )
     print(f"Qualified Visualization ({args.import_order} first) on {sys.version}")
 
 

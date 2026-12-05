@@ -1,7 +1,8 @@
 # Holoscan Vision
 
 Holoscan Vision is a module in Holoscan SDK 5. It provides pipeline-native
-wrappers for eight CV-CUDA operations and one NPP-backed Bayer demosaic operation:
+wrappers for CV-CUDA operations, an NPP-backed Bayer demosaic operation, and
+pixel-format and color-space converters:
 
 The backend-derived names `CustomCropOp`, `CopyMakeBorderOp`, `ConvertToOp`,
 and `ReformatOp` are deliberate: they keep the public operators discoverable
@@ -17,9 +18,11 @@ against the corresponding CV-CUDA documentation.
 | `NormalizeOp` | `holoscan.vision.NormalizeOp` | `input` → `output` | Base, scale, global scale, shift, epsilon |
 | `ConvertToOp` | `holoscan.vision.ConvertToOp` | `input` → `output` | Output dtype, alpha, beta, rounding |
 | `ReformatOp` | `holoscan.vision.ReformatOp` | `input` → `output` | Interleaved/planar direction |
+| `PixelFormatConverterOp` | `holoscan.vision.PixelFormatConverterOp` | `input` → `output` | Pixel layout, dtype, alpha, and YUV subsampling |
+| `ColorSpaceConverterOp` | `holoscan.vision.ColorSpaceConverterOp` | `input` → `output` | Transfer functions and color primaries, including PQ and HLG |
 | `NonMaximumSuppressionOp` | `holoscan.vision.NonMaximumSuppressionOp` | `boxes` + `scores` → `mask` | Score/IoU thresholds |
 
-The eight image operators expose `Input<schema::ImageT>` and
+Image operators expose `Input<schema::ImageT>` and
 `Output<schema::ImageT>` directly. Their `Image.data` field carries the CUDA
 tensor; `RemapOp::map` and all NMS ports carry `Tensor` payloads. Image producers
 and consumers must use the typed image ports; there are no Tensor compatibility
@@ -33,7 +36,7 @@ submit work on the operator's HSDK runtime CUDA stream.
 
 ## Supported tensors
 
-- Image operators accept rank 3 `HWC` and rank 4 `NHWC`, except
+- The scalar image operators in the dtype table accept rank 3 `HWC` and rank 4 `NHWC`, except
   `BayerDemosaicOp`, which accepts only rank 3 `HWC`. `ReformatOp` also
   accepts and produces `CHW` and `NCHW`.
 - After `ReformatOp` produces `CHW` or `NCHW`, the next Holoscan Vision image
@@ -44,8 +47,11 @@ submit work on the operator's HSDK runtime CUDA stream.
   Named encodings must agree with its dtype, channel count, and layout; supplied
   plane descriptors must agree with its strides. `CUSTOM` is accepted when its
   scalar storage satisfies the same operator requirements.
-- Packed and chroma-subsampled encodings are unsupported. They are rejected,
-  never reinterpreted as scalar HWC/NHWC data.
+- The scalar image operators reject packed and chroma-subsampled encodings.
+  `PixelFormatConverterOp` supports those representations; `ColorSpaceConverterOp`
+  accepts RGB(A), including RGBA1010102. Both converters process a single frame
+  as a flat backing, pitched row array, or HWC tensor; see
+  [pixel and color conversion](#pixel-and-color-space-conversion).
 
 | Operator input | Channels | Accepted dtypes |
 | --- | --- | --- |
@@ -288,7 +294,8 @@ const holoscan::ExecutionPlan plan = holoscan::compile(graph, std::move(options)
 ```
 
 The complete two-branch image-processing and detection graph is in
-[`examples/vision_pipeline/cpp/vision_pipeline.cpp`](examples/vision_pipeline/cpp/vision_pipeline.cpp).
+[`examples/vision_pipeline/cpp/vision_pipeline.cpp`](examples/vision_pipeline/cpp/vision_pipeline.cpp)
+and [`examples/vision_pipeline/python/vision_pipeline.py`](examples/vision_pipeline/python/vision_pipeline.py).
 
 ## Build and test
 
@@ -342,3 +349,82 @@ See the [developer packaging notes](DEVELOPER.md#packaging) for source-build opt
 ## License
 
 Apache-2.0; see the repository [LICENSE.txt](../../LICENSE.txt).
+
+## Pixel and color-space conversion
+
+`PixelFormatConverterOp` and `ColorSpaceConverterOp` combine CV-CUDA conversions with fused
+CUDA kernels. Their installed public headers are `pixel_format_converter_op.hpp`,
+`color_space_converter_op.hpp`, and the shared `pixel_format.hpp` under `<holoscan/vision/>`.
+They use Image ports and bounded runtime pools, preserving dimensions and provenance. The C++
+payload is included in the existing Vision library/package; no additional backend is required.
+Both operators are registered in the Vision catalog and exposed through
+`holoscan_vision.operators`. Python accepts nested `output_format` dictionaries with
+named enum values such as `{"layout": "rgba", "element_type": "uint16"}`; the color
+converter also accepts `None` to preserve its input representation.
+
+Compatible integer channel conversions and BT.601 U8 grayscale use CV-CUDA `CvtColor`;
+full-width integer normalization uses `ConvertTo`. Packed/YUV layouts, partial-bit integers,
+floating-point clipping and custom alpha use the fused pixel kernel, which is specialized at
+compile time for subsampled YUV ↔ RGB(A) at U8 and U16 and for same-element-type sRGB ↔ Rec.709.
+sRGB/Rec.709 has a separate FP32 fast path; conversions involving PQ/HLG or a BT.2020 gamut
+change share a kernel that decodes source transfers and applies HLG luminance scaling in double
+precision and renormalizes integer source codes exactly. PQ/HLG sources feeding the narrowing
+gamut matrix need that precision to preserve the one-code contract near cancelling gamut
+boundaries. Final encoding uses FP32 transcendental functions with double-precision breakpoint
+decisions and a double-precision PQ rational expression. On GB10 (Release build for SM120),
+Rec.709 → PQ costs about 4.8 ms per 1080p frame and 19.2 ms per 2160p frame. Remaining FP64 work
+still adds substantial cost; these measurements are not performance guarantees (see the benchmark
+below).
+Backend selection checks semantics, alignment, pitch and address span. See
+[backend coverage](DEVELOPER.md#conversion-backend-coverage) and the
+[reproducible benchmark](../../benchmark/vision/README.md).
+
+The pixel converter supports every pair of RGB/BGR/RGBA/BGRA U8/U16/F32, gray U8/U16, YUV444 F32,
+YUYV/UYVY/NV12/I420 U8, P010 U16, and packed RGBA1010102. It accepts single frames as flat
+backings, pitched row arrays, or typed HWC; multi-planar images require plane descriptors.
+10/12-bit U16 is MSB-aligned with zero padding. P010 uses bits 15–6. RGBA1010102 is a little-endian
+U32 with R/G/B at bit offsets 0/10/20 and two-bit alpha at 30. Zero significant bits means full
+width; P010 reports 10. `significant_bits` is coded precision, the valid-bit width a consumer
+uses to decode a component, so converter output reports the destination representation's width
+rather than an estimate of the information carried from the source. Unknown input precision (255)
+is accepted from 8-bit and fixed-field packed inputs and rejected for U16 and F32 inputs unless
+`input_significant_bits` declares the width. Explicit
+YUV range and subsampled
+chroma siting are required. RGB(A) →
+YUV/gray and YUV → RGB(A) require declared luma coefficients (`REC601`, `SRGB`, `REC709`,
+`REC2020`, `REC2020_PQ`, or `REC2020_HLG`). YUV → YUV and gray ↔ YUV accept an unspecified
+color space because they do not use these coefficients. Frames whose producer left a field
+unset take it from the converter's declared-input parameters: `input_color_space`,
+`input_color_range`, `input_chroma_location` and `input_significant_bits` apply only where the
+Image is unspecified or its precision unknown, never override a tagged frame, and reject a
+contradicting tag naming the field and both values. The output publishes the resolved color
+space. This covers `BayerDemosaicOp` output (unknown U16 precision, unspecified color space)
+and NV12/YUYV producers that predate the range and siting fields.
+
+The color converter is RGB(A)-only and supports sRGB, Rec.709, BT.2020, PQ and HLG in both
+directions. F32 is transfer-encoded at the boundary. It preserves pixel format unless an RGB(A)
+output override is set. It uses compensated FP32 linear-light gamut arithmetic and accurate
+transfer evaluation in one kernel, with no U8 intermediate. SDR/HDR conversion requires explicit
+`reference_white_nits` (SDR linear 1); PQ represents absolute nits with 1 = 10000 cd/m². Changing
+to/from HLG requires `hlg_peak_nits` and `hlg_system_gamma` for the zero-black BT.2100 OOTF.
+`sdr_reference` selects the SDR luminance convention for SDR/HDR pairs: `scene` (default)
+decodes Rec.709/BT.2020 with the inverse OETF to scene light (BT.2087's first method), `display`
+with the BT.1886 EOTF (gamma 2.4, zero black) as BT.2408 does, encoding the reverse direction
+with the inverse; sRGB and SDR-to-SDR pairs are unaffected. It also accepts `input_color_space`
+and `input_significant_bits` declarations for untagged frames; a declared source that lacks the
+luminance parameters its conversion needs is rejected at startup instead of on the first frame.
+There is no tone mapping or gamut mapping; destination values clip after transfer interpretation.
+
+Both operators insert `alpha` only for sources without alpha; it defaults to opaque and must be
+finite in [0,1]. Existing alpha is preserved/quantized independently, and alpha is dropped when
+absent from the destination. LSB-aligned U16 and per-pixel mask alpha are outside this version.
+
+Upstream tone-mapped sRGB pixels must be tagged sRGB, even if they originated as PQ. Conversion
+uses the current encoding, does not undo prior processing, and cannot detect a plausible but
+incorrect tag. Converting to HDR or a wider gamut cannot recover missing information.
+
+See the [conversion example](examples/pixel_color_conversion/README.md) and the
+[complete conversion guide](https://docs.nvidia.com/holoscan/sdk-user-guide/modules/vision/pixel-color-conversion).
+Tests cover every format pair, all 25 color-space pairs, odd dimensions, padding, packing,
+metadata and graph composition. Integer tolerance is one destination code; normalized F32
+absolute tolerance is 2e-5 for pixel conversion and 1e-4 for color conversion.

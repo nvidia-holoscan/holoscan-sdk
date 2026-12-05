@@ -315,7 +315,7 @@ class ManagerInfer {
 
   // @brief Mirror of InferenceSpecs::green_context_isolated_, cached at set_inference_params()
   // time since run_core_inference_par_fast() does not receive the InferenceSpecs. True exactly
-  // when InferenceOp::start()'s decide_capture_protection() chose kGreenContextIsolated: every
+  // when InferenceOp's Discover-time decide_capture_protection() chose kGreenContextIsolated: every
   // multi-model fast-path TrtInfer instance was bound (see infer_manager_setup.cpp) to a
   // distinct CudaGreenContextPool partition's CUcontext, so concurrent CUDA-Graph capture on
   // different partitions cannot cross-invalidate by CUDA-context-isolation semantics. When

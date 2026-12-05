@@ -14,6 +14,9 @@ flowchart LR
     producer["producer<br/>(FrameProducer, OnClock 5ms)"] -- "frame: Tensor (host, float32, rank 1)" --> inspector["inspector<br/>(FrameInspector, OnEach)"]
 ```
 
+The example selects an explicit clock to name the timeline used by its stress
+and exhaustion scenarios.
+
 ## What you will learn
 
 - Declaring a direct tensor output with one `TensorOutputSpec` that groups

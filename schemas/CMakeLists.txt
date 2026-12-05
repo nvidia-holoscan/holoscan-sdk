@@ -197,10 +197,17 @@ target_include_directories(holoscan_schema
     PUBLIC
         $<BUILD_INTERFACE:${holoscan_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${holoscan_BINARY_DIR}/include>
-        "$<BUILD_INTERFACE:$<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>>"
         "$<BUILD_INTERFACE:${HOLOSCAN_SCHEMA_GENERATED_DIR}>"
         $<INSTALL_INTERFACE:include>
         $<INSTALL_INTERFACE:include/holoscan/schemas>
+)
+# FlatBuffers emits unused object-API temporaries that NVCC diagnoses even with (void) casts.
+# Limit generated-header classification to NVIDIA CUDA consumers; keep other SDK roots ordinary.
+target_include_directories(holoscan_schema SYSTEM
+    PUBLIC
+        "$<BUILD_INTERFACE:$<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>>"
+        "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:$<BUILD_INTERFACE:${HOLOSCAN_SCHEMA_GENERATED_DIR}>>"
+        "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:$<INSTALL_INTERFACE:include/holoscan/schemas>>"
 )
 target_link_libraries(holoscan_schema
     PUBLIC

@@ -30,9 +30,10 @@ enum class RuntimeEventKind : std::uint8_t {
   kReadable,
   kNotification,
   kDoorbell,
-  kSpin,
-  kFiniteSourceComplete,
+  kSpin = 7,
+  kFiniteSourceComplete = 8,
   kSourceError,
+  kCondition,
 };
 
 /// Fixed-size event passed from a physical or test binding to the Dispatcher.
@@ -74,6 +75,30 @@ struct PortBindingPollTarget {
   bool busy_poll{};
 };
 
+/// Identity of the exact native descriptor submitted to one owner wait. Zero epochs decline
+/// negative-result reuse without preventing the descriptor from participating in that wait.
+struct NativeReadinessWaitIdentity {
+  int descriptor{-1};
+  std::uint64_t source_generation{};
+  std::uint64_t retirement_epoch{};
+  std::uint64_t installation_epoch{};
+
+  [[nodiscard]] bool reusable() const noexcept {
+    return descriptor >= 0 && source_generation != 0U && retirement_epoch != 0U &&
+           installation_epoch != 0U;
+  }
+  [[nodiscard]] bool covers_negative(const NativeReadinessWaitIdentity& current,
+                                     short revents) const noexcept {
+    return revents == 0 && reusable() && current.reusable() && *this == current;
+  }
+  friend bool operator==(const NativeReadinessWaitIdentity&,
+                         const NativeReadinessWaitIdentity&) = default;
+};
+
+/// Distinguish an operation error from a projection of an already failed physical source.
+/// Callers initialize kOperation; only the actual physical Failed branch marks the projection.
+enum class ReadinessErrorOrigin : std::uint8_t { kOperation, kTerminalFailure };
+
 /// Private bounded event ingress implemented by runtime bindings.
 ///
 /// Implementations must not allocate, block, or invoke user code from
@@ -89,8 +114,18 @@ class PortBinding {
   /// draining ingress. Event-driven, notification, doorbell, clock, and test
   /// bindings retain the default no-op. An override must not block, allocate,
   /// acquire transport ownership, or invoke Operator code.
-  [[nodiscard]] virtual expected<void, Error> poll(TimePoint observed_at) noexcept {
+  [[nodiscard]] virtual expected<void, Error> poll(TimePoint observed_at,
+                                                   ReadinessErrorOrigin* error_origin) noexcept {
     static_cast<void>(observed_at);
+    static_cast<void>(error_origin);
+    return {};
+  }
+
+  /// Inspect native terminal status when witness credit suppresses ordinary observation.
+  /// This hook must not retrieve data/events, acknowledge, rearm, or publish a witness.
+  [[nodiscard]] virtual expected<void, Error> poll_health(
+      ReadinessErrorOrigin* error_origin) noexcept {
+    static_cast<void>(error_origin);
     return {};
   }
 
@@ -98,8 +133,9 @@ class PortBinding {
   ///
   /// Only a caller that has already given something up on the strength of this poll completing
   /// should use this. Every other caller must use \ref poll, which never waits on a producer.
-  [[nodiscard]] virtual expected<void, Error> poll_blocking(TimePoint observed_at) noexcept {
-    return poll(observed_at);
+  [[nodiscard]] virtual expected<void, Error> poll_blocking(
+      TimePoint observed_at, ReadinessErrorOrigin* error_origin) noexcept {
+    return poll(observed_at, error_origin);
   }
 
   /// Retry one declined \ref poll while waiting out the bounded contended cache lock.
@@ -110,13 +146,31 @@ class PortBinding {
   /// for the bounded fallback wait. Every holder of an input cache lock is a short, non-blocking
   /// critical section, so this wait is bounded by that section rather than by a producer.
   [[nodiscard]] virtual expected<void, Error> poll_after_contention(
-      TimePoint observed_at) noexcept {
-    return poll(observed_at);
+      TimePoint observed_at, ReadinessErrorOrigin* error_origin) noexcept {
+    return poll(observed_at, error_origin);
   }
+
+  /// Request one bounded recovery probe after an otherwise idle owner's park cap expires.
+  /// Ordinary bindings keep the no-op. Catalog bindings may inspect an acknowledged but
+  /// still-masked source without restoring per-millisecond transport polling.
+  virtual void probe_stalled_progress() noexcept {}
 
   /// Return the admitted poll placement, or no target for event-driven bindings.
   [[nodiscard]] virtual std::optional<PortBindingPollTarget> poll_target() const noexcept {
     return std::nullopt;
+  }
+
+  /// Whether the admitted binding family can supply a native wait descriptor. This capability
+  /// is stable through quiescent restart and independent of temporarily hidden descriptor values.
+  [[nodiscard]] virtual bool uses_native_descriptor_wait() const noexcept { return false; }
+
+  /// Return native readable interest only while this source can accept another witness.
+  [[nodiscard]] virtual int wait_descriptor() const noexcept { return -1; }
+
+  /// Capture descriptor and reuse identity together on the admitted owner. Unknown identity
+  /// retains ordinary observation even if the binding exposes a descriptor.
+  [[nodiscard]] virtual NativeReadinessWaitIdentity native_wait_identity() const noexcept {
+    return {.descriptor = wait_descriptor()};
   }
 
   /// Return the plan-scoped source identity when binding retirement is required.
@@ -166,7 +220,7 @@ class PortBinding {
   [[nodiscard]] virtual expected<void, Error> retire_pending_events() noexcept {
     RuntimeEvent event;
     for (;;) {
-      auto count = drain({&event, 1U});
+      auto count = drain({&event, 1U}, nullptr);
       if (!count) {
         return make_unexpected(std::move(count.error()));
       }
@@ -197,7 +251,7 @@ class PortBinding {
   }
 
   [[nodiscard]] virtual expected<std::size_t, Error> drain(
-      std::span<RuntimeEvent> destination) noexcept = 0;
+      std::span<RuntimeEvent> destination, ReadinessErrorOrigin* error_origin) noexcept = 0;
   [[nodiscard]] virtual std::size_t capacity() const noexcept = 0;
   [[nodiscard]] virtual bool closed() const noexcept = 0;
 
@@ -220,6 +274,11 @@ class PortBinding {
   /// clock binding returns one plan-scoped coordinate so RunSession can park
   /// its controller without changing the schedule or manufacturing a tick.
   [[nodiscard]] virtual std::optional<TimePoint> next_wake() const noexcept { return std::nullopt; }
+  /// Private owner sampling deadline, independent of logical event timestamp clocks.
+  [[nodiscard]] virtual std::optional<std::chrono::steady_clock::time_point> next_monotonic_wake()
+      const noexcept {
+    return std::nullopt;
+  }
 };
 
 /// Describe one immutable-plan source that requires a concrete Runtime binding.
@@ -240,6 +299,8 @@ struct RuntimePortBindingRequest {
   std::uint32_t capacity{};
   std::uint64_t source_generation{1U};
   std::uint64_t initial_source_sequence{};
+  /// Keep imported transport checks active on a partition with busy-poll placement.
+  bool busy_poll{};
 };
 
 /// Materialize one private readiness adapter at its admitted lifecycle boundary.
@@ -276,8 +337,8 @@ class BoundedEventPortBinding final : public PortBinding {
 
   [[nodiscard]] expected<void, Error> push(RuntimeEvent event) noexcept;
   [[nodiscard]] SourceId source() const noexcept override { return source_; }
-  [[nodiscard]] expected<std::size_t, Error> drain(
-      std::span<RuntimeEvent> destination) noexcept override;
+  [[nodiscard]] expected<std::size_t, Error> drain(std::span<RuntimeEvent> destination,
+                                                   detail::ReadinessErrorOrigin*) noexcept override;
   [[nodiscard]] std::size_t capacity() const noexcept override { return storage_.size(); }
   [[nodiscard]] bool closed() const noexcept override { return closed_; }
   void close() noexcept { closed_ = true; }

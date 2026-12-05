@@ -70,12 +70,12 @@ constexpr std::string_view kRuntimePackageX8664Golden =
     R"gold(.apply_readback/v1","id":"holoscan.runtime.thread_placement.apply_readback",")gold"
     R"gold(version":1},{"evidence_id":"holoscan.runtime.trace_context/v1","id":"holoscan.)gold"
     R"gold(runtime.trace_context","version":1}],"digest":"sha256:)gold"
-    R"gold(5fb1f2ec664be9ef9f3c3d9672611f1cf0dd295133ad67087f90a82a1f2096c3","package_id":)gold"
+    R"gold(cc2a7d193494112c7cab74f77917aa129ea994bdf1cc9012d4305d84066d074f","package_id":)gold"
     R"gold("holoscan-core","profile_policies":[{"digest":"sha256:)gold"
     R"gold(deb27bac29f1e11ef258d8208fc4d9324baeeb73bc45d4c6a5d1eeadf312738d","major":1,")gold"
     R"gold(minor":0}],"runtime_abi_versions":["holoscan.runtime_abi.v1"],"schema":")gold"
     R"gold(holoscan.runtime_package_capabilities.canonical_json.v1","schema_version":1,")gold"
-    R"gold(supported_plan_schemas":["holoscan.execution_plan.private.v9"],"target_triples")gold"
+    R"gold(supported_plan_schemas":["holoscan.execution_plan.private.v14"],"target_triples")gold"
     R"gold(:["x86_64-linux-gnu"],"tensor_inline_record_capability":{"capability_id":")gold"
     R"gold(holoscan.runtime.tensor_inline_record","capability_version":1,"evidence_id":")gold"
     R"gold(holoscan.runtime.tensor_inline_record/generated/v1","fixed_metadata_overhead_)gold"
@@ -141,7 +141,7 @@ constexpr std::string_view kRuntimePackageX8664Golden =
   manifest.requested_profile = profile;
   manifest.effective_graph_profile = profile;
   manifest.profile_policy_id = detail::profile_policy_id_v1();
-  manifest.plan_schema_version = "holoscan.execution_plan.private.v9";
+  manifest.plan_schema_version = "holoscan.execution_plan.private.v14";
   manifest.runtime_abi_version = "holoscan.runtime_abi.v1";
   manifest.target_triple = std::string(detail::compile_target_triple());
   manifest.producer_build_id = "diagnostic-build";
@@ -771,6 +771,9 @@ TEST(ProfileAdmission, DoesNotSelectOrRewritePartitionCover) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(ProfileAdmission, CanonicalPackageCapabilityCodecIsDistinctSealedAndOrderIndependent) {
   // Key setup: all five list fields (offers, schemas, policies, ABI versions, triples)
   // are reversed before re-sealing to verify that canonical JSON output is order-stable
@@ -779,7 +782,7 @@ TEST(ProfileAdmission, CanonicalPackageCapabilityCodecIsDistinctSealedAndOrderIn
   const auto validated = detail::validate_runtime_package_capability_manifest(generated);
   ASSERT_TRUE(validated);
   EXPECT_EQ(generated.supported_plan_schemas,
-            std::vector<std::string>{"holoscan.execution_plan.private.v9"});
+            std::vector<std::string>{"holoscan.execution_plan.private.v14"});
   const std::string bytes = detail::runtime_package_capability_canonical_json_v1(generated, true);
   EXPECT_TRUE(bytes.starts_with("{\"build_id\":\"holoscan-core-5.0\""));
   EXPECT_NE(bytes.find("\"schema\":\"holoscan.runtime_package_capabilities.canonical_json.v1\""),
@@ -799,11 +802,10 @@ TEST(ProfileAdmission, CanonicalPackageCapabilityCodecIsDistinctSealedAndOrderIn
   auto golden = generated;
   golden.target_triples = {"x86_64-linux-gnu"};
   ASSERT_TRUE(detail::seal_runtime_package_capability_manifest(golden));
-  // Renamed temporal metadata and the private plan schema change the supported-plan-schema byte and
-  // therefore the sealed package identity; all other canonical package fields remain
-  // byte-identical.
+  // The private plan schema changes the supported-plan-schema value and therefore the sealed
+  // package identity; all other canonical package fields remain byte-identical.
   EXPECT_EQ(golden.digest,
-            "sha256:5fb1f2ec664be9ef9f3c3d9672611f1cf0dd295133ad67087f90a82a1f2096c3");
+            "sha256:cc2a7d193494112c7cab74f77917aa129ea994bdf1cc9012d4305d84066d074f");
   EXPECT_EQ(detail::runtime_package_capability_canonical_json_v1(golden, true),
             kRuntimePackageX8664Golden);
 
@@ -853,12 +855,99 @@ TEST(ProfileAdmission, CanonicalPackageCapabilityCodecIsDistinctSealedAndOrderIn
 }
 
 // REQ: COMPILE-030
+TEST(ProfileAdmission, ExternalReadinessSchemaRejectsThePriorPackageAndPlan) {
+  struct PriorSchema {
+    std::string_view origin;
+    std::string_view schema;
+  };
+  // The two independently published v10 shapes have the same label. Neither is an alias
+  // for the integrated shape; package matching must reject both before consuming records.
+  constexpr std::array prior_schemas{
+      PriorSchema{"legacy main", "holoscan.execution_plan.private.v9"},
+      PriorSchema{"main Tensor and root-clock records", "holoscan.execution_plan.private.v10"},
+      PriorSchema{"external readiness and Condition records",
+                  "holoscan.execution_plan.private.v10"},
+      PriorSchema{"continuation records", "holoscan.execution_plan.private.v11"},
+      PriorSchema{"integrated parent records", "holoscan.execution_plan.private.v12"},
+      PriorSchema{"GPU selection and CUDA condition records",
+                  "holoscan.execution_plan.private.v12"},
+      PriorSchema{"parent and continuation records", "holoscan.execution_plan.private.v13"},
+  };
+  const auto current_manifest = package_with_profile_evidence(Profile::kRealTime);
+  EXPECT_EQ(current_manifest.supported_plan_schemas,
+            std::vector<std::string>{"holoscan.execution_plan.private.v14"});
+  const auto current_package =
+      detail::validate_runtime_package_capability_manifest(current_manifest);
+  ASSERT_TRUE(current_package);
+  auto current_plan = profile_state(Profile::kRealTime);
+  EXPECT_EQ(current_plan.profile_manifest.plan_schema_version,
+            "holoscan.execution_plan.private.v14");
+  ASSERT_TRUE(detail::finalize_profile_manifest(CompileOptions{}, current_plan, *current_package));
+
+  for (const auto& prior : prior_schemas) {
+    SCOPED_TRACE(prior.origin);
+    auto package = current_manifest;
+    package.supported_plan_schemas = {std::string(prior.schema)};
+    ASSERT_TRUE(detail::seal_runtime_package_capability_manifest(package));
+    const auto old_package = detail::validate_runtime_package_capability_manifest(package);
+    ASSERT_TRUE(old_package);
+    auto state = profile_state(Profile::kRealTime);
+    const auto admitted = detail::finalize_profile_manifest(CompileOptions{}, state, *old_package);
+    ASSERT_FALSE(admitted);
+    EXPECT_EQ(admitted.error().message, "PROFILE_PLAN_SCHEMA_UNSUPPORTED");
+
+    auto prior_plan = profile_state(Profile::kRealTime);
+    prior_plan.profile_manifest.plan_schema_version = prior.schema;
+    const auto old_plan =
+        detail::finalize_profile_manifest(CompileOptions{}, prior_plan, *current_package);
+    ASSERT_FALSE(old_plan);
+    EXPECT_EQ(old_plan.error().message, "PROFILE_PLAN_SCHEMA_UNSUPPORTED");
+  }
+}
+
+// REQ: COMPILE-030
+TEST(ProfileAdmission, ContinuationSchemaRejectsTheParentPackageAndPlan) {
+  // Key assertion: matching v14 is required in both directions; parent v12 is not negotiated.
+  auto package = package_with_profile_evidence(Profile::kRealTime);
+  auto state = profile_state(Profile::kRealTime);
+  EXPECT_EQ(state.profile_manifest.plan_schema_version, "holoscan.execution_plan.private.v14");
+  package.supported_plan_schemas = {"holoscan.execution_plan.private.v12"};
+  ASSERT_TRUE(detail::seal_runtime_package_capability_manifest(package));
+  const auto old_package = detail::validate_runtime_package_capability_manifest(package);
+  ASSERT_TRUE(old_package);
+  const auto admitted = detail::finalize_profile_manifest(CompileOptions{}, state, *old_package);
+  ASSERT_FALSE(admitted);
+  EXPECT_EQ(admitted.error().message, "PROFILE_PLAN_SCHEMA_UNSUPPORTED");
+  auto prior_plan = profile_state(Profile::kRealTime);
+  prior_plan.profile_manifest.plan_schema_version = "holoscan.execution_plan.private.v12";
+  const auto current_manifest = package_with_profile_evidence(Profile::kRealTime);
+  const auto current_package =
+      detail::validate_runtime_package_capability_manifest(current_manifest);
+  ASSERT_TRUE(current_package);
+  const auto old_plan =
+      detail::finalize_profile_manifest(CompileOptions{}, prior_plan, *current_package);
+  ASSERT_FALSE(old_plan);
+  EXPECT_EQ(old_plan.error().message, "PROFILE_PLAN_SCHEMA_UNSUPPORTED");
+}
+
+// REQ: COMPILE-030
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-128
+// REQ: COMPILE-129
 // REQ: COMPILE-099
+// REQ: COMPILE-130
 // REQ: CONTRACT-023
+// REQ: CONTRACT-027
+// REQ: CONTRACT-036
+// REQ: COMPILE-135
+// REQ: COMPILE-136
+// REQ: COMPILE-137
+// REQ: CONTRACT-037
 TEST(ProfileAdmission, MatchesSchemaPolicyAbiTargetCapabilityAndEvidenceExactly) {
   // Key setup: state pre-admitted for kRealTime (or kRegulated); each expect_rejection
   // lambda mutates exactly one required field (schema, policy, ABI, target, capability
@@ -904,6 +993,11 @@ TEST(ProfileAdmission, MatchesSchemaPolicyAbiTargetCapabilityAndEvidenceExactly)
   expect_rejection(
       [](auto& package) {
         package.supported_plan_schemas = {"holoscan.execution_plan.private.v8"};
+      },
+      "PROFILE_PLAN_SCHEMA_UNSUPPORTED");
+  expect_rejection(
+      [](auto& package) {
+        package.supported_plan_schemas = {"holoscan.execution_plan.private.v9"};
       },
       "PROFILE_PLAN_SCHEMA_UNSUPPORTED");
   expect_rejection([](auto& package) { package.supported_plan_schemas = {"other"}; },

@@ -17,10 +17,16 @@
 
 namespace holoscan {
 
-/// @brief Identify one Runtime-owned support thread that can receive CPU affinity.
+/// @brief Identify a Runtime-owned support-thread role that can receive CPU affinity.
+///
+/// A binding applies its complete CPU set to every created thread with that role. ChannelPump
+/// includes ingress and eligible Tensor publisher maintenance, including export-only sessions.
+/// Without an explicit ChannelPump binding, maintenance restores the CPU set saved before
+/// controller placement; ingress keeps its ordinary inherited placement. If neither worker is
+/// needed, the role performs no affinity operation. Placement failure fails session startup.
 enum class SupportThreadRole : std::uint8_t {
   kController = 0,   ///< Run-session controller and any inline Operator callbacks.
-  kChannelPump = 1,  ///< Optional process-local Channel ingress pump.
+  kChannelPump = 1,  ///< Optional Channel ingress and Tensor publisher-maintenance threads.
 };
 
 /**

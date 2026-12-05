@@ -1,0 +1,53 @@
+From ab642e0aea8e38d78349cfb666cbb8e51cdd6790 Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Tue, 17 Nov 2026 15:53:07 +0000
+Subject: [PATCH] build: allow overriding the CMake package install directory
+
+Holoscan installs NVTX3 as a private dependency and places its package config
+beside the Holoscan package config. The config destination is always
+<libdir>/cmake/nvtx3, so it cannot be moved independently of CMAKE_INSTALL_LIBDIR.
+
+Add the NVTX3_INSTALL_CMAKEDIR cache variable. Its default keeps the existing
+<libdir>/cmake/nvtx3 destination.
+
+Upstream-Status: Pending [upstream submission not yet prepared]
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5e9c1c90..98698cd0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -58,12 +58,14 @@ if(NVTX3_INSTALL)
+     # Add installation rules
+     include(GNUInstallDirs)
+     include(CMakePackageConfigHelpers)
++    set(NVTX3_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/nvtx3" CACHE STRING
++        "Install directory for the NVTX3 CMake package files")
+ 
+     # Configure the config file
+     configure_package_config_file(
+         "${CMAKE_CURRENT_SOURCE_DIR}/nvtx3-config.cmake.in"
+         "${CMAKE_CURRENT_BINARY_DIR}/nvtx3-config.cmake"
+-        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/nvtx3"
++        INSTALL_DESTINATION "${NVTX3_INSTALL_CMAKEDIR}"
+     )
+ 
+     # Generate version file
+@@ -81,7 +83,7 @@ if(NVTX3_INSTALL)
+     install(FILES
+         "${CMAKE_CURRENT_BINARY_DIR}/nvtx3-config.cmake"
+         "${CMAKE_CURRENT_BINARY_DIR}/nvtx3-config-version.cmake"
+-        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/nvtx3"
++        DESTINATION "${NVTX3_INSTALL_CMAKEDIR}"
+     )
+ 
+     # Install the targets
+@@ -89,7 +91,7 @@ if(NVTX3_INSTALL)
+     install(EXPORT nvtx3-targets
+         FILE nvtx3-targets.cmake
+         NAMESPACE nvtx3::
+-        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/nvtx3")
++        DESTINATION "${NVTX3_INSTALL_CMAKEDIR}")
+     export(EXPORT nvtx3-targets
+         FILE nvtx3-targets.cmake
+         NAMESPACE nvtx3::)

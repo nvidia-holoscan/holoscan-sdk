@@ -9,8 +9,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -61,6 +63,191 @@ class ScopedCudaDeviceRestore {
  private:
   int device_ = -1;
 };
+
+// Retained aliases occupy both finite slots until the old context's final owner retires.
+// REQ: TENSOR-STORAGE-001
+// REQ: MEM-BUFFER-012
+// REQ: MEM-BUFFER-013
+// REQ: MEM-BLOCK-016
+TEST(MemoryBuffer, LiveTensorReshapeRetainsOldBackingAndRecoversAfterFailures) {
+  // Key setup: Retain an alias so both finite slots remain occupied.
+  auto pool = std::make_shared<BlockMemoryPool>(MemoryStorageType::kSystem, 64U, 2U);
+  ASSERT_TRUE(pool->initialize_pool());
+  Tensor tensor;
+  const DLDataType dtype{kDLUInt, 16, 1};
+  ASSERT_TRUE(reshape_custom(
+      tensor, TensorShape{2, 3}, dtype, std::nullopt, MemoryStorageType::kSystem, pool));
+  auto first_data = tensor.mutable_data();
+  ASSERT_TRUE(first_data);
+  auto* old_pointer = static_cast<std::uint16_t*>(*first_data);
+  old_pointer[0] = 37U;
+  Tensor alias = tensor;
+  const TensorByteStrides padded{8, 2};
+  ASSERT_TRUE(
+      reshape_custom(tensor, TensorShape{3, 2}, dtype, padded, MemoryStorageType::kSystem, pool));
+  EXPECT_EQ(tensor.shape(), (TensorShape{3, 2}));
+  EXPECT_EQ(tensor.strides(), padded);
+  EXPECT_NE(tensor.data(), old_pointer);
+  EXPECT_EQ(alias.shape(), (TensorShape{2, 3}));
+  EXPECT_EQ(static_cast<const std::uint16_t*>(alias.data())[0], 37U);
+  auto current_data = tensor.mutable_data();
+  ASSERT_TRUE(current_data);
+  static_cast<std::uint16_t*>(*current_data)[5] = 91U;
+  const auto* current_pointer = tensor.data();
+
+  auto exhausted =
+      reshape_custom(tensor, TensorShape{4}, dtype, std::nullopt, MemoryStorageType::kSystem, pool);
+  ASSERT_FALSE(exhausted);
+  EXPECT_EQ(exhausted.error().code, ErrorCode::kResourceExhausted);
+  EXPECT_EQ(tensor.data(), current_pointer);
+  EXPECT_EQ(tensor.shape(), (TensorShape{3, 2}));
+  EXPECT_EQ(static_cast<const std::uint16_t*>(tensor.data())[5], 91U);
+  alias = Tensor{};
+
+  // This layout passes size calculation but fails DLPack element-stride validation after
+  // allocation.
+  const TensorByteStrides misaligned{3};
+  auto invalid =
+      reshape_custom(tensor, TensorShape{2}, dtype, misaligned, MemoryStorageType::kSystem, pool);
+  ASSERT_FALSE(invalid);
+  EXPECT_EQ(invalid.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(tensor.data(), current_pointer);
+  EXPECT_EQ(tensor.strides(), padded);
+  ASSERT_TRUE(reshape_custom(
+      tensor, TensorShape{4}, dtype, std::nullopt, MemoryStorageType::kSystem, pool));
+  // Key assertion: The sole free block is reused after failed post-allocation validation.
+  EXPECT_EQ(tensor.data(), old_pointer);
+  EXPECT_EQ(tensor.shape(), (TensorShape{4}));
+  EXPECT_EQ(tensor.strides(), (TensorByteStrides{2}));
+  auto recovered_data = tensor.mutable_data();
+  ASSERT_TRUE(recovered_data);
+  static_cast<std::uint16_t*>(*recovered_data)[3] = 123U;
+  EXPECT_EQ(static_cast<const std::uint16_t*>(tensor.data())[3], 123U);
+  tensor = Tensor{};
+  auto first = BufferAllocation::allocate(pool, 64U, MemoryStorageType::kSystem);
+  auto second = BufferAllocation::allocate(pool, 64U, MemoryStorageType::kSystem);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  EXPECT_NE(first->data(), second->data());
+  auto full = BufferAllocation::allocate(pool, 1U, MemoryStorageType::kSystem);
+  ASSERT_FALSE(full);
+  EXPECT_EQ(full.error().code, ErrorCode::kResourceExhausted);
+  EXPECT_TRUE(first->release());
+  EXPECT_TRUE(second->release());
+  EXPECT_TRUE(pool->deinitialize_pool());
+}
+
+// REQ: TENSOR-STORAGE-001
+TEST(MemoryBuffer, InvalidTensorAllocationBoundariesPreserveBackingAndFinitePoolCapacity) {
+  // Key setup: Keep one pool slot live while rejecting layouts before storage acquisition.
+  auto pool = std::make_shared<BlockMemoryPool>(MemoryStorageType::kSystem, 64U, 2U);
+  ASSERT_TRUE(pool->initialize_pool());
+  const DLDataType dtype{kDLUInt, 16, 1};
+  Tensor tensor;
+  ASSERT_TRUE(reshape_custom(
+      tensor, TensorShape{2}, dtype, std::nullopt, MemoryStorageType::kSystem, pool));
+  auto data = tensor.mutable_data();
+  ASSERT_TRUE(data);
+  static_cast<std::uint16_t*>(*data)[1] = 91U;
+  struct InvalidLayout {
+    std::string_view name;
+    TensorShape shape;
+    DLDataType dtype;
+    std::optional<TensorByteStrides> strides;
+    std::string_view message;
+  };
+  constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+  const std::array cases{
+      InvalidLayout{
+          "zero-bits", {2}, {kDLUInt, 0, 1}, std::nullopt, "Tensor dtype has zero-sized elements"},
+      InvalidLayout{"zero-lanes",
+                    {2},
+                    {kDLUInt, 16, 0},
+                    std::nullopt,
+                    "Tensor dtype has zero-sized elements"},
+      InvalidLayout{"negative-dimension",
+                    {2, -1},
+                    dtype,
+                    std::nullopt,
+                    "Tensor shape dimensions must be non-negative"},
+      InvalidLayout{"stride-rank",
+                    {2, 3},
+                    dtype,
+                    TensorByteStrides{2},
+                    "Tensor stride rank does not match shape rank"},
+      InvalidLayout{"negative-stride",
+                    {2},
+                    dtype,
+                    TensorByteStrides{-2},
+                    "Tensor byte strides must be non-negative"},
+      InvalidLayout{"element-count-overflow",
+                    {kMax, 3},
+                    dtype,
+                    std::nullopt,
+                    "Tensor element count overflows uint64_t"},
+      InvalidLayout{"contiguous-byte-overflow",
+                    {kMax},
+                    {kDLUInt, 32, 1},
+                    std::nullopt,
+                    "Tensor byte size overflows uint64_t"},
+      InvalidLayout{"stride-extent-overflow",
+                    {kMax},
+                    dtype,
+                    TensorByteStrides{4},
+                    "Tensor stride extent overflows uint64_t"},
+      InvalidLayout{"stride-sum-overflow",
+                    {4, 4},
+                    dtype,
+                    TensorByteStrides{kMax / 2 - 1, kMax / 2 - 1},
+                    "Tensor strided byte size overflows uint64_t"},
+      InvalidLayout{"last-element-overflow",
+                    {2, 2, 2},
+                    dtype,
+                    TensorByteStrides{kMax - 1, kMax - 1, 2},
+                    "Tensor strided byte size overflows uint64_t"},
+  };
+  for (const auto& item : cases) {
+    SCOPED_TRACE(item.name);
+    const auto* previous = tensor.data();
+    const TensorByteStridesView strides =
+        item.strides ? TensorByteStridesView{*item.strides} : TensorByteStridesView{std::nullopt};
+    auto rejected =
+        reshape_custom(tensor, item.shape, item.dtype, strides, MemoryStorageType::kSystem, pool);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(rejected.error().message, item.message);
+    // Key assertion: Rejection preserves both the old data and the sole spare slot for valid reuse.
+    EXPECT_EQ(tensor.data(), previous);
+    EXPECT_EQ(tensor.shape(), (TensorShape{2}));
+    EXPECT_EQ(tensor.strides(), (TensorByteStrides{2}));
+    EXPECT_EQ(static_cast<const std::uint16_t*>(tensor.data())[1], 91U);
+
+    // The rejected request cannot consume the only spare slot. A valid replacement can use it
+    // and retire the previous backing, repeatedly beyond the pool's finite capacity.
+    auto spare = BufferAllocation::allocate(pool, 64U, MemoryStorageType::kSystem);
+    ASSERT_TRUE(spare);
+    EXPECT_NE(spare->data(), previous);
+    auto full = BufferAllocation::allocate(pool, 1U, MemoryStorageType::kSystem);
+    ASSERT_FALSE(full);
+    EXPECT_EQ(full.error().code, ErrorCode::kResourceExhausted);
+    EXPECT_TRUE(spare->release());
+    ASSERT_TRUE(reshape_custom(
+        tensor, TensorShape{2}, dtype, std::nullopt, MemoryStorageType::kSystem, pool));
+    EXPECT_NE(tensor.data(), previous);
+    auto recovered = tensor.mutable_data();
+    ASSERT_TRUE(recovered);
+    static_cast<std::uint16_t*>(*recovered)[1] = 91U;
+  }
+  tensor = Tensor{};
+  auto first = BufferAllocation::allocate(pool, 64U, MemoryStorageType::kSystem);
+  auto second = BufferAllocation::allocate(pool, 64U, MemoryStorageType::kSystem);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  EXPECT_NE(first->data(), second->data());
+  EXPECT_TRUE(first->release());
+  EXPECT_TRUE(second->release());
+  EXPECT_TRUE(pool->deinitialize_pool());
+}
 
 }  // namespace
 
@@ -191,6 +378,8 @@ TEST(MemoryBuffer, BufferAllocationMoveTransfersOwnershipAndRelease) {
 
 // Verifies BufferAllocation can sit over a fixed BlockMemoryPool: pool exhaustion is surfaced as
 // an expected error, and releasing the token returns the fixed block for reuse.
+// REQ: MEM-BUFFER-012
+// REQ: MEM-BLOCK-016
 TEST(MemoryBuffer, BufferAllocationBlockMemoryPoolExhaustionAndReuse) {
   auto pool = std::make_shared<BlockMemoryPool>(MemoryStorageType::kSystem, 64, 1);
   ASSERT_TRUE(pool->initialize_pool());
@@ -201,7 +390,8 @@ TEST(MemoryBuffer, BufferAllocationBlockMemoryPoolExhaustionAndReuse) {
   auto* expected_pointer = allocation.data();
 
   auto unavailable = BufferAllocation::allocate(pool, 1, MemoryStorageType::kSystem);
-  EXPECT_FALSE(unavailable);
+  ASSERT_FALSE(unavailable);
+  EXPECT_EQ(unavailable.error().code, ErrorCode::kResourceExhausted);
 
   auto release = allocation.release();
   ASSERT_TRUE(release) << runtime_error_message(release.error());

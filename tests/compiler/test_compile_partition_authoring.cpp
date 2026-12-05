@@ -1378,6 +1378,9 @@ TEST(CompilePartitionAuthoring, GreenContextRejectsTensorPlacementDeviceConflict
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePartitionAuthoring,
      GreenContextRejectsConflictingSourceDeviceObligationsBeforeBinding) {
   for (const CudaComputeStreamPolicy policy : {CudaComputeStreamPolicy::kSharedProcessDevice,
@@ -1691,7 +1694,10 @@ TEST(CompilePartitionAuthoring, GreenContextOmitsProcessLocalNoCopyServiceStream
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
 // REQ: TENSOR-STORAGE-014
+// REQ: COMPILE-135
 TEST(CompilePartitionAuthoring, GreenContextResolvesExactTensorBindingsUnderBothOrdinaryPolicies) {
   std::optional<std::vector<TensorDeviceResourcePlanRecord>> expected_device_resources;
   const auto resource_geometry = [](const TensorDeviceResourcePlanRecord& resource) {
@@ -1740,7 +1746,10 @@ TEST(CompilePartitionAuthoring, GreenContextResolvesExactTensorBindingsUnderBoth
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
 // REQ: TENSOR-STORAGE-015
+// REQ: COMPILE-135
 TEST(CompilePartitionAuthoring, GreenOnlyForwardingDomainSetsFinalReleaseCapacity) {
   for (const CudaComputeStreamPolicy policy : {CudaComputeStreamPolicy::kSharedProcessDevice,
                                                CudaComputeStreamPolicy::kPerExecutionPartition}) {
@@ -1833,6 +1842,9 @@ TEST(CompilePartitionAuthoring, GreenContextReplacementStreamRetainsFusedEdgeOwn
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePartitionAuthoring, ZeroBindingTensorGraphKeepsOneOrdinaryStream) {
   // Graph topology:
   //   source   (isolated CUDA Tensor producer)
@@ -1858,6 +1870,9 @@ TEST(CompilePartitionAuthoring, ZeroBindingTensorGraphKeepsOneOrdinaryStream) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePartitionAuthoring, PublicCudaPolicyRetainsExactPartitionBinding) {
   // Key setup: select per-partition CUDA streams for one isolated Tensor producer through the
   // public compile option.
@@ -1885,6 +1900,9 @@ TEST(CompilePartitionAuthoring, PublicCudaPolicyRetainsExactPartitionBinding) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePartitionAuthoring, RejectsUnknownCudaComputeStreamPolicy) {
   // Key setup: pass a value outside the closed public CUDA stream-policy enum.
   const ExecutionPlan plan =
@@ -1923,6 +1941,9 @@ TEST(CompilePartitionAuthoring, RejectsUnknownCudaComputeStreamPolicy) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePartitionAuthoring, AggregateCudaPoolOverflowRetainsInspectableRejectedPlan) {
   for (const CudaComputeStreamPolicy policy : {CudaComputeStreamPolicy::kSharedProcessDevice,
                                                CudaComputeStreamPolicy::kPerExecutionPartition}) {
@@ -2001,6 +2022,9 @@ TEST(CompilePartitionAuthoring, CudaStreamDefaultsAndOrderingUsePartitionSemanti
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePartitionAuthoring, ZeroBindingArtifactMatchesNormalizedBaseline) {
   // Graph topology:
   //   source   (isolated CUDA Tensor producer)
@@ -2019,7 +2043,7 @@ TEST(CompilePartitionAuthoring, ZeroBindingArtifactMatchesNormalizedBaseline) {
   const ExecutionPlan normalized_plan = detail::ExecutionPlanAccess::make(std::move(normalized));
 
   const std::string golden_path = std::string(HOLOSCAN_COMPILER_TEST_DATA_DIR) +
-                                  "/zero_binding_tensor_graph.v9.normalized.json";
+                                  "/zero_binding_tensor_graph.v14.normalized.json";
   std::ifstream golden_stream{golden_path, std::ios::binary};
   ASSERT_TRUE(golden_stream.is_open()) << golden_path;
   const std::string golden{std::istreambuf_iterator<char>{golden_stream},
@@ -2052,8 +2076,8 @@ TEST(CompilePartitionAuthoring, GreenContextArtifactMatchesFeatureRichNormalized
   ASSERT_TRUE(finalized) << runtime_error_message(finalized.error());
   const ExecutionPlan normalized_plan = detail::ExecutionPlanAccess::make(std::move(normalized));
 
-  const std::string golden_path =
-      std::string(HOLOSCAN_COMPILER_TEST_DATA_DIR) + "/green_context_partitions.v9.normalized.json";
+  const std::string golden_path = std::string(HOLOSCAN_COMPILER_TEST_DATA_DIR) +
+                                  "/green_context_partitions.v14.normalized.json";
   std::ifstream golden_stream{golden_path, std::ios::binary};
   ASSERT_TRUE(golden_stream.is_open()) << golden_path;
   const std::string golden{std::istreambuf_iterator<char>{golden_stream},
@@ -3268,6 +3292,38 @@ TEST(CompilePartitionAuthoring, CanonicalizesFourManualPartitionPublicProjection
                    });
   ASSERT_NE(scheduler_capacity, forward.profile_manifest().derived_capacities.end());
   EXPECT_EQ(scheduler_capacity->limit, 4U);
+}
+
+// Runtime retires a closed island's no-fire source without the bracketed-window re-arm the
+// ordinary path performs. That is equivalent only because derivation keeps any operator with
+// bracketed, window, aligned, predicate or start-delay state off the island path.
+// REQ: RUNTIME-039
+// REQ: RUNTIME-041
+TEST(CompilePartitionAuthoring, ClosedIslandExcludesBracketedWindowSuccessor) {
+  Graph graph{"closed-island-bracketed-successor"};
+  test::add_compile_test_default_clock(graph);
+  const auto source = graph.op<ClosedIslandSourceOperator>("source");
+  const auto sink = graph.op<ClosedIslandSinkOperator>("sink");
+  graph.add_flow(source->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+  graph.partition("pipeline").add(source).add(sink);
+
+  const ExecutionPlan plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto* const compiled = detail::ExecutionPlanAccess::state(plan);
+  ASSERT_NE(compiled, nullptr);
+  const auto baseline = detail::derive_closed_island_activation_plan(*compiled);
+  ASSERT_EQ(baseline.size(), 1U);
+  const auto successor = std::ranges::find(compiled->executable_factories.operators,
+                                           baseline.front().successor,
+                                           [](const auto& factory) { return factory.vertex; });
+  ASSERT_NE(successor, compiled->executable_factories.operators.end());
+
+  // Key assertion: a bracketed window on the successor removes the island candidate.
+  detail::ExecutionPlanState bracketed = *compiled;
+  BracketedWindowPlanRecord window{};
+  window.owner.id = successor->operator_id;
+  bracketed.bracketed_windows.push_back(window);
+  EXPECT_TRUE(detail::derive_closed_island_activation_plan(bracketed).empty());
 }
 
 // A closed-island composite is owned by one partition runner. Even if two

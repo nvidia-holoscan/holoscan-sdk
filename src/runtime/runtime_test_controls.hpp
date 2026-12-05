@@ -18,6 +18,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -35,6 +36,8 @@
 // through the executable factory inventory. Production Runtime sources include only this header;
 // the source-tree plan builders live in runtime_test_access.hpp.
 namespace holoscan::detail {
+
+class LifecycleControlState;
 
 /// Mutate one accepted support-thread affinity after its first successful private observation.
 class RuntimeSupportThreadAffinityMutationControl final : public RuntimeSupportThreadControl {
@@ -216,10 +219,104 @@ class RuntimeTerminationAdmissionTestControl final {
 ///
 /// The one-shot barrier makes the lifecycle acceptance boundary deterministic without changing
 /// production plan identity. Production plans leave the corresponding inventory pointer empty.
+/// @brief Hold one opted-in owner before readiness polling without changing its clock.
+class RuntimeContinuationScanTestControl final {
+ public:
+  ~RuntimeContinuationScanTestControl() { release(); }
+  void arm() {
+    const std::lock_guard lock(mutex_);
+    armed_ = true;
+  }
+  bool wait_until_paused() {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds{5}, [this] { return paused_; });
+  }
+  void before_scan() {
+    std::unique_lock lock(mutex_);
+    if (!armed_ || consumed_)
+      return;
+    consumed_ = true;
+    paused_ = true;
+    cv_.notify_all();
+    cv_.wait(lock, [this] { return released_; });
+  }
+  void release() {
+    const std::lock_guard lock(mutex_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool armed_{};
+  bool consumed_{};
+  bool paused_{};
+  bool released_{};
+};
+
+/// Force one capacity loss after a private turn freezes, without touching ordinary owners.
+class RuntimeContinuationCapacityTestControl final {
+ public:
+  explicit RuntimeContinuationCapacityTestControl(bool pause_before_recheck = false)
+      : pause_before_recheck_(pause_before_recheck) {}
+  ~RuntimeContinuationCapacityTestControl() { release(); }
+  bool wait_until_paused() {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds{5}, [this] { return paused_; });
+  }
+  bool before_entry(Tag tag, TimePoint runnable) {
+    std::unique_lock lock(mutex_);
+    if (pause_before_recheck_)
+      return true;
+    if (paused_) {
+      resumed_tag = tag;
+      resumed_runnable = runnable;
+      return true;
+    }
+    first_tag = tag;
+    first_runnable = runnable;
+    paused_ = true;
+    cv_.notify_all();
+    cv_.wait(lock, [this] { return released_; });
+    return false;
+  }
+  void before_recheck(std::shared_ptr<LifecycleControlState> control, VertexId owner) {
+    std::unique_lock lock(mutex_);
+    if (!pause_before_recheck_ || paused_)
+      return;
+    admission = std::move(control);
+    selected_owner = owner;
+    paused_ = true;
+    cv_.notify_all();
+    cv_.wait(lock, [this] { return released_; });
+  }
+  void release() {
+    const std::lock_guard lock(mutex_);
+    released_ = true;
+    cv_.notify_all();
+  }
+  Tag first_tag{};
+  Tag resumed_tag{};
+  TimePoint first_runnable{};
+  TimePoint resumed_runnable{};
+  std::shared_ptr<LifecycleControlState> admission;
+  VertexId selected_owner{};
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool paused_{};
+  bool released_{};
+  bool pause_before_recheck_{};
+};
+
 class RuntimePreDispatchTestControl final {
  public:
-  explicit RuntimePreDispatchTestControl(OperatorInstanceId blocked_operator)
-      : blocked_operator_(blocked_operator) {}
+  explicit RuntimePreDispatchTestControl(
+      OperatorInstanceId blocked_operator,
+      std::optional<RuntimeEventKind> required_kind = std::nullopt)
+      : blocked_operator_(blocked_operator), required_kind_(required_kind) {}
 
   ~RuntimePreDispatchTestControl() { release(); }
 
@@ -231,9 +328,10 @@ class RuntimePreDispatchTestControl final {
 
   [[nodiscard]] OperatorInstanceId blocked_operator() const noexcept { return blocked_operator_; }
 
-  void candidate_frozen(OperatorInstanceId operator_id) {
+  void candidate_frozen(OperatorInstanceId operator_id, RuntimeEventKind kind) {
     std::unique_lock lock(mutex_);
-    if (operator_id != blocked_operator_ || consumed_) {
+    if (operator_id != blocked_operator_ || consumed_ ||
+        (required_kind_ && kind != *required_kind_)) {
       return;
     }
     consumed_ = true;
@@ -252,6 +350,7 @@ class RuntimePreDispatchTestControl final {
   std::mutex mutex_;
   std::condition_variable cv_;
   OperatorInstanceId blocked_operator_{};
+  std::optional<RuntimeEventKind> required_kind_;
   bool consumed_{};
   bool paused_{};
   bool released_{};
@@ -308,6 +407,69 @@ class RuntimeLateReadinessDrainTestControl final {
   std::optional<SourceId> armed_source_;
   bool consumed_{};
   bool paused_{};
+  bool released_{};
+};
+
+/// Hold accepted callback failure before managed cause publication and witness owner observation.
+/// The plan retains this private control through notification close/drain; production leaves it
+/// null.
+class RuntimeCallbackFailureTestControl final {
+ public:
+  enum class ObservationSite { kPoll, kDrain, kTerminalStatus };
+  struct Observation {
+    ObservationSite site{};
+    std::thread::id thread;
+    std::uint64_t generation{};
+  };
+  explicit RuntimeCallbackFailureTestControl(SourceId source) : source_(source) {}
+  ~RuntimeCallbackFailureTestControl() { release(); }
+
+  [[nodiscard]] SourceId source() const noexcept { return source_; }
+
+  void physical_failure_claimed(std::uint64_t generation) {
+    std::unique_lock lock(mutex_);
+    generation_ = generation;
+    claimed_ = true;
+    cv_.notify_all();
+    cv_.wait(lock, [this] { return released_; });
+  }
+
+  void terminal_observed(SourceId source, std::uint64_t generation, ObservationSite site) {
+    const std::lock_guard lock(mutex_);
+    if (claimed_ && !observation_ && source == source_ && generation == generation_) {
+      observation_ = Observation{site, std::this_thread::get_id(), generation};
+      cv_.notify_all();
+    }
+  }
+
+  [[nodiscard]] bool wait_until_claimed() {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds{5}, [this] { return claimed_; });
+  }
+
+  [[nodiscard]] bool wait_until_observed() {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds{5}, [this] { return observation_.has_value(); });
+  }
+
+  [[nodiscard]] std::optional<Observation> observation() {
+    const std::lock_guard lock(mutex_);
+    return observation_;
+  }
+
+  void release() {
+    const std::lock_guard lock(mutex_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  SourceId source_{};
+  std::uint64_t generation_{};
+  bool claimed_{};
+  std::optional<Observation> observation_;
   bool released_{};
 };
 
@@ -388,6 +550,26 @@ class RuntimeDirectContinuationTestControl final {
     return true;
   }
 
+  void force_causal_ingest_deferral() {
+    const std::lock_guard lock(mutex_);
+    force_causal_ingest_deferral_ = true;
+    pause_after_receipt_ = false;
+  }
+
+  [[nodiscard]] bool consume_causal_ingest_deferral() {
+    const std::lock_guard lock(mutex_);
+    if (!force_causal_ingest_deferral_ || causal_ingest_deferral_consumed_) {
+      return false;
+    }
+    causal_ingest_deferral_consumed_ = true;
+    return true;
+  }
+
+  [[nodiscard]] bool causal_ingest_deferral_consumed() {
+    const std::lock_guard lock(mutex_);
+    return causal_ingest_deferral_consumed_;
+  }
+
   void record_causal_freeze_failure_cleanup(const std::size_t pending_before_cancel,
                                             const std::size_t outstanding_before_cancel,
                                             const std::size_t pending_after_cancel,
@@ -442,6 +624,8 @@ class RuntimeDirectContinuationTestControl final {
   bool pause_after_receipt_{true};
   bool force_causal_freeze_failure_{};
   bool causal_freeze_failure_consumed_{};
+  bool force_causal_ingest_deferral_{};
+  bool causal_ingest_deferral_consumed_{};
   CausalFreezeFailureObservation causal_freeze_failure_observation_{};
   bool group_failure_published_{};
   BoundaryFallbackObservation boundary_fallback_observation_;
@@ -618,6 +802,43 @@ class RuntimeOperatorCompletionProgressSeedTestControl final {
  private:
   static constexpr std::uint64_t kConsumed = std::numeric_limits<std::uint64_t>::max();
   std::atomic<std::uint64_t> seed_;
+};
+
+/// Observe cold native-resource cleanup and inject one exception after lifecycle startup.
+/// Absent from ordinary plans; callbacks record only bounded values and never wait or allocate.
+class RuntimeResourceLifecycleTestControl final {
+ public:
+  explicit RuntimeResourceLifecycleTestControl(bool fail_startup) noexcept
+      : fail_startup_(fail_startup) {}
+  void after_startup() {
+    startup_calls.fetch_add(1U, std::memory_order_release);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    if (fail_startup_.exchange(false, std::memory_order_acq_rel))
+      throw RuntimeError{Error{ErrorCode::kResourceExhausted, "fixture post-lifecycle exception"}};
+#endif
+  }
+  void observe_barrier(VertexId value, LifecycleStage current_stage,
+                       LifecycleTransitionPhase current_phase) noexcept {
+    owner = value;
+    stage = current_stage;
+    phase = current_phase;
+    barrier_calls.fetch_add(1U, std::memory_order_release);
+  }
+  [[nodiscard]] SourceId take_retirement_failure() noexcept {
+    return std::exchange(retirement_failure, SourceId{});
+  }
+  // Set before run; consumed once at the cold shutdown boundary. This injects ledger failure,
+  // not a failure of the physical binding's retire implementation.
+  SourceId retirement_failure{};
+  std::atomic<unsigned> startup_calls{};
+  std::atomic<unsigned> barrier_calls{};
+  // Written only by serialized lifecycle dispatch; inspected after full run join.
+  VertexId owner{};
+  LifecycleStage stage{LifecycleStage::kConfigure};
+  LifecycleTransitionPhase phase{LifecycleTransitionPhase::kNone};
+
+ private:
+  std::atomic_bool fail_startup_;
 };
 
 /// @brief Inject one deterministic startup failure after completion progress materializes.

@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -530,6 +532,313 @@ TEST(ReusableGraphClockTest, ResolvesGraphScopedClockKeysDuringColdLifecycle) {
   EXPECT_EQ(resolutions[0].resolved_default.value, resolutions[1].resolved_default.value);
   // Key assertion: the shared authored name resolved per Graph scope rather than globally.
   EXPECT_NE(resolutions[0].resolved_scoped.value, resolutions[1].resolved_scoped.value);
+}
+
+/// Stage-by-stage outcome of resolving a sensor's named capture clock.
+struct StageClockResolution {
+  ClockId configure_clock{};
+  ClockId arm_clock{};
+  ClockId arm_default_clock{};
+  bool arm_clock_readable{};
+  Error missing{};
+  bool stop_observed{};
+  bool retained_readable_in_stop{};
+  Error stop{};
+  Error stop_missing{};
+  bool release_observed{};
+  Error release{};
+};
+
+/// Capture clock resolved by the startup kArm and by the kArm that a self-restart re-runs.
+struct RestartClockResolution {
+  ClockId startup_clock{};
+  ClockId restart_clock{};
+};
+
+/// Hands one run's lifecycle callback results to the test thread, which waits for kArm before
+/// stopping the run so that every forward stage has executed.
+template <typename Result>
+struct ClockResolutionProbe {
+  static void reset() {
+    const std::lock_guard lock(mutex);
+    result = {};
+    armed = false;
+  }
+
+  template <typename Update>
+  static void update(Update&& apply) {
+    const std::lock_guard lock(mutex);
+    std::forward<Update>(apply)(result);
+  }
+
+  static void mark_armed() {
+    const std::lock_guard lock(mutex);
+    armed = true;
+    cv.notify_all();
+  }
+
+  [[nodiscard]] static bool wait_for_arm() {
+    std::unique_lock lock(mutex);
+    return cv.wait_for(lock, 5s, [] { return armed; });
+  }
+
+  [[nodiscard]] static Result snapshot() {
+    const std::lock_guard lock(mutex);
+    return result;
+  }
+
+  static inline std::mutex mutex;
+  static inline std::condition_variable cv;
+  static inline Result result;
+  static inline bool armed{};
+};
+
+using StageClockResolutionProbe = ClockResolutionProbe<StageClockResolution>;
+using RestartClockResolutionProbe = ClockResolutionProbe<RestartClockResolution>;
+
+/// Resolve a named capture clock the way a sensor operator initializes its acquisition resources,
+/// then try to resolve clocks again during teardown.
+class CaptureClockStageProbeOperator final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input").queue_depth(2U);
+    spec.lifecycle().stage(LifecycleStage::kConfigure, &CaptureClockStageProbeOperator::configure);
+    spec.lifecycle().stage(LifecycleStage::kArm, &CaptureClockStageProbeOperator::arm);
+    spec.lifecycle().stage(LifecycleStage::kStop, &CaptureClockStageProbeOperator::on_stop);
+    spec.lifecycle().stage(LifecycleStage::kRelease, &CaptureClockStageProbeOperator::on_release);
+  }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+
+  LifecycleStatus configure(LifecycleContext& context) noexcept {
+    auto clock = context.resolve_clock(ClockKey::named("capture-clock"));
+    StageClockResolutionProbe::update([&](StageClockResolution& result) {
+      result.configure_clock = clock ? clock->id() : ClockId{};
+    });
+    return clock ? LifecycleStatus::kOk : LifecycleStatus::kFatalFailure;
+  }
+
+  LifecycleStatus arm(LifecycleContext& context) noexcept {
+    auto clock = context.resolve_clock(ClockKey::named("capture-clock"));
+    auto default_clock = context.resolve_clock(ClockKey::default_clock());
+    auto missing = context.resolve_clock(ClockKey::named("missing-clock"));
+    StageClockResolutionProbe::update([&](StageClockResolution& result) {
+      if (clock) {
+        result.arm_clock = clock->id();
+        result.arm_clock_readable = clock->now().has_value();
+      }
+      if (default_clock) {
+        result.arm_default_clock = default_clock->id();
+      }
+      if (!missing) {
+        result.missing = missing.error();
+      }
+    });
+    if (clock) {
+      capture_clock_ = *clock;
+    }
+    StageClockResolutionProbe::mark_armed();
+    return clock ? LifecycleStatus::kOk : LifecycleStatus::kFatalFailure;
+  }
+
+  LifecycleStatus on_stop(LifecycleContext& context) noexcept {
+    auto clock = context.resolve_clock(ClockKey::named("capture-clock"));
+    auto missing = context.resolve_clock(ClockKey::named("missing-clock"));
+    const bool retained_readable = capture_clock_ && capture_clock_->now().has_value();
+    StageClockResolutionProbe::update([&](StageClockResolution& result) {
+      result.stop_observed = true;
+      result.retained_readable_in_stop = retained_readable;
+      if (!clock) {
+        result.stop = clock.error();
+      }
+      if (!missing) {
+        result.stop_missing = missing.error();
+      }
+    });
+    return LifecycleStatus::kOk;
+  }
+
+  LifecycleStatus on_release(LifecycleContext& context) noexcept {
+    auto clock = context.resolve_clock(ClockKey::named("capture-clock"));
+    StageClockResolutionProbe::update([&](StageClockResolution& result) {
+      result.release_observed = true;
+      if (!clock) {
+        result.release = clock.error();
+      }
+    });
+    return LifecycleStatus::kOk;
+  }
+
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override {
+    auto received = input.receive();
+    if (!received) {
+      return make_unexpected(std::move(received.error()));
+    }
+    return {};
+  }
+
+  Input<std::uint32_t> input;
+
+ private:
+  std::optional<ClockRef> capture_clock_;
+};
+
+/// Resolve the capture clock in kArm, then restart itself from kArm once and complete the run.
+class CaptureClockRestartProbeOperator final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.lifecycle().stage(LifecycleStage::kArm, &CaptureClockRestartProbeOperator::arm);
+  }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1ms});
+    return result;
+  }
+
+  LifecycleStatus arm(LifecycleContext& context) noexcept {
+    auto clock = context.resolve_clock(ClockKey::named("capture-clock"));
+    const ClockId id = clock ? clock->id() : ClockId{};
+    const LifecycleTransitionPhase phase = context.transition_phase();
+    RestartClockResolutionProbe::update([&](RestartClockResolution& result) {
+      if (phase == LifecycleTransitionPhase::kStartupForward) {
+        result.startup_clock = id;
+      } else if (phase == LifecycleTransitionPhase::kRestartForward) {
+        result.restart_clock = id;
+      }
+    });
+    if (phase == LifecycleTransitionPhase::kRestartForward) {
+      restarted_ = true;
+      RestartClockResolutionProbe::mark_armed();
+    }
+    return clock ? LifecycleStatus::kOk : LifecycleStatus::kFatalFailure;
+  }
+
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext& context) override {
+    if (restarted_) {
+      context.request_completion();
+      return {};
+    }
+    if (restart_requested_) {
+      return {};
+    }
+    restart_requested_ = true;
+    auto requested =
+        context.request_restart(LifecycleRestartOptions{.from_stage = LifecycleStage::kArm});
+    if (!requested) {
+      return make_unexpected(std::move(requested.error()));
+    }
+    return {};
+  }
+
+ private:
+  bool restart_requested_{};
+  bool restarted_{};
+};
+
+// Topology:
+//   source --uint32 [depth=2]--> sensor
+// The Graph's default clock is runtime_clock; capture-clock is a separate named clock that only
+// the sensor's lifecycle callbacks resolve.
+// REQ: LIFECYCLE-005
+// REQ: LIFECYCLE-017
+TEST(ReusableGraphClockTest, ResolvesNamedClockInForwardStagesAndRejectsTeardown) {
+  Graph graph{"capture-clock-stages"};
+  auto source = graph.op<ReusableClockSource>("source");
+  auto probe = graph.op<CaptureClockStageProbeOperator>("sensor");
+  graph.add_flow(source->output, probe->input, ConnectionOptions{.queue_depth = 2U});
+  const ClockKey runtime_clock = graph.add_clock<RealtimeClock>("runtime_clock");
+  graph.add_clock<RealtimeClock>("capture-clock");
+  graph.set_default_clock(runtime_clock);
+
+  const ExecutionPlan plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  // Key setup: stop only after kArm, so the run passes every forward stage before teardown.
+  StageClockResolutionProbe::reset();
+  RunSession session = run_async(plan);
+  const bool armed = StageClockResolutionProbe::wait_for_arm();
+  session.request_stop();
+  session.wait();
+
+  ASSERT_TRUE(armed) << plan.json();
+  EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  const StageClockResolution result = StageClockResolutionProbe::snapshot();
+
+  // Key assertion: the named clock resolves while sensor resources are initialized, in kArm too,
+  // and it is the named clock rather than the Graph's default.
+  EXPECT_TRUE(result.configure_clock.valid());
+  ASSERT_TRUE(result.arm_clock.valid());
+  EXPECT_EQ(result.arm_clock.value, result.configure_clock.value);
+  EXPECT_TRUE(result.arm_clock_readable);
+  ASSERT_TRUE(result.arm_default_clock.valid());
+  EXPECT_NE(result.arm_default_clock.value, result.arm_clock.value);
+
+  // Key assertion: an undeclared name fails with a message naming the clock and the operator.
+  EXPECT_EQ(result.missing.code, ErrorCode::kNotFound);
+  EXPECT_EQ(result.missing.message,
+            "clock 'missing-clock' is not declared in the Graph that owns operator 'sensor'");
+
+  // Key assertion: teardown reads the reference retained from kArm, but gets an explicit stage
+  // error instead of new clock authority. The stage check precedes the declared-key check.
+  ASSERT_TRUE(result.stop_observed);
+  EXPECT_TRUE(result.retained_readable_in_stop);
+  EXPECT_EQ(result.stop.code, ErrorCode::kLifecycleInvalidCallingContext);
+  EXPECT_EQ(result.stop.message,
+            "resolve_clock is not available in lifecycle stage Stop (operator 'sensor'); "
+            "resolve clocks in Configure through Start and retain the ClockRef");
+  EXPECT_EQ(result.stop_missing.code, ErrorCode::kLifecycleInvalidCallingContext);
+  ASSERT_TRUE(result.release_observed);
+  EXPECT_EQ(result.release.code, ErrorCode::kLifecycleInvalidCallingContext);
+  EXPECT_NE(result.release.message.find("stage Release (operator 'sensor')"), std::string::npos)
+      << result.release.message;
+}
+
+// Restore-old and restart re-enter forward stages under non-startup phases, so the stage rather
+// than the transition phase decides whether resolve_clock is available.
+// REQ: LIFECYCLE-017
+TEST(ReusableGraphClockTest, ResolvesSameNamedClockInRestartForwardArm) {
+  Graph graph{"capture-clock-restart"};
+  auto probe = graph.op<CaptureClockRestartProbeOperator>("sensor");
+  graph.lifecycle().allow_self_restart(probe);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime_clock"));
+  graph.add_clock<RealtimeClock>("capture-clock");
+  CompileOptions options;
+  options.lifecycle_transactions = LifecycleTransactionOptions{
+      .max_pending_requests = 64U,
+      .max_pending_transactions = 64U,
+      .max_receipts = 128U,
+      .max_fenced_operators = 64U,
+      .max_candidate_generations = 64U,
+      .max_events = 1024U,
+      .max_audit_records = 128U,
+      .max_quiesce_records = 256U,
+      .max_rollback_records = 256U,
+  };
+
+  const ExecutionPlan plan = compile(graph, options);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  RestartClockResolutionProbe::reset();
+  RunSession session = run_async(plan);
+  const bool restarted = RestartClockResolutionProbe::wait_for_arm();
+  if (!restarted) {
+    session.request_stop();
+  }
+  session.wait();
+
+  ASSERT_TRUE(restarted) << plan.json();
+  EXPECT_EQ(session.termination(), RunTermination::kRequestedCompleted);
+  const RestartClockResolution result = RestartClockResolutionProbe::snapshot();
+
+  // Key assertion: the kArm that the restart re-runs resolves the clock it resolved at startup.
+  ASSERT_TRUE(result.startup_clock.valid());
+  ASSERT_TRUE(result.restart_clock.valid());
+  EXPECT_EQ(result.restart_clock.value, result.startup_clock.value);
 }
 
 }  // namespace

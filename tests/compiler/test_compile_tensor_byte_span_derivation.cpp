@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -450,28 +451,36 @@ class SensitiveDerivedTensorSource final : public Operator<SensitiveTensorByteSp
 class DerivedImageSource final : public Operator<TensorByteSpanTestParams> {
  public:
   explicit DerivedImageSource(std::optional<std::uint64_t> staging_byte_span = std::nullopt,
-                              bool declare_transfer = true)
-      : staging_byte_span_(staging_byte_span), declare_transfer_(declare_transfer) {}
+                              bool declare_transfer = true, bool alternative = false)
+      : staging_byte_span_(staging_byte_span),
+        declare_transfer_(declare_transfer),
+        alternative_(alternative) {}
 
   void setup(OperatorSpec& spec) override {
     constexpr TensorFieldSelector<schema::ImageT> kData{4U, 0U};
-    spec.output(output, "output")
-        .tensor_field(kData)
-        .produces_tensor(
-            TensorOutputSpec{
-                .representation = {.memory_kind = MemoryKind::kHost,
-                                   .dtype = DLDataType{kDLUInt, 8U, 1U},
-                                   .rank = 1U},
-                .storage = TensorOutputStorage::kRuntimePool,
-                .transfer =
-                    declare_transfer_
+    TensorOutputSpec output_spec{
+        .representation = {.memory_kind = MemoryKind::kHost,
+                           .dtype = DLDataType{kDLUInt, 8U, 1U},
+                           .rank = 1U},
+        .storage = TensorOutputStorage::kRuntimePool,
+        .transfer = declare_transfer_
                         ? std::optional<TensorTransferPolicy>{TensorTransferPolicy{
                               .foreign_emit_policy = InterfaceTensorEmitPolicy::kCopyIfNeeded,
                               .max_staging_byte_span = staging_byte_span_,
                           }}
                         : std::nullopt,
-            },
-            parameter_byte_span(param_ref<&TensorByteSpanTestParams::bytes>()));
+    };
+    if (alternative_) {
+      static constexpr std::array kForms{TensorAlternative{
+          .representation = {
+              .memory_kind = MemoryKind::kHost, .dtype = DLDataType{kDLUInt, 8U, 1U}, .rank = 1U}}};
+      output_spec.representation = {};
+      output_spec.alternatives = kForms;
+    }
+    spec.output(output, "output")
+        .tensor_field(kData)
+        .produces_tensor(output_spec,
+                         parameter_byte_span(param_ref<&TensorByteSpanTestParams::bytes>()));
   }
 
   expected<void, Error> compute(ExecutionContext&) override { return {}; }
@@ -481,6 +490,7 @@ class DerivedImageSource final : public Operator<TensorByteSpanTestParams> {
  private:
   std::optional<std::uint64_t> staging_byte_span_;
   bool declare_transfer_{};
+  bool alternative_{};
 };
 
 // Consumes the singular Image Tensor field across a process boundary.
@@ -750,7 +760,7 @@ class UnboundedTensorSource final : public Operator<> {
 };
 
 // Provides a finite setup-time pass-through bound that a Graph override can supersede.
-// Used by RejectsInputBoundFromSupersededSetupContract.
+// Used by OverrideRefinementKeepsTheSetupInputBound.
 class BoundedPassThroughTensorSource final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
@@ -1636,16 +1646,16 @@ TEST(TensorByteSpanDerivationCompile, RetainsSetupAllocationForInputCapacityRefi
 }
 
 // REQ: COMPILE-067
-TEST(TensorByteSpanDerivationCompile, RejectsInputBoundFromSupersededSetupContract) {
+TEST(TensorByteSpanDerivationCompile, OverrideRefinementKeepsTheSetupInputBound) {
   // Graph topology:
   //   bounded pass-through source --[raw Tensor]--> input-derived relay
-  Graph graph{"input-from-superseded-setup"};
+  Graph graph{"input-from-refined-setup"};
   test::add_compile_test_default_clock(graph);
   const auto source = graph.op<BoundedPassThroughTensorSource>("source");
   const auto relay = graph.op<InputDerivedTensorRelay>("relay");
   graph.add_flow(source->output, relay->input);
 
-  // Key setup: the effective Graph override replaces the setup contract and removes its bound.
+  // Key setup: a Graph override refines the setup contract; omitting the bound does not remove it.
   graph.configure(source->output)
       .produces_tensor(TensorOutputSpec{
           .representation = {.memory_kind = MemoryKind::kHost, .rank = 2U},
@@ -1653,9 +1663,10 @@ TEST(TensorByteSpanDerivationCompile, RejectsInputBoundFromSupersededSetupContra
       });
   const ExecutionPlan plan = compile(graph);
 
-  // Key assertion: input derivation cannot fall back to superseded setup authority.
-  ASSERT_FALSE(plan.ok());
-  EXPECT_TRUE(test::has_diagnostic(plan, "PHYSICAL_TENSOR_BYTE_SPAN_INPUT_UNBOUNDED"));
+  // Key assertion: input derivation consumes the setup bound the override kept.
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  ASSERT_EQ(plan.tensor_byte_span_derivations().size(), 1U);
+  EXPECT_EQ(plan.tensor_byte_span_derivations().front().resolved_max_byte_span, 4096U);
 }
 
 // REQ: COMPILE-067
@@ -2289,6 +2300,73 @@ TEST(TensorByteSpanDerivationCompile, RejectsDescriptorExportNarrowerThanResolve
   // Key assertion: the field conflict rejects the entire external endpoint before admission.
   ASSERT_FALSE(plan.ok());
   EXPECT_TRUE(test::has_diagnostic(plan, "PHYSICAL_TENSOR_BYTE_SPAN_CONTRACT_CONFLICT"));
+}
+
+template <typename Payload>
+class BoundedSchemaSink final : public Operator<> {
+ public:
+  explicit BoundedSchemaSink(std::uint64_t bound) : bound_(bound) {}
+  void setup(OperatorSpec& spec) override {
+    auto& builder = spec.input(input, "input");
+    const TensorInputSpec requirement{.bounds = TensorBounds{.max_byte_span = bound_}};
+    if constexpr (std::is_same_v<Payload, schema::ImageT>) {
+      builder.tensor_field(TensorFieldSelector<schema::ImageT>{4U, 0U}).expects_tensor(requirement);
+    } else {
+      builder.tensor_field(DerivedMultiTensorSource::kImage).expects_tensor(requirement);
+      builder.tensor_field(DerivedMultiTensorSource::kCalibration).expects_tensor(requirement);
+    }
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<Payload> input;
+
+ private:
+  std::uint64_t bound_;
+};
+
+// REQ: COMPILE-117
+TEST(TensorByteSpanDerivationCompile, SchemaProofUsesResolvedLogicalFieldSpans) {
+  for (const std::uint64_t bound : {4096U, 512U}) {
+    for (const bool alternative : {false, true}) {
+      Graph singular{"derived-schema-proof"};
+      test::add_compile_test_default_clock(singular);
+      const auto source =
+          singular.op<DerivedImageSource>("source", std::nullopt, true, alternative);
+      const auto sink = singular.op<BoundedSchemaSink<schema::ImageT>>("sink", bound);
+      singular.add_flow(source->output, sink->input);
+      const auto one = compile(singular);
+      EXPECT_EQ(one.ok(), bound == 4096U) << one.json();
+    }
+
+    Graph multiple{"derived-multifield-proof"};
+    test::add_compile_test_default_clock(multiple);
+    const auto multi = multiple.op<DerivedMultiTensorSource>("source");
+    const auto target = multiple.op<BoundedSchemaSink<DerivedMultiTensorSchema>>("sink", bound);
+    multiple.add_flow(multi->output, target->input);
+    const auto two = compile(multiple);
+    EXPECT_EQ(two.ok(), bound == 4096U) << two.json();
+  }
+}
+
+// REQ: COMPILE-117
+TEST(TensorByteSpanDerivationCompile, SchemaRefinementAlternativesRetainDerivedByteBounds) {
+  for (const bool alternatives : {false, true}) {
+    for (const std::uint64_t required : {3072U, 8192U}) {
+      Graph graph{"refined-derived-schema-bound"};
+      test::add_compile_test_default_clock(graph);
+      auto source = graph.op<DerivedImageSource>("source", std::nullopt, false, alternatives);
+      source.set_params(TensorByteSpanTestParams{.bytes = 4096U});
+      const std::array forms{TensorAlternative{
+          .representation = {.memory_kind = MemoryKind::kHost,
+                             .dtype = DLDataType{kDLUInt, 8U, 1U},
+                             .rank = 1U},
+      }};
+      graph.configure(source->output).produces_tensor(TensorOutputSpec{.alternatives = forms});
+      auto sink = graph.op<BoundedSchemaSink<schema::ImageT>>("sink", required);
+      graph.add_flow(source->output, sink->input);
+      const auto plan = compile(graph);
+      EXPECT_EQ(plan.ok(), required >= 4096U) << plan.json();
+    }
+  }
 }
 
 }  // namespace

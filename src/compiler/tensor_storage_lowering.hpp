@@ -22,7 +22,6 @@ void lower_output_storage(
     std::span<const InputSelectionPlanRecord> input_selections,
     std::span<const BracketedWindowPlanRecord> bracketed_windows,
     std::span<const ResolvedQueueSizing> resolved_queue_sizings,
-    std::span<const QueueSizingRecipePlanRecord> queue_sizing_recipes,
-    bool force_holomq_process_local_inline);
+    std::span<const QueueSizingRecipePlanRecord> queue_sizing_recipes);
 
 }  // namespace holoscan::detail

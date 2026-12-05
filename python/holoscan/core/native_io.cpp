@@ -4,7 +4,11 @@
  */
 
 #include "native_io.hpp"
+#include "clocks.hpp"
+#include "core/foreign_operator_spec_internal.hpp"
+#include "readiness_bridge.hpp"
 
+#include <fmt/format.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -13,6 +17,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -33,6 +39,8 @@
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/foreign_operator.hpp>
 #include <holoscan/core/graph.hpp>
+#include <holoscan/core/lifecycle_control.hpp>
+#include <holoscan/core/tag.hpp>
 #include <holoscan/core/tensor_output_loan.hpp>
 
 #include "dl_converter.hpp"
@@ -40,6 +48,7 @@
 #include "graph.hpp"
 #include "graph_pydoc.hpp"
 #include "imported_tensor.hpp"
+#include "lifecycle_authoring.hpp"
 #include "module_name.hpp"
 #include "native_operator.hpp"
 #include "payload.hpp"
@@ -57,59 +66,438 @@ struct NativePortBinding {
   GilSafeObject view_converter;
   // Whether the payload is the process-local Python object type, resolved once per declaration.
   bool py_object{};
+  bool tensor_spec_authored{};
 };
 
 namespace {
 
-// Python declaration descriptor for one typed input and its optional array-library view.
-class PyInputDescriptor {
- public:
-  PyInputDescriptor(std::string name, const authoring::RegisteredPayloadType* payload,
-                    nb::handle view, nb::handle schema_type)
-      : name_(std::move(name)),
-        payload_(payload),
-        view_(nb::borrow<nb::object>(view)),
-        schema_type_(nb::borrow<nb::object>(schema_type)),
-        port_cache_key_(nb::str(("_holoscan_input:" + name_).c_str())) {}
+// Rejects a Tensor-only class-attribute keyword on a port that does not carry Tensors.
+void require_tensor_port(const authoring::RegisteredPayloadType& payload, const char* keyword) {
+  if (payload.identity.kind != PayloadIdentityKind::kTensor) {
+    throw nb::type_error((std::string(keyword) + " requires a Tensor port").c_str());
+  }
+}
 
+// Whether a class-attribute value follows the Mapping protocol, as the published signatures
+// allow, rather than being an iterable of names.
+[[nodiscard]] bool is_mapping(nb::handle value) {
+  return nb::isinstance<nb::dict>(value) ||
+         nb::isinstance(value, nb::module_::import_("collections.abc").attr("Mapping"));
+}
+
+// Copies a mapping's items through the Mapping protocol.
+[[nodiscard]] nb::dict mapping_items(nb::handle mapping) {
+  nb::dict copy;
+  for (const nb::handle item : nb::iter(mapping.attr("items")())) {
+    const auto pair = nb::cast<nb::tuple>(item);
+    copy[pair[0]] = pair[1];
+  }
+  return copy;
+}
+
+// Return an immutable view of the owned mapping, preserving an absent option as None.
+[[nodiscard]] nb::object readonly_mapping(nb::handle mapping) {
+  if (mapping.is_none())
+    return nb::none();
+  return nb::module_::import_("types").attr("MappingProxyType")(mapping);
+}
+
+// Reads a field's value or values once into an owned tuple, so a class declaration states the same
+// values for every operator built from it, whatever the caller later does to an iterator or list.
+// A single value, or one that is not iterable, is kept for the authoring check to report. An error
+// raised while reading the values rejects the declaration rather than keeping a partly read
+// iterator.
+[[nodiscard]] nb::object snapshot_field_values(nb::handle values) {
+  if (values.is_none() || nb::isinstance<nb::int_>(values) || nb::isinstance<nb::str>(values)) {
+    return nb::borrow<nb::object>(values);
+  }
+  PyObject* const iterator = PyObject_GetIter(values.ptr());
+  if (iterator == nullptr) {
+    if (!PyErr_ExceptionMatches(PyExc_TypeError)) {
+      throw nb::python_error();
+    }
+    PyErr_Clear();
+    return nb::borrow<nb::object>(values);
+  }
+  const auto read = nb::steal<nb::object>(iterator);
+  PyObject* const owned = PySequence_Tuple(read.ptr());
+  if (owned == nullptr) {
+    throw nb::python_error();
+  }
+  return nb::steal<nb::object>(owned);
+}
+
+// Own a mapping independently of caller containers. Resolve its Parameter in the owning setup.
+class PyParameterField {
+ public:
+  PyParameterField(std::string parameter, nb::handle mapping) : parameter_(std::move(parameter)) {
+    if (parameter_.empty() || !is_mapping(mapping))
+      throw nb::type_error("ParameterField requires a Parameter name and a complete mapping");
+    for (const auto& [source, values] : mapping_items(mapping)) {
+      if (!nb::isinstance<nb::int_>(source))
+        throw nb::type_error("ParameterField mapping keys must be Boolean or integer enum values");
+      mapping_[source] = snapshot_field_values(values);
+    }
+    if (mapping_.size() == 0U)
+      throw nb::value_error("ParameterField mapping must not be empty");
+  }
+  const std::string& parameter() const noexcept { return parameter_; }
+  nb::object mapping() const { return readonly_mapping(mapping_); }
+  const nb::dict& cases() const noexcept { return mapping_; }
+
+ private:
+  std::string parameter_;
+  nb::dict mapping_;
+};
+
+// Copies one preserved field's {input value: output values} mapping, reading each output value set
+// once. None preserves every value unchanged.
+[[nodiscard]] nb::object snapshot_field_mappings(nb::handle mappings) {
+  if (mappings.is_none()) {
+    return nb::none();
+  }
+  if (!is_mapping(mappings)) {
+    throw nb::type_error("preserved field values must map input values to output values");
+  }
+  nb::dict copy;
+  for (const auto& [from, to] : mapping_items(mappings)) {
+    copy[from] = snapshot_field_values(to);
+  }
+  return copy;
+}
+
+// Copies a class-attribute {field name: values} mapping so later caller edits cannot change it.
+[[nodiscard]] nb::object static_field_values(nb::handle field_values,
+                                             const authoring::RegisteredPayloadType& payload) {
+  if (field_values.is_none()) {
+    return nb::none();
+  }
+  if (payload.identity.kind != PayloadIdentityKind::kSchema ||
+      payload.author_field_constraint == nullptr) {
+    throw nb::type_error("field_values requires a schema port with constrainable fields");
+  }
+  if (!is_mapping(field_values)) {
+    throw nb::type_error("field_values must map schema field names to values");
+  }
+  nb::dict copy;
+  for (const auto& [field, values] : mapping_items(field_values)) {
+    if (!nb::isinstance<nb::str>(field)) {
+      throw nb::type_error("field_values must map schema field names to values");
+    }
+    copy[field] = snapshot_field_values(values);
+  }
+  return copy;
+}
+
+// Shared identity, Tensor and schema facets of a Python class-attribute port declaration.
+// A single-field schema is unambiguous; multi-field schemas require an explicit field.
+[[nodiscard]] const authoring::RegisteredDescriptorTensorField& input_tensor_field(
+    const authoring::RegisteredPayloadType& payload, const std::optional<std::string>& name) {
+  const auto fields = payload.descriptor_tensor_fields;
+  if ((!name && fields.size() == 1U))
+    return fields.front();
+  if (name) {
+    const auto found =
+        std::ranges::find(fields, *name, &authoring::RegisteredDescriptorTensorField::name);
+    if (found != fields.end())
+      return *found;
+  }
+  std::string message = name
+                            ? "unknown Tensor field '" + *name + "'; Tensor fields:"
+                            : "tensor_spec requires a Tensor port or a single-Tensor schema; "
+                              "select field= explicitly for multiple Tensor fields; Tensor fields:";
+  for (const auto& field : fields)
+    message += " " + std::string{field.name};
+  if (name)
+    throw nb::value_error(message.c_str());
+  throw nb::type_error(message.c_str());
+}
+
+class PyPortDescriptor {
+ public:
+  PyPortDescriptor(std::string name, const authoring::RegisteredPayloadType* payload,
+                   nb::handle schema_type, std::string cache_prefix)
+      : name_(std::move(name)),
+        inferred_name_(name_.empty()),
+        payload_(payload),
+        schema_type_(nb::borrow<nb::object>(schema_type)),
+        cache_prefix_(std::move(cache_prefix)),
+        port_cache_key_(nb::str((cache_prefix_ + name_).c_str())) {}
+
+  void set_name(nb::handle, const std::string& attribute) {
+    if (inferred_name_ && !attribute_.empty() && attribute_ != attribute) {
+      throw nb::value_error("a port descriptor cannot be reused for different attributes");
+    }
+    attribute_ = attribute;
+    if (name_.empty()) {
+      name_ = attribute;
+      port_cache_key_ = nb::str((cache_prefix_ + name_).c_str());
+    }
+  }
+  [[nodiscard]] nb::object tensor_spec() const {
+    if (tensor_spec_.is_none())
+      return nb::none();
+    if (nb::isinstance<PyTensorInputSpec>(tensor_spec_))
+      return nb::cast(nb::cast<const PyTensorInputSpec&>(tensor_spec_), nb::rv_policy::copy);
+    return nb::cast(nb::cast<const PyTensorOutputSpec&>(tensor_spec_), nb::rv_policy::copy);
+  }
+  [[nodiscard]] std::optional<TensorFact> discover_facts() const noexcept {
+    return discover_facts_;
+  }
+  [[nodiscard]] nb::object field_values() const { return readonly_mapping(field_values_); }
   [[nodiscard]] const std::string& name() const noexcept { return name_; }
+  [[nodiscard]] const std::string& attribute() const noexcept { return attribute_; }
   [[nodiscard]] const authoring::RegisteredPayloadType& payload() const noexcept {
     return *payload_;
   }
-  [[nodiscard]] nb::object view() const { return view_; }
   [[nodiscard]] nb::object schema_type() const { return schema_type_; }
   [[nodiscard]] nb::handle port_cache_key() const noexcept { return port_cache_key_; }
 
+ protected:
+  template <typename Spec>
+  void assign_tensor_spec(std::optional<Spec> value) {
+    if (value) {
+      if (payload_->identity.kind != PayloadIdentityKind::kTensor) {
+        if constexpr (std::same_as<Spec, PyTensorInputSpec>) {
+          (void)input_tensor_field(*payload_, std::nullopt);
+        } else {
+          throw nb::type_error("tensor_spec requires a Tensor output port");
+        }
+      }
+      tensor_spec_ = nb::cast(std::move(*value));
+    }
+  }
+  void initialize_facets(std::optional<TensorFact> discover_facts, nb::handle field_values) {
+    if (discover_facts) {
+      require_tensor_port(*payload_, "discover_facts");
+      discover_facts_ = discover_facts;
+    }
+    field_values_ = static_field_values(field_values, *payload_);
+  }
+
  private:
   std::string name_;
+  bool inferred_name_{};
+  std::string attribute_;
+  nb::object tensor_spec_{nb::none()};
+  std::optional<TensorFact> discover_facts_;
+  nb::object field_values_{nb::none()};
   const authoring::RegisteredPayloadType* payload_{};
-  nb::object view_;
   nb::object schema_type_;
+  std::string cache_prefix_;
   nb::str port_cache_key_;
 };
 
-// Python declaration descriptor for one typed output port on a hosted operator class.
-class PyOutputDescriptor {
+// Python declaration descriptor for one typed input and its optional array-library view.
+class PyInputDescriptor : public PyPortDescriptor {
  public:
-  PyOutputDescriptor(std::string name, const authoring::RegisteredPayloadType* payload,
-                     nb::handle schema_type)
-      : name_(std::move(name)),
-        payload_(payload),
-        schema_type_(nb::borrow<nb::object>(schema_type)),
-        port_cache_key_(nb::str(("_holoscan_output:" + name_).c_str())) {}
-
-  [[nodiscard]] const std::string& name() const noexcept { return name_; }
-  [[nodiscard]] const authoring::RegisteredPayloadType& payload() const noexcept {
-    return *payload_;
+  PyInputDescriptor(std::string name, const authoring::RegisteredPayloadType* payload,
+                    nb::handle view, nb::handle schema_type,
+                    std::optional<PyTensorInputSpec> tensor_spec = {},
+                    std::optional<TensorFact> discover_facts = {},
+                    nb::handle field_values = nb::none())
+      : PyPortDescriptor(std::move(name), payload, schema_type, "_holoscan_input:"),
+        view_(nb::borrow<nb::object>(view)) {
+    set_tensor_spec(std::move(tensor_spec));
+    initialize_facets(discover_facts, field_values);
+    if (!field_values.is_none()) {
+      for (const auto& [field, values] : mapping_items(field_values)) {
+        if (nb::isinstance<PyParameterField>(values))
+          throw nb::type_error(
+              "ParameterField is an output promise; input field_values are requirements");
+      }
+    }
   }
-  [[nodiscard]] nb::object schema_type() const { return schema_type_; }
-  [[nodiscard]] nb::handle port_cache_key() const noexcept { return port_cache_key_; }
+  void set_tensor_spec(std::optional<PyTensorInputSpec> value) {
+    assign_tensor_spec(std::move(value));
+  }
+  [[nodiscard]] nb::object view() const { return view_; }
 
  private:
-  std::string name_;
-  const authoring::RegisteredPayloadType* payload_{};
-  nb::object schema_type_;
-  nb::str port_cache_key_;
+  nb::object view_;
+};
+
+// A class-attribute declaration that an output passes facts and fields of one input through.
+// Typed whole-schema selection; the public constant is hs.ALL_FIELDS.
+enum class PyFieldSelection { kAllFields };
+
+class PyPreserve {
+ public:
+  PyPreserve(nb::handle input, std::optional<TensorFact> facts, nb::handle axis_layouts,
+             nb::handle fields)
+      : input_(nb::borrow<nb::object>(input)),
+        facts_(facts),
+        fields_supplied_(!fields.is_none()),
+        all_fields_(nb::isinstance<PyFieldSelection>(fields)) {
+    if (!nb::isinstance<PyInputDescriptor>(input) && !nb::isinstance<nb::str>(input)) {
+      throw nb::type_error("Preserve input must be a holoscan.Input class attribute or its name");
+    }
+    if (!axis_layouts.is_none()) {
+      if (!is_mapping(axis_layouts)) {
+        throw nb::type_error("axis_layouts must map input axis layouts to output axis layouts");
+      }
+      axis_layouts_ = mapping_items(axis_layouts);
+      if (nb::len(axis_layouts_) == 0U)
+        throw nb::value_error("axis_layouts must contain at least one layout mapping");
+    }
+    // A field list preserves each value unchanged; a mapping states how values change. A mapping
+    // is recognized before an iterable, whose items would otherwise be read as field names.
+    nb::dict copied_fields;
+    if (all_fields_) {
+      // No enumeration is captured here: Core expands the generated schema at setup.
+    } else if (is_mapping(fields)) {
+      for (const auto& [field, mappings] : mapping_items(fields)) {
+        copied_fields[field] = snapshot_field_mappings(mappings);
+      }
+    } else if (!fields.is_none()) {
+      if (nb::isinstance<nb::str>(fields)) {
+        throw nb::type_error("fields must be an iterable of field names or a mapping");
+      }
+      for (nb::handle field : nb::iter(fields)) {
+        copied_fields[field] = nb::none();
+      }
+    }
+    for (const auto& [field, unused] : copied_fields) {
+      if (!nb::isinstance<nb::str>(field)) {
+        throw nb::type_error("preserved field names must be strings");
+      }
+    }
+    if (fields_supplied_ && !all_fields_ && nb::len(copied_fields) == 0U)
+      throw nb::value_error("fields must contain at least one field name");
+    fields_ = std::move(copied_fields);
+    if (nb::isinstance<PyInputDescriptor>(input_)) {
+      const auto& source = nb::cast<const PyInputDescriptor&>(input_).payload();
+      if (preserves_tensor_facts() && source.identity.kind != PayloadIdentityKind::kTensor &&
+          source.descriptor_tensor_fields.size() != 1U)
+        throw nb::type_error(
+            "preserves input requires a Tensor or a schema with exactly one "
+            "Tensor field; use fields= for schema-field-only preservation");
+      if (all_fields_ && (source.identity.kind != PayloadIdentityKind::kSchema ||
+                          source.descriptor_tensor_fields.empty()))
+        throw nb::type_error("ALL_FIELDS requires a descriptor schema payload");
+      for (const auto& [field, unused] : fields_) {
+        const auto name = nb::cast<std::string>(field);
+        if (source.author_field_preservation == nullptr ||
+            !source.author_field_preservation(name, {}))
+          throw nb::value_error(
+              fmt::format("preserves input has no constrainable field '{}'", name).c_str());
+      }
+    }
+  }
+
+  [[nodiscard]] nb::object input() const { return input_; }
+  [[nodiscard]] std::optional<TensorFact> facts() const noexcept { return facts_; }
+  [[nodiscard]] nb::object axis_layouts() const { return readonly_mapping(axis_layouts_); }
+  [[nodiscard]] bool all_fields() const noexcept { return all_fields_; }
+  [[nodiscard]] nb::object fields() const {
+    if (all_fields_)
+      return nb::cast(PyFieldSelection::kAllFields);
+    nb::dict snapshot;
+    for (const auto& [field, mappings] : fields_)
+      snapshot[field] = readonly_mapping(mappings);
+    return readonly_mapping(snapshot);
+  }
+  [[nodiscard]] bool preserves_tensor_facts() const noexcept {
+    return facts_.has_value() || !fields_supplied_ || !axis_layouts_.is_none();
+  }
+
+ private:
+  nb::object input_;
+  std::optional<TensorFact> facts_;
+  nb::object axis_layouts_{nb::none()};
+  nb::dict fields_;
+  bool fields_supplied_{};
+  bool all_fields_{};
+};
+
+// Own one preservation entry or consume an iterable once when the descriptor is declared.
+[[nodiscard]] nb::object static_preserves(nb::handle preserves) {
+  if (preserves.is_none())
+    return nb::none();
+  nb::list result;
+  if (nb::isinstance<PyPreserve>(preserves)) {
+    result.append(preserves);
+    return nb::tuple(result);
+  }
+  constexpr const char* kExpected = "preserves takes a holoscan.Preserve or an iterable of them";
+  PyObject* const raw = PyObject_GetIter(preserves.ptr());
+  if (raw == nullptr) {
+    if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+      PyErr_Clear();
+      throw nb::type_error(kExpected);
+    }
+    throw nb::python_error();
+  }
+  const auto iterator = nb::steal<nb::object>(raw);
+  while (PyObject* value = PyIter_Next(iterator.ptr())) {
+    const auto entry = nb::steal<nb::object>(value);
+    if (!nb::isinstance<PyPreserve>(entry))
+      throw nb::type_error(kExpected);
+    result.append(entry);
+  }
+  if (PyErr_Occurred() != nullptr)
+    throw nb::python_error();
+  return nb::tuple(result);
+}
+
+// Tensor defaults and explicit Tensor selections require one unambiguous Tensor output.
+void validate_static_preserves(nb::handle preserves,
+                               const authoring::RegisteredPayloadType& payload,
+                               std::string_view name) {
+  if (preserves.is_none())
+    return;
+  for (const nb::handle entry : nb::iter(preserves)) {
+    const auto& preserve = nb::cast<const PyPreserve&>(entry);
+    if (preserve.preserves_tensor_facts() &&
+        payload.identity.kind != PayloadIdentityKind::kTensor &&
+        payload.descriptor_tensor_fields.size() != 1U) {
+      throw nb::type_error(
+          fmt::format("preserves on {} requires a Tensor or a schema "
+                      "with exactly one Tensor field; "
+                      "use fields= for schema-field-only preservation",
+                      name.empty() ? "this output" : fmt::format("output '{}'", name))
+              .c_str());
+    }
+    if (preserve.all_fields()) {
+      if (payload.identity.kind != PayloadIdentityKind::kSchema ||
+          payload.descriptor_tensor_fields.empty())
+        throw nb::type_error("ALL_FIELDS requires a descriptor schema payload");
+      continue;
+    }
+    for (const auto& [field, unused] : mapping_items(preserve.fields())) {
+      const auto field_name = nb::cast<std::string>(field);
+      if (payload.author_field_preservation == nullptr ||
+          !payload.author_field_preservation(field_name, {}))
+        throw nb::value_error(
+            fmt::format("preserves on {} has no constrainable field '{}'",
+                        name.empty() ? "this output" : fmt::format("output '{}'", name),
+                        field_name)
+                .c_str());
+    }
+  }
+}
+
+// Python declaration descriptor for one typed output port on a hosted operator class.
+class PyOutputDescriptor : public PyPortDescriptor {
+ public:
+  PyOutputDescriptor(std::string name, const authoring::RegisteredPayloadType* payload,
+                     nb::handle schema_type, std::optional<PyTensorOutputSpec> tensor_spec = {},
+                     nb::handle preserves = nb::none(),
+                     std::optional<TensorFact> discover_facts = {},
+                     nb::handle field_values = nb::none())
+      : PyPortDescriptor(std::move(name), payload, schema_type, "_holoscan_output:") {
+    set_tensor_spec(std::move(tensor_spec));
+    preserves_ = static_preserves(preserves);
+    validate_static_preserves(preserves_, this->payload(), this->name());
+    initialize_facets(discover_facts, field_values);
+  }
+  void set_tensor_spec(std::optional<PyTensorOutputSpec> value) {
+    assign_tensor_spec(std::move(value));
+  }
+  [[nodiscard]] nb::object preserves() const { return preserves_; }
+
+ private:
+  nb::object preserves_{nb::none()};
 };
 
 // Configures required and optional lifecycle methods for one Python-defined operator.
@@ -361,10 +749,14 @@ nb::object python_sample(authoring::ForeignTensorSample sample) {
 class PyNativeOperatorBindings {
  public:
   PyNativeOperatorBindings(std::vector<NativePortDefinition> definitions,
+                           const std::vector<NativeSourceDefinition>& sources,
+                           const std::vector<NativeResourceDefinition>& resources,
                            HostedParameterSnapshot parameters,
                            ParameterByteSpanResolver parameter_byte_span_resolver,
                            ParameterMemoryKindResolver parameter_memory_kind_resolver)
-      : parameters_(std::move(parameters)),
+      : sources_(sources),
+        resources_(resources),
+        parameters_(std::move(parameters)),
         parameter_byte_span_resolver_(std::move(parameter_byte_span_resolver)),
         parameter_memory_kind_resolver_(std::move(parameter_memory_kind_resolver)) {
     for (auto& definition : definitions) {
@@ -379,11 +771,15 @@ class PyNativeOperatorBindings {
     }
   }
 
+  [[nodiscard]] NativeResourceDeclarations& resources() noexcept { return resources_; }
+
+  [[nodiscard]] NativeReadinessDeclarations& sources() noexcept { return sources_; }
+
   [[nodiscard]] NativePortBinding& port(std::string_view name) {
     const auto found = ports_.find(name);
     if (found == ports_.end()) {
       throw RuntimeError{
-          Error{ErrorCode::kNotFound, "AUTHORING_OPERATOR_PORT_UNKNOWN name=" + std::string{name}}};
+          Error{ErrorCode::kNotFound, "AUTHORING_OPERATOR_PORT_UNKNOWN name=" + std::string(name)}};
     }
     return found->second;
   }
@@ -407,6 +803,33 @@ class PyNativeOperatorBindings {
           Error{ErrorCode::kInvalidArgument, "GRAPH_TENSOR_MEMORY_KIND_DEPENDENCY_INVALID"}};
     }
     return parameter_memory_kind_resolver_(parameter, when_false, when_true);
+  }
+
+  [[nodiscard]] detail::TensorFactParameterDependency field_parameter(std::string_view name) const {
+    const auto* schema = parameters_.schema();
+    if (schema == nullptr)
+      throw nb::type_error("ParameterField requires a declared Parameter");
+    const auto field =
+        std::ranges::find(schema->fields, name, &ParamFieldDescriptor::canonical_name);
+    if (field == schema->fields.end()) {
+      std::string message = "ParameterField has no owning Parameter named '" + std::string(name) +
+                            "'; declared Parameters:";
+      for (const auto& declared : schema->fields)
+        message += " " + std::string{declared.canonical_name};
+      throw nb::value_error(message.c_str());
+    }
+    if (field->logical_type != ParamLogicalType::kBool &&
+        field->constraints.allowed_value_count == 0U) {
+      throw nb::type_error(
+          "ParameterField requires a Boolean or a Parameter with finite allowed= values");
+    }
+    return {.root_type_token = parameters_.type().local_type_token,
+            .hosted_schema = schema,
+            .hosted_field = &*field,
+            .hosted_path = field->canonical_name,
+            .source = field->logical_type == ParamLogicalType::kBool
+                          ? detail::TensorFactParameterSource::kBoolean
+                          : detail::TensorFactParameterSource::kEnum};
   }
 
   void activate(ExecutionContext& context) noexcept {
@@ -475,6 +898,8 @@ class PyNativeOperatorBindings {
     throw RuntimeError{Error{ErrorCode::kInvalidArgument, "PYTHON_TENSOR_INPUT_VIEW_INVALID"}};
   }
 
+  NativeReadinessDeclarations sources_;
+  NativeResourceDeclarations resources_;
   std::map<std::string, NativePortBinding, std::less<>> ports_;
   std::vector<std::string> order_;
   HostedParameterSnapshot parameters_;
@@ -1019,6 +1444,79 @@ void PyNativePort::emit(nb::handle data, nb::handle options) const {
   emit_value(data, python_emit_options(options).value());
 }
 
+EmitAttempt PyNativePort::try_emit(nb::handle data, nb::handle options) const {
+  const std::uint64_t generation =
+      bindings_->activation_generation("PYTHON_OPERATOR_PORT_UNAVAILABLE");
+  const NativePortBinding& value = bound(PortDirection::kOutput);
+  const EmitOptions native_options = python_emit_options(options).value();
+  bindings_->require_activation(generation, "PYTHON_OPERATOR_PORT_UNAVAILABLE");
+  // Ordinary emit/receive remain supported for POD/schema ports; only this operation is
+  // unavailable until the foreign try_emit payload thunks gain those families.
+  if (!value.py_object &&
+      (value.definition.payload->identity.kind == PayloadIdentityKind::kPod ||
+       value.definition.payload->identity.kind == PayloadIdentityKind::kSchema)) {
+    const auto bounded_name = [](std::string_view name) noexcept {
+      auto size = std::min(name.size(), std::size_t{96U});
+      while (size < name.size() && size != 0U &&
+             (static_cast<unsigned char>(name[size]) & 0xc0U) == 0x80U)
+        --size;
+      return name.substr(0U, size);
+    };
+    throw RuntimeError{
+        Error{ErrorCode::kNotSupported,
+              "PYTHON_TRY_EMIT_PAYLOAD_UNSUPPORTED operator=" +
+                  std::string(bounded_name(bindings_->execution().operator_path())) +
+                  " output=" + std::string(bounded_name(value.definition.port_name)) +
+                  " remedy=use ordinary emit; POD/generated-schema try_emit is C++-only"}};
+  }
+  expected<EmitAttempt, Error> result = make_unexpected(Error{ErrorCode::kNotSupported});
+  if (value.py_object && value.definition.payload->try_emit_object != nullptr) {
+    const authoring::ForeignPayloadValue payload =
+        authoring::ForeignPayloadValue::from(PyObjectPayload{data});
+    {
+      const nb::gil_scoped_release release;
+      result = value.definition.payload->try_emit_object(
+          required_port_reference(value), payload, native_options);
+    }
+  } else if (value.definition.payload->identity.kind == PayloadIdentityKind::kTensor &&
+             value.definition.payload->try_emit_tensor != nullptr) {
+    // Require an existing owner: implicit DLPack conversion could consume a producer capsule or
+    // loan before the native attempt establishes that no publication was accepted.
+    if (!nb::isinstance<Tensor>(data)) {
+      throw nb::type_error("try_emit requires an owning Tensor; use Tensor.as_tensor first");
+    }
+    // Retain the handle before releasing the GIL: a loan may invalidate its Python view.
+    // Readiness belongs to the shared Tensor owner; a blocked attempt must not alter it.
+    const Tensor tensor = nb::cast<const Tensor&>(data);
+    if ((tensor.device().device_type == kDLCUDA || tensor.device().device_type == kDLCUDAManaged) &&
+        !tensor.has_readiness_stream_contract()) {
+      throw RuntimeError{
+          Error{ErrorCode::kNotSupported, "PYTHON_TENSOR_READINESS_STREAM_UNAVAILABLE"}};
+    }
+    {
+      const nb::gil_scoped_release release;
+      result = value.definition.payload->try_emit_tensor(
+          required_port_reference(value), tensor, native_options);
+    }
+  } else if (value.definition.payload->identity.scalar &&
+             value.definition.payload->try_emit_scalar != nullptr) {
+    const ParamScalarValue scalar =
+        payload_scalar_from_python(data, value.definition.payload->identity.scalar->kind);
+    // Integer conversion can invoke Python code; never publish through an expired activation.
+    bindings_->require_activation(generation, "PYTHON_OPERATOR_PORT_UNAVAILABLE");
+    {
+      const nb::gil_scoped_release release;
+      result = value.definition.payload->try_emit_scalar(
+          required_port_reference(value), scalar, native_options);
+    }
+  }
+  bindings_->require_activation(generation, "PYTHON_OPERATOR_PORT_UNAVAILABLE");
+  if (!result) {
+    throw RuntimeError{result.error()};
+  }
+  return *result;
+}
+
 void PyNativePort::forward(const PySample& sample, nb::handle data, nb::handle options) const {
   if (sample.is_missing()) {
     throw RuntimeError{Error{ErrorCode::kInvalidArgument, "PYTHON_FORWARD_SAMPLE_MISSING"}};
@@ -1179,7 +1677,11 @@ PyNativePort& PyNativePort::produces_tensor(const PyTensorOutputSpec& spec,
   if (!setup_active(bindings_.get())) {
     throw RuntimeError{Error{ErrorCode::kNotReady, "PYTHON_OPERATOR_SETUP_CONTEXT_REQUIRED"}};
   }
-  const NativePortBinding& value = bound(PortDirection::kOutput);
+  NativePortBinding& value = bound(PortDirection::kOutput);
+  if (!value.definition.tensor_spec.borrow().is_none() && value.tensor_spec_authored) {
+    throw nb::value_error(
+        "tensor_spec and setup cannot both declare a Tensor spec for the same port");
+  }
   if (field) {
     if (memory_kind) {
       throw RuntimeError{
@@ -1212,16 +1714,37 @@ PyNativePort& PyNativePort::produces_tensor(const PyTensorOutputSpec& spec,
   if (!result) {
     throw RuntimeError{result.error()};
   }
+  value.tensor_spec_authored = true;
   return *this;
 }
 
-PyNativePort& PyNativePort::expects_tensor(const PyTensorInputSpec& spec) {
+PyNativePort& PyNativePort::expects_tensor(const PyTensorInputSpec& spec,
+                                           std::optional<std::string> field) {
   if (!setup_active(bindings_.get())) {
     throw RuntimeError{Error{ErrorCode::kNotReady, "PYTHON_OPERATOR_SETUP_CONTEXT_REQUIRED"}};
   }
-  const NativePortBinding& value = bound(PortDirection::kInput);
-  if (value.definition.payload->identity.kind != PayloadIdentityKind::kTensor ||
-      value.definition.payload->tensor_input_expects == nullptr) {
+  NativePortBinding& value = bound(PortDirection::kInput);
+  if (!value.definition.tensor_spec.borrow().is_none() && value.tensor_spec_authored) {
+    throw nb::value_error(
+        "tensor_spec and setup cannot both declare a Tensor spec for the same port");
+  }
+  const auto& payload = *value.definition.payload;
+  if (!payload.descriptor_tensor_fields.empty()) {
+    const auto& selected = input_tensor_field(payload, field);
+    if (payload.schema_tensor_input_expects == nullptr) {
+      throw nb::type_error("payload registration does not support per-field Tensor requirements");
+    }
+    auto result = payload.schema_tensor_input_expects(
+        required_port_reference(value), selected.name, spec.value());
+    if (!result)
+      throw RuntimeError{result.error()};
+    value.tensor_spec_authored = true;
+    return *this;
+  }
+  if (field)
+    throw nb::type_error("field= requires a schema with Tensor fields");
+  if (payload.identity.kind != PayloadIdentityKind::kTensor ||
+      payload.tensor_input_expects == nullptr) {
     throw RuntimeError{Error{ErrorCode::kNotSupported, "AUTHORING_PAYLOAD_TYPE_UNSUPPORTED"}};
   }
   auto result =
@@ -1229,6 +1752,7 @@ PyNativePort& PyNativePort::expects_tensor(const PyTensorInputSpec& spec) {
   if (!result) {
     throw RuntimeError{result.error()};
   }
+  value.tensor_spec_authored = true;
   return *this;
 }
 
@@ -1265,6 +1789,51 @@ PyNativePort& PyNativePort::expected_rate(std::uint64_t numerator, std::uint64_t
   return *this;
 }
 
+PyNativePort& PyNativePort::lifecycle_tensor_facts(LifecycleStage stage, TensorFact facts) {
+  return declare_lifecycle_tensor_facts(PortDirection::kOutput, stage, facts);
+}
+
+PyNativePort& PyNativePort::lifecycle_tensor_requirement(LifecycleStage stage, TensorFact facts) {
+  return declare_lifecycle_tensor_facts(PortDirection::kInput, stage, facts);
+}
+
+PyNativePort& PyNativePort::declare_lifecycle_tensor_facts(PortDirection direction,
+                                                           LifecycleStage stage, TensorFact facts) {
+  if (!setup_active(bindings_.get())) {
+    throw RuntimeError{Error{ErrorCode::kNotReady, "PYTHON_OPERATOR_SETUP_CONTEXT_REQUIRED"}};
+  }
+  const NativePortBinding& value = bound(direction);
+  if (value.definition.payload->port_lifecycle_tensor_facts == nullptr) {
+    throw RuntimeError{Error{ErrorCode::kNotSupported, "AUTHORING_PAYLOAD_TYPE_UNSUPPORTED"}};
+  }
+  auto result = value.definition.payload->port_lifecycle_tensor_facts(
+      required_port_reference(value), stage, facts);
+  if (!result) {
+    throw RuntimeError{result.error()};
+  }
+  return *this;
+}
+
+void PyNativePort::bind_lifecycle_tensor_facts(LifecycleContext& context, PortDirection direction,
+                                               const TensorRepresentation& representation,
+                                               const std::optional<TensorBounds>& bounds) const {
+  try {
+    const NativePortBinding& value = bound(direction);
+    if (value.definition.payload->bind_lifecycle_tensor_facts == nullptr) {
+      throw RuntimeError{Error{ErrorCode::kPermissionDenied, "PORT_TENSOR_BIND_NOT_AUTHORIZED"}};
+    }
+    auto result = value.definition.payload->bind_lifecycle_tensor_facts(
+        context, required_port_reference(value), representation, bounds);
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+  } catch (const RuntimeError& error) {
+    const auto rejected =
+        authoring::detail::LifecycleTensorBindingAccess::reject(context, make_error(error));
+    throw RuntimeError{rejected.error()};
+  }
+}
+
 PyNativePort& PyNativePort::nominal_rate(std::uint64_t numerator, std::uint64_t denominator) {
   if (!setup_active(bindings_.get())) {
     throw RuntimeError{Error{ErrorCode::kNotReady, "PYTHON_OPERATOR_SETUP_CONTEXT_REQUIRED"}};
@@ -1299,6 +1868,224 @@ PyNativePort& PyNativePort::follows(const PyNativePort& input, RateRatio ratio) 
       required_port_reference(output_value), required_port_reference(input_value), ratio);
   if (!result) {
     throw RuntimeError{result.error()};
+  }
+  return *this;
+}
+
+PyNativePort& PyNativePort::preserves(const PyNativePort& input, std::optional<TensorFact> facts,
+                                      nb::handle axis_layouts) {
+  if (!setup_active(bindings_.get()) || bindings_.get() != input.bindings_.get()) {
+    throw RuntimeError{Error{ErrorCode::kInvalidArgument, "GRAPH_TENSOR_PRESERVATION_INVALID"}};
+  }
+  std::vector<TensorAxisLayoutMapping> mappings;
+  if (!axis_layouts.is_none()) {
+    try {
+      for (const nb::handle item : nb::cast<nb::iterable>(axis_layouts.attr("items")())) {
+        const auto pair = nb::cast<nb::tuple>(item);
+        const auto from = pair[0];
+        const auto to = pair[1];
+        mappings.push_back({nb::cast<TensorAxisLayout>(from), nb::cast<TensorAxisLayout>(to)});
+      }
+    } catch (const nb::cast_error&) {
+      throw RuntimeError{Error{ErrorCode::kInvalidArgument, "GRAPH_TENSOR_PRESERVATION_INVALID"}};
+    }
+  }
+  const NativePortBinding& output_value = bound(PortDirection::kOutput);
+  const NativePortBinding& input_value = input.bound(PortDirection::kInput);
+  for (const auto* port : {&output_value, &input_value}) {
+    const auto& payload = *port->definition.payload;
+    if (payload.identity.kind != PayloadIdentityKind::kTensor &&
+        payload.descriptor_tensor_fields.size() != 1U)
+      throw nb::type_error(fmt::format("preserves on output '{}' from input '{}' requires "
+                                       "Tensor ports or schemas with exactly one Tensor field; "
+                                       "use preserves_field() for schema fields",
+                                       name_,
+                                       input.name_)
+                               .c_str());
+  }
+  if (input_value.definition.payload->output_preserves_input == nullptr) {
+    throw RuntimeError{Error{ErrorCode::kNotSupported, "AUTHORING_PAYLOAD_TYPE_UNSUPPORTED"}};
+  }
+  auto result = input_value.definition.payload->output_preserves_input(
+      required_port_reference(output_value), required_port_reference(input_value), facts, mappings);
+  if (!result) {
+    throw RuntimeError{result.error()};
+  }
+  return *this;
+}
+
+// Enum values arrive as ints or IntEnum members; a negative or unnamed value is reported by the
+// authoring check.
+[[nodiscard]] std::vector<std::uint32_t> field_value_list(nb::handle values,
+                                                          std::string_view token) {
+  std::vector<std::uint32_t> result;
+  try {
+    const auto append = [&](nb::handle value) {
+      const auto raw = nb::cast<std::int64_t>(value);
+      result.push_back(raw < 0 || raw > kMaximumSchemaFieldValue ? kMaximumSchemaFieldValue + 1U
+                                                                 : static_cast<std::uint32_t>(raw));
+    };
+    if (nb::isinstance<nb::int_>(values)) {
+      append(values);
+    } else {
+      for (nb::handle value : nb::cast<nb::iterable>(values)) {
+        append(value);
+      }
+    }
+  } catch (const nb::cast_error&) {
+    throw RuntimeError{Error{ErrorCode::kInvalidArgument, std::string{token}}};
+  }
+  return result;
+}
+
+namespace {
+
+[[nodiscard]] std::uint64_t field_value_set(const std::vector<std::uint32_t>& values) {
+  std::uint64_t result = 0U;
+  for (const std::uint32_t value : values) {
+    // An out-of-range value leaves the set empty, which the authoring check rejects.
+    if (value > kMaximumSchemaFieldValue) {
+      return 0U;
+    }
+    result |= std::uint64_t{1U} << value;
+  }
+  return result;
+}
+
+}  // namespace
+
+void PyNativePort::field_values(PortDirection direction, std::string_view field,
+                                nb::handle values) {
+  if (!setup_active(bindings_.get())) {
+    throw RuntimeError{Error{ErrorCode::kInvalidArgument, "GRAPH_FIELD_CONSTRAINT_INVALID"}};
+  }
+  const NativePortBinding& value = bound(direction);
+  const auto* payload = value.definition.payload;
+  if (payload->author_field_constraint == nullptr || payload->port_field_constraint == nullptr) {
+    throw RuntimeError{Error{ErrorCode::kNotSupported, "AUTHORING_PAYLOAD_TYPE_UNSUPPORTED"}};
+  }
+  std::optional<detail::AuthoredSchemaFieldExpression> expression;
+  std::vector<std::uint32_t> listed;
+  if (nb::isinstance<PyParameterField>(values)) {
+    if (direction != PortDirection::kOutput)
+      throw nb::type_error(
+          "ParameterField is an output promise; input field_values are requirements");
+    const auto& selecting = nb::cast<const PyParameterField&>(values);
+    const auto dependency = bindings_->field_parameter(selecting.parameter());
+    expression = detail::AuthoredSchemaFieldExpression{.parameter = dependency};
+    for (const auto item_handle : selecting.cases().items()) {
+      const auto item = nb::cast<nb::tuple>(item_handle);
+      const auto destinations = field_value_list(item[1], "GRAPH_FIELD_MAPPING_INVALID");
+      const auto mask = field_value_set(destinations);
+      if (mask == 0U)
+        throw nb::value_error("ParameterField cases require nonempty named values");
+      ParamScalarValue source;
+      if (dependency.source == detail::TensorFactParameterSource::kBoolean) {
+        if (!nb::isinstance<nb::bool_>(item[0]))
+          throw nb::type_error("Boolean ParameterField keys must be bool");
+        source = ParamScalarValue::from(item[0].ptr() == Py_True);
+      } else {
+        source = ParamScalarValue::from(nb::cast<std::int64_t>(item[0]));
+      }
+      expression->cases.push_back({source, mask});
+      expression->envelope |= mask;
+      listed.insert(listed.end(), destinations.begin(), destinations.end());
+    }
+  } else {
+    listed = field_value_list(values, "GRAPH_FIELD_CONSTRAINT_INVALID");
+  }
+  auto authored = payload->author_field_constraint(field, listed);
+  if (!authored) {
+    throw RuntimeError{authored.error()};
+  }
+  authored->expression = std::move(expression);
+  auto applied =
+      payload->port_field_constraint(required_port_reference(value), std::move(*authored));
+  if (!applied) {
+    throw RuntimeError{applied.error()};
+  }
+}
+
+PyNativePort& PyNativePort::expects_field(const std::string& field, nb::handle values) {
+  field_values(PortDirection::kInput, field, values);
+  return *this;
+}
+
+PyNativePort& PyNativePort::produces_field(const std::string& field, nb::handle values) {
+  field_values(PortDirection::kOutput, field, values);
+  return *this;
+}
+
+PyNativePort& PyNativePort::preserves_fields(const PyNativePort& input) {
+  if (!setup_active(bindings_.get()))
+    throw RuntimeError{Error{
+        ErrorCode::kInvalidArgument,
+        fmt::format("GRAPH_FIELD_PRESERVATION_INVALID output={} input={}; call preserves_fields() "
+                    "during setup()",
+                    name_,
+                    input.name_)}};
+  if (bindings_.get() != input.bindings_.get())
+    throw RuntimeError{Error{
+        ErrorCode::kInvalidArgument,
+        fmt::format("GRAPH_FIELD_PRESERVATION_INVALID output={} input={}; both ports must belong "
+                    "to the same Operator",
+                    name_,
+                    input.name_)}};
+  const auto& output_value = bound(PortDirection::kOutput);
+  const auto& input_value = input.bound(PortDirection::kInput);
+  const auto* payload = input_value.definition.payload;
+  if (payload->output_preserves_fields == nullptr)
+    throw RuntimeError{Error{ErrorCode::kNotSupported, "AUTHORING_PAYLOAD_TYPE_UNSUPPORTED"}};
+  auto result = payload->output_preserves_fields(required_port_reference(output_value),
+                                                 required_port_reference(input_value));
+  if (!result)
+    throw RuntimeError{result.error()};
+  return *this;
+}
+
+PyNativePort& PyNativePort::preserves_field(const PyNativePort& input, const std::string& field,
+                                            nb::handle mappings) {
+  if (!setup_active(bindings_.get()) || bindings_.get() != input.bindings_.get()) {
+    throw RuntimeError{Error{ErrorCode::kInvalidArgument, "GRAPH_FIELD_PRESERVATION_INVALID"}};
+  }
+  const NativePortBinding& output_value = bound(PortDirection::kOutput);
+  const NativePortBinding& input_value = input.bound(PortDirection::kInput);
+  const auto* output_payload = output_value.definition.payload;
+  const auto* input_payload = input_value.definition.payload;
+  if (output_payload->author_field_preservation == nullptr ||
+      input_payload->output_preserves_field == nullptr) {
+    throw RuntimeError{Error{ErrorCode::kNotSupported, "AUTHORING_PAYLOAD_TYPE_UNSUPPORTED"}};
+  }
+  std::vector<SchemaFieldValueMapping> listed;
+  if (!mappings.is_none()) {
+    try {
+      for (const nb::handle item : nb::cast<nb::iterable>(mappings.attr("items")())) {
+        const auto pair = nb::cast<nb::tuple>(item);
+        const auto from = pair[0];
+        const auto to = pair[1];
+        const auto source = field_value_list(from, "GRAPH_FIELD_PRESERVATION_INVALID");
+        if (source.size() != 1U) {
+          throw RuntimeError{
+              Error{ErrorCode::kInvalidArgument, "GRAPH_FIELD_PRESERVATION_INVALID"}};
+        }
+        listed.push_back(SchemaFieldValueMapping{
+            .from = source.front(),
+            .to = field_value_set(field_value_list(to, "GRAPH_FIELD_PRESERVATION_INVALID")),
+        });
+      }
+    } catch (const nb::cast_error&) {
+      throw RuntimeError{Error{ErrorCode::kInvalidArgument, "GRAPH_FIELD_PRESERVATION_INVALID"}};
+    }
+  }
+  auto authored = output_payload->author_field_preservation(field, listed);
+  if (!authored) {
+    throw RuntimeError{authored.error()};
+  }
+  auto applied = input_payload->output_preserves_field(required_port_reference(output_value),
+                                                       required_port_reference(input_value),
+                                                       std::move(*authored));
+  if (!applied) {
+    throw RuntimeError{applied.error()};
   }
   return *this;
 }
@@ -1373,6 +2160,44 @@ class PyNativeOperatorSpec {
                        PyLifecycleHookBindings& lifecycle)
       : spec_(spec), bindings_(std::move(bindings)), lifecycle_(lifecycle) {}
 
+  void visit(void* state, python::ReadinessBridge::SpecVisitor visitor) {
+    spec_.with_value("AUTHORING_OPERATOR_SPEC_EXPIRED", [&](ForeignOperatorSpec& spec) {
+      visitor(state, detail::ForeignOperatorSpecAccess::native(spec));
+    });
+  }
+
+  void resource(const PyResourceSlot& slot, BindingSupply supply,
+                const PyResourceFactory* factory) {
+    spec_.with_value("AUTHORING_OPERATOR_SPEC_EXPIRED", [&](ForeignOperatorSpec& spec) {
+      bindings_->resources().declare(
+          detail::ForeignOperatorSpecAccess::native(spec), slot, supply, factory);
+    });
+  }
+  void resource_source(const PyResourceSlot& slot,
+                       const PyReadinessSource<ReadableSource>& source) {
+    spec_.with_value("AUTHORING_OPERATOR_SPEC_EXPIRED", [&](ForeignOperatorSpec& spec) {
+      bindings_->resources().associate(
+          detail::ForeignOperatorSpecAccess::native(spec), slot, source.native());
+    });
+  }
+  void grouped_readable(const PyReadinessSource<ReadableSource>& source,
+                        const PyResourceSlot& resource, void* state,
+                        python::ReadinessBridge::GroupedReadableVisitor visitor) {
+    spec_.with_value("AUTHORING_OPERATOR_SPEC_EXPIRED", [&](ForeignOperatorSpec& spec) {
+      const auto& descriptor = bindings_->resources().readable_descriptor(resource);
+      bindings_->sources().declare_grouped_readable(
+          source, [&](ReadableSource& native_source, std::string_view name) {
+            visitor(state,
+                    detail::ForeignOperatorSpecAccess::native(spec),
+                    native_source,
+                    name,
+                    resource.declared_slot(),
+                    *descriptor.type,
+                    descriptor.readable_fd);
+          });
+    });
+  }
+
   PyNativePort input(const PyNativePort& port, std::optional<std::uint32_t> queue_depth,
                      bool optional) {
     return bind(port, PortDirection::kInput, queue_depth, optional);
@@ -1382,6 +2207,30 @@ class PyNativeOperatorSpec {
   }
   [[nodiscard]] PyNativeLifecycleBuilder lifecycle() {
     return PyNativeLifecycleBuilder{lifecycle_};
+  }
+
+  template <typename Source>
+  void source(const PyReadinessSource<Source>& source, std::uint32_t capacity, nb::handle clock) {
+    declare_source(source, capacity, clock, 1U);
+  }
+  void notification_source(const PyReadinessSource<NotificationSource>& source,
+                           std::uint32_t capacity, nb::handle clock,
+                           std::uint32_t sender_capacity) {
+    declare_source(source, capacity, clock, sender_capacity);
+  }
+  template <typename Source>
+  void declare_source(const PyReadinessSource<Source>& source, std::uint32_t capacity,
+                      nb::handle clock, std::uint32_t sender_capacity) {
+    spec_.with_value("AUTHORING_OPERATOR_SPEC_EXPIRED", [&](ForeignOperatorSpec& spec) {
+      ClockKey key;
+      if (!clock.is_none()) {
+        if (!nb::isinstance<PyClockKey>(clock)) {
+          throw nb::type_error("SOURCE_CLOCK_TYPE_REQUIRED");
+        }
+        key = nb::cast<const PyClockKey&>(clock).value();
+      }
+      bindings_->sources().declare(spec, source, capacity, std::move(key), sender_capacity);
+    });
   }
 
   void invalidate() noexcept {
@@ -1415,6 +2264,19 @@ class PyNativeOperatorSpec {
   std::shared_ptr<PyNativeOperatorBindings> bindings_;
   PyCallbackBorrow<PyLifecycleHookBindings> lifecycle_;
 };
+
+void python::visit_readiness_spec(nb::handle value, void* state,
+                                  ReadinessBridge::SpecVisitor visitor) {
+  nb::cast<PyNativeOperatorSpec&>(value).visit(state, visitor);
+}
+void python::visit_grouped_readable(nb::handle spec, nb::handle source, nb::handle resource,
+                                    void* state, ReadinessBridge::GroupedReadableVisitor visitor) {
+  nb::cast<PyNativeOperatorSpec&>(spec).grouped_readable(
+      nb::cast<const PyReadinessSource<ReadableSource>&>(source),
+      nb::cast<const PyResourceSlot&>(resource),
+      state,
+      visitor);
+}
 
 // Shared liveness cell used by ExecutionContext and any CUDA stream facade derived from it.
 struct PyExecutionContextState {
@@ -1611,6 +2473,100 @@ class PyExecutionContext {
     return context_->tag_time();
   }
 
+  [[nodiscard]] Tag tag() const {
+    ensure_live();
+    return context_->tag();
+  }
+
+  [[nodiscard]] WorkActivationReason activation_reason() const {
+    ensure_live();
+    auto result = context_->activation_reason();
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+    return *result;
+  }
+
+  [[nodiscard]] Tag origin_tag() const {
+    ensure_live();
+    auto result = context_->origin_tag();
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+    return *result;
+  }
+
+  void request_continuation() const {
+    ensure_live();
+    auto result = context_->request_continuation();
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+  }
+
+  void request_continuation_when_writable(const CapacityWaitToken& token) const {
+    ensure_live();
+    auto result = context_->request_continuation_when_writable(token);
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+  }
+
+  void request_source_end_of_stream() const {
+    ensure_live();
+    auto result = context_->request_source_end_of_stream();
+    if (!result)
+      throw RuntimeError{result.error()};
+  }
+
+  void complete_work_item() const {
+    ensure_live();
+    auto result = context_->complete_work_item();
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+  }
+
+  [[nodiscard]] LifecycleRestartReceipt request_restart_with_admission(
+      LifecycleRestartAdmissionOptions options) const {
+    ensure_live();
+    validate_restart_admission(options);
+    auto result = context_->request_restart_with_admission(options);
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+    return *result;
+  }
+
+  [[nodiscard]] LifecycleRestartReceipt request_restart_with_admission(
+      const PyLifecycleOperatorRef& target, LifecycleRestartAdmissionOptions options) const {
+    ensure_live();
+    validate_restart_admission(options);
+    auto result = context_->request_restart_with_admission(target.value(), options);
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+    return *result;
+  }
+
+  [[nodiscard]] LifecycleRestartAdmissionView inspect_restart(
+      LifecycleRestartReceipt receipt) const {
+    ensure_live();
+    auto result = context_->inspect_restart(receipt);
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+    return *result;
+  }
+
+  void withdraw_restart(LifecycleRestartReceipt receipt) const {
+    ensure_live();
+    auto result = context_->withdraw_restart(receipt);
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+  }
+
   [[nodiscard]] std::uint64_t trace_id() const {
     ensure_live();
     return context_->trace_id();
@@ -1648,6 +2604,13 @@ class PyExecutionContext {
   }
 
  private:
+  static void validate_restart_admission(const LifecycleRestartAdmissionOptions& options) {
+    if (options.admission == LifecycleRestartAdmission::kDrainThenRestart &&
+        options.drain_timeout <= std::chrono::nanoseconds::zero()) {
+      throw nb::value_error("drain_timeout must be positive for DRAIN_THEN_RESTART");
+    }
+  }
+
   void ensure_live() const {
     if (context_ == nullptr) {
       throw RuntimeError{Error{ErrorCode::kNotReady, "PYTHON_EXECUTION_CONTEXT_EXPIRED"}};
@@ -2037,38 +3000,62 @@ std::shared_ptr<PyTensorSchemaLoan> PyNativePort::allocate_tensors(nb::handle de
                                               native_options);
 }
 
+bool python_keyword(std::string_view name) {
+  const nb::str value{name.data(), name.size()};
+  return nb::cast<bool>(nb::module_::import_("keyword").attr("iskeyword")(value));
+}
+std::string keyword_port_name(std::string_view name) {
+  if (name.size() > 1U && name.back() == '_' && python_keyword(name.substr(0U, name.size() - 1U))) {
+    return std::string{name.substr(0U, name.size() - 1U)};
+  }
+  return std::string(name);
+}
+
 std::optional<NativePortDefinition> native_port_definition(nb::handle value,
                                                            std::string attribute_name) {
   if (nb::isinstance<PyInputDescriptor>(value)) {
     auto& descriptor = nb::cast<PyInputDescriptor&>(value);
     const nb::object schema_type = descriptor.schema_type();
-    return NativePortDefinition{
+    NativePortDefinition definition{
         std::move(attribute_name),
         descriptor.name(),
         PortDirection::kInput,
         &descriptor.payload(),
         GilSafeObject{descriptor.view()},
-        schema_type.is_none() ? GilSafeObject{} : GilSafeObject{schema_type}};
+        schema_type.is_none() ? GilSafeObject{} : GilSafeObject{schema_type},
+        GilSafeObject{descriptor.tensor_spec()}};
+    definition.discover_facts = descriptor.discover_facts();
+    definition.field_values = GilSafeObject{descriptor.field_values()};
+    return definition;
   }
   if (nb::isinstance<PyOutputDescriptor>(value)) {
     auto& descriptor = nb::cast<PyOutputDescriptor&>(value);
     const nb::object schema_type = descriptor.schema_type();
-    return NativePortDefinition{
+    NativePortDefinition definition{
         std::move(attribute_name),
         descriptor.name(),
         PortDirection::kOutput,
         &descriptor.payload(),
         {},
-        schema_type.is_none() ? GilSafeObject{} : GilSafeObject{schema_type}};
+        schema_type.is_none() ? GilSafeObject{} : GilSafeObject{schema_type},
+        GilSafeObject{descriptor.tensor_spec()}};
+    definition.preserves = GilSafeObject{descriptor.preserves()};
+    definition.discover_facts = descriptor.discover_facts();
+    definition.field_values = GilSafeObject{descriptor.field_values()};
+    return definition;
   }
   return std::nullopt;
 }
 
 std::shared_ptr<PyNativeOperatorBindings> make_native_operator_bindings(
-    const std::vector<NativePortDefinition>& definitions, HostedParameterSnapshot parameters,
+    const std::vector<NativePortDefinition>& definitions,
+    const std::vector<NativeSourceDefinition>& sources,
+    const std::vector<NativeResourceDefinition>& resources, HostedParameterSnapshot parameters,
     ParameterByteSpanResolver parameter_byte_span_resolver,
     ParameterMemoryKindResolver parameter_memory_kind_resolver) {
   return std::make_shared<PyNativeOperatorBindings>(definitions,
+                                                    sources,
+                                                    resources,
                                                     std::move(parameters),
                                                     std::move(parameter_byte_span_resolver),
                                                     std::move(parameter_memory_kind_resolver));
@@ -2090,6 +3077,24 @@ TensorMemoryKindExpression active_parameter_memory_kind(nb::handle parameter, Me
     throw RuntimeError{Error{ErrorCode::kNotReady, "PYTHON_OPERATOR_SETUP_CONTEXT_REQUIRED"}};
   }
   return bindings->parameter_memory_kind(parameter, when_false, when_true);
+}
+
+const NativeResourceDeclarations& python_operator_resources(nb::handle instance) {
+  if (!nb::hasattr(instance, "_holoscan_operator_bindings")) {
+    throw nb::type_error("RESOURCE_HOSTED_INSTANCE_REQUIRED");
+  }
+  return nb::cast<std::shared_ptr<PyNativeOperatorBindings>>(
+             instance.attr("_holoscan_operator_bindings"))
+      ->resources();
+}
+
+const NativeReadinessDeclarations& python_operator_readiness(nb::handle instance) {
+  if (!nb::hasattr(instance, "_holoscan_operator_bindings")) {
+    throw nb::type_error("SOURCE_HOSTED_INSTANCE_REQUIRED");
+  }
+  const auto bindings = nb::cast<std::shared_ptr<PyNativeOperatorBindings>>(
+      instance.attr("_holoscan_operator_bindings"));
+  return bindings->sources();
 }
 
 void attach_native_operator_bindings(nb::handle instance,
@@ -2132,6 +3137,110 @@ namespace {
 
 }  // namespace
 
+namespace {
+
+// Names the input a class-attribute Preserve refers to, by descriptor or by attribute name.
+[[nodiscard]] std::string preserved_input_port(PyNativeOperatorBindings& bindings,
+                                               const PyPreserve& preserve,
+                                               const std::string& output) {
+  const nb::object input = preserve.input();
+  if (nb::isinstance<PyInputDescriptor>(input)) {
+    return nb::cast<const PyInputDescriptor&>(input).name();
+  }
+  const std::string wanted = nb::cast<std::string>(input);
+  std::string inputs;
+  for (const auto& name : bindings.order()) {
+    const auto& definition = bindings.port(name).definition;
+    if (definition.direction != PortDirection::kInput) {
+      continue;
+    }
+    if (definition.attribute_name == wanted || definition.port_name == wanted ||
+        std::ranges::find(definition.attribute_aliases, wanted) !=
+            definition.attribute_aliases.end()) {
+      return definition.port_name;
+    }
+    inputs += (inputs.empty() ? "" : ", ") + definition.attribute_name;
+  }
+  throw nb::value_error(("preserves on output '" + output + "' names input '" + wanted +
+                         "', which this operator does not declare; its inputs are: " +
+                         (inputs.empty() ? "none" : inputs))
+                            .c_str());
+}
+
+// Applies one port's class-attribute facets as if setup() had called the matching methods.
+void apply_static_port_facets(const std::shared_ptr<PyNativeOperatorBindings>& bindings,
+                              const std::string& name) {
+  const auto& definition = bindings->port(name).definition;
+  PyNativePort port{bindings, name};
+  const bool output = definition.direction == PortDirection::kOutput;
+  if (definition.discover_facts) {
+    if (output) {
+      port.lifecycle_tensor_facts(LifecycleStage::kDiscover, *definition.discover_facts);
+    } else {
+      port.lifecycle_tensor_requirement(LifecycleStage::kDiscover, *definition.discover_facts);
+    }
+  }
+  if (const nb::object preserves = definition.preserves.borrow(); !preserves.is_none()) {
+    for (nb::handle entry : nb::iter(preserves)) {
+      const auto& preserve = nb::cast<const PyPreserve&>(entry);
+      const PyNativePort input{bindings, preserved_input_port(*bindings, preserve, name)};
+      const auto facts = preserve.facts();
+      const auto layouts = preserve.axis_layouts();
+      const auto fields = preserve.all_fields() ? nb::dict{} : mapping_items(preserve.fields());
+      if (preserve.all_fields())
+        port.preserves_fields(input);
+      // A fields-only entry matches preserves_field(); an empty entry or a layout map requests
+      // the same Tensor default as preserves(input). An explicitly empty field selection is a
+      // no-op.
+      if (preserve.preserves_tensor_facts()) {
+        port.preserves(input, facts, layouts);
+      }
+      for (const auto& [field, mappings] : fields) {
+        port.preserves_field(input, nb::cast<std::string>(field), mappings);
+      }
+    }
+  }
+  if (const nb::object fields = definition.field_values.borrow(); !fields.is_none()) {
+    for (const auto& [field, values] : mapping_items(fields)) {
+      if (output) {
+        port.produces_field(nb::cast<std::string>(field), values);
+      } else {
+        port.expects_field(nb::cast<std::string>(field), values);
+      }
+    }
+  }
+}
+
+// A port that binds facts at Discover needs a Discover callback; without one registered in
+// setup(), use the class's discover() method.
+void bind_static_discover_stage(PyNativeOperatorBindings& bindings,
+                                PyLifecycleHookBindings& lifecycle) {
+  if (lifecycle.has(LifecycleStage::kDiscover)) {
+    return;
+  }
+  for (const auto& name : bindings.order()) {
+    const auto& definition = bindings.port(name).definition;
+    if (!definition.discover_facts) {
+      continue;
+    }
+    try {
+      lifecycle.bind(LifecycleStage::kDiscover, "discover", true);
+    } catch (const RuntimeError& error) {
+      if (error.code() != ErrorCode::kNotFound) {
+        throw;
+      }
+      throw RuntimeError{
+          Error{ErrorCode::kNotFound,
+                "PYTHON_DISCOVER_CALLBACK_REQUIRED port=" + definition.port_name +
+                    " reason=discover_facts needs a discover(self, context) method or a Discover "
+                    "stage registered in setup()"}};
+    }
+    return;
+  }
+}
+
+}  // namespace
+
 void setup_native_operator(nb::handle callback, ForeignOperatorSpec& spec,
                            const std::shared_ptr<PyNativeOperatorBindings>& bindings,
                            PyLifecycleHookBindings& lifecycle) {
@@ -2154,6 +3263,25 @@ void setup_native_operator(nb::handle callback, ForeignOperatorSpec& spec,
         }
       }
     }
+    for (const auto& name : bindings->order()) {
+      const auto& definition = bindings->port(name).definition;
+      const nb::object tensor_spec = definition.tensor_spec.borrow();
+      if (!tensor_spec.is_none()) {
+        PyNativePort port{bindings, name};
+        if (definition.direction == PortDirection::kInput) {
+          port.expects_tensor(nb::cast<const PyTensorInputSpec&>(tensor_spec));
+        } else {
+          port.produces_tensor(nb::cast<const PyTensorOutputSpec&>(tensor_spec),
+                               std::nullopt,
+                               std::nullopt,
+                               std::nullopt);
+        }
+      }
+    }
+    for (const auto& name : bindings->order()) {
+      apply_static_port_facets(bindings, name);
+    }
+    bind_static_discover_stage(*bindings, lifecycle);
   } catch (...) {
     python_spec.invalidate();
     throw;
@@ -2202,6 +3330,19 @@ void init_native_io(nb::module_& module) {
            nb::arg("data").none(),
            nb::kw_only(),
            nb::arg("options") = nb::none())
+      .def("try_emit",
+           &PyNativePort::try_emit,
+           nb::arg("data").none(),
+           nb::kw_only(),
+           nb::arg("options") = nb::none(),
+           "Attempt publication during cooperative work without consuming the caller's value. "
+           "Requires allow_continuation() and its active compute callback; an ordinary callback "
+           "raises InvalidArgumentError with RUNTIME_CONTINUATION_NOT_ACTIVE, owner/output "
+           "context, and a remedy. Use ordinary emit when continuation is not needed. "
+           "Supports scalars, process-local Python objects, and owning Tensor values on supported "
+           "routes. On blocked, retain the value, register wait_token with "
+           "context.request_continuation_when_writable(), then return from compute. "
+           "A blocked result cannot be ignored or followed by another publication or work action.")
       .def(
           "forward",
           [](const PyNativePort& port, const PySample& sample, nb::handle options) {
@@ -2262,6 +3403,8 @@ void init_native_io(nb::module_& module) {
       .def("expects_tensor",
            &PyNativePort::expects_tensor,
            nb::arg("spec"),
+           nb::kw_only(),
+           nb::arg("field") = nb::none(),
            nb::rv_policy::reference_internal)
       .def("accepts_projected_tensor",
            &PyNativePort::accepts_projected_tensor,
@@ -2279,6 +3422,21 @@ void init_native_io(nb::module_& module) {
            nb::arg("numerator_hz"),
            nb::arg("denominator_hz") = 1U,
            nb::rv_policy::reference_internal)
+      .def("lifecycle_tensor_facts",
+           &PyNativePort::lifecycle_tensor_facts,
+           nb::arg("stage"),
+           nb::arg("facts"),
+           "Declare that this Tensor output binds `facts` from its operator's `stage` callback "
+           "with LifecycleContext.bind_tensor_facts(). The output's setup contract is the envelope "
+           "the binding refines.",
+           nb::rv_policy::reference_internal)
+      .def("lifecycle_tensor_requirement",
+           &PyNativePort::lifecycle_tensor_requirement,
+           nb::arg("stage"),
+           nb::arg("facts"),
+           "Declare that this Tensor input binds the requirement `facts` from its operator's "
+           "`stage` callback with LifecycleContext.bind_tensor_requirement().",
+           nb::rv_policy::reference_internal)
       .def("follows",
            nb::overload_cast<const PyNativePort&, std::uint32_t, std::uint32_t>(
                &PyNativePort::follows),
@@ -2291,10 +3449,59 @@ void init_native_io(nb::module_& module) {
            nb::overload_cast<const PyNativePort&, RateRatio>(&PyNativePort::follows),
            nb::arg("input"),
            nb::arg("ratio"),
+           nb::rv_policy::reference_internal)
+      .def("preserves",
+           &PyNativePort::preserves,
+           nb::arg("input"),
+           nb::arg("facts") = nb::none(),
+           nb::kw_only(),
+           nb::arg("axis_layouts") = nb::none(),
+           nb::sig("def preserves(self, input: holoscan.OperatorPort, "
+                   "facts: holoscan.tensor.TensorFact | None = None, *, axis_layouts: "
+                   "collections.abc.Mapping[holoscan.tensor.TensorAxisLayout, "
+                   "holoscan.tensor.TensorAxisLayout] | None = None) -> holoscan.OperatorPort"),
+           nb::rv_policy::reference_internal)
+      .def("expects_field",
+           &PyNativePort::expects_field,
+           nb::arg("field"),
+           nb::arg("values"),
+           nb::sig("def expects_field(self, field: str, values: int | "
+                   "collections.abc.Iterable[int]) -> holoscan.OperatorPort"),
+           nb::rv_policy::reference_internal)
+      .def("produces_field",
+           &PyNativePort::produces_field,
+           nb::arg("field"),
+           nb::arg("values"),
+           nb::sig(
+               "def produces_field(self, field: str, values: int | "
+               "collections.abc.Iterable[int] | holoscan.ParameterField) -> holoscan.OperatorPort"),
+           nb::rv_policy::reference_internal)
+      .def("preserves_fields",
+           &PyNativePort::preserves_fields,
+           nb::arg("input"),
+           nb::rv_policy::reference_internal)
+      .def("preserves_field",
+           &PyNativePort::preserves_field,
+           nb::arg("input"),
+           nb::arg("field"),
+           nb::arg("mappings") = nb::none(),
+           nb::sig("def preserves_field(self, input: holoscan.OperatorPort, field: str, "
+                   "mappings: collections.abc.Mapping[int, int | collections.abc.Iterable[int]] "
+                   "| None = None) -> holoscan.OperatorPort"),
            nb::rv_policy::reference_internal);
   auto native_spec_type =
       python::bind_class_in_module<PyNativeOperatorSpec>(module, "holoscan", "OperatorSpec");
   native_spec_type
+      .def("resource",
+           &PyNativeOperatorSpec::resource,
+           nb::arg("slot"),
+           nb::kw_only(),
+           nb::arg("supply") = BindingSupply::kExternalRequired,
+           nb::arg("factory").none() = nb::none())
+      .def("resource_source",
+           &PyNativeOperatorSpec::resource_source,
+           nb::arg("slot"),
+           nb::arg("source"))
       .def("input",
            &PyNativeOperatorSpec::input,
            nb::arg("port"),
@@ -2307,6 +3514,32 @@ void init_native_io(nb::module_& module) {
            nb::arg("port"),
            nb::kw_only(),
            nb::arg("max_emits_per_compute") = nb::none())
+      .def("readable_source",
+           &PyNativeOperatorSpec::source<ReadableSource>,
+           nb::arg("source"),
+           nb::kw_only(),
+           nb::arg("capacity").noconvert() = 1U,
+           nb::arg("clock").none() = nb::none(),
+           nb::sig("def readable_source(self, source: holoscan.ReadableSource, *, "
+                   "capacity: int = 1, clock: holoscan.clocks.ClockKey | None = None) -> None"))
+      .def("notification_source",
+           &PyNativeOperatorSpec::notification_source,
+           nb::arg("source"),
+           nb::kw_only(),
+           nb::arg("capacity").noconvert(),
+           nb::arg("clock").none() = nb::none(),
+           nb::arg("sender_reference_capacity").noconvert() = 1U,
+           nb::sig("def notification_source(self, source: holoscan.NotificationSource, *, "
+                   "capacity: int, clock: holoscan.clocks.ClockKey | None = None, "
+                   "sender_reference_capacity: int = 1) -> None"))
+      .def("doorbell_source",
+           &PyNativeOperatorSpec::source<DoorbellSource>,
+           nb::arg("source"),
+           nb::kw_only(),
+           nb::arg("capacity").noconvert(),
+           nb::arg("clock").none() = nb::none(),
+           nb::sig("def doorbell_source(self, source: holoscan.DoorbellSource, *, "
+                   "capacity: int, clock: holoscan.clocks.ClockKey | None = None) -> None"))
       .def("lifecycle", &PyNativeOperatorSpec::lifecycle);
   auto native_lifecycle_builder_type = python::bind_class_in_module<PyNativeLifecycleBuilder>(
       module, "holoscan.lifecycle", "OperatorLifecycleBuilder");
@@ -2323,6 +3556,62 @@ void init_native_io(nb::module_& module) {
   activation_reason_type.value("NOMINAL", ActivationReason::kNominal)
       .value("MAX_START_DELAY_EXCEEDED", ActivationReason::kMaxStartDelayExceeded)
       .value("INVARIANT_VIOLATED", ActivationReason::kInvariantViolated);
+  auto work_activation_reason_type =
+      python::bind_enum_in_module<WorkActivationReason>(module, "holoscan", "WorkActivationReason");
+  work_activation_reason_type.value("INPUT", WorkActivationReason::kInput)
+      .value("NOTIFICATION", WorkActivationReason::kNotification)
+      .value("RUN_START_SEED", WorkActivationReason::kRunStartSeed)
+      .value("CONTINUATION", WorkActivationReason::kContinuation);
+  auto tag_type = python::bind_class_in_module<Tag>(
+      module,
+      "holoscan",
+      "Tag",
+      "Immutable activation identity copied from a live callback. Equality and hashing compare "
+      "all fields within the enclosing RunSession and Operator; equal fields across different "
+      "runs or operators are unrelated. Fields are identity values, not time coordinates. "
+      "A Tag carries no callback authority and may be retained after the callback.");
+  tag_type.def_ro("sequence", &Tag::sequence)
+      .def_ro("generation", &Tag::generation)
+      .def_ro("reserved", &Tag::reserved)
+      .def_prop_ro("valid", &Tag::valid)
+      .def(
+          "__eq__", [](Tag lhs, Tag rhs) { return lhs == rhs; }, nb::is_operator())
+      .def("__hash__", [](Tag value) { return std::hash<Tag>{}(value); })
+      .def("__repr__", [](Tag value) {
+        return "Tag(sequence=" + std::to_string(value.sequence) +
+               ", generation=" + std::to_string(value.generation) +
+               ", reserved=" + std::to_string(value.reserved) + ")";
+      });
+  auto capacity_token_type = python::bind_class_in_module<CapacityWaitToken>(
+      module,
+      "holoscan",
+      "CapacityWaitToken",
+      "Opaque owning identity of one blocked publication. Copies retain no payload, waiter, or "
+      "callback. Equal copies are unhashable. Only the creating live work turn can register "
+      "this token.");
+  capacity_token_type
+      .def(
+          "__eq__",
+          [](const CapacityWaitToken& lhs, const CapacityWaitToken& rhs) { return lhs == rhs; },
+          nb::is_operator())
+      .def("__copy__", [](const CapacityWaitToken& value) { return value; })
+      .def(
+          "__deepcopy__",
+          [](const CapacityWaitToken& value, const nb::dict&) { return value; },
+          nb::arg("memo"));
+  capacity_token_type.attr("__hash__") = nb::none();
+  auto emit_attempt_type = python::bind_class_in_module<EmitAttempt>(
+      module,
+      "holoscan",
+      "EmitAttempt",
+      "Accepted publication or proven capacity pressure with nothing accepted. Inspect accepted "
+      "or blocked explicitly. A blocked result carries its owning wait_token.");
+  emit_attempt_type.def_prop_ro("accepted", &EmitAttempt::accepted)
+      .def_prop_ro("blocked", &EmitAttempt::blocked)
+      .def_prop_ro("wait_token", &EmitAttempt::wait_token)
+      .def("__bool__", [](const EmitAttempt&) -> bool {
+        throw nb::type_error("Inspect EmitAttempt.accepted or EmitAttempt.blocked explicitly");
+      });
   auto activation_status_type =
       python::bind_class_in_module<ActivationStatus>(module, "holoscan", "ActivationStatus");
   activation_status_type
@@ -2359,6 +3648,51 @@ void init_native_io(nb::module_& module) {
            "Do not save its handle for submissions from start(), stop(), finalizers, or other "
            "threads.")
       .def("clock", &PyExecutionContext::clock)
+      .def("tag", &PyExecutionContext::tag, "Copy the current callback's activation identity.")
+      .def("activation_reason",
+           &PyExecutionContext::activation_reason,
+           "Return the active cooperative work reason, independently of activation.reason. "
+           "Requires an opted-in work item and a live callback.")
+      .def("origin_tag",
+           &PyExecutionContext::origin_tag,
+           "Copy the initial activation identity of the active cooperative work item. "
+           "Requires an opted-in work item and a live callback. The value survives retirement.")
+      .def("request_continuation",
+           &PyExecutionContext::request_continuation,
+           "Stage a fresh callback for the same work after successful callback retirement. "
+           "Repeating this action coalesces; a conflicting action fails the work even if caught.")
+      .def("request_continuation_when_writable",
+           &PyExecutionContext::request_continuation_when_writable,
+           nb::arg("token"),
+           "Stage a fresh callback when the exact blocked output route becomes writable. "
+           "Register the token from this live turn, retain the pending value, then return. "
+           "Repeating the same token coalesces; stale or conflicting actions fail even if caught.")
+      .def("request_source_end_of_stream",
+           &PyExecutionContext::request_source_end_of_stream,
+           "Finish the active zero-input source work and irreversibly seal new notification jobs. "
+           "Accepted jobs and their continuations drain before ordered output EOS. "
+           "Requires successful full retirement; conflicts fail even if caught.")
+      .def("complete_work_item",
+           &PyExecutionContext::complete_work_item,
+           "Stage successful completion of the active work after callback retirement. "
+           "This is neither source end-of-stream nor whole-run completion. Successful return "
+           "without another action also completes the work.")
+      .def("request_restart_with_admission",
+           nb::overload_cast<LifecycleRestartAdmissionOptions>(
+               &PyExecutionContext::request_restart_with_admission, nb::const_),
+           nb::arg("options"),
+           "Request restart of this operator from its live compute callback.")
+      .def("request_restart_with_admission",
+           nb::overload_cast<const PyLifecycleOperatorRef&, LifecycleRestartAdmissionOptions>(
+               &PyExecutionContext::request_restart_with_admission, nb::const_),
+           nb::arg("target"),
+           nb::arg("options"),
+           "Request restart of an authorized target from this live compute callback.")
+      .def("inspect_restart", &PyExecutionContext::inspect_restart, nb::arg("receipt"))
+      .def("withdraw_restart",
+           &PyExecutionContext::withdraw_restart,
+           nb::arg("receipt"),
+           "Withdraw this operator epoch's contribution from its live compute callback.")
       .def_prop_ro("tag_time", &PyExecutionContext::tag_time)
       .def_prop_ro("activation_time", &PyExecutionContext::activation_time)
       .def_prop_ro("trace_id", &PyExecutionContext::trace_id)
@@ -2550,6 +3884,29 @@ void init_native_io(nb::module_& module) {
       .def("__getitem__", &PySelectedBatch::items)
       .def("__iter__", &PySelectedBatch::iter);
 
+  python::bind_class_in_module<PyParameterField>(
+      module,
+      "holoscan",
+      "ParameterField",
+      "Own a Parameter name and complete mapping for an output field promise.")
+      .def(nb::init<std::string, nb::handle>(), nb::arg("parameter"), nb::arg("mapping"))
+      .def_prop_ro("parameter", &PyParameterField::parameter)
+      .def_prop_ro("mapping", &PyParameterField::mapping);
+  python::bind_enum_in_module<PyFieldSelection>(module, "holoscan", "FieldSelection")
+      .value("ALL_FIELDS", PyFieldSelection::kAllFields);
+  module.attr("ALL_FIELDS") = nb::cast(PyFieldSelection::kAllFields);
+  python::bind_class_in_module<PyPreserve>(module, "holoscan", "Preserve", doc::graph::kPreserve)
+      .def(nb::init<nb::handle, std::optional<TensorFact>, nb::handle, nb::handle>(),
+           nb::arg("input"),
+           nb::arg("facts").none() = nb::none(),
+           nb::kw_only(),
+           nb::arg("axis_layouts").none() = nb::none(),
+           nb::arg("fields").none() = nb::none())
+      .def_prop_ro("input", &PyPreserve::input)
+      .def_prop_ro("facts", &PyPreserve::facts)
+      .def_prop_ro("axis_layouts", &PyPreserve::axis_layouts)
+      .def_prop_ro("fields", &PyPreserve::fields);
+
   auto input_type = python::bind_class_in_module<PyInputDescriptor>(
       module, "holoscan", "Input", doc::graph::kInputDescriptor);
   // Positional handles rather than *args: `self.port` runs this on every access, and nanobind
@@ -2578,21 +3935,78 @@ void init_native_io(nb::module_& module) {
   input_type
       .def(
           "__init__",
-          [](PyInputDescriptor* self, std::string name, nb::handle payload, nb::handle view) {
+          [](PyInputDescriptor* self,
+             std::string name,
+             nb::handle payload,
+             nb::handle view,
+             std::optional<PyTensorInputSpec>
+                 tensor_spec,
+             std::optional<TensorFact>
+                 discover_facts,
+             nb::handle field_values) {
             const nb::object schema_type = nb::hasattr(payload, "_from_holoscan_schema")
                                                ? nb::borrow<nb::object>(payload)
                                                : nb::none();
-            new (self) PyInputDescriptor(
-                std::move(name), &python_payload_registration(payload), view, schema_type);
+            if (name.empty()) {
+              throw nb::value_error(
+                  "explicit port name must be nonempty; omit it to infer the attribute name");
+            }
+            new (self) PyInputDescriptor(std::move(name),
+                                         &python_payload_registration(payload),
+                                         view,
+                                         schema_type,
+                                         std::move(tensor_spec),
+                                         discover_facts,
+                                         field_values);
           },
           nb::arg("name"),
           nb::arg("payload_type"),
           nb::kw_only(),
-          nb::arg("as_") = nb::none())
-      .def_prop_ro("name", &PyInputDescriptor::name)
+          nb::arg("as_") = nb::none(),
+          nb::arg("tensor_spec").none() = nb::none(),
+          nb::arg("discover_facts").none() = nb::none(),
+          nb::arg("field_values").none() = nb::none())
+      .def("__set_name__",
+           [](PyInputDescriptor& value, nb::handle owner, const std::string& name) {
+             value.set_name(owner, name);
+           })
+      .def(
+          "__init__",
+          [](PyInputDescriptor* self,
+             nb::handle payload,
+             nb::handle view,
+             std::optional<PyTensorInputSpec>
+                 tensor_spec,
+             std::optional<TensorFact>
+                 discover_facts,
+             nb::handle field_values) {
+            const nb::object schema_type = nb::hasattr(payload, "_from_holoscan_schema")
+                                               ? nb::borrow<nb::object>(payload)
+                                               : nb::none();
+            new (self) PyInputDescriptor("",
+                                         &python_payload_registration(payload),
+                                         view,
+                                         schema_type,
+                                         std::move(tensor_spec),
+                                         discover_facts,
+                                         field_values);
+          },
+          nb::arg("payload_type"),
+          nb::kw_only(),
+          nb::arg("as_").none() = nb::none(),
+          nb::arg("tensor_spec").none() = nb::none(),
+          nb::arg("discover_facts").none() = nb::none(),
+          nb::arg("field_values").none() = nb::none())
+      .def_prop_ro("name", [](const PyInputDescriptor& value) { return value.name(); })
       .def_prop_ro("payload_type",
                    [](const PyInputDescriptor& value) { return PyPayloadType{&value.payload()}; })
       .def_prop_ro("as_", &PyInputDescriptor::view)
+      .def_prop_ro("tensor_spec",
+                   [](const PyInputDescriptor& value) { return value.tensor_spec(); })
+      .def_prop_ro("discover_facts",
+                   [](const PyInputDescriptor& value) { return value.discover_facts(); })
+      .def_prop_ro("field_values",
+                   [](const PyInputDescriptor& value) { return value.field_values(); })
       .def("__get__",
            input_descriptor_get,
            nb::arg("instance").none(),
@@ -2643,18 +4057,78 @@ void init_native_io(nb::module_& module) {
   output_type
       .def(
           "__init__",
-          [](PyOutputDescriptor* self, std::string name, nb::handle payload) {
+          [](PyOutputDescriptor* self,
+             std::string name,
+             nb::handle payload,
+             std::optional<PyTensorOutputSpec>
+                 tensor_spec,
+             nb::handle preserves,
+             std::optional<TensorFact>
+                 discover_facts,
+             nb::handle field_values) {
             const nb::object schema_type = nb::hasattr(payload, "_from_holoscan_schema")
                                                ? nb::borrow<nb::object>(payload)
                                                : nb::none();
-            new (self) PyOutputDescriptor(
-                std::move(name), &python_payload_registration(payload), schema_type);
+            if (name.empty()) {
+              throw nb::value_error(
+                  "explicit port name must be nonempty; omit it to infer the attribute name");
+            }
+            new (self) PyOutputDescriptor(std::move(name),
+                                          &python_payload_registration(payload),
+                                          schema_type,
+                                          std::move(tensor_spec),
+                                          preserves,
+                                          discover_facts,
+                                          field_values);
           },
           nb::arg("name"),
-          nb::arg("payload_type"))
-      .def_prop_ro("name", &PyOutputDescriptor::name)
+          nb::arg("payload_type"),
+          nb::kw_only(),
+          nb::arg("tensor_spec").none() = nb::none(),
+          nb::arg("preserves").none() = nb::none(),
+          nb::arg("discover_facts").none() = nb::none(),
+          nb::arg("field_values").none() = nb::none())
+      .def("__set_name__",
+           [](PyOutputDescriptor& value, nb::handle owner, const std::string& name) {
+             value.set_name(owner, name);
+           })
+      .def(
+          "__init__",
+          [](PyOutputDescriptor* self,
+             nb::handle payload,
+             std::optional<PyTensorOutputSpec>
+                 tensor_spec,
+             nb::handle preserves,
+             std::optional<TensorFact>
+                 discover_facts,
+             nb::handle field_values) {
+            const nb::object schema_type = nb::hasattr(payload, "_from_holoscan_schema")
+                                               ? nb::borrow<nb::object>(payload)
+                                               : nb::none();
+            new (self) PyOutputDescriptor("",
+                                          &python_payload_registration(payload),
+                                          schema_type,
+                                          std::move(tensor_spec),
+                                          preserves,
+                                          discover_facts,
+                                          field_values);
+          },
+          nb::arg("payload_type"),
+          nb::kw_only(),
+          nb::arg("tensor_spec").none() = nb::none(),
+          nb::arg("preserves").none() = nb::none(),
+          nb::arg("discover_facts").none() = nb::none(),
+          nb::arg("field_values").none() = nb::none())
+      .def_prop_ro("name", [](const PyOutputDescriptor& value) { return value.name(); })
       .def_prop_ro("payload_type",
                    [](const PyOutputDescriptor& value) { return PyPayloadType{&value.payload()}; })
+      .def_prop_ro("tensor_spec",
+                   [](const PyOutputDescriptor& value) { return value.tensor_spec(); })
+      .def_prop_ro("preserves", &PyOutputDescriptor::preserves)
+      .def_prop_ro("discover_facts",
+                   [](const PyOutputDescriptor& value) { return value.discover_facts(); })
+      .def_prop_ro("field_values",
+                   [](const PyOutputDescriptor& value) { return value.field_values(); })
       .def("__get__",
            output_descriptor_get,
            nb::arg("instance").none(),

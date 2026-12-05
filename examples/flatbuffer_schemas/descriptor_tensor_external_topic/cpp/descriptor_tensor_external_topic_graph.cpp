@@ -207,9 +207,13 @@ int main(int argc, char** argv) {
 
   holoscan::RunSession session = holoscan::run_async(plan);
   const bool completed = Completion::wait();
-  session.request_stop();
+  // Let the client's input EOS propagate through the relay and required export before teardown.
+  const bool drained = completed && session.wait_for(10s);
+  if (!drained) {
+    session.request_stop();
+  }
   session.wait();
-  if (!completed || session.termination() != holoscan::RunTermination::kStopped ||
+  if (!drained || session.termination() != holoscan::RunTermination::kCompleted ||
       !session.diagnostics().empty()) {
     print_diagnostics(session);
     return 5;

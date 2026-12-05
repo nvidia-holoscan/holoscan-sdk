@@ -1209,13 +1209,132 @@ TEST(RuntimeExternalChannelTest, RawTensorSupersededHealthDoesNotConflictWithRep
   EXPECT_EQ(accepted_health->clock_health.publisher_operation_sequence, 3U);
 }
 
+[[nodiscard]] expected<void, Error> publish_fence_test_image(
+    ChannelTensorSchemaPublisher<ExternalImagePayload>& publisher, const std::uint8_t value) {
+  auto tensor = make_external_image_tensor(value);
+  if (!tensor) {
+    return make_unexpected(std::move(tensor).error());
+  }
+  auto metadata = schema::build_image_metadata(
+      *tensor,
+      schema::ImageMetadataOptions{
+          .height = 1U, .width = 8U, .encoding = schema::ImageEncoding_MONO8});
+  if (!metadata) {
+    return make_unexpected(std::move(metadata).error());
+  }
+  auto emitted = publisher.emit_captured(*metadata, std::move(*tensor), 2);
+  if (!emitted) {
+    return make_unexpected(std::move(emitted).error());
+  }
+  return {};
+}
+
+class QueuePreLatchFence final : public detail::RuntimeChannelSessionBindTestControl {
+ public:
+  QueuePreLatchFence(ChannelTensorSchemaPublisher<ExternalImagePayload>& retired,
+                     ChannelTensorSchemaPublisher<ExternalImagePayload>& fresh)
+      : retired_(retired), fresh_(fresh) {}
+  [[nodiscard]] expected<void, Error> bind(detail::RuntimeChannelSession&) noexcept override {
+    auto first = wait_for_schema_subscriber(retired_, 5s, 20ms);
+    if (!first) {
+      return make_unexpected(std::move(first).error());
+    }
+    auto second = wait_for_schema_subscriber(fresh_, 5s, 20ms);
+    if (!second) {
+      return make_unexpected(std::move(second).error());
+    }
+    auto closed = retired_.close();
+    if (!closed) {
+      return make_unexpected(std::move(closed).error());
+    }
+    return publish_fence_test_image(fresh_, 0x42U);
+  }
+
+ private:
+  ChannelTensorSchemaPublisher<ExternalImagePayload>& retired_;
+  ChannelTensorSchemaPublisher<ExternalImagePayload>& fresh_;
+};
+
+// Both lanes are queued before the owner starts: data sequence 1 survives a foreign terminal
+// sequence 2. The fence consumes both transport heads, so only an owner rescan finds the data.
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, ImportRescansDataStagedByPreLatchSchemaFence) {
+  ExternalImageImportProbe::reset();
+  const auto endpoint_name = unique_endpoint_name();
+  Graph graph{"pre-latch-schema-fence"};
+  const auto capture = graph.add_clock<ManualClock>("capture", std::int64_t{0});
+  const auto clock = graph.add_clock<RealtimeClock>("clock");
+  graph.set_default_clock(clock);
+  graph.add_clock_conversion(capture, clock, AffineClockConversion{});
+  auto options = external_image_import_options(endpoint_name);
+  options.capture_time = RequireCaptureTime{.clock = capture};
+  const auto imported = graph.import_topic<schema::ImageT>(
+      "holomq://" + endpoint_name, options, external_image_contract());
+  const auto sink = graph.op<ExternalImageImportSink>("sink");
+  graph.add_flow(imported.output(),
+                 sink->input,
+                 ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 1U});
+  auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto external = ChannelRuntime::create();
+  ASSERT_TRUE(external);
+  auto retired = external->create_tensor_schema_publisher<ExternalImagePayload>(
+      plan.endpoint_catalog(), endpoint_name);
+  ASSERT_TRUE(retired);
+  const auto endpoint = plan.endpoint_catalog().endpoint(endpoint_name);
+  ASSERT_TRUE(endpoint);
+  const auto* record = detail::ChannelEndpointCatalogAccess::record(*endpoint);
+  const auto* ops = detail::runtime_port_type_ops<schema::ImageT>();
+  ASSERT_NE(record, nullptr);
+  // Advance only A's sequence using a temporary subscriber. Runtime's new attachment sees
+  // A's terminal at sequence 2 and B's first data at sequence 1, with no earlier data queued.
+  auto warmup = detail::RuntimeChannelBindingAccess::create_catalog_tensor_schema_subscriber(
+      *external,
+      *endpoint,
+      *record->payload_identity.schema,
+      ops->wire_capacity,
+      ops->descriptor_tensor_static_count);
+  ASSERT_TRUE(warmup);
+  ASSERT_TRUE(wait_for_catalog_schema_subscriber(*retired, **warmup));
+  ASSERT_TRUE(publish_fence_test_image(*retired, 0x11U));
+  auto consumed = wait_for_catalog_tensor_schema_operation(**warmup);
+  ASSERT_TRUE(consumed);
+  ASSERT_EQ(consumed->kind, channel_internal::CatalogReceivedOperationKind::kData);
+  (*warmup)->release_payload_loan();
+  warmup->reset();
+  ASSERT_TRUE(wait_for_no_subscribers(*retired));
+  auto fresh = external->create_tensor_schema_publisher<ExternalImagePayload>(
+      plan.endpoint_catalog(), endpoint_name);
+  ASSERT_TRUE(fresh);
+  plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(
+      plan, std::make_shared<QueuePreLatchFence>(*retired, *fresh));
+  plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(plan, 10s);
+  auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
+  auto session = run_async(plan);
+  EXPECT_TRUE(ExternalImageImportProbe::wait_for_count(1U, 1s));
+  session.request_stop();
+  session.wait();
+  EXPECT_TRUE(session.diagnostics().empty())
+      << "fences="
+      << counters->snapshot()[detail::RuntimePhaseCounters::index(
+             detail::RuntimePhaseCounter::kChannelCatalogIncarnationFences)]
+      << "received="
+      << counters->snapshot()[detail::RuntimePhaseCounters::index(
+             detail::RuntimePhaseCounter::kChannelSamplesReceived)];
+  EXPECT_EQ(ExternalImageImportProbe::first_byte.load(), 0x42U);
+  EXPECT_GE(counters->snapshot()[detail::RuntimePhaseCounters::index(
+                detail::RuntimePhaseCounter::kChannelCatalogIncarnationFences)],
+            1U);
+  EXPECT_EQ(counters->snapshot()[detail::RuntimePhaseCounters::index(
+                detail::RuntimePhaseCounter::kChannelCatalogRecoveryPolls)],
+            0U);
+}
+
 // Closing one descriptor-schema producer incarnation establishes the generation fence needed for
 // a lifecycle restart. The replacement attachment rejects the retired generation and accepts a
 // fresh publisher without rebuilding the immutable ExecutionPlan.
-// REQ: EXTERNAL-010
-// REQ: RUNTIME-008
-// REQ: SYSTEM-024
-TEST(RuntimeExternalChannelTest, DescriptorTensorSchemaImportRebindsAcrossLifecycleRestart) {
+void check_descriptor_schema_import_restart(const bool busy_poll) {
   ExternalImageImportProbe::reset();
   const std::string endpoint_name = unique_endpoint_name();
 
@@ -1242,14 +1361,24 @@ TEST(RuntimeExternalChannelTest, DescriptorTensorSchemaImportRebindsAcrossLifecy
       .max_quiesce_records = 16U,
       .max_rollback_records = 16U,
   };
+  if (busy_poll) {
+    graph.partition("consumer").add(sink);
+    compile_options.deployment.bind_thread_placement(
+        "consumer", ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  }
   const ExecutionPlan compiled = compile(graph, compile_options);
   ASSERT_TRUE(compiled.ok()) << compiled.json();
   ASSERT_EQ(compiled.lifecycle_restart_targets().size(), 1U);
   ASSERT_EQ(compiled.imported_generation_capacities().size(), 1U);
   EXPECT_TRUE(compiled.imported_generation_capacities().front().restart_capable_minimum_two);
   auto phase_counters = std::make_shared<detail::RuntimePhaseCounters>();
-  const ExecutionPlan plan =
-      detail::RuntimeTestPlanAccess::with_phase_counters(compiled, phase_counters);
+  auto plan = detail::RuntimeTestPlanAccess::with_phase_counters(compiled, phase_counters);
+  auto inventory = std::make_shared<CheckImportPumpInventory>(0U, true);
+  auto support_threads = std::make_shared<ExternalImportSupportThreadProbe>();
+  if (busy_poll) {
+    plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(plan, inventory);
+    plan = detail::RuntimeTestPlanAccess::with_support_thread_control(plan, support_threads);
+  }
 
   auto external_runtime = ChannelRuntime::create();
   ASSERT_TRUE(external_runtime) << runtime_error_message(external_runtime.error());
@@ -1324,6 +1453,9 @@ TEST(RuntimeExternalChannelTest, DescriptorTensorSchemaImportRebindsAcrossLifecy
   auto completed = control->await(*receipt, 5s);
   ASSERT_TRUE(completed) << runtime_error_message(completed.error());
   ASSERT_EQ(completed->state, LifecycleTransactionState::kPublished);
+  if (busy_poll) {
+    EXPECT_FALSE(support_threads->entered(SupportThreadRole::kChannelPump));
+  }
 
   auto second = external_runtime->create_tensor_schema_publisher<ExternalImagePayload>(
       plan.endpoint_catalog(), endpoint_name);
@@ -1342,10 +1474,26 @@ TEST(RuntimeExternalChannelTest, DescriptorTensorSchemaImportRebindsAcrossLifecy
   // supersedes the first generation's observed byte value. Exhausting the two-generation budget
   // restores ordinary natural completion after the replacement EOS.
   EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+  if (busy_poll) {
+    EXPECT_TRUE(inventory->teardown_checked());
+    EXPECT_FALSE(support_threads->entered(SupportThreadRole::kChannelPump));
+  }
   EXPECT_TRUE(session.diagnostics().empty())
       << (session.diagnostics().empty() ? "" : session.diagnostics().front().token);
   EXPECT_EQ(ExternalImageImportProbe::count.load(std::memory_order_acquire), 2U);
   EXPECT_EQ(ExternalImageImportProbe::first_byte.load(std::memory_order_relaxed), 0x42U);
+}
+
+// REQ: EXTERNAL-010
+// REQ: RUNTIME-008
+// REQ: SYSTEM-024
+TEST(RuntimeExternalChannelTest, DescriptorTensorSchemaImportRebindsAcrossLifecycleRestart) {
+  ASSERT_NO_FATAL_FAILURE(check_descriptor_schema_import_restart(false));
+}
+
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, BusyDescriptorTensorSchemaImportRebindsAcrossLifecycleRestart) {
+  ASSERT_NO_FATAL_FAILURE(check_descriptor_schema_import_restart(true));
 }
 
 // An imported generation's EOS must retire only the input side of a restart-capable forwarding
@@ -1408,8 +1556,9 @@ TEST(RuntimeExternalChannelTest,
   const auto phase_count = [&](const detail::RuntimePhaseCounter phase) {
     return phase_counters->snapshot()[detail::RuntimePhaseCounters::index(phase)];
   };
-  const std::uint64_t readiness_baseline =
-      phase_count(detail::RuntimePhaseCounter::kChannelReadinessPublished);
+  // Count terminal retention directly: readiness also includes the forwarded data sample.
+  const std::uint64_t terminal_baseline =
+      phase_count(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained);
   const auto publish = [&](ChannelTensorSchemaPublisher<ExternalImagePayload>& publisher,
                            const std::uint8_t value,
                            const std::int64_t capture_timestamp_ns) -> expected<void, Error> {
@@ -1440,13 +1589,13 @@ TEST(RuntimeExternalChannelTest,
     ASSERT_TRUE(ExternalImageImportProbe::wait_for_count(1U));
     ASSERT_TRUE(first->close());
     const auto eos_deadline = std::chrono::steady_clock::now() + 5s;
-    while (phase_count(detail::RuntimePhaseCounter::kChannelReadinessPublished) <
-               readiness_baseline + 2U &&
+    while (phase_count(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained) <
+               terminal_baseline + 1U &&
            session.is_running() && std::chrono::steady_clock::now() < eos_deadline) {
       std::this_thread::yield();
     }
-    ASSERT_EQ(phase_count(detail::RuntimePhaseCounter::kChannelReadinessPublished),
-              readiness_baseline + 2U);
+    ASSERT_EQ(phase_count(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained),
+              terminal_baseline + 1U);
   }
 
   // Wait until the first generation's terminal drain and the downstream callback have both
@@ -1494,10 +1643,7 @@ TEST(RuntimeExternalChannelTest,
 // Raw Tensor imports use the same catalog generation fence as descriptor-backed schemas. The
 // Runtime must replace the typed endpoint after restart and accept the replacement producer's
 // reset publication sequence without rebuilding the immutable ExecutionPlan.
-// REQ: EXTERNAL-010
-// REQ: RUNTIME-008
-// REQ: SYSTEM-024
-TEST(RuntimeExternalChannelTest, RawTensorImportRebindsAcrossLifecycleRestart) {
+void check_raw_tensor_import_restart(const bool busy_poll) {
   ExternalTensorExportSink::reset();
   const std::string endpoint_name = unique_endpoint_name();
 
@@ -1525,14 +1671,24 @@ TEST(RuntimeExternalChannelTest, RawTensorImportRebindsAcrossLifecycleRestart) {
       .max_quiesce_records = 16U,
       .max_rollback_records = 16U,
   };
+  if (busy_poll) {
+    graph.partition("consumer").add(sink);
+    compile_options.deployment.bind_thread_placement(
+        "consumer", ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  }
   const ExecutionPlan compiled = compile(graph, compile_options);
   ASSERT_TRUE(compiled.ok()) << compiled.json();
   ASSERT_EQ(compiled.lifecycle_restart_targets().size(), 1U);
   ASSERT_EQ(compiled.imported_generation_capacities().size(), 1U);
   EXPECT_TRUE(compiled.imported_generation_capacities().front().restart_capable_minimum_two);
   auto phase_counters = std::make_shared<detail::RuntimePhaseCounters>();
-  const ExecutionPlan plan =
-      detail::RuntimeTestPlanAccess::with_phase_counters(compiled, phase_counters);
+  auto plan = detail::RuntimeTestPlanAccess::with_phase_counters(compiled, phase_counters);
+  auto inventory = std::make_shared<CheckImportPumpInventory>(0U, true);
+  auto support_threads = std::make_shared<ExternalImportSupportThreadProbe>();
+  if (busy_poll) {
+    plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(plan, inventory);
+    plan = detail::RuntimeTestPlanAccess::with_support_thread_control(plan, support_threads);
+  }
 
   auto external_runtime = ChannelRuntime::create();
   ASSERT_TRUE(external_runtime) << runtime_error_message(external_runtime.error());
@@ -1588,6 +1744,9 @@ TEST(RuntimeExternalChannelTest, RawTensorImportRebindsAcrossLifecycleRestart) {
   auto completed = control->await(*receipt, 5s);
   ASSERT_TRUE(completed) << runtime_error_message(completed.error());
   ASSERT_EQ(completed->state, LifecycleTransactionState::kPublished);
+  if (busy_poll) {
+    EXPECT_FALSE(support_threads->entered(SupportThreadRole::kChannelPump));
+  }
 
   auto second = external_runtime->create_publisher<Tensor>(plan.endpoint_catalog(), endpoint_name);
   ASSERT_TRUE(second) << runtime_error_message(second.error());
@@ -1604,9 +1763,25 @@ TEST(RuntimeExternalChannelTest, RawTensorImportRebindsAcrossLifecycleRestart) {
   // execution plan. The replacement EOS exhausts the admitted two-generation budget, so the run
   // returns to ordinary natural completion without diagnostics.
   EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+  if (busy_poll) {
+    EXPECT_TRUE(inventory->teardown_checked());
+    EXPECT_FALSE(support_threads->entered(SupportThreadRole::kChannelPump));
+  }
   EXPECT_TRUE(session.diagnostics().empty())
       << (session.diagnostics().empty() ? "" : session.diagnostics().front().token);
   EXPECT_EQ(ExternalTensorExportSink::received.load(std::memory_order_acquire), 2U);
+}
+
+// REQ: EXTERNAL-010
+// REQ: RUNTIME-008
+// REQ: SYSTEM-024
+TEST(RuntimeExternalChannelTest, RawTensorImportRebindsAcrossLifecycleRestart) {
+  ASSERT_NO_FATAL_FAILURE(check_raw_tensor_import_restart(false));
+}
+
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, BusyRawTensorImportRebindsAcrossLifecycleRestart) {
+  ASSERT_NO_FATAL_FAILURE(check_raw_tensor_import_restart(true));
 }
 
 // A raw Tensor subscriber that accepted EOS is generation-fenced until Runtime explicitly replaces

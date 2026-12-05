@@ -833,3 +833,60 @@ def test_sibling_provider_waits_for_core_schema_imports(
     timestamp = output.stat().st_mtime_ns
     subprocess.run(build_command, check=True)
     assert output.stat().st_mtime_ns == timestamp
+
+
+@pytest.mark.parametrize(
+    "declaration,base,is_protocol",
+    [
+        ("from typing import Protocol", "Protocol", True),
+        ("from typing_extensions import Protocol as Structural", "Structural", True),
+        ("import typing", "typing.Protocol", True),
+        ("import typing_extensions as typing_ext", "typing_ext.Protocol", True),
+        ("from typing import Protocol, TypeVar\nT = TypeVar('T')", "Protocol[T]", True),
+        ("class Protocol: ...", "Protocol", False),
+        ("import unrelated", "unrelated.Protocol", False),
+        ("from unrelated import Protocol", "Protocol", False),
+        ("from typing import Protocol\nclass Protocol: ...", "Protocol", False),
+        ("import typing as t\nt = object()", "t.Protocol", False),
+    ],
+)
+@pytest.mark.parametrize("omit_method", [False, True])
+# REQ: PY-API-018, PY-API-032
+def test_protocol_stub_coverage_keeps_authored_members(
+    tmp_path, declaration, base, is_protocol, omit_method
+):
+    # Key setup: Nanobind observes metadata supplied by Python's Protocol metaclass.
+    header = f"{declaration}\nclass HasFileno({base}):\n"
+    method = "    def fileno(self) -> int: ...\n"
+    metadata = (
+        "    __abstractmethods__: frozenset\n"
+        "    __parameters__: tuple\n"
+        "    __protocol_attrs__: set\n"
+    )
+    generated = tmp_path / "generated.pyi"
+    committed = tmp_path / "committed.pyi"
+    generated.write_text(header + method + metadata)
+    committed.write_text(header + ("    pass\n" if omit_method else method))
+    checker = Path(__file__).parents[1] / "holoscan/_tools/check_stub_coverage.py"
+    command = [
+        sys.executable,
+        str(checker),
+        "--generated",
+        str(generated),
+        "--committed",
+        str(committed),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+
+    # Key assertion: Only genuine Protocols supply these metadata members implicitly;
+    # their authored methods remain mandatory and exact-declaration mode stays strict.
+    assert (result.returncode == 0) is (is_protocol and not omit_method), result.stderr
+    if omit_method:
+        assert "fileno" in result.stderr
+    if not is_protocol:
+        assert "__protocol_attrs__" in result.stderr
+    exact = subprocess.run(
+        [*command, "--match-declarations"], capture_output=True, text=True, check=False
+    )
+    assert exact.returncode != 0
+    assert "HasFileno.__protocol_attrs__" in exact.stderr

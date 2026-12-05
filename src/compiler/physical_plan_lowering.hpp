@@ -55,7 +55,12 @@ struct PhysicalPlanLoweringResult {
   std::vector<PoolCapacityDependencyPlanRecord> pool_capacity_dependencies;
   std::vector<ProviderAllocationPlanRecord> provider_allocation_plans;
   std::vector<PublicationOutcomePlanRecord> publication_outcomes;
+  /// Connections admitted at compile whose proof waits for lifecycle-bound facts.
+  std::vector<PortContractObligationPlanRecord> port_contract_obligations;
   std::vector<PhysicalPlanDiagnostic> errors;
+  /// Admitted connections reported as warnings, such as Tensor requirements relaxed by
+  /// MissingEvidencePolicy::kWarn.
+  std::vector<PhysicalPlanDiagnostic> advisories;
 };
 
 /// @brief Record the explicit Operator device evidence considered for one unbound connected
@@ -82,8 +87,13 @@ struct TensorDeviceInheritanceRecord {
 /// @param execution_partitions Final accepted exact vertex cover used to validate resource
 /// ownership and, under the partition stream policy, select the compute-stream owner.
 /// @param tensor_device_bindings Explicit device evidence for device-visible Tensor ports.
+/// @param delivery Source-private process-local delivery controls; compile() uses the defaults.
 /// @param tensor_device_inheritance Evidence behind inherited or unplaced pass-through outputs,
 /// used to explain unresolved and conflicting device diagnostics.
+/// @param missing_tensor_evidence Admission when a producer states no evidence for a required
+/// Tensor fact.
+/// @param missing_field_evidence Admission when a producer promises no value for a
+/// required schema enum field.
 /// @return Total inspectable physical records plus stable fail-closed diagnostics.
 /// @note This cold pass creates no endpoint, queue, pool, CUDA event, thread, or backend object.
 [[nodiscard]] PhysicalPlanLoweringResult lower_physical_plan(
@@ -97,16 +107,15 @@ struct TensorDeviceInheritanceRecord {
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets = {},
     std::span<const ExecutionPartitionRecord> execution_partitions = {},
     std::span<const TensorDeviceBindingRecord> tensor_device_bindings = {},
-    bool force_holomq_process_local_inline = false,
-    bool force_holomq_process_local_event_wake = false,
+    const ProcessLocalDeliveryControls& delivery = {},
     std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations = {},
     std::span<const ResolvedQueueSizing> resolved_queue_sizings = {},
     std::span<const QueueSizingRecipePlanRecord> queue_sizing_recipes = {},
     CudaComputeStreamPolicy stream_policy = CudaComputeStreamPolicy::kPerExecutionPartition,
-    bool experimental_split_cut = false,
-    ProcessLocalEmitAdmissionScope emit_admission = ProcessLocalEmitAdmissionScope::kNone,
-    bool force_holomq_process_local_fanout = false,
     std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures = {},
-    std::span<const TensorDeviceInheritanceRecord> tensor_device_inheritance = {});
+    std::span<const TensorDeviceInheritanceRecord> tensor_device_inheritance = {},
+    std::span<const TemporalTriggerPlanRecord> temporal_triggers = {},
+    MissingEvidencePolicy missing_tensor_evidence = MissingEvidencePolicy::kWarn,
+    MissingEvidencePolicy missing_field_evidence = MissingEvidencePolicy::kWarn);
 
 }  // namespace holoscan::detail

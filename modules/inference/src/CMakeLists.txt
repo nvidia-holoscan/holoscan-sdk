@@ -22,7 +22,6 @@ target_include_directories(holoinfer_utils
 target_link_libraries(holoinfer_utils
     PUBLIC
         CUDA::cuda_driver
-        CUDA::nvrtc
         holoscan::infer::headers
     PRIVATE
         CUDA::cudart

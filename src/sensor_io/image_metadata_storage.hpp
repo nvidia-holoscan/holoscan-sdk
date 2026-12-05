@@ -27,6 +27,8 @@ inline void copy_image_scalar_metadata(schema::ImageT& destination,
   destination.width = source.width;
   destination.encoding = source.encoding;
   destination.color_space = source.color_space;
+  destination.color_range = source.color_range;
+  destination.chroma_location = source.chroma_location;
   destination.significant_bits = source.significant_bits;
   destination.roi_offset_x = source.roi_offset_x;
   destination.roi_offset_y = source.roi_offset_y;

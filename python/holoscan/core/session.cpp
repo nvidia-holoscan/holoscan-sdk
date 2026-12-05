@@ -7,6 +7,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/vector.h>
@@ -15,19 +16,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
-
-#include <pthread.h>
-#include <unistd.h>
 
 #include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/errors.hpp>
@@ -36,197 +36,82 @@
 #include <holoscan/core/parameter_control.hpp>
 #include <holoscan/core/run.hpp>
 #include <holoscan/core/run_session.hpp>
-#include <holoscan/logger/logger.hpp>
 
+#include "../../../src/runtime/runtime_callback_context.hpp"
+#include "../../../src/runtime/runtime_gpu_resident_status.hpp"
+#include "../../../src/runtime/runtime_profiling.hpp"
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+#include <holoscan/logger/logger.hpp>
+#include "../../../src/logger/logger_fork_test_access.hpp"
+#endif
 #include "../timeout.hpp"
 #include "binding_services.hpp"
 #include "callback_ownership.hpp"
+#include "channel/process_identity.hpp"
 #include "graph.hpp"
 #include "lifecycle_authoring.hpp"
 #include "module_name.hpp"
 #include "native_operator.hpp"
+#include "session_completion.hpp"
+#include "session_loop_probe.hpp"
 #include "session_pydoc.hpp"
 #include "session_reaper.hpp"
+#include "session_registry.hpp"
 #include "time.hpp"
 
 namespace holoscan {
 namespace {
 
+using ProcessId = std::uint64_t;
 using Reaper = python::detail::RunSessionReaper;
 constexpr auto kSignalPollInterval = std::chrono::milliseconds{100};
 constexpr auto kExitDrainTimeout = std::chrono::seconds{5};
 
-// Sessions whose Python owner is still alive. The exit drain stops and joins them before the
-// interpreter finalizes: a Runtime thread that enters a hosted callback after finalization starts
-// is ended inside its GIL acquisition, which aborts the process.
-//
-// The registry lock is held only to read or change entries, never across a wait. The drain pins
-// the nodes it stops and joins. An owner that lets go of a pinned node hands it to the registry
-// instead of waiting for the drain, and the drain passes it to the reaper when it unpins it. Fork
-// handlers keep the lock consistent across fork, and a child starts with no entries: it owns none
-// of its parent's sessions.
-class LiveSessions final {
- public:
-  [[nodiscard]] static LiveSessions& instance() {
-    static auto* const sessions = [] {
-      auto* created = new LiveSessions;
-      if (pthread_atfork(&prepare_fork, &finish_fork_parent, &finish_fork_child) != 0) {
-        log_failure("PYTHON_RUN_SESSION_REGISTRY_ATFORK_REGISTRATION_FAILED");
-      }
-      return created;
-    }();
-    return *sessions;
-  }
-
-  // Returns false if the entry cannot be recorded; that session then keeps the previous exit
-  // behavior instead of failing construction.
-  [[nodiscard]] bool add(Reaper::Node* node, pid_t owner_pid) noexcept {
-    try {
-      const std::lock_guard lock(mutex_);
-      entries_.push_back({.node = node, .owner_pid = owner_pid});
-      return true;
-    } catch (...) {
-      return false;
-    }
-  }
-
-  // Unregisters an owner's node and returns it, unless the exit drain has it pinned. Then the
-  // registry keeps the node and returns null, so an owner never waits for the drain, including
-  // from a Runtime callback.
-  [[nodiscard]] std::unique_ptr<Reaper::Node> release(std::unique_ptr<Reaper::Node> node) noexcept {
-    const std::lock_guard lock(mutex_);
-    const auto entry = find(node.get());
-    if (entry == entries_.end()) {
-      return node;
-    }
-    if (entry->pins != 0U) {
-      entry->released = std::move(node);
-      return nullptr;
-    }
-    entries_.erase(entry);
-    return node;
-  }
-
-  // Stops every session this process owns, then joins each until the deadline. Call without the
-  // GIL: the sessions' hosted callbacks need it to finish.
-  void stop_and_join_until(std::chrono::steady_clock::time_point deadline) noexcept {
-    std::vector<Reaper::Node*> pinned;
-    {
-      const pid_t self = ::getpid();
-      const std::lock_guard lock(mutex_);
-      try {
-        pinned.reserve(entries_.size());
-      } catch (...) {
-        log_failure("PYTHON_RUN_SESSION_EXIT_JOIN_FAILED");
-        return;
-      }
-      for (Entry& entry : entries_) {
-        if (entry.owner_pid == self) {
-          ++entry.pins;
-          pinned.push_back(entry.node);
-        }
-      }
-    }
-    for (Reaper::Node* node : pinned) {
-      node->session.request_stop();
-    }
-    for (Reaper::Node* node : pinned) {
-      if (!node->session.wait_admission()) {
-        continue;
-      }
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= deadline) {
-        break;
-      }
-      try {
-        if (node->session.wait_for(deadline - now)) {
-          node->session.wait();
-        }
-      } catch (...) {
-        log_failure("PYTHON_RUN_SESSION_EXIT_JOIN_FAILED");
-      }
-    }
-    for (Reaper::Node* node : pinned) {
-      unpin(node);
-    }
-  }
-
-  // Holds the registry lock for a test that forks while another thread holds it.
-  [[nodiscard]] std::unique_lock<std::mutex> lock_for_test() { return std::unique_lock{mutex_}; }
-
- private:
-  struct Entry {
-    Reaper::Node* node{};
-    pid_t owner_pid{};
-    std::size_t pins{};
-    std::unique_ptr<Reaper::Node> released;  // the owner let go while the drain held a pin
-  };
-
-  [[nodiscard]] std::vector<Entry>::iterator find(const Reaper::Node* node) noexcept {
-    return std::find_if(entries_.begin(), entries_.end(), [node](const Entry& entry) {
-      return entry.node == node;
-    });
-  }
-
-  // Hands a node its owner released during the drain to the reaper, which joins it if the drain
-  // did not and destroys it later with the GIL held.
-  void unpin(Reaper::Node* node) noexcept {
-    std::unique_ptr<Reaper::Node> released;
-    {
-      const std::lock_guard lock(mutex_);
-      const auto entry = find(node);
-      if (entry == entries_.end() || --entry->pins != 0U || !entry->released) {
-        return;
-      }
-      released = std::move(entry->released);
-      entries_.erase(entry);
-    }
-    try {
-      Reaper::instance().enqueue(std::move(released));
-    } catch (...) {
-      // Destroying an unjoined session would terminate; abandon it to the process instead.
-      // NOLINTNEXTLINE(bugprone-unused-return-value)
-      static_cast<void>(released.release());
-      log_failure("PYTHON_RUN_SESSION_EXIT_JOIN_FAILED");
-    }
-  }
-
-  static void prepare_fork() noexcept { instance().mutex_.lock(); }
-
-  static void finish_fork_parent() noexcept { instance().mutex_.unlock(); }
-
-  static void finish_fork_child() noexcept {
-    // The child owns none of these sessions and has none of their Runtime threads. Abandon the
-    // nodes the registry holds rather than destroy sessions that cannot be joined.
-    LiveSessions& sessions = instance();
-    for (Entry& entry : sessions.entries_) {
-      // NOLINTNEXTLINE(bugprone-unused-return-value)
-      static_cast<void>(entry.released.release());
-    }
-    sessions.entries_.clear();
-    sessions.mutex_.unlock();
-  }
-
-  static void log_failure(const char* token) noexcept {
-    try {
-      HOLOSCAN_LOG_ERROR("{}", token);
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
-      // Logging is subordinate to finishing the exit drain.
-    }
-  }
-
-  std::mutex mutex_;
-  std::vector<Entry> entries_;
-};
-
-void hold_live_session_registry_for_test(double seconds, nb::handle held) {
-  std::unique_lock lock = LiveSessions::instance().lock_for_test();
-  static_cast<void>(held.attr("set")());
-  const nb::gil_scoped_release release;
-  std::this_thread::sleep_for(std::chrono::duration<double>{seconds});
-  // Unlock before the GIL returns: a fork on another thread waits for this lock holding the GIL.
-  lock.unlock();
+python::detail::SessionLoopProbe& session_loop_probe() noexcept {
+  static constinit python::detail::SessionLoopProbe probe{};
+  return probe;
 }
+
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+bool hold_logger_sink_until_fork_for_test(double seconds, nb::handle held) {
+  using namespace logger::detail;
+  std::unique_lock lock(logger_sink_mutex_for_test());
+  const auto before = logger_prepare_count_for_test();
+  static_cast<void>(held.attr("set")());
+  bool observed{};
+  {
+    const nb::gil_scoped_release release;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>{seconds};
+    while (logger_prepare_count_for_test() == before &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    observed = logger_prepare_count_for_test() == before + 1;
+    // The fork caller owns the GIL while waiting for this same sink. Unlock before reacquiring it.
+    lock.unlock();
+  }
+  if (!observed) {
+    throw std::runtime_error("logger fork prepare checkpoint was not observed exactly once");
+  }
+  return observed;
+}
+
+nb::dict logger_fork_snapshot_for_test() {
+  const auto state = logger::detail::logger_fork_snapshot_for_test();
+  nb::dict result;
+  result["initialized"] = state.initialized;
+  result["initialized_on_caller"] = state.initialized_on_caller;
+  result["prepared"] = state.prepared;
+  // The cold snapshot must not initialize the logger it is observing.
+  if (state.initialized != 0) {
+    result["level"] = static_cast<int>(Logger::level());
+    result["pattern"] = Logger::pattern();
+    result["level_set_by_user"] = Logger::log_level_set_by_user;
+    result["pattern_set_by_user"] = Logger::log_pattern_set_by_user;
+  }
+  return result;
+}
+#endif
 
 std::atomic<bool>& retirement_drain_pending() {
   static auto* pending = new std::atomic<bool>{false};
@@ -238,6 +123,7 @@ int destroy_retired_pending_call(void*) noexcept {
   // after destroy_retired() swaps the current queue.
   retirement_drain_pending().store(false, std::memory_order_release);
   Reaper::destroy_retired();
+  python::detail::SessionCompletion::destroy_retired();
   return 0;
 }
 
@@ -256,6 +142,7 @@ void destroy_retired_fallback() noexcept {
   // owns the same coalesced drain, including when Py_AddPendingCall rejected the handoff.
   if (retirement_drain_pending().exchange(false, std::memory_order_acq_rel)) {
     Reaper::destroy_retired();
+    python::detail::SessionCompletion::destroy_retired();
   }
 }
 
@@ -274,20 +161,27 @@ void request_interpreter_retirement_drain() noexcept {
 }
 
 void drain_session_reaper() noexcept {
+  auto& runs = python::detail::ProcessRunRegistry::current();
+  runs.close_admission();
   // Close notifier admission while the interpreter is still live. The worker accounts for every
   // callback admitted before this store, so the GIL-released wait below cannot return while a
   // notifier is still trying to acquire the interpreter during finalization.
   Reaper::set_retirement_notifier(nullptr);
+  python::detail::SessionCompletion::set_retirement_notifier(nullptr);
+  std::vector<std::shared_ptr<Reaper::Node>> retained;
   {
     const nb::gil_scoped_release release;
-    // Both populations share one exit bound. An expired budget still polls the reaper once.
-    const auto deadline = std::chrono::steady_clock::now() + kExitDrainTimeout;
-    LiveSessions::instance().stop_and_join_until(deadline);
-    const auto remaining = std::max(std::chrono::steady_clock::duration::zero(),
-                                    deadline - std::chrono::steady_clock::now());
-    static_cast<void>(Reaper::wait_for_existing_for(remaining));
+    retained = runs.stop_and_join();
+    python::detail::SessionCompletion::drain_existing();
+    // Registered application runs above always finish joining. Optional testing retirements
+    // keep their separate bounded best-effort shutdown contract, including stuck fixtures.
+    static_cast<void>(Reaper::wait_for_existing_for(kExitDrainTimeout));
+  }
+  for (const auto& node : retained) {
+    node->language_state.reset();
   }
   Reaper::destroy_retired();
+  python::detail::SessionCompletion::destroy_retired();
 }
 
 // Translate Python seconds/None without changing Core's nanosecond timeout contract.
@@ -322,8 +216,8 @@ const char* termination_name(RunTermination termination) noexcept {
   throw RuntimeError{Error{code, std::string{token}}};
 }
 
-void require_control_owner(pid_t owner_pid) {
-  if (owner_pid != ::getpid()) {
+void require_control_owner(ProcessId owner_pid) {
+  if (owner_pid != channel_internal::current_process_identity()) {
     throw RuntimeError{Error{ErrorCode::kInvalidArgument, "PYTHON_RUN_SESSION_FORKED_PROCESS"}};
   }
 }
@@ -537,7 +431,7 @@ class PyParamReadResult {
 // Process-bound nonblocking cursor over attributed parameter-update events.
 class PyParamEventCursor {
  public:
-  PyParamEventCursor(ParamEventCursor cursor, pid_t owner_pid)
+  PyParamEventCursor(ParamEventCursor cursor, ProcessId owner_pid)
       : cursor_(std::make_unique<ParamEventCursor>(std::move(cursor))), owner_pid_(owner_pid) {}
   PyParamEventCursor(const PyParamEventCursor&) = delete;
   PyParamEventCursor& operator=(const PyParamEventCursor&) = delete;
@@ -545,7 +439,7 @@ class PyParamEventCursor {
   PyParamEventCursor& operator=(PyParamEventCursor&&) noexcept = default;
 
   ~PyParamEventCursor() noexcept {
-    if (owner_pid_ != ::getpid()) {
+    if (owner_pid_ != channel_internal::current_process_identity()) {
       // NOLINTNEXTLINE(bugprone-unused-return-value)
       static_cast<void>(cursor_.release());
     }
@@ -568,13 +462,13 @@ class PyParamEventCursor {
 
  private:
   std::unique_ptr<ParamEventCursor> cursor_;
-  pid_t owner_pid_{};
+  ProcessId owner_pid_{};
 };
 
 // Process-bound facade over an admitted run-scoped parameter-control capability.
 class PyParamControl {
  public:
-  PyParamControl(ParamControlHandle handle, pid_t owner_pid)
+  PyParamControl(ParamControlHandle handle, ProcessId owner_pid)
       : handle_(std::move(handle)), owner_pid_(owner_pid) {}
 
   [[nodiscard]] PyParamReadResult read(std::string_view path, ParamReadView view) const {
@@ -678,11 +572,24 @@ class PyParamControl {
 
  private:
   ParamControlHandle handle_;
-  pid_t owner_pid_{};
+  ProcessId owner_pid_{};
 };
 
 std::string lifecycle_operator_path(nb::handle value) {
   return python_operator_path(value, "LIFECYCLE_CONTROL_OPERATOR_REQUIRED");
+}
+
+std::chrono::nanoseconds restart_drain_timeout(double seconds) {
+  const long double nanoseconds = static_cast<long double>(seconds) * 1'000'000'000.0L;
+  // Check before the integral conversion, including the rounded upper boundary of a double.
+  if (!std::isfinite(seconds) || seconds < 0.0 ||
+      nanoseconds >= static_cast<long double>(std::chrono::nanoseconds::max().count()) ||
+      (seconds > 0.0 && nanoseconds < 1.0L)) {
+    throw nb::value_error(
+        "drain_timeout must be finite nonnegative seconds representable in "
+        "nanoseconds");
+  }
+  return std::chrono::nanoseconds{static_cast<std::chrono::nanoseconds::rep>(nanoseconds)};
 }
 
 // Owns Python-authored restart targets and source-stage restrictions until control minting.
@@ -718,31 +625,103 @@ class PyLifecycleControl {
     OperatorRef run{};
   };
 
-  PyLifecycleControl(LifecycleControlHandle handle, std::vector<Target> targets, pid_t owner_pid)
+  PyLifecycleControl(LifecycleControlHandle handle, std::vector<Target> targets,
+                     ProcessId owner_pid)
       : handle_(std::move(handle)), targets_(std::move(targets)), owner_pid_(owner_pid) {}
 
   [[nodiscard]] LifecycleRestartReceipt request_restart(nb::handle target,
                                                         LifecycleRestartOptions options) const {
     require_control_owner(owner_pid_);
-    const bool run_ref = nb::isinstance<PyLifecycleOperatorRef>(target);
-    const OperatorRef requested =
-        run_ref ? nb::cast<const PyLifecycleOperatorRef&>(target).value() : OperatorRef{};
-    const std::string path = run_ref ? std::string{} : lifecycle_operator_path(target);
-    const auto found = std::find_if(targets_.begin(), targets_.end(), [&](const auto& item) {
-      return run_ref ? item.run == requested : item.path == path;
-    });
-    if (found == targets_.end()) {
-      throw RuntimeError{Error{ErrorCode::kLifecycleRestartUnauthorized}};
-    }
+    const OperatorRef run = resolve_target(target);
     expected<LifecycleRestartReceipt, Error> result = make_unexpected(Error{ErrorCode::kFailure});
     {
       const nb::gil_scoped_release release;
-      result = handle_.request_restart(found->run, options);
+      result = handle_.request_restart(run, options);
     }
     if (!result) {
       throw RuntimeError{result.error()};
     }
     return *result;
+  }
+
+  [[nodiscard]] LifecycleRestartReceipt request_restart_with_admission(
+      nb::handle target, LifecycleRestartAdmissionOptions options) const {
+    require_control_owner(owner_pid_);
+    if (options.admission == LifecycleRestartAdmission::kDrainThenRestart &&
+        options.drain_timeout <= std::chrono::nanoseconds::zero()) {
+      throw nb::value_error("drain_timeout must be positive for DRAIN_THEN_RESTART");
+    }
+    const OperatorRef run = resolve_target(target);
+    expected<LifecycleRestartReceipt, Error> result = make_unexpected(Error{ErrorCode::kFailure});
+    {
+      const nb::gil_scoped_release release;
+      result = handle_.request_restart_with_admission(run, options);
+    }
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+    return *result;
+  }
+
+  [[nodiscard]] LifecycleRestartAdmissionView inspect_restart(
+      LifecycleRestartReceipt receipt) const {
+    require_control_owner(owner_pid_);
+    expected<LifecycleRestartAdmissionView, Error> result =
+        make_unexpected(Error{ErrorCode::kFailure});
+    {
+      const nb::gil_scoped_release release;
+      result = handle_.inspect_restart(receipt);
+    }
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+    return *result;
+  }
+
+  void withdraw_restart(LifecycleRestartReceipt receipt) const {
+    require_control_owner(owner_pid_);
+    expected<void, Error> result;
+    {
+      const nb::gil_scoped_release release;
+      result = handle_.withdraw_restart(receipt);
+    }
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+  }
+
+  [[nodiscard]] PyLifecycleControl copy() const {
+    require_control_owner(owner_pid_);
+    return *this;
+  }
+
+  [[nodiscard]] PyLifecycleControl restrict(const PyLifecycleAccessPolicy& policy) const {
+    require_control_owner(owner_pid_);
+    std::vector<OperatorRef> run_targets = policy.references();
+    std::vector<Target> targets;
+    for (const auto& path : policy.targets()) {
+      const auto found = std::find_if(
+          targets_.begin(), targets_.end(), [&](const auto& item) { return item.path == path; });
+      if (found == targets_.end()) {
+        throw RuntimeError{Error{ErrorCode::kLifecycleRestartUnauthorized}};
+      }
+      run_targets.push_back(found->run);
+    }
+    for (const auto& target : targets_) {
+      if (std::find(run_targets.begin(), run_targets.end(), target.run) != run_targets.end()) {
+        targets.push_back(target);
+      }
+    }
+    expected<LifecycleControlHandle, Error> result = make_unexpected(Error{ErrorCode::kFailure});
+    {
+      const nb::gil_scoped_release release;
+      result = handle_.restrict(LifecycleAccessPolicy{.allowed_targets = run_targets,
+                                                      .allowed_from_stages = policy.stages()});
+    }
+    if (!result) {
+      throw RuntimeError{result.error()};
+    }
+    return PyLifecycleControl{std::move(*result), std::move(targets), owner_pid_};
   }
 
   [[nodiscard]] LifecycleRestartReceiptView inspect(LifecycleRestartReceipt receipt) const {
@@ -803,23 +782,85 @@ class PyLifecycleControl {
   }
 
  private:
+  [[nodiscard]] OperatorRef resolve_target(nb::handle target) const {
+    const bool run_ref = nb::isinstance<PyLifecycleOperatorRef>(target);
+    const OperatorRef requested =
+        run_ref ? nb::cast<const PyLifecycleOperatorRef&>(target).value() : OperatorRef{};
+    const std::string path = run_ref ? std::string{} : lifecycle_operator_path(target);
+    const auto found = std::find_if(targets_.begin(), targets_.end(), [&](const auto& item) {
+      return run_ref ? item.run == requested : item.path == path;
+    });
+    if (found == targets_.end()) {
+      throw RuntimeError{Error{ErrorCode::kLifecycleRestartUnauthorized}};
+    }
+    return found->run;
+  }
+
   LifecycleControlHandle handle_;
   std::vector<Target> targets_;
-  pid_t owner_pid_{};
+  ProcessId owner_pid_{};
+};
+
+class PyGPUResidentStatus {
+ public:
+  PyGPUResidentStatus(GPUResidentStatus status, ProcessId owner_pid)
+      : status_(std::move(status)), owner_pid_(owner_pid) {}
+  [[nodiscard]] bool is_running() const {
+    require_control_owner(owner_pid_);
+    return status_.is_running();
+  }
+  void wait_until_running() const {
+    require_control_owner(owner_pid_);
+    for (;;) {
+      expected<void, Error> result;
+      {
+        const nb::gil_scoped_release release;
+        result = detail::GPUResidentStatusAccess::wait_for(status_, kSignalPollInterval);
+      }
+      if (PyErr_CheckSignals() != 0) {
+        throw nb::python_error();
+      }
+      if (result) {
+        return;
+      }
+      if (result.error().code != ErrorCode::kTimeout) {
+        throw RuntimeError{result.error()};
+      }
+    }
+  }
+
+ private:
+  GPUResidentStatus status_;
+  ProcessId owner_pid_{};
+};
+
+class PyRunPartition {
+ public:
+  PyRunPartition(RunPartitionView partition, ProcessId owner_pid)
+      : partition_(std::move(partition)), owner_pid_(owner_pid) {}
+  [[nodiscard]] std::uint32_t id() const {
+    require_control_owner(owner_pid_);
+    return partition_.id().value;
+  }
+  [[nodiscard]] PyGPUResidentStatus gpu_resident() const {
+    require_control_owner(owner_pid_);
+    return PyGPUResidentStatus{partition_.gpu_resident(), owner_pid_};
+  }
+
+ private:
+  RunPartitionView partition_;
+  ProcessId owner_pid_{};
 };
 
 // Retains both the native session and its plan while exposing bounded waits and control handles;
 // representative: test_failed_session_exposes_structured_diagnostics_and_bounded_summary.
 class PyRunSession {
  public:
-  explicit PyRunSession(RunSession&& session, ExecutionPlan plan,
-                        std::shared_ptr<PythonCallbackOwners> callbacks)
-      : node_{std::make_unique<Reaper::Node>(std::move(session))},
-        plan_{std::move(plan)},
-        owner_pid_{::getpid()} {
-    node_->language_state = std::move(callbacks);
-    live_ = LiveSessions::instance().add(node_.get(), owner_pid_);
-  }
+  explicit PyRunSession(std::shared_ptr<Reaper::Node> node,
+                        std::unique_ptr<Reaper::SharedNode> retirement) noexcept
+      : node_{std::move(node)},
+        retirement_{std::move(retirement)},
+        owner_pid_{channel_internal::current_process_identity()} {}
 
   PyRunSession(PyRunSession&&) noexcept = default;
   PyRunSession(const PyRunSession&) = delete;
@@ -833,29 +874,40 @@ class PyRunSession {
     if (!in_owner_process()) {
       // A fork child has no copy of the Runtime worker thread. Let the operating system reclaim
       // the inherited process-private state instead of attempting an impossible join.
-      // NOLINTNEXTLINE(bugprone-unused-return-value)
-      static_cast<void>(node_.release());
+      node_.reset();
       return;
     }
-    if (live_) {
-      node_ = LiveSessions::instance().release(std::move(node_));
-      if (!node_) {
-        return;  // the exit drain is joining it and hands it to the reaper
-      }
+    if (!node_->session.wait_admission() || !nb::is_alive() || python_exit_has_started()) {
+      defer_cleanup();
+      return;
     }
-    if (!node_->session.wait_admission()) {
-      Reaper::instance().enqueue(std::move(node_));
+
+    const python::detail::PreservePythonError preserve;
+    if (node_->joined.load(std::memory_order_acquire)) {
+      release_python_callbacks();
+      node_.reset();
+      return;
+    }
+    const auto loop = session_loop_probe().probe();
+    if (node_->session.is_running()) {
+      static_cast<void>(PyErr_WarnEx(
+          PyExc_ResourceWarning, "unclosed running holoscan.RunSession; cleanup requested", 1));
+      PyErr_Clear();
+    }
+    if (loop != python::detail::RunningLoopState::kAbsent) {
+      defer_cleanup();
       return;
     }
 
     node_->session.request_stop();
     try {
       const nb::gil_scoped_release release;
-      node_->session.wait();
+      node_->join();
     } catch (...) {
-      Reaper::instance().enqueue(std::move(node_));
+      defer_cleanup();
       return;
     }
+    release_python_callbacks();
     node_.reset();
   }
 
@@ -907,7 +959,7 @@ class PyRunSession {
     if (!timeout) {
       {
         const nb::gil_scoped_release release;
-        session().wait();
+        node_->join();
       }
       release_python_callbacks();
     }
@@ -919,15 +971,56 @@ class PyRunSession {
     session().request_stop();
     {
       const nb::gil_scoped_release release;
-      session().wait();
+      node_->join();
     }
     release_python_callbacks();
   }
+
+  [[nodiscard]] bool joined() const {
+    require_owner_process();
+    return node_->joined.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] std::shared_ptr<python::detail::SessionCompletion> async_completion() {
+    require_wait_admission();
+    if (!completion_) {
+      completion_ = python::detail::SessionCompletion::create(node_);
+    }
+    return completion_;
+  }
+
+  void check_wait_admission() const { require_wait_admission(); }
+
+  void enter_context() {
+    require_wait_admission();
+    if (owning_context_) {
+      throw RuntimeError{
+          Error{ErrorCode::kInvalidArgument, "PYTHON_SESSION_CONTEXT_ALREADY_OWNED"}};
+    }
+    owning_context_ = true;
+  }
+
+  void leave_context() noexcept { owning_context_ = false; }
 
   [[nodiscard]] std::vector<Diagnostic> diagnostics() const {
     require_owner_process();
     const auto values = session().diagnostics();
     return {values.begin(), values.end()};
+  }
+
+  [[nodiscard]] std::vector<OperatorCompletionProgressRecord> operator_completion_progress() const {
+    require_owner_process();
+    const auto values = session().operator_completion_progress();
+    return {values.begin(), values.end()};
+  }
+  [[nodiscard]] PyRunPartition partition(const std::string& name) const {
+    require_owner_process();
+    return PyRunPartition{session().partition(name), owner_pid_};
+  }
+
+  [[nodiscard]] PyRunPartition partition(std::uint32_t id) const {
+    require_owner_process();
+    return PyRunPartition{session().partition(ExecutionPartitionId{id}), owner_pid_};
   }
 
   [[nodiscard]] PyParamControl parameter_control(const ParamAccessPolicy& policy) {
@@ -950,7 +1043,7 @@ class PyRunSession {
     run_targets.reserve(policy.targets().size());
     targets.reserve(policy.targets().size());
     for (const std::string& path : policy.targets()) {
-      const auto records = plan_.operator_parameters();
+      const auto records = node_->plan.operator_parameters();
       const auto record = std::find_if(records.begin(), records.end(), [&](const auto& item) {
         return item.operator_path == path;
       });
@@ -986,7 +1079,7 @@ class PyRunSession {
 
   [[nodiscard]] std::string summary() const {
     require_owner_process();
-    return format_diagnostics(session().diagnostics(), plan_.graph());
+    return format_diagnostics(session().diagnostics(), node_->plan.graph());
   }
 
   [[nodiscard]] std::string repr() const {
@@ -999,7 +1092,14 @@ class PyRunSession {
   [[nodiscard]] RunSession& session() noexcept { return node_->session; }
   [[nodiscard]] const RunSession& session() const noexcept { return node_->session; }
 
-  [[nodiscard]] bool in_owner_process() const noexcept { return owner_pid_ == ::getpid(); }
+  [[nodiscard]] bool in_owner_process() const noexcept {
+    return owner_pid_ == channel_internal::current_process_identity();
+  }
+
+  void defer_cleanup() noexcept {
+    Reaper::instance().enqueue(std::move(retirement_));
+    node_.reset();
+  }
 
   // A joined session never calls back into Python, so its callbacks no longer need this root.
   void release_python_callbacks() noexcept { node_->language_state.reset(); }
@@ -1018,16 +1118,26 @@ class PyRunSession {
     }
   }
 
-  std::unique_ptr<Reaper::Node> node_;
-  ExecutionPlan plan_;
-  pid_t owner_pid_{};
-  bool live_{};
+  std::shared_ptr<Reaper::Node> node_;
+  std::unique_ptr<Reaper::SharedNode> retirement_;
+  std::shared_ptr<python::detail::SessionCompletion> completion_;
+  ProcessId owner_pid_{};
+  bool owning_context_{};
 };
 
-PyRunSession start_session(const ExecutionPlan& plan) {
+PyRunSession start_session(const ExecutionPlan& plan, RunBindings* bindings = nullptr) {
+  python::detail::ProcessRunRegistry::Admission admission{
+      python::detail::ProcessRunRegistry::current()};
   // Successful fallback joins are handed back to an interpreter-owned thread so hosted Python
   // state is reclaimed during normal execution rather than retained until the atexit drain.
   Reaper::destroy_retired();
+  python::detail::SessionCompletion::destroy_retired();
+  plan.require_no_errors();
+  // Prepare the actual logger and Core profiler inside Python's fork serialization, before
+  // moving bindings or creating a worker. Tool reentry rejects without waiting on NVTX.
+  if (auto prepared = holoscan::detail::prepare_python_runtime_start(); !prepared) {
+    throw RuntimeError{prepared.error()};
+  }
   // A running session may call Python constructor callbacks at any time, so it owns them as a GC
   // root until it is joined, independently of the Plan object.
   std::shared_ptr<PythonCallbackOwners> callbacks;
@@ -1037,12 +1147,31 @@ PyRunSession start_session(const ExecutionPlan& plan) {
       callbacks->adopt_all(*owners);
     }
   }
-  const nb::gil_scoped_release release;
-  return PyRunSession{holoscan::run_async(plan), plan, std::move(callbacks)};
+  static_cast<void>(Reaper::instance());
+  auto retirement = std::make_unique<Reaper::SharedNode>();
+  // Seal the language-visible set while holding the GIL. A concurrent Python start sees the
+  // moved-from set; it never races native unique ownership after this thread releases the GIL.
+  std::optional<RunBindings> captured;
+  if (bindings != nullptr) {
+    captured.emplace(std::move(*bindings));
+  }
+  auto node = [&] {
+    const nb::gil_scoped_release release;
+    auto session =
+        captured ? holoscan::run_async(plan, std::move(*captured)) : holoscan::run_async(plan);
+    return python::detail::own_python_run(std::move(session), plan);
+  }();
+  // Construct the RAII language owner before fallible registry storage, so failed registration
+  // still stops/joins with the GIL released rather than unwinding the strict native owner here.
+  node->language_state = std::move(callbacks);
+  retirement->node = node;
+  PyRunSession result{node, std::move(retirement)};
+  admission.retain(node);
+  return result;
 }
 
-PyRunSession run_session(const ExecutionPlan& plan) {
-  PyRunSession session = start_session(plan);
+PyRunSession run_session(const ExecutionPlan& plan, RunBindings* bindings = nullptr) {
+  PyRunSession session = start_session(plan, bindings);
   (void)session.wait(std::nullopt);
   return session;
 }
@@ -1065,27 +1194,117 @@ nb::object python::wrap_lifecycle_control(LifecycleControlHandle handle,
   targets.reserve(references.size());
   for (const auto reference : references)
     targets.push_back({.path = {}, .run = reference});
-  return nb::cast(PyLifecycleControl{std::move(handle), std::move(targets), ::getpid()});
+  return nb::cast(PyLifecycleControl{
+      std::move(handle), std::move(targets), channel_internal::current_process_identity()});
 }
 
+#ifdef HOLOSCAN_PYTHON_SESSION_TEST_ACCESS
+#if defined(_WIN32)
+#define HOLOSCAN_PYTHON_TEST_EXPORT __declspec(dllexport)
+#else
+#define HOLOSCAN_PYTHON_TEST_EXPORT __attribute__((visibility("default")))
+#endif
+
+namespace {
+const auto kSessionTestOwnerProcess = channel_internal::current_process_identity();
+}  // namespace
+
+// These two scalar test seams belong to the actual loaded Core module. They are never
+// Python attributes, and production configurations without tests do not compile them.
+extern "C" HOLOSCAN_PYTHON_TEST_EXPORT int
+holoscan_python_test_mark_native_entry_closed_v1() noexcept {
+  if (channel_internal::current_process_identity() != kSessionTestOwnerProcess)
+    return -1;
+  mark_python_exit_started();
+  return 1;
+}
+
+extern "C" HOLOSCAN_PYTHON_TEST_EXPORT int holoscan_python_test_wait_existing_retirements_v1(
+    std::int64_t timeout_ns) noexcept {
+  if (channel_internal::current_process_identity() != kSessionTestOwnerProcess || timeout_ns < 0)
+    return -1;
+  // ctypes.PyDLL enters with the GIL. Release it for the real cleanup notifier, then restore
+  // the same Python thread state before returning. Do not drain roots here: tests must observe
+  // the production pending-call/fallback path actually releasing them.
+  PyThreadState* thread_state = PyEval_SaveThread();
+  const bool retired = Reaper::wait_for_existing_for(std::chrono::nanoseconds{timeout_ns});
+  PyEval_RestoreThread(thread_state);
+  return retired ? 1 : 0;
+}
+#undef HOLOSCAN_PYTHON_TEST_EXPORT
+#endif
+
 void init_session(nb::module_& module) {
+  session_loop_probe().install(nb::borrow<nb::dict>(module.attr("__dict__")),
+                               nb::module_::import_("asyncio").attr("get_running_loop"));
+  python::bind_class_in_module<OperatorCompletionProgressRecord>(
+      module,
+      "holoscan.execution",
+      "OperatorCompletionProgressRecord",
+      "Experimental completion progress; fields may change between releases. "
+      "Resolve operator_id against inspect_resolved_defaults(plan).operators using "
+      "each row's operator_id and path; IDs belong to that plan generation.")
+      .def_prop_ro("operator_id",
+                   [](const OperatorCompletionProgressRecord& v) { return v.owner.id; })
+      .def_prop_ro(
+          "plan_generation",
+          [](const OperatorCompletionProgressRecord& v) { return v.owner.plan_generation; })
+      .def_prop_ro("run_generation",
+                   [](const OperatorCompletionProgressRecord& v) { return v.owner.run_generation; })
+      .def_ro("kind", &OperatorCompletionProgressRecord::kind)
+      .def_ro("configured_limit", &OperatorCompletionProgressRecord::configured_limit)
+      .def_ro("successful_compute_calls",
+              &OperatorCompletionProgressRecord::successful_compute_calls)
+      .def_ro("limit_reached", &OperatorCompletionProgressRecord::limit_reached);
   static const bool exit_hook_registered = [] {
     Reaper::set_retirement_notifier(&request_interpreter_retirement_drain);
+    python::detail::SessionCompletion::set_retirement_notifier(
+        &request_interpreter_retirement_drain);
     const nb::object register_at_exit = nb::module_::import_("atexit").attr("register");
-    // atexit runs hooks in reverse order, so the drain runs first and stops the sessions Python
-    // still owns; the Runtime threads it joins still release their retained Python thread states.
-    // Later hosted callbacks fail instead of entering the interpreter, and a Runtime thread that
-    // exits later leaves its state to interpreter finalization.
+    // Hooks run in reverse order. Full application joins and completion drain must finish while
+    // Runtime callbacks and retained-thread-state finalizers can still enter Python.
     static_cast<void>(register_at_exit(nb::cpp_function([] { mark_python_exit_started(); })));
     static_cast<void>(register_at_exit(nb::cpp_function([] { drain_session_reaper(); })));
     return true;
   }();
   static_cast<void>(exit_hook_registered);
 
-  module.def("_test_hold_live_session_registry",
-             &hold_live_session_registry_for_test,
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+  module.def("_test_running_gpu_resident_status", [] {
+    auto state = std::make_shared<detail::GPUResidentRunState>(
+        std::vector<detail::GPUResidentRunState::Entry>{
+            {ExecutionPartitionId{1U}, detail::GPUResidentRunState::Phase::kRunning}});
+    return PyGPUResidentStatus{
+        detail::GPUResidentStatusAccess::make(std::move(state), ExecutionPartitionId{1U}),
+        channel_internal::current_process_identity()};
+  });
+  module.def("_test_starting_gpu_resident_status", [] {
+    auto state = std::make_shared<detail::GPUResidentRunState>(
+        std::vector<detail::GPUResidentRunState::Entry>{
+            {ExecutionPartitionId{1U}, detail::GPUResidentRunState::Phase::kStarting}});
+    return PyGPUResidentStatus{
+        detail::GPUResidentStatusAccess::make(std::move(state), ExecutionPartitionId{1U}),
+        channel_internal::current_process_identity()};
+  });
+#endif
+#ifdef HOLOSCAN_LOGGER_TEST_ACCESS
+  module.def("_test_logger_fork_snapshot", &logger_fork_snapshot_for_test);
+  module.def("_test_hold_logger_sink_until_fork",
+             &hold_logger_sink_until_fork_for_test,
              nb::arg("seconds"),
              nb::arg("held"));
+  module.def("_test_emit_logger",
+             [](const std::string& message) { HOLOSCAN_LOG_INFO("{}", message); });
+  module.def("_test_configure_logger", [](const std::string& pattern) {
+    Logger::set_level(LogLevel::INFO);
+    Logger::set_pattern(pattern);
+  });
+#endif
+
+  nb::class_<python::detail::SessionCompletion>(module, "_RunSessionCompletion")
+      .def("fileno", &python::detail::SessionCompletion::fileno)
+      .def_prop_ro("completed", &python::detail::SessionCompletion::completed)
+      .def("result", &python::detail::SessionCompletion::result);
 
   python::bind_enum_in_module<RunTermination>(module, "holoscan", "RunTermination")
       .value("RUNNING", RunTermination::kRunning)
@@ -1153,7 +1372,10 @@ void init_session(nb::module_& module) {
       .value("SUPERSEDED", LifecycleTransactionState::kSuperseded)
       .value("CANCELED", LifecycleTransactionState::kCanceled)
       .value("ROLLED_BACK", LifecycleTransactionState::kRolledBack)
-      .value("FAILED_STOPPED", LifecycleTransactionState::kFailedStopped);
+      .value("FAILED_STOPPED", LifecycleTransactionState::kFailedStopped)
+      .value("WAITING_FOR_DRAIN", LifecycleTransactionState::kWaitingForDrain)
+      .value("WITHDRAWN", LifecycleTransactionState::kWithdrawn)
+      .value("DRAIN_EXPIRED", LifecycleTransactionState::kDrainExpired);
 
   python::bind_class_in_module<ParamAccessPolicy>(module, "holoscan.params", "ParamAccessPolicy")
       .def(
@@ -1267,6 +1489,49 @@ void init_session(nb::module_& module) {
           [](LifecycleRestartOptions& options, ReasonId value) {
             options.reason.stable_id = value;
           });
+  nb::enum_<LifecycleRestartAdmission>(module, "LifecycleRestartAdmission")
+      .value("REJECT_IF_BUSY", LifecycleRestartAdmission::kRejectIfBusy)
+      .value("DRAIN_THEN_RESTART", LifecycleRestartAdmission::kDrainThenRestart);
+  module.attr("LifecycleRestartAdmission").attr("__module__") = "holoscan.lifecycle";
+  python::bind_class_in_module<LifecycleRestartAdmissionOptions>(
+      module,
+      "holoscan.lifecycle",
+      "LifecycleRestartAdmissionOptions",
+      "Select restart admission and a finite drain_timeout in seconds.")
+      .def(
+          "__init__",
+          [](LifecycleRestartAdmissionOptions* self,
+             LifecycleRestartOptions restart,
+             LifecycleRestartAdmission admission,
+             double drain_timeout) {
+            const auto timeout = restart_drain_timeout(drain_timeout);
+            if (admission == LifecycleRestartAdmission::kDrainThenRestart &&
+                timeout <= std::chrono::nanoseconds::zero()) {
+              throw nb::value_error("drain_timeout must be positive for DRAIN_THEN_RESTART");
+            }
+            if (admission == LifecycleRestartAdmission::kRejectIfBusy &&
+                timeout != std::chrono::nanoseconds::zero()) {
+              throw nb::value_error("drain_timeout must be zero for REJECT_IF_BUSY");
+            }
+            new (self) LifecycleRestartAdmissionOptions{
+                .restart = restart, .admission = admission, .drain_timeout = timeout};
+          },
+          nb::kw_only(),
+          nb::arg("restart") = LifecycleRestartOptions{},
+          nb::arg("admission") = LifecycleRestartAdmission::kRejectIfBusy,
+          nb::arg("drain_timeout") = 0.0)
+      .def_rw("restart", &LifecycleRestartAdmissionOptions::restart)
+      .def_rw("admission", &LifecycleRestartAdmissionOptions::admission)
+      .def_prop_rw(
+          "drain_timeout",
+          [](const LifecycleRestartAdmissionOptions& options) {
+            return std::chrono::duration<double>{options.drain_timeout}.count();
+          },
+          [](LifecycleRestartAdmissionOptions& options, double seconds) {
+            options.drain_timeout = restart_drain_timeout(seconds);
+          },
+          "Drain seconds: positive for DRAIN_THEN_RESTART, zero for REJECT_IF_BUSY. "
+          "Mutated options are validated again when submitted.");
   python::bind_class_in_module<LifecycleRestartReceipt>(
       module, "holoscan.lifecycle", "LifecycleRestartReceipt")
       .def_ro("receipt_id", &LifecycleRestartReceipt::receipt_id)
@@ -1287,13 +1552,43 @@ void init_session(nb::module_& module) {
       .def_ro("fence_id", &LifecycleRestartReceiptView::fence_id)
       .def_ro("effective_stage", &LifecycleRestartReceiptView::effective_stage)
       .def_ro("candidate_generation", &LifecycleRestartReceiptView::candidate_generation);
+  python::bind_class_in_module<LifecycleRestartAdmissionView>(
+      module, "holoscan.lifecycle", "LifecycleRestartAdmissionView")
+      .def_ro("receipt_view", &LifecycleRestartAdmissionView::receipt_view)
+      .def_prop_ro(
+          "effective_deadline_ns",
+          [](const LifecycleRestartAdmissionView& view) -> std::optional<std::int64_t> {
+            if (!view.effective_deadline) {
+              return std::nullopt;
+            }
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       view.effective_deadline->time_since_epoch())
+                .count();
+          },
+          "Opaque same-process steady-clock coordinate in nanoseconds, or None. "
+          "Not a wall-clock timestamp; no Python clock epoch is implied.");
   python::bind_class_in_module<PyLifecycleControl>(
       module, "holoscan.lifecycle", "LifecycleControlHandle")
+      .def("__copy__", &PyLifecycleControl::copy)
+      .def("restrict",
+           &PyLifecycleControl::restrict,
+           nb::arg("policy"),
+           "Mint a restricted handle with fresh withdrawal authority.")
       .def("request_restart",
            &PyLifecycleControl::request_restart,
            nb::arg("target"),
            nb::arg("options") = LifecycleRestartOptions{})
       .def("inspect", &PyLifecycleControl::inspect, nb::arg("receipt"))
+      .def("request_restart_with_admission",
+           &PyLifecycleControl::request_restart_with_admission,
+           nb::arg("target"),
+           nb::arg("options"))
+      .def("inspect_restart", &PyLifecycleControl::inspect_restart, nb::arg("receipt"))
+      .def("withdraw_restart",
+           &PyLifecycleControl::withdraw_restart,
+           nb::arg("receipt"),
+           "Withdraw this handle authority's contribution before restart entry. "
+           "Copies share authority; independently minted or restricted handles do not.")
       .def(
           "await_terminal",
           [](const PyLifecycleControl& control,
@@ -1304,13 +1599,33 @@ void init_session(nb::module_& module) {
           nb::arg("receipt"),
           nb::arg("timeout").none() = nb::none());
 
+  python::bind_class_in_module<PyGPUResidentStatus>(module, "holoscan", "GPUResidentStatus")
+      .def_prop_ro("is_running", &PyGPUResidentStatus::is_running)
+      .def("wait_until_running", &PyGPUResidentStatus::wait_until_running);
+  python::bind_class_in_module<PyRunPartition>(module, "holoscan", "RunPartition")
+      .def_prop_ro("id", &PyRunPartition::id)
+      .def("gpu_resident", &PyRunPartition::gpu_resident);
+
   python::bind_class_in_module<PyRunSession>(
-      module, "holoscan", "RunSession", doc::session::kRunSession)
+      module, "holoscan", "RunSession", doc::session::kRunSession, nb::dynamic_attr())
+      .def_prop_ro("_joined", &PyRunSession::joined)
+      .def("_async_completion", &PyRunSession::async_completion)
+      .def("_check_wait_admission", &PyRunSession::check_wait_admission)
+      .def("_enter_context", &PyRunSession::enter_context)
+      .def("_leave_context", &PyRunSession::leave_context)
       .def_prop_ro("is_running", &PyRunSession::is_running)
+      .def_prop_ro("is_joined", &PyRunSession::joined, doc::session::kIsJoined)
       .def_prop_ro("termination", &PyRunSession::termination)
       .def_prop_ro("diagnostics", &PyRunSession::diagnostics)
+      .def_prop_ro("operator_completion_progress", &PyRunSession::operator_completion_progress)
       .def("summary", &PyRunSession::summary, doc::session::kSummary)
       .def("request_stop", &PyRunSession::request_stop)
+      .def("partition",
+           nb::overload_cast<const std::string&>(&PyRunSession::partition, nb::const_),
+           nb::arg("name"))
+      .def("partition",
+           nb::overload_cast<std::uint32_t>(&PyRunSession::partition, nb::const_),
+           nb::arg("id"))
       .def("parameter_control", &PyRunSession::parameter_control, nb::arg("policy"))
       .def("lifecycle_control", &PyRunSession::lifecycle_control, nb::arg("policy"))
       .def(
@@ -1322,14 +1637,60 @@ void init_session(nb::module_& module) {
           doc::session::kWait,
           nb::sig("def wait(self, timeout: float | None = None) -> bool"))
       .def(
+          "wait_async",
+          [](PyRunSession& session, nb::handle timeout) {
+            session.check_wait_admission();
+            const auto duration = parse_timeout(timeout);
+            nb::object seconds =
+                duration ? nb::cast(std::chrono::duration<double>(*duration).count()) : nb::none();
+            return nb::module_::import_("holoscan._session_async")
+                .attr("wait_async")(nb::cast(&session, nb::rv_policy::reference), seconds);
+          },
+          nb::arg("timeout").none() = nb::none(),
+          doc::session::kWaitAsync,
+          nb::sig("def wait_async(self, timeout: float | None = None) -> "
+                  "typing.Coroutine[typing.Any, typing.Any, bool]"))
+      .def(
+          "__aenter__",
+          [](PyRunSession& session) {
+            return nb::module_::import_("holoscan._session_async")
+                .attr("enter")(nb::cast(&session, nb::rv_policy::reference));
+          },
+          nb::sig("def __aenter__(self) -> typing.Coroutine[typing.Any, typing.Any, typing.Self]"))
+      .def(
+          "__aexit__",
+          [](PyRunSession& session,
+             const nb::object& type,
+             const nb::object& value,
+             const nb::object& traceback) {
+            return nb::module_::import_("holoscan._session_async")
+                .attr("exit_context")(
+                    nb::cast(&session, nb::rv_policy::reference), type, value, traceback);
+          },
+          nb::arg("exc_type").none(),
+          nb::arg("exc_value").none(),
+          nb::arg("traceback").none(),
+          nb::sig("def __aexit__(self, exc_type: type[BaseException] | None, "
+                  "exc_value: BaseException | None, traceback: types.TracebackType | None) -> "
+                  "typing.Coroutine[typing.Any, typing.Any, bool]"))
+      .def(
           "__enter__",
-          [](PyRunSession& session) -> PyRunSession& { return session; },
+          [](PyRunSession& session) -> PyRunSession& {
+            session.enter_context();
+            return session;
+          },
           nb::rv_policy::reference_internal,
           nb::sig("def __enter__(self) -> typing.Self"))
       .def(
           "__exit__",
           [](PyRunSession& session, const nb::object&, const nb::object&, const nb::object&) {
-            session.close();
+            try {
+              session.close();
+            } catch (...) {
+              session.leave_context();
+              throw;
+            }
+            session.leave_context();
             return false;
           },
           nb::arg("exc_type").none(),
@@ -1341,8 +1702,18 @@ void init_session(nb::module_& module) {
       .def("__repr__", &PyRunSession::repr);
 
   python::bind_functions_in_module(module, "holoscan", [&] {
-    module.def("run", &run_session, nb::arg("plan"), doc::session::kRun);
-    module.def("run_async", &start_session, nb::arg("plan"), doc::session::kRunAsync);
+    module.def("run",
+               &run_session,
+               nb::arg("plan"),
+               nb::kw_only(),
+               nb::arg("bindings").none() = nb::none(),
+               doc::session::kRun);
+    module.def("run_async",
+               &start_session,
+               nb::arg("plan"),
+               nb::kw_only(),
+               nb::arg("bindings").none() = nb::none(),
+               doc::session::kRunAsync);
   });
   module.attr("RunTermination").attr("__module__") = "holoscan";
   for (const char* name : {"ParamPermission",

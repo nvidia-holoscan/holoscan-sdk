@@ -17,6 +17,7 @@
 
 #include <holoscan/core/temporal_contract.hpp>
 
+#include "condition_internal.hpp"
 #include "temporal_contract_internal.hpp"
 
 namespace holoscan {
@@ -169,6 +170,8 @@ class Contract::Impl {
   std::vector<detail::TemporalInputRecord> inputs_;
   std::vector<std::pair<std::string, std::variant<Skip, SafeDefault, ReuseLast>>> missing_;
   std::optional<ComputeCalls> compute_calls_;
+  bool allow_continuation_{};
+  bool seed_on_run_start_{};
   std::optional<std::chrono::nanoseconds> max_start_delay_;
   detail::ParamDurationDependency max_start_delay_dependency_{};
   std::optional<OnViolation> violation_;
@@ -244,6 +247,53 @@ namespace {
     case detail::TemporalTriggerKind::kSpin:
       if (!trigger.source_id) {
         return invalid("readiness trigger requires a bound logical source identity");
+      }
+      break;
+    case detail::TemporalTriggerKind::kCondition:
+      if (!trigger.condition || trigger.condition.name().empty() ||
+          !detail::valid_condition_record(
+              detail::condition_record(trigger.condition, trigger.condition_firing)) ||
+          (trigger.condition_firing != ConditionFiring::kRisingEdge &&
+           trigger.condition_firing != ConditionFiring::kLevelTriggered)) {
+        const auto options = trigger.condition.options();
+        const auto& descriptor = detail::ConditionBindingAccess::state(trigger.condition);
+        const bool cuda_kernel = descriptor && descriptor->cuda_kernel;
+        const auto finite_positive = [](std::chrono::nanoseconds value) {
+          return value.count() > 0 && value != std::chrono::nanoseconds::max();
+        };
+        std::string_view field = "firing";
+        std::string provided = std::to_string(static_cast<unsigned>(trigger.condition_firing));
+        std::string_view required = cuda_kernel ? "LevelTriggered" : "RisingEdge or LevelTriggered";
+        if (!trigger.condition || trigger.condition.name().empty()) {
+          field = "name";
+          provided = "missing";
+          required = "nonempty Condition name";
+        } else if (cuda_kernel && options.invocation_budget.count() != 0) {
+          field = "invocation_budget";
+          provided = std::to_string(options.invocation_budget.count()) + "ns";
+          required = "zero CUDA invocation budget";
+        } else if (!cuda_kernel && !finite_positive(options.invocation_budget)) {
+          field = "invocation_budget";
+          provided = std::to_string(options.invocation_budget.count()) + "ns";
+          required = "positive finite invocation budget";
+        } else if (cuda_kernel && options.max_consecutive_overruns !=
+                                      ConditionOptions{}.max_consecutive_overruns) {
+          field = "max_consecutive_overruns";
+          provided = std::to_string(options.max_consecutive_overruns);
+          required = "default CUDA overrun threshold";
+        } else if (!cuda_kernel && options.max_consecutive_overruns == 0U) {
+          field = "max_consecutive_overruns";
+          provided = "0";
+          required = "positive overrun threshold";
+        } else if (options.poll_period && !finite_positive(*options.poll_period)) {
+          field = "poll_period";
+          provided = std::to_string(options.poll_period->count()) + "ns";
+          required = "positive finite poll period";
+        }
+        return invalid("CONDITION_OPTIONS_INVALID condition=" +
+                       std::string(trigger.condition.name().substr(0U, 1024U)) +
+                       " field=" + std::string(field) + " required=" + std::string(required) +
+                       " provided=" + provided + " remedy=correct the named Condition option");
       }
       break;
     case detail::TemporalTriggerKind::kAligned:
@@ -628,6 +678,16 @@ Contract& Contract::trigger(OnSpin trigger) {
   return *this;
 }
 
+Contract& Contract::trigger(OnCondition trigger) {
+  detail::TemporalTriggerRecord record;
+  record.kind = detail::TemporalTriggerKind::kCondition;
+  record.condition = std::move(trigger.condition);
+  record.condition_firing = trigger.firing;
+  record.clock = std::move(trigger.clock);
+  detail::ContractBuilderAccess::set_trigger(*this, std::move(record));
+  return *this;
+}
+
 Contract& Contract::trigger(const OnAligned& trigger) {
   detail::TemporalTriggerRecord record;
   record.kind = detail::TemporalTriggerKind::kAligned;
@@ -723,6 +783,16 @@ Contract& Contract::complete_after(ComputeCalls rule) {
   return *this;
 }
 
+Contract& Contract::allow_continuation() {
+  impl_->allow_continuation_ = true;
+  return *this;
+}
+
+Contract& Contract::seed_on_run_start() {
+  impl_->seed_on_run_start_ = true;
+  return *this;
+}
+
 Contract& Contract::max_start_delay_dependency(detail::ParamDurationDependency dependency) {
   impl_->max_start_delay_.reset();
   impl_->max_start_delay_dependency_ = dependency;
@@ -741,25 +811,37 @@ namespace holoscan::detail {
 // Normalization is one cold transaction: copy authoring state, apply defaults, merge missing
 // policies, and validate the final snapshot before exposing any result.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-expected<TemporalContractSnapshot, Error> ContractTestAccess::normalize(
-    const Contract& contract, std::size_t connected_input_count) noexcept {
+expected<TemporalContractSnapshot, Error> TemporalContractAccess::normalize(
+    const Contract& contract, std::size_t connected_input_count,
+    std::string_view single_connected_input) noexcept {
   try {
     TemporalContractSnapshot snapshot;
     snapshot.trigger = contract.impl_->trigger_;
     snapshot.inputs = contract.impl_->inputs_;
     snapshot.connected_input_count = connected_input_count;
     snapshot.compute_calls = contract.impl_->compute_calls_;
+    snapshot.allow_continuation = contract.impl_->allow_continuation_;
+    snapshot.seed_on_run_start = contract.impl_->seed_on_run_start_;
     snapshot.max_start_delay = contract.impl_->max_start_delay_;
     snapshot.max_start_delay_dependency = contract.impl_->max_start_delay_dependency_;
     snapshot.violation = contract.impl_->violation_;
 
     const bool has_nontrigger_content =
         !snapshot.inputs.empty() || !contract.impl_->missing_.empty() ||
-        snapshot.compute_calls.has_value() || snapshot.max_start_delay.has_value() ||
+        snapshot.compute_calls.has_value() || snapshot.allow_continuation ||
+        snapshot.seed_on_run_start || snapshot.max_start_delay.has_value() ||
         snapshot.max_start_delay_dependency || snapshot.violation.has_value();
     if (contract.impl_->trigger_count_ == 0U && !has_nontrigger_content &&
         connected_input_count > 0U) {
-      snapshot.trigger.kind = TemporalTriggerKind::kAnyInput;
+      if (connected_input_count == 1U) {
+        if (single_connected_input.empty()) {
+          return invalid("single-input default requires its resolved connected port identity");
+        }
+        snapshot.trigger.kind = TemporalTriggerKind::kEach;
+        snapshot.trigger.port_name = single_connected_input;
+      } else {
+        snapshot.trigger.kind = TemporalTriggerKind::kAnyInput;
+      }
       snapshot.synthesized_default = true;
     } else {
       if (contract.impl_->trigger_count_ != 1U) {
@@ -774,6 +856,25 @@ expected<TemporalContractSnapshot, Error> ContractTestAccess::normalize(
       auto result = validate_trigger(snapshot);
       if (!result) {
         return make_unexpected(std::move(result).error());
+      }
+    }
+
+    const bool zero_input_notification =
+        snapshot.trigger.kind == TemporalTriggerKind::kNotified && connected_input_count == 0U;
+    if (snapshot.seed_on_run_start && (!snapshot.allow_continuation || !zero_input_notification)) {
+      return invalid(
+          "CONTINUATION_SEED: seed_on_run_start requires allow_continuation and a "
+          "zero-input OnNotified trigger");
+    }
+    if (snapshot.allow_continuation) {
+      if (snapshot.compute_calls.has_value()) {
+        return invalid("CONTINUATION_COMPLETION: continuation cannot use ComputeCalls completion");
+      }
+      if (snapshot.trigger.kind != TemporalTriggerKind::kEach &&
+          snapshot.trigger.kind != TemporalTriggerKind::kAnyInput && !zero_input_notification) {
+        return invalid(
+            "CONTINUATION_TRIGGER: allow_continuation requires OnEach, OnAnyInput, or "
+            "zero-input OnNotified");
       }
     }
 
@@ -819,19 +920,20 @@ expected<TemporalContractSnapshot, Error> ContractTestAccess::normalize(
   }
 }
 
-bool ContractTestAccess::empty(const Contract& contract) noexcept {
+bool TemporalContractAccess::empty(const Contract& contract) noexcept {
   return contract.impl_->trigger_count_ == 0U && contract.impl_->inputs_.empty() &&
          contract.impl_->missing_.empty() && !contract.impl_->max_start_delay_ &&
-         !contract.impl_->compute_calls_ && !contract.impl_->max_start_delay_dependency_ &&
+         !contract.impl_->compute_calls_ && !contract.impl_->allow_continuation_ &&
+         !contract.impl_->seed_on_run_start_ && !contract.impl_->max_start_delay_dependency_ &&
          !contract.impl_->violation_;
 }
 
-std::size_t ContractTestAccess::trigger_count(const Contract& contract) noexcept {
+std::size_t TemporalContractAccess::trigger_count(const Contract& contract) noexcept {
   return contract.impl_->trigger_count_;
 }
 
 expected<std::unique_ptr<PredicateCallableStorage>, Error>
-ContractTestAccess::clone_predicate_storage(const PredicateBinding& binding) noexcept {
+TemporalContractAccess::clone_predicate_storage(const PredicateBinding& binding) noexcept {
   try {
     if (!binding.impl_ || !binding.impl_->storage_) {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});

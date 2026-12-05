@@ -960,6 +960,7 @@ TEST(CompilePhysicalPlan, TensorBoundaryPoolUsesAdjacentExecutableForAllocationO
   EXPECT_TRUE(incompatible_require_exportable.tensor_interface_pools.empty());
 }
 
+// REQ: COMPILE-113
 TEST(CompilePhysicalPlan, TensorInterfacePoolMustSatisfyTheCompleteInputContract) {
   const TensorInterfacePoolPlanRecord provider{
       .logical =
@@ -973,44 +974,52 @@ TEST(CompilePhysicalPlan, TensorInterfacePoolMustSatisfyTheCompleteInputContract
           },
       .memory_kind = MemoryKind::kHost,
   };
-  const auto accepts = [&](TensorContractRecord contract) {
-    return tensor_interface_pool_satisfies_input(provider, contract.representation, contract);
+  const auto outcome = [&](TensorContractRecord contract) {
+    return tensor_interface_pool_coverage(provider, contract.representation, contract).outcome;
   };
-  EXPECT_TRUE(accepts(TensorContractRecord{
-      .role = TensorContractRole::kInput,
-      .representation = TensorRepresentation{.memory_kind = MemoryKind::kHost, .rank = 1U},
-      .max_rank = 1U,
-      .max_byte_span = 64U,
-      .axes = {{.max_extent = 64U}},
-  }));
-  EXPECT_FALSE(accepts(TensorContractRecord{
-      .role = TensorContractRole::kInput,
-      .representation = TensorRepresentation{.memory_kind = MemoryKind::kCudaDevice},
-      .max_rank = 1U,
-      .max_byte_span = 64U,
-      .axes = {{.max_extent = 64U}},
-  }));
-  EXPECT_FALSE(accepts(TensorContractRecord{
-      .role = TensorContractRole::kInput,
-      .representation = TensorRepresentation{.rank = 2U},
-      .max_rank = 2U,
-      .max_byte_span = 64U,
-      .axes = {{.max_extent = 8U}, {.max_extent = 8U}},
-  }));
-  EXPECT_FALSE(accepts(TensorContractRecord{
-      .role = TensorContractRole::kInput,
-      .representation = TensorRepresentation{},
-      .max_rank = 1U,
-      .max_byte_span = 32U,
-      .axes = {{.max_extent = 64U}},
-  }));
-  EXPECT_FALSE(accepts(TensorContractRecord{
-      .role = TensorContractRole::kInput,
-      .representation = TensorRepresentation{},
-      .max_rank = 2U,
-      .max_byte_span = 64U,
-      .axes = {{.max_extent = 64U}, {.max_extent = 1U}},
-  }));
+  constexpr auto kSatisfied = TensorCoverageOutcome::kSatisfied;
+  constexpr auto kIncompatible = TensorCoverageOutcome::kIncompatible;
+  EXPECT_EQ(
+      outcome(TensorContractRecord{
+          .role = TensorContractRole::kInput,
+          .representation = TensorRepresentation{.memory_kind = MemoryKind::kHost, .rank = 1U},
+          .max_rank = 1U,
+          .max_byte_span = 64U,
+          .axes = {{.max_extent = 64U}},
+      }),
+      kSatisfied);
+  EXPECT_EQ(outcome(TensorContractRecord{
+                .role = TensorContractRole::kInput,
+                .representation = TensorRepresentation{.memory_kind = MemoryKind::kCudaDevice},
+                .max_rank = 1U,
+                .max_byte_span = 64U,
+                .axes = {{.max_extent = 64U}},
+            }),
+            kIncompatible);
+  EXPECT_EQ(outcome(TensorContractRecord{
+                .role = TensorContractRole::kInput,
+                .representation = TensorRepresentation{.rank = 2U},
+                .max_rank = 2U,
+                .max_byte_span = 64U,
+                .axes = {{.max_extent = 8U}, {.max_extent = 8U}},
+            }),
+            kIncompatible);
+  EXPECT_EQ(outcome(TensorContractRecord{
+                .role = TensorContractRole::kInput,
+                .representation = TensorRepresentation{},
+                .max_rank = 1U,
+                .max_byte_span = 32U,
+                .axes = {{.max_extent = 64U}},
+            }),
+            kIncompatible);
+  EXPECT_EQ(outcome(TensorContractRecord{
+                .role = TensorContractRole::kInput,
+                .representation = TensorRepresentation{},
+                .max_rank = 2U,
+                .max_byte_span = 64U,
+                .axes = {{.max_extent = 64U}, {.max_extent = 1U}},
+            }),
+            kIncompatible);
 
   const TensorContractRecord two_axis_contract{
       .role = TensorContractRole::kInput,
@@ -1026,20 +1035,23 @@ TEST(CompilePhysicalPlan, TensorInterfacePoolMustSatisfyTheCompleteInputContract
   const std::array incomplete_axes{TensorAxisBounds{.max_extent = 8U}};
   const std::array complete_axes{TensorAxisBounds{.max_extent = 8U},
                                  TensorAxisBounds{.max_extent = 8U}};
-  EXPECT_FALSE(
-      tensor_provider_satisfies_input(MemoryKind::kHost,
-                                      TensorPoolBounds{.max_rank = 2U, .max_byte_span = 64U},
-                                      incomplete_axes,
-                                      two_axis_layout,
-                                      two_axis_layout,
-                                      two_axis_contract));
-  EXPECT_TRUE(
-      tensor_provider_satisfies_input(MemoryKind::kHost,
-                                      TensorPoolBounds{.max_rank = 2U, .max_byte_span = 64U},
-                                      complete_axes,
-                                      two_axis_layout,
-                                      two_axis_layout,
-                                      two_axis_contract));
+  // A provider without a bound for the second axis offers no evidence for that requirement.
+  EXPECT_EQ(tensor_provider_coverage(MemoryKind::kHost,
+                                     TensorPoolBounds{.max_rank = 2U, .max_byte_span = 64U},
+                                     incomplete_axes,
+                                     two_axis_layout,
+                                     two_axis_layout,
+                                     two_axis_contract)
+                .outcome,
+            TensorCoverageOutcome::kUnresolved);
+  EXPECT_EQ(tensor_provider_coverage(MemoryKind::kHost,
+                                     TensorPoolBounds{.max_rank = 2U, .max_byte_span = 64U},
+                                     complete_axes,
+                                     two_axis_layout,
+                                     two_axis_layout,
+                                     two_axis_contract)
+                .outcome,
+            kSatisfied);
 }
 
 }  // namespace

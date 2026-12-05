@@ -10,10 +10,7 @@
 // endpoint catalog; the child never inherits compiled state, C++ objects, or
 // transport handles.
 
-#include <poll.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include "support/subprocess.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +29,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <csignal>
+#endif
 
 #include <holoscan/channel/channel.hpp>
 #include <holoscan/channel/endpoint_catalog.hpp>
@@ -337,109 +338,20 @@ class PredicateSink final : public holoscan::Operator<> {
   holoscan::Input<std::uint32_t> additional;
 };
 
-// RAII guard for a fork+exec'd child process. Holds the two pipe FDs:
+// Owner of a fresh child process and its two handshake pipes:
 //   start_fd — parent writes a byte to unblock the child from its wait loop.
 //   result_fd — child writes status codes (ready=1, then exit=0) back to parent.
-// The destructor kills and reaps the child if it is still alive.
-struct ChildProcess {
-  ChildProcess() = default;
-  ChildProcess(const ChildProcess&) = delete;
-  ChildProcess& operator=(const ChildProcess&) = delete;
-
-  ~ChildProcess() { terminate_and_reap(); }
-
-  void close_parent_pipes() noexcept {
-    if (result_fd >= 0) {
-      ::close(result_fd);
-      result_fd = -1;
-    }
-    if (start_fd >= 0) {
-      ::close(start_fd);
-      start_fd = -1;
-    }
-  }
-
-  void terminate_and_reap() noexcept {
-    close_parent_pipes();
-    if (pid <= 0) {
-      return;
-    }
-
-    int status{};
-    pid_t result{};
-    do {
-      result = ::waitpid(pid, &status, WNOHANG);
-    } while (result < 0 && errno == EINTR);
-    if (result == pid || (result < 0 && errno == ECHILD)) {
-      pid = -1;
-      return;
-    }
-
-    static_cast<void>(::kill(pid, SIGKILL));
-    do {
-      result = ::waitpid(pid, &status, 0);
-    } while (result < 0 && errno == EINTR);
-    pid = -1;
-  }
-
-  pid_t pid{-1};
-  int result_fd{-1};
-  int start_fd{-1};
-};
+// Destruction terminates and reaps the child if it is still alive.
+using ChildProcess = holoscan::test::subprocess::ChildProcess;
+using PipeHandle = holoscan::test::subprocess::PipeHandle;
 
 constexpr auto kChildIoTimeout = 30s;
 constexpr auto kChildJoinTimeout = 5s;
 constexpr std::uint8_t kTemporalPublicationsComplete = 2U;
 
-void close_pipe(std::array<int, 2U>& pipe_fds) noexcept {
-  for (int& fd : pipe_fds) {
-    if (fd >= 0) {
-      ::close(fd);
-      fd = -1;
-    }
-  }
-}
-
-[[nodiscard]] bool wait_for_fd(int fd, short events,
-                               std::chrono::steady_clock::time_point deadline) {
-  while (true) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      return false;
-    }
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-    const auto bounded =
-        std::min<std::int64_t>(remaining.count() + 1, std::numeric_limits<int>::max());
-    pollfd descriptor{.fd = fd, .events = events, .revents = 0};
-    const int result = ::poll(&descriptor, 1U, static_cast<int>(bounded));
-    if (result > 0) {
-      if ((descriptor.revents & events) != 0) {
-        return true;
-      }
-      if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        return false;
-      }
-    } else if (result < 0 && errno != EINTR) {
-      return false;
-    }
-  }
-}
-
-[[nodiscard]] bool read_code(const int fd, std::uint8_t& code) {
-  const auto deadline = std::chrono::steady_clock::now() + kChildIoTimeout;
-  if (!wait_for_fd(fd, POLLIN, deadline)) {
-    return false;
-  }
-  while (true) {
-    const ssize_t result = ::read(fd, &code, sizeof(code));
-    if (result == static_cast<ssize_t>(sizeof(code))) {
-      return true;
-    }
-    if (result < 0 && errno == EINTR && std::chrono::steady_clock::now() < deadline) {
-      continue;
-    }
-    return false;
-  }
+[[nodiscard]] bool read_code(const PipeHandle fd, std::uint8_t& code) {
+  return holoscan::test::subprocess::read_exact(
+      fd, &code, sizeof(code), std::chrono::steady_clock::now() + kChildIoTimeout);
 }
 
 [[nodiscard]] bool spawn_child(const char* role, const std::string& catalog_path,
@@ -449,88 +361,41 @@ void close_pipe(std::array<int, 2U>& pipe_fds) noexcept {
   if (child_exe[0] == '\0') {
     return false;
   }
-  std::array<int, 2U> result_pipe{};
-  std::array<int, 2U> start_pipe{};
-  result_pipe.fill(-1);
-  start_pipe.fill(-1);
-  if (::pipe(result_pipe.data()) != 0) {
-    return false;
+  holoscan::test::subprocess::Environment environment{
+      {"HOLOSCAN_IPR_SMOKE_ROLE", role},
+      {"HOLOSCAN_IPR_SMOKE_CATALOG", catalog_path},
+      {"HOLOSCAN_IPR_SMOKE_ENDPOINT", endpoint_name}};
+  if (!second_endpoint_name.empty()) {
+    environment.emplace_back("HOLOSCAN_IPR_SMOKE_SECOND_ENDPOINT", second_endpoint_name);
   }
-  if (::pipe(start_pipe.data()) != 0) {
-    close_pipe(result_pipe);
-    return false;
-  }
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    close_pipe(result_pipe);
-    close_pipe(start_pipe);
-    return false;
-  }
-  if (pid == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    static_cast<void>(::setenv("HOLOSCAN_IPR_SMOKE_ROLE", role, 1));
-    static_cast<void>(::setenv("HOLOSCAN_IPR_SMOKE_CATALOG", catalog_path.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_IPR_SMOKE_ENDPOINT", endpoint_name.c_str(), 1));
-    if (!second_endpoint_name.empty()) {
-      static_cast<void>(
-          ::setenv("HOLOSCAN_IPR_SMOKE_SECOND_ENDPOINT", second_endpoint_name.c_str(), 1));
-    }
-    static_cast<void>(::setenv("HOLOSCAN_IPR_SMOKE_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_IPR_SMOKE_START_FD", start_fd.c_str(), 1));
-    ::execl(child_exe, "interprocess_runtime_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  child.pid = pid;
-  child.result_fd = result_pipe[0];
-  child.start_fd = start_pipe[1];
-  return true;
+  child = ChildProcess::spawn(
+      child_exe, environment, "HOLOSCAN_IPR_SMOKE_RESULT_FD", "HOLOSCAN_IPR_SMOKE_START_FD");
+  return static_cast<bool>(child);
 }
 
 [[nodiscard]] bool release_child(const ChildProcess& child) {
   constexpr std::uint8_t kStart = 1U;
-  const auto deadline = std::chrono::steady_clock::now() + kChildIoTimeout;
-  if (!wait_for_fd(child.start_fd, POLLOUT, deadline)) {
-    return false;
-  }
-  while (true) {
-    const ssize_t result = ::write(child.start_fd, &kStart, sizeof(kStart));
-    if (result == static_cast<ssize_t>(sizeof(kStart))) {
-      return true;
-    }
-    if (result < 0 && errno == EINTR && std::chrono::steady_clock::now() < deadline) {
-      continue;
-    }
-    return false;
-  }
+  return holoscan::test::subprocess::write_exact(
+      child.start_fd(),
+      &kStart,
+      sizeof(kStart),
+      std::chrono::steady_clock::now() + kChildIoTimeout);
 }
 
 [[nodiscard]] int join_child(ChildProcess& child) {
-  child.close_parent_pipes();
-  const auto deadline = std::chrono::steady_clock::now() + kChildJoinTimeout;
-  int status{};
-  while (std::chrono::steady_clock::now() < deadline) {
-    const pid_t result = ::waitpid(child.pid, &status, WNOHANG);
-    if (result == child.pid) {
-      child.pid = -1;
-      return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    }
-    if (result < 0 && errno != EINTR) {
-      child.pid = -1;
-      return -1;
-    }
-    std::this_thread::sleep_for(2ms);
+  child.close_result();
+  child.close_start();
+  holoscan::test::subprocess::ExitStatus status{};
+  if (child.wait(&status, std::chrono::steady_clock::now() + kChildJoinTimeout) !=
+      holoscan::test::subprocess::kInvalidProcess) {
+    return status.exited ? static_cast<int>(status.exit_code) : -1;
   }
-  child.terminate_and_reap();
+  static_cast<void>(child.terminate());
   return -1;
 }
 
 [[nodiscard]] std::string unique_name(const char* stem) {
-  return std::string(stem) + "_" + std::to_string(::getpid()) + "_" +
+  return std::string(stem) + "_" + std::to_string(holoscan::test::subprocess::process_id()) + "_" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
 }
 
@@ -578,14 +443,14 @@ void close_pipe(std::array<int, 2U>& pipe_fds) noexcept {
   holoscan::RunSession session = holoscan::run_async(plan);
   const bool released = release_child(child);
   std::uint8_t ready = 0xffU;
-  const bool child_ready = released && read_code(child.result_fd, ready) && ready == 1U;
+  const bool child_ready = released && read_code(child.result_fd(), ready) && ready == 1U;
   std::uint8_t child_code = 0xffU;
-  bool child_reported = child_ready && read_code(child.result_fd, child_code);
+  bool child_reported = child_ready && read_code(child.result_fd(), child_code);
   const bool publications_complete = child_reported && child_code == kTemporalPublicationsComplete;
   const bool observed = publications_complete && SemanticProbe::wait();
   const bool acknowledged = publications_complete && release_child(child);
   if (acknowledged) {
-    child_reported = read_code(child.result_fd, child_code);
+    child_reported = read_code(child.result_fd(), child_code);
   }
   session.request_stop();
   session.wait();
@@ -982,7 +847,7 @@ using TemporalPublisher = bool (*)(holoscan::ChannelRuntime&,
     return fail("release publisher child");
   }
   std::uint8_t ready = 0xffU;
-  if (!read_code(child.result_fd, ready) || ready != 1U) {
+  if (!read_code(child.result_fd(), ready) || ready != 1U) {
     session.request_stop();
     session.wait();
     static_cast<void>(join_child(child));
@@ -992,7 +857,7 @@ using TemporalPublisher = bool (*)(holoscan::ChannelRuntime&,
   session.request_stop();
   session.wait();
   std::uint8_t child_code = 0xffU;
-  const bool child_reported = read_code(child.result_fd, child_code);
+  const bool child_reported = read_code(child.result_fd(), child_code);
   const int child_exit = join_child(child);
   std::filesystem::remove(catalog_path);
   if (!received) {
@@ -1052,14 +917,14 @@ using TemporalPublisher = bool (*)(holoscan::ChannelRuntime&,
     return fail("release subscriber child");
   }
   std::uint8_t ready = 0xffU;
-  if (!read_code(child.result_fd, ready) || ready != 1U) {
+  if (!read_code(child.result_fd(), ready) || ready != 1U) {
     static_cast<void>(join_child(child));
     return fail("subscriber child ready");
   }
 
   holoscan::RunSession session = holoscan::run_async(plan);
   std::uint8_t child_code = 0xffU;
-  const bool child_reported = read_code(child.result_fd, child_code);
+  const bool child_reported = read_code(child.result_fd(), child_code);
   session.request_stop();
   session.wait();
   const int child_exit = join_child(child);
@@ -1171,7 +1036,7 @@ using TemporalPublisher = bool (*)(holoscan::ChannelRuntime&,
     return fail("release monitored child");
   }
   std::uint8_t ready = 0xffU;
-  if (!read_code(child.result_fd, ready) || ready != 1U) {
+  if (!read_code(child.result_fd(), ready) || ready != 1U) {
     session.request_stop();
     session.wait();
     static_cast<void>(join_child(child));
@@ -1179,7 +1044,7 @@ using TemporalPublisher = bool (*)(holoscan::ChannelRuntime&,
   }
   const bool received = ImportProbe::wait_for_count(2U);
   std::uint8_t child_code = 0xffU;
-  const bool child_reported = read_code(child.result_fd, child_code);
+  const bool child_reported = read_code(child.result_fd(), child_code);
   // Give the suppressed stale-unhealthy sample time to arrive before stopping.
   std::this_thread::sleep_for(300ms);
   const std::size_t final_count = ImportProbe::count.load(std::memory_order_acquire);
@@ -1245,7 +1110,7 @@ using TemporalPublisher = bool (*)(holoscan::ChannelRuntime&,
     return fail("release abrupt child");
   }
   std::uint8_t ready = 0xffU;
-  if (!read_code(child.result_fd, ready) || ready != 1U) {
+  if (!read_code(child.result_fd(), ready) || ready != 1U) {
     session.request_stop();
     session.wait();
     static_cast<void>(join_child(child));
@@ -1253,7 +1118,7 @@ using TemporalPublisher = bool (*)(holoscan::ChannelRuntime&,
   }
   const bool received = ImportProbe::wait_for_count(1U);
   std::uint8_t child_code = 0xffU;
-  const bool child_reported = read_code(child.result_fd, child_code);
+  const bool child_reported = read_code(child.result_fd(), child_code);
   const int child_exit = join_child(child);
   if (!received || !child_reported || child_code != 0U || child_exit != 0) {
     session.request_stop();
@@ -1304,11 +1169,13 @@ using TemporalPublisher = bool (*)(holoscan::ChannelRuntime&,
 //  Scenario D — clock-health-monitored import across process boundary
 //  Scenario E — abrupt child loss followed by clean cooperative teardown
 int main() {
+#if !defined(_WIN32)
   // Pipe peers are independently failing processes. Convert peer exit into EPIPE
   // so the parent can execute its bounded kill/reap cleanup instead of dying.
   if (::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
     return 1;  // exit 1: SIGPIPE disposition setup failed
   }
+#endif
   const int temporal_parity = run_temporal_locality_parity();
   if (temporal_parity != 0) {
     // exit: same-process and cross-process temporal-semantic results diverged

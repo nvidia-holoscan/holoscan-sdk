@@ -9,6 +9,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -28,6 +29,7 @@
 
 // Module-private headers (src/ is on this target's include path).
 #include "holoviz_op/backends/backend_tokens.hpp"
+#include "holoviz_op/backends/layer_blend.hpp"
 
 #include <gtest/gtest.h>
 
@@ -66,15 +68,17 @@ class HolovizBackendTextTest : public ::testing::Test {
 
   /// Bring a backend with one declared text layer up to the built state. Positions are in
   /// framebuffer pixels unless \p normalized_coordinates selects fractions of the framebuffer.
-  void make_backend(uint32_t max_glyphs = 256, bool normalized_coordinates = false) {
+  void make_backend(uint32_t max_glyphs = 256, bool normalized_coordinates = false,
+                    float opacity = 1.0F) {
     auto backend = create_holoviz_render_backend(device_, {});
     ASSERT_TRUE(backend.has_value());
     backend_ = std::move(*backend);
 
     LayerStack bundle;
-    bundle.add_text_layer(
-        "labels",
-        TextLayerDesc{.max_glyphs = max_glyphs, .normalized_coordinates = normalized_coordinates});
+    bundle.add_text_layer("labels",
+                          TextLayerDesc{.max_glyphs = max_glyphs,
+                                        .normalized_coordinates = normalized_coordinates,
+                                        .opacity = opacity});
 
     RenderConfig config;
     config.headless = true;
@@ -178,6 +182,69 @@ TEST_F(HolovizBackendTextTest, DifferentialBackendVsDirectRendererNormalized) {
       {0.125F, 0.55F, 13.0F, 0xFF40C0FFU, "layer {text}"},
   }};
   expect_backend_matches_direct(runs, "backend_vs_direct_normalized");
+}
+
+TEST(LayerBlendTest, ScalePackedAlphaKeepsColorAndRoundsAlpha) {
+  EXPECT_EQ(scale_packed_alpha(0xFF40C0FFU, 1.0F), 0xFF40C0FFU);
+  EXPECT_EQ(scale_packed_alpha(0xFF40C0FFU, 0.5F), 0x8040C0FFU);  // 127.5 rounds up
+  EXPECT_EQ(scale_packed_alpha(0x8040C0FFU, 0.5F), 0x4040C0FFU);
+  EXPECT_EQ(scale_packed_alpha(0xFF40C0FFU, 0.0F), 0x0040C0FFU);
+}
+
+// Layer opacity scales each run's alpha: the backend at opacity 0.5 must match the direct
+// renderer drawing the same run with its alpha byte halved.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(HolovizBackendTextTest, LayerOpacityMatchesHalvedRunAlpha) {
+  make_backend(/*max_glyphs=*/256, /*normalized_coordinates=*/false, /*opacity=*/0.5F);
+  const std::array<TextRun, 1> runs = {{{32.0F, 32.0F, 13.0F, 0xFF40C0FFU, "Opacity 50%"}}};
+  std::vector<uint8_t> backend_pixels;
+  ASSERT_NO_FATAL_FAILURE(render_backend_frame(runs, backend_pixels));
+
+  auto direct_result = text::create_monospace_text_renderer(device_, {});
+  ASSERT_TRUE(direct_result.has_value()) << direct_result.error().message;
+  text::TextRenderer direct = std::move(*direct_result);
+  const std::array<test_util::Draw, 1> draws = {{
+      {{.position = {32.0F, 32.0F}, .size_px = 13.0F, .color = 0x8040C0FFU}, "Opacity 50%"},
+  }};
+  std::vector<uint8_t> direct_pixels;
+  ASSERT_NO_FATAL_FAILURE(test_util::render_with(
+      device_, direct, holoviz::Extent2D{kWidth, kHeight}, draws, direct_pixels));
+
+  const ImageDiff diff = compare_images(backend_pixels, direct_pixels, /*channel_tol=*/2);
+  log_diff("backend opacity 0.5 (a) vs direct alpha 0x80 (b), channel_tol=2", diff);
+  EXPECT_GT(diff.ink_a, 100u) << "backend image is (nearly) blank";
+  EXPECT_LT(diff.differing_fraction, 0.001);
+
+  EXPECT_TRUE(device_.wait_idle().has_value());
+  EXPECT_TRUE(direct.destroy().has_value());
+}
+
+TEST_F(HolovizBackendTextTest, ZeroOpacityDrawsNothing) {
+  make_backend(/*max_glyphs=*/256, /*normalized_coordinates=*/false, /*opacity=*/0.0F);
+  const std::array<TextRun, 1> runs = {{{32.0F, 32.0F, 32.0F, 0xFFFFFFFFU, "H"}}};
+  std::vector<uint8_t> pixels;
+  ASSERT_NO_FATAL_FAILURE(render_backend_frame(runs, pixels));
+  for (size_t i = 0; i < pixels.size(); i += 4) {
+    ASSERT_LE(pixels[i], kInkThreshold) << "pixel " << i / 4;
+    ASSERT_LE(pixels[i + 1], kInkThreshold) << "pixel " << i / 4;
+    ASSERT_LE(pixels[i + 2], kInkThreshold) << "pixel " << i / 4;
+  }
+}
+
+TEST_F(HolovizBackendTextTest, OutOfRangeOpacityIsRejected) {
+  for (const float opacity : {1.5F, -0.1F, std::nanf("")}) {
+    auto backend = create_holoviz_render_backend(device_, {});
+    ASSERT_TRUE(backend.has_value());
+    LayerStack bundle;
+    bundle.add_text_layer("labels", TextLayerDesc{.max_glyphs = 16, .opacity = opacity});
+    RenderConfig config;
+    config.headless = true;
+    config.headless_width = kWidth;
+    config.headless_height = kHeight;
+    const auto allocated = (*backend)->allocate(bundle, config);
+    ASSERT_FALSE(allocated.has_value());
+    EXPECT_EQ(allocated.error().code, ErrorCode::kInvalidArgument);
+  }
 }
 
 TEST_F(HolovizBackendTextTest, InkStaysInsideTheGlyphBox) {

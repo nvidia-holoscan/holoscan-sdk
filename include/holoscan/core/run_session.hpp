@@ -7,8 +7,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <string_view>
 #include <system_error>
+#include <utility>
 
 #include <holoscan/holoscan_core_export.h>
 #include <holoscan/core/diagnostic.hpp>
@@ -28,7 +31,62 @@ namespace holoscan {
 namespace detail {
 class RunSessionState;
 class RunSessionAccess;
+class GPUResidentRunState;
+class GPUResidentStatusAccess;
 }  // namespace detail
+
+/// @brief Observe GPU-resident execution of one partition in one run attempt.
+/// @note Copies retain status independently of the session wrapper. Observation never requests
+/// GPU-resident execution or changes backend selection. A status snapshot does not reserve a
+/// running graph against a concurrent stop or failure.
+class HOLOSCAN_CORE_EXPORT GPUResidentStatus {
+ public:
+  /// @brief Return whether startup succeeded and the GPU-resident launch was submitted.
+  /// @return False during startup, for CPU-driven execution, and after observed partition
+  /// completion or shutdown.
+  /// @note Launch submission does not prove that a device kernel has begun execution.
+  [[nodiscard]] bool is_running() const noexcept;
+
+  /// @brief Wait for successful startup and GPU-resident launch submission.
+  /// @return Success while the partition is running; otherwise a typed error.
+  /// @retval ErrorCode::kNotSupported This partition uses CPU-driven execution, including fallback,
+  /// or belongs to another process group.
+  /// @retval ErrorCode::kFailure Startup or execution failure was the first observed terminal
+  /// result. Its message retains the first available session failure, which may originate
+  /// in another partition.
+  /// @retval ErrorCode::kClosed Stop or completion was the first observed terminal result.
+  /// @retval ErrorCode::kInvalidArgument The caller is a Runtime-owned thread or callback.
+  /// @note The call never waits for a frame or graph completion. It may wait indefinitely if
+  /// application startup code does not return. The application enables camera production only
+  /// after a successful result and remains responsible for native device lifetime and shutdown.
+  /// Preload producer/receiver CUDA kernels before launch, or set CUDA_MODULE_LOADING=EAGER
+  /// before CUDA initialization: lazy loading after this wait can stall until the graph stops.
+  [[nodiscard]] expected<void, Error> wait_until_running() const;
+
+ private:
+  GPUResidentStatus(std::shared_ptr<detail::GPUResidentRunState> state,
+                    ExecutionPartitionId partition) noexcept
+      : state_(std::move(state)), partition_(partition) {}
+  std::shared_ptr<detail::GPUResidentRunState> state_;
+  ExecutionPartitionId partition_{};
+  friend class RunPartitionView;
+  friend class detail::GPUResidentStatusAccess;
+  friend class detail::RunSessionState;
+};
+
+/// @brief Retain run-specific execution status for one accepted partition.
+class HOLOSCAN_CORE_EXPORT RunPartitionView {
+ public:
+  /// @brief Return the accepted execution partition identity.
+  [[nodiscard]] ExecutionPartitionId id() const noexcept { return gpu_resident_.partition_; }
+  /// @brief Return this partition's automatically selected GPU-resident execution status.
+  [[nodiscard]] GPUResidentStatus gpu_resident() const noexcept { return gpu_resident_; }
+
+ private:
+  explicit RunPartitionView(GPUResidentStatus status) noexcept : gpu_resident_(std::move(status)) {}
+  GPUResidentStatus gpu_resident_;
+  friend class detail::RunSessionState;
+};
 
 /// @brief Summarize one run session's coarse execution outcome.
 enum class RunTermination : std::uint8_t {
@@ -92,8 +150,9 @@ class HOLOSCAN_CORE_EXPORT RunSession {
 
   /// @brief Request stop, join every owned activity, and destroy the session.
   /// @note Destruction never detaches, throws, or force-kills user code.
-  /// @warning Destruction from a Runtime compute, lifecycle, or Dispatcher
-  /// callback context is a fatal contract violation and terminates the process.
+  /// @warning Destruction from a Runtime compute, lifecycle, Dispatcher, or transport-maintenance
+  /// callback (including a publication-owner finalizer) is a fatal contract violation and
+  /// terminates the process.
   /// @warning Destruction may block indefinitely when user code ignores the
   /// cooperative cancellation view and does not return.
   ~RunSession() noexcept;
@@ -101,6 +160,20 @@ class HOLOSCAN_CORE_EXPORT RunSession {
   /// @brief Return whether any run-owned work remains outstanding.
   /// @return True during startup, execution, stop-requested, or cleanup state.
   [[nodiscard]] bool is_running() const noexcept;
+
+  /// @brief Look up a partition's status within this run by its exact authored name.
+  /// @param authored_name Exact name supplied to Graph::partition().
+  /// @return An independently retained run-bound partition view.
+  /// @throws RuntimeError with kInvalidArgument if the name is unknown, or kClosed when no
+  /// plan/status is retained (including after move or an allocation-safe shared startup failure).
+  [[nodiscard]] RunPartitionView partition(std::string_view authored_name) const;
+
+  /// @brief Look up a partition's status within this run by its accepted dense identity.
+  /// @param id Nonzero identity from this run's accepted execution plan.
+  /// @return An independently retained run-bound partition view.
+  /// @throws RuntimeError with kInvalidArgument if the ID is unknown, or kClosed when no
+  /// plan/status is retained (including after move or an allocation-safe shared startup failure).
+  [[nodiscard]] RunPartitionView partition(ExecutionPartitionId id) const;
 
   /// @brief Return the current coarse session outcome.
   /// @return Running while work remains, then one stable terminal outcome.
@@ -112,17 +185,22 @@ class HOLOSCAN_CORE_EXPORT RunSession {
   /// the cancellation latch, and wakes the worker; receipt finalization,
   /// diagnostic publication, callback cleanup, and lane cleanup remain
   /// worker-owned.
-  /// @note Blocking publications waiting for a full recipient return at once
-  /// after the stop is accepted. A callback that fails only because of such a
-  /// publication leaves the run \c RunTermination::kStopped, with a
-  /// warning-level \c RUNTIME_OPERATOR_PUBLICATION_STOPPED diagnostic.
+  /// @note Once the stop is accepted, a blocking publication to a full recipient
+  /// returns its publication-pressure error at once instead of waiting out the
+  /// graph blocking budget. Its message begins with
+  /// \c RUNTIME_PUBLICATION_STOPPED. A callback that returns that error unchanged
+  /// still leaves the run \c RunTermination::kStopped, with a warning-level
+  /// \c RUNTIME_OPERATOR_PUBLICATION_STOPPED diagnostic. A callback that returns
+  /// any other error, including one rebuilt from that error's code and message,
+  /// fails the run.
   void request_stop() noexcept;
 
   /// @brief Join every run-owned activity.
   /// @note Concurrent external callers share one physical join operation;
   /// repeated calls after completion return immediately. Calling from the
-  /// run-owned worker or any Runtime compute, lifecycle, or Dispatcher callback
-  /// context is a fatal contract violation and terminates the process.
+  /// run-owned worker or any Runtime compute, lifecycle, Dispatcher, or transport-maintenance
+  /// callback (including a publication-owner finalizer) is a fatal contract violation and
+  /// terminates the process.
   /// @throws std::system_error if the platform thread join operation fails.
   /// @warning This call may block indefinitely when user code ignores the
   /// cooperative cancellation view and does not return.
@@ -143,7 +221,8 @@ class HOLOSCAN_CORE_EXPORT RunSession {
   /// @brief Check whether the current thread may call a blocking session wait.
   /// @return Success for an external thread or inert wrapper; otherwise a typed nonfatal error.
   /// @retval ErrorCode::kInvalidArgument The caller is the run-owned worker or is executing a
-  /// Runtime compute, lifecycle, or Dispatcher callback. The error message begins with
+  /// Runtime compute, lifecycle, Dispatcher, or transport-maintenance callback, including a
+  /// publication-owner finalizer. The error message begins with
   /// `RUNTIME_SELF_JOIN_FORBIDDEN`.
   /// @note This query does not wait, request stop, mutate diagnostics, or reserve future admission.
   /// The result is intended for language bindings and other callers that must reject instead of
@@ -208,7 +287,8 @@ class HOLOSCAN_CORE_EXPORT RunSession {
   /// catalog projection. The returned handle does not keep execution alive and remains safe to
   /// destroy or query after session teardown. Its prepared catalog remains available; live
   /// operations return \ref ErrorCode::kClosed. The call is forbidden from Runtime compute,
-  /// lifecycle, and Dispatcher callbacks.
+  /// lifecycle, Dispatcher, and transport-maintenance callbacks, including publication-owner
+  /// finalizers.
   [[nodiscard]] expected<ParamControlHandle, Error> parameter_control(
       const ParamAccessPolicy& policy);
 

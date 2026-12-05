@@ -7,12 +7,15 @@
 #include <concepts>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 
 #include <holoscan/core/tensor_contract.hpp>
+#include <holoscan/core/tensor_field.hpp>
 
 #include "../support/optional_assertions.hpp"
 
@@ -40,12 +43,12 @@ TEST(TensorContract, DirectionalContractsComposeSharedRepresentationAndBounds) {
       .strides = TensorStridePolicy::kContiguousOnly,
   };
   constexpr TensorBounds bounds{.max_byte_span = 16U * 1024U * 1024U};
-  constexpr TensorInputSpec input{
+  const TensorInputSpec input{
       .representation = representation,
       .bounds = bounds,
       .memory_conversion = MemoryConversionPolicy::kDisable,
   };
-  constexpr TensorOutputSpec output{
+  const TensorOutputSpec output{
       .representation = representation,
       .bounds = bounds,
       .storage = TensorOutputStorage::kRuntimePool,
@@ -363,5 +366,182 @@ TEST(TensorContract, ExplicitStridePolicyMustMatchShapeStrideEvidence) {
   EXPECT_EQ(normalized.error().message, std::string_view{"GRAPH_TENSOR_STRIDE_POLICY_CONFLICT"});
 }
 
+// REQ: OPERATOR-076
+TEST(TensorContract, BoundedShapeFactoryOwnsCapacityAndUsesExistingCheckedNormalization) {
+  auto spec = TensorOutputSpec::bounded_shape({2, 3, 4}, dtype::kFloat32, MemoryKind::kHost);
+  auto copy = spec;
+  spec.max_shape->assign({1});
+  const auto normalized = detail::normalize_tensor_output_spec(copy);
+  ASSERT_TRUE(normalized) << normalized.error().message;
+  EXPECT_EQ(normalized->max_byte_span, 96U);
+  EXPECT_EQ(normalized->max_rank, 3U);
+  EXPECT_EQ(normalized->representation.rank, 3U);
+  EXPECT_EQ(normalized->storage, TensorOutputStorage::kRuntimePool);
+  EXPECT_EQ(normalized->axes.size(), 3U);
+  EXPECT_EQ(normalized->origins.max_byte_span, TensorContractValueOrigin::kDerivedShapeBounds);
+  const auto explicit_spec = detail::normalize_tensor_output_spec(TensorOutputSpec{
+      .representation = copy.representation,
+      .bounds = tensor_bounds(*copy.max_shape),
+      .storage = TensorOutputStorage::kRuntimePool,
+  });
+  ASSERT_TRUE(explicit_spec);
+  EXPECT_TRUE(detail::tensor_contract_equal(*normalized, *explicit_spec));
+  for (const auto memory : {MemoryKind::kHost, MemoryKind::kPinnedHost, MemoryKind::kCudaDevice}) {
+    const auto selected = detail::normalize_tensor_output_spec(
+        TensorOutputSpec::bounded_shape({2, 3, 4}, dtype::kFloat32, memory));
+    ASSERT_TRUE(selected);
+    EXPECT_EQ(selected->representation.memory_kind, memory);
+    EXPECT_EQ(selected->max_byte_span, 96U);
+  }
+  const auto scalar = detail::normalize_tensor_output_spec(
+      TensorOutputSpec::bounded_shape({}, dtype::kUInt8, MemoryKind::kHost));
+  ASSERT_TRUE(scalar) << scalar.error().message;
+  EXPECT_EQ(scalar->max_byte_span, 1U);
+  EXPECT_EQ(scalar->representation.rank, 0U);
+  EXPECT_EQ(scalar->max_rank, 1U);
+}
+
+// REQ: OPERATOR-076
+TEST(TensorContract, TensorFieldMovesAnOwningOutputDeclaration) {
+  struct FrameSchema {};
+  auto spec = TensorOutputSpec::bounded_shape({4}, dtype::kUInt8, MemoryKind::kHost);
+  const auto* data = spec.max_shape->data();
+  const auto field =
+      tensor_field(TensorFieldSelector<FrameSchema>{.field_id = 1U}, std::move(spec));
+  EXPECT_EQ(field.first.field_id, 1U);
+  ASSERT_TRUE(field.second.max_shape);
+  EXPECT_EQ(field.second.max_shape->data(), data);
+  EXPECT_EQ(*field.second.max_shape, TensorShape{4});
+  EXPECT_TRUE(detail::normalize_tensor_output_spec(field.second));
+}
+
+// REQ: OPERATOR-076
+TEST(TensorContract, BoundedShapeNamesConflictingFields) {
+  const auto base = TensorOutputSpec::bounded_shape({4}, dtype::kFloat32, MemoryKind::kHost);
+  const auto expect_error = [](const TensorOutputSpec& spec, std::string_view token) {
+    const auto result = detail::normalize_tensor_output_spec(spec);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().message, token);
+  };
+  const auto byte_span = detail::normalize_tensor_output_spec_with_derived_byte_span(base);
+  ASSERT_FALSE(byte_span);
+  EXPECT_EQ(byte_span.error().message, "GRAPH_TENSOR_BOUNDED_SHAPE_BYTE_SPAN_SOURCE_CONFLICT");
+  const auto memory =
+      detail::normalize_tensor_output_spec_with_derivations(base, {.memory_kind = true});
+  ASSERT_FALSE(memory);
+  EXPECT_EQ(memory.error().message, "GRAPH_TENSOR_BOUNDED_SHAPE_MEMORY_KIND_SOURCE_CONFLICT");
+  const auto refinement =
+      detail::normalize_tensor_output_spec_refinement_with_derived_byte_span(base);
+  ASSERT_FALSE(refinement);
+  EXPECT_EQ(refinement.error().message, "GRAPH_TENSOR_BOUNDED_SHAPE_BYTE_SPAN_SOURCE_CONFLICT");
+  auto spec = base;
+  spec.bounds = tensor_bounds(16U);
+  expect_error(spec, "GRAPH_TENSOR_BOUNDED_SHAPE_BOUNDS_CONFLICT");
+  spec = base;
+  spec.storage = TensorOutputStorage::kPassThrough;
+  expect_error(spec, "GRAPH_TENSOR_BOUNDED_SHAPE_STORAGE_CONFLICT");
+  spec = base;
+  spec.representation.rank = 2U;
+  expect_error(spec, "GRAPH_TENSOR_BOUNDED_SHAPE_RANK_CONFLICT");
+  spec = base;
+  spec.representation.strides = TensorStridePolicy::kBoundedStrided;
+  expect_error(spec, "GRAPH_TENSOR_BOUNDED_SHAPE_STRIDES_CONFLICT");
+  spec = base;
+  spec.max_shape = TensorShape{0};
+  expect_error(spec, "GRAPH_TENSOR_BOUNDED_SHAPE_INVALID");
+  const auto dtype = detail::normalize_tensor_output_spec_with_derivations(base, {.dtype = true});
+  ASSERT_FALSE(dtype);
+  EXPECT_EQ(dtype.error().message, "GRAPH_TENSOR_BOUNDED_SHAPE_DTYPE_SOURCE_CONFLICT");
+  const TensorAlternative form{.representation = {.dtype = dtype::kFloat32}};
+  spec = base;
+  spec.alternatives = std::span{&form, 1U};
+  expect_error(spec, "GRAPH_TENSOR_BOUNDED_SHAPE_ALTERNATIVES_CONFLICT");
+  spec = base;
+  spec.ranks = {1U};
+  expect_error(spec, "GRAPH_TENSOR_BOUNDED_SHAPE_ALTERNATIVES_CONFLICT");
+  spec = base;
+  spec.dtypes = {dtype::kFloat32};
+  expect_error(spec, "GRAPH_TENSOR_BOUNDED_SHAPE_ALTERNATIVES_CONFLICT");
+}
+
+// REQ: OPERATOR-076
+TEST(TensorContract, BoundedShapeAcceptsAnAxisLayoutOfItsRank) {
+  auto image = TensorOutputSpec::bounded_shape({480, 640, 3}, dtype::kUInt8, MemoryKind::kHost);
+  image.representation.axis_layout = TensorAxisLayout::kHWC;
+  const auto normalized = detail::normalize_tensor_output_spec(image);
+  ASSERT_TRUE(normalized) << normalized.error().message;
+  EXPECT_EQ(normalized->representation.axis_layout, TensorAxisLayout::kHWC);
+
+  auto vector = TensorOutputSpec::bounded_shape({4}, dtype::kUInt8, MemoryKind::kHost);
+  vector.representation.axis_layout = TensorAxisLayout::kHWC;
+  const auto mismatched = detail::normalize_tensor_output_spec(vector);
+  ASSERT_FALSE(mismatched);
+  EXPECT_EQ(mismatched.error().message, "GRAPH_TENSOR_LOGICAL_BOUNDS_INVALID");
+}
+
+// REQ: OPERATOR-076
+TEST(TensorContract, BoundedShapeRejectsInvalidCapacityAndConflictingRefinements) {
+  for (auto shape : {TensorShape{0}, TensorShape{-1}, TensorShape{9223372036854775807LL, 4}}) {
+    const auto normalized = detail::normalize_tensor_output_spec(
+        TensorOutputSpec::bounded_shape(std::move(shape), dtype::kFloat32, MemoryKind::kHost));
+    EXPECT_FALSE(normalized);
+  }
+  auto spec = TensorOutputSpec::bounded_shape({4}, dtype::kFloat32, MemoryKind::kHost);
+  spec.bounds = tensor_bounds(16U);
+  EXPECT_FALSE(detail::normalize_tensor_output_spec(spec));
+  spec.bounds.reset();
+  spec.representation.rank = 2U;
+  EXPECT_FALSE(detail::normalize_tensor_output_spec(spec));
+  spec.representation.rank = 1U;
+  spec.storage = TensorOutputStorage::kPassThrough;
+  EXPECT_FALSE(detail::normalize_tensor_output_spec(spec));
+  spec.storage = TensorOutputStorage::kRuntimePool;
+  EXPECT_FALSE(detail::normalize_tensor_output_spec_with_derived_byte_span(spec));
+  spec.representation.memory_kind = MemoryKind::kUnknown;
+  EXPECT_FALSE(detail::normalize_tensor_output_spec(spec));
+  spec.representation.memory_kind.reset();
+  spec.bounds = tensor_bounds(16U);
+  EXPECT_FALSE(detail::normalize_tensor_output_spec_with_derivations(spec, {.memory_kind = true}));
+  spec.bounds.reset();
+  spec.representation.memory_kind = MemoryKind::kHost;
+  spec.representation.dtype = DLDataType{kDLFloat, 32U, 0U};
+  EXPECT_FALSE(detail::normalize_tensor_output_spec(spec));
+}
+
 }  // namespace
+// REQ: OPERATOR-076
+TEST(TensorContract, ShapeAndDirectSetsHaveOneConflictAcrossOutputNormalizers) {
+  auto spec = TensorOutputSpec::bounded_shape({8, 8}, dtype::kUInt8, MemoryKind::kHost);
+  spec.ranks = {2U, 3U};
+  spec.alternatives = {{.representation = {.rank = 2U}}};
+  for (const auto& result :
+       {detail::normalize_tensor_output_spec(spec),
+        detail::normalize_tensor_output_spec_with_derivations(spec, {.dtype = true}),
+        detail::normalize_tensor_output_spec_refinement_with_derived_byte_span(spec)}) {
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().message, "GRAPH_TENSOR_BOUNDED_SHAPE_ALTERNATIVES_CONFLICT");
+  }
+}
+
+// REQ: COMPILE-114
+TEST(TensorContract, DerivedDtypeAcceptsEquivalentDirectAndGroupedRankSets) {
+  const auto direct = detail::normalize_tensor_output_spec_with_derivations(
+      TensorOutputSpec{.ranks = {2U, 3U}}, {.dtype = true});
+  const auto grouped = detail::normalize_tensor_output_spec_with_derivations(
+      TensorOutputSpec{.alternatives = {TensorAlternative{.ranks = {2U, 3U}}}}, {.dtype = true});
+  ASSERT_TRUE(direct);
+  ASSERT_TRUE(grouped) << grouped.error().message;
+  ASSERT_EQ(direct->alternatives.size(), grouped->alternatives.size());
+  ASSERT_EQ(grouped->alternatives.size(), 1U);
+  EXPECT_EQ(direct->alternatives.front().rank_mask, grouped->alternatives.front().rank_mask);
+  EXPECT_FALSE(grouped->alternatives.front().representation.dtype);
+  const std::array<std::int64_t, 2U> shape{8, 8};
+  const auto shaped = detail::normalize_tensor_output_spec_with_derivations(
+      TensorOutputSpec{.alternatives = {TensorAlternative{
+                           .ranks = {2U, 3U}, .bounds = TensorBounds{.max_shape = shape}}}},
+      {.dtype = true});
+  ASSERT_FALSE(shaped);
+  EXPECT_EQ(shaped.error().message, "GRAPH_TENSOR_DTYPE_SOURCE_CONFLICT");
+}
+
 }  // namespace holoscan

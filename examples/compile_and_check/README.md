@@ -52,8 +52,9 @@ difference is that `set_default_clock()` is never called, so the ticker's
 
 ## Prerequisites
 
-- [`time_and_clocks`](../time_and_clocks/README.md) (E15) — why every clock-driven
-  graph names a default clock; this example shows what happens when you forget.
+- [`time_and_clocks`](../time_and_clocks/README.md) (E15) — how clocks are selected; this example
+  rejects a declared but unselected clock.
+  A Standard root with no clock declarations/imports can use the compiler default.
 - A Holoscan SDK 5.x install. No GPU is required; everything except the final
   three-tick run is cold compilation.
 

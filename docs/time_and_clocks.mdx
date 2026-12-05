@@ -32,8 +32,13 @@ one-time concern covered in
 
 ## Where the clock comes from
 
-The application selects the graph's time base during composition. For ordinary
-clock- and input-triggered pipelines, there is no implicit real-time clock:
+An eligible Standard-profile root with no clock declaration or import resolves
+a real-time clock during compilation when a declaration needs one. Its stable
+name is `holoscan.default_realtime`, with synthesized origin in the plan and
+resolved-defaults report. Each session reconstructs an ordinary owned clock;
+there is no ambient runtime fallback. Empty and inert graphs stay clock-free.
+
+To choose the time base explicitly, use:
 
 <Tabs>
   <Tab title="C++">
@@ -48,11 +53,13 @@ clock- and input-triggered pipelines, there is no implicit real-time clock:
   </Tab>
 </Tabs>
 
-The runtime constructs the declared clock when the run starts; operator code
-only borrows a reference. Forgetting the declaration or default selection for
-these triggers rejects compilation with `TEMPORAL_CLOCK_UNDECLARED`. A missing
-runtime binding is a separate startup failure. Readiness-only sources can run
-without a default clock if their selections do not require time. See
+The runtime constructs the resolved clock when the run starts; operator code
+only borrows a reference. Explicit clocks take precedence. Declared-but-unselected
+clocks report `TEMPORAL_CLOCK_UNDECLARED`; other profiles and roots with operators in a
+[region with a non-Standard profile](/holoscan/sdk-user-guide/configuration/configuring-applications#profiles-naming-your-deployment-posture)
+require explicit configuration. Reusable children declare named
+imports and parent bindings, sharing the selected domain rather than creating
+independent time bases. A missing runtime binding is a separate startup failure. See
 [Composing a graph](/holoscan/sdk-user-guide/getting-started/composing-a-graph).
 
 Crucially, the clock is **swappable**. Because triggers, temporal selection, and
@@ -347,7 +354,7 @@ domains.
   carry no publication time.
 - `Tag` is an activation identity for correlation — equality and hashing only,
   never ordering.
-- Every graph needs a default clock; production defaults to real time, tests
+- Eligible Standard roots resolve real time; explicit clocks take precedence, and tests
   swap in a manual clock, and your `compute()` code is unchanged either way.
 
 Next: write your first operator in

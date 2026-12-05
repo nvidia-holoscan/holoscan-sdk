@@ -1,0 +1,1871 @@
+From d8ed5db3ac875666ed7d1407f03dc5ab9de585a0 Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Mon, 16 Nov 2026 17:33:22 -0500
+Subject: [PATCH] fix(examples): declare fixed RGBA16 demosaic output
+
+The 16-bit camera pipelines enable demosaic alpha and display RGBA16.
+HSDK 5.1 requires an explicit output encoding assertion because the
+operator declares all four supported RGB and RGBA output modes.
+
+Assert RGBA16 before connecting each fixed-mode output. Keep HSDK 5.0
+builds and Python examples working when field assertions are absent.
+Keep the C++ helper in a dedicated header so sub-frame examples can use
+it without adding sensor dependencies to CPU-only player support.
+HSDK 5.1 also needs its cross-library schema assertion fix.
+
+Upstream-Status: Pending [upstream submission not yet prepared]
+Signed-off-by: Tom Birdsong <tbirdsong@nvidia.com>
+
+diff --git a/examples/e2e_imx274_latency.py b/examples/e2e_imx274_latency.py
+index 89b1011e..b90d37c5 100644
+--- a/examples/e2e_imx274_latency.py
++++ b/examples/e2e_imx274_latency.py
+@@ -69,6 +69,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -367,6 +368,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         event_ack = graph.op(
+diff --git a/examples/e2e_vb1940_latency.py b/examples/e2e_vb1940_latency.py
+index ec8b8fd9..c0384194 100644
+--- a/examples/e2e_vb1940_latency.py
++++ b/examples/e2e_vb1940_latency.py
+@@ -69,6 +69,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -376,6 +377,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         event_ack = graph.op(
+diff --git a/examples/fusa_coe_hawk_dual_link_player.cpp b/examples/fusa_coe_hawk_dual_link_player.cpp
+index 90783d00..33ce8bb7 100644
+--- a/examples/fusa_coe_hawk_dual_link_player.cpp
++++ b/examples/fusa_coe_hawk_dual_link_player.cpp
+@@ -62,6 +62,7 @@
+ #include <hololink/operators/packed_format_converter/packed_format_converter.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -317,6 +318,7 @@ int run(hololink::args::VariablesMap& variables_map, holoscan::ManagedShutdownSi
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             if (packetizer_enabled) {
+                 auto converter = graph.op<hololink::operators::PackedFormatConverterOp>(
+diff --git a/examples/fusa_coe_hawk_dual_link_player.py b/examples/fusa_coe_hawk_dual_link_player.py
+index 06b30e07..db143746 100644
+--- a/examples/fusa_coe_hawk_dual_link_player.py
++++ b/examples/fusa_coe_hawk_dual_link_player.py
+@@ -88,6 +88,7 @@ import hololink_module.taurotech_da326 as taurotech_da326_module
+ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Native downstream operators.
+ import hololink_module
+@@ -253,6 +254,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/fusa_coe_hawk_single_link_player.cpp b/examples/fusa_coe_hawk_single_link_player.cpp
+index d25e6b4a..ebaadfd8 100644
+--- a/examples/fusa_coe_hawk_single_link_player.cpp
++++ b/examples/fusa_coe_hawk_single_link_player.cpp
+@@ -72,6 +72,7 @@
+ #include <hololink/operators/packed_format_converter/packed_format_converter.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -338,6 +339,7 @@ int run(hololink::args::VariablesMap& variables_map, holoscan::ManagedShutdownSi
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             if (packetizer_enabled) {
+                 auto converter = graph.op<hololink::operators::PackedFormatConverterOp>(
+diff --git a/examples/fusa_coe_hawk_single_link_player.py b/examples/fusa_coe_hawk_single_link_player.py
+index eee0cf87..0b03fb87 100644
+--- a/examples/fusa_coe_hawk_single_link_player.py
++++ b/examples/fusa_coe_hawk_single_link_player.py
+@@ -100,6 +100,7 @@ import hololink_module.taurotech_da326 as taurotech_da326_module
+ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Native downstream operators.
+ import hololink_module
+@@ -284,6 +285,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/fusa_coe_imx274_player.cpp b/examples/fusa_coe_imx274_player.cpp
+index d67649f9..a6050d77 100644
+--- a/examples/fusa_coe_imx274_player.cpp
++++ b/examples/fusa_coe_imx274_player.cpp
+@@ -86,6 +86,7 @@
+ #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -324,6 +325,7 @@ int run(
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         if (packetizer_enabled) {
+             auto converter = graph.op<hololink::operators::PackedFormatConverterOp>(
+diff --git a/examples/fusa_coe_imx274_player.py b/examples/fusa_coe_imx274_player.py
+index d2a1c947..6af5c364 100644
+--- a/examples/fusa_coe_imx274_player.py
++++ b/examples/fusa_coe_imx274_player.py
+@@ -69,6 +69,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -301,6 +302,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+             graph.add_flow(
+                 demosaic.output,
+diff --git a/examples/fusa_coe_single_network_stereo_hawk_player.cpp b/examples/fusa_coe_single_network_stereo_hawk_player.cpp
+index 557e4f6a..5d7a3abc 100644
+--- a/examples/fusa_coe_single_network_stereo_hawk_player.cpp
++++ b/examples/fusa_coe_single_network_stereo_hawk_player.cpp
+@@ -84,6 +84,7 @@
+ #include <hololink/operators/packed_format_converter/packed_format_converter.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -494,6 +495,7 @@ int run(hololink::args::VariablesMap& variables_map, holoscan::ManagedShutdownSi
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(capture->tensor, skew_probe->input_tensor, hx::pipeline_edge());
+             graph.add_flow(capture->metadata, skew_probe->input_metadata, hx::pipeline_edge());
+diff --git a/examples/fusa_coe_single_network_stereo_hawk_player.py b/examples/fusa_coe_single_network_stereo_hawk_player.py
+index 8d6bec11..461f5dad 100644
+--- a/examples/fusa_coe_single_network_stereo_hawk_player.py
++++ b/examples/fusa_coe_single_network_stereo_hawk_player.py
+@@ -113,6 +113,7 @@ import hololink_module.taurotech_da326 as taurotech_da326_module
+ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Native downstream operators.
+ import hololink_module
+@@ -396,6 +397,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/fusa_coe_vb1940_player.cpp b/examples/fusa_coe_vb1940_player.cpp
+index 3e21fd7e..8e830c6a 100644
+--- a/examples/fusa_coe_vb1940_player.cpp
++++ b/examples/fusa_coe_vb1940_player.cpp
+@@ -65,6 +65,7 @@
+ #include <hololink/sensors/camera/vb1940/native_vb1940_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -317,6 +318,7 @@ int run(const PlayerOptions& options, holoscan::ManagedShutdownSignals& signals)
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+         tensor_outputs.emplace_back(demosaic.name(), "output");
+ 
+         graph.add_flow(image_processor->output_tensor, demosaic->input, edge);
+diff --git a/examples/fusa_coe_vb1940_player.py b/examples/fusa_coe_vb1940_player.py
+index 16122e48..ecf60f15 100644
+--- a/examples/fusa_coe_vb1940_player.py
++++ b/examples/fusa_coe_vb1940_player.py
+@@ -46,6 +46,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -204,6 +205,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+ 
+         if headless:
+             # Renders into a CUDA image on HolovizOp's output (consumed by DiscardImageOp). The
+diff --git a/examples/hawk_dual_link_player.cpp b/examples/hawk_dual_link_player.cpp
+index 6e31703b..dd843499 100644
+--- a/examples/hawk_dual_link_player.cpp
++++ b/examples/hawk_dual_link_player.cpp
+@@ -61,6 +61,7 @@
+ #include <hololink/operators/image_processor/image_processor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -407,6 +408,7 @@ int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& signals)
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+             graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/hawk_dual_link_player.py b/examples/hawk_dual_link_player.py
+index ba2349a7..5380d8dc 100755
+--- a/examples/hawk_dual_link_player.py
++++ b/examples/hawk_dual_link_player.py
+@@ -78,6 +78,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Only for resolve_generic_geometry_from_dimensions (see its own comment
+ 
+@@ -230,6 +231,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/hawk_single_link_player.cpp b/examples/hawk_single_link_player.cpp
+index 7e850010..7d4fab22 100644
+--- a/examples/hawk_single_link_player.cpp
++++ b/examples/hawk_single_link_player.cpp
+@@ -60,6 +60,7 @@
+ #include <hololink/operators/image_processor/image_processor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -399,6 +400,7 @@ int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& signals)
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+             graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/hawk_single_link_player.py b/examples/hawk_single_link_player.py
+index cdcd5eaa..29fdefd7 100644
+--- a/examples/hawk_single_link_player.py
++++ b/examples/hawk_single_link_player.py
+@@ -82,6 +82,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Only for resolve_generic_geometry_from_dimensions (see its own comment
+ 
+@@ -237,6 +238,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/imx274_frame_validation.py b/examples/imx274_frame_validation.py
+index 3a46e670..be761c05 100644
+--- a/examples/imx274_frame_validation.py
++++ b/examples/imx274_frame_validation.py
+@@ -77,6 +77,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -810,6 +811,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor_operator.tensor, demosaic.input, queue_depth=4)
+ 
+         visualizer = graph.op(
+diff --git a/examples/imx274_latency.hpp b/examples/imx274_latency.hpp
+index e3171bc0..1cae273b 100644
+--- a/examples/imx274_latency.hpp
++++ b/examples/imx274_latency.hpp
+@@ -76,6 +76,7 @@
+ #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hololink::examples::imx274_latency {
+ 
+@@ -567,6 +568,7 @@ int run(const Options& options, const char* graph_name, AddReceiver&& add_receiv
+         .generate_alpha = true,
+         .alpha_value = 65535U,
+     });
++    hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+     holoscan::CompileOptions compile_options;
+     holoscan::visualization::LayerStack layers;
+diff --git a/examples/imx274_latency.py b/examples/imx274_latency.py
+index 4a7fe9fc..ad7511b2 100644
+--- a/examples/imx274_latency.py
++++ b/examples/imx274_latency.py
+@@ -61,6 +61,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -306,6 +307,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(
+             image_processor.tensor,
+             demosaic.input,
+diff --git a/examples/imx274_module_tutorial.cpp b/examples/imx274_module_tutorial.cpp
+index 3b8e9e6a..edb69f64 100644
+--- a/examples/imx274_module_tutorial.cpp
++++ b/examples/imx274_module_tutorial.cpp
+@@ -45,6 +45,7 @@
+ #include "hololink/module/sensors/imx274/imx274_mode.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -156,6 +157,7 @@ int main()
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+         graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/imx274_module_tutorial.py b/examples/imx274_module_tutorial.py
+index 0b59a616..20ee9f4c 100644
+--- a/examples/imx274_module_tutorial.py
++++ b/examples/imx274_module_tutorial.py
+@@ -27,6 +27,7 @@ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
+ from hololink_module.sensors.imx274 import imx274_mode as adapter_imx274_mode
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink_module
+ 
+@@ -98,6 +99,10 @@ def build_graph(cu_context, cu_device_ordinal, metadata, camera):
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+ 
+     # A 1920x1080 window titled "Holoviz" with one image layer for the camera's 16-bit RGBA
+     # frames, drawn 60 times a second.
+diff --git a/examples/imx274_player.cpp b/examples/imx274_player.cpp
+index 6bbc7240..3547668b 100644
+--- a/examples/imx274_player.cpp
++++ b/examples/imx274_player.cpp
+@@ -51,6 +51,7 @@
+ #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -151,6 +152,7 @@ int run_player(const PlayerOptions& options, holoscan::ManagedShutdownSignals& s
+         .generate_alpha = true,
+         .alpha_value = 65535U,
+     });
++    hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+     graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+     graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/imx274_player.py b/examples/imx274_player.py
+index a735a6f5..4a07b58d 100644
+--- a/examples/imx274_player.py
++++ b/examples/imx274_player.py
+@@ -51,6 +51,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -192,6 +193,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/imx274_pva_crc_validation.py b/examples/imx274_pva_crc_validation.py
+index 6bf3ee42..3f133f26 100644
+--- a/examples/imx274_pva_crc_validation.py
++++ b/examples/imx274_pva_crc_validation.py
+@@ -93,6 +93,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -784,6 +785,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     # image_processor.metadata is not connected: nothing uses it, and an
+diff --git a/examples/imx477_player.py b/examples/imx477_player.py
+index 5e137e8a..9c80d901 100644
+--- a/examples/imx477_player.py
++++ b/examples/imx477_player.py
+@@ -53,6 +53,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -196,6 +197,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/imx715_player.py b/examples/imx715_player.py
+index f848ce71..e8afb6e8 100644
+--- a/examples/imx715_player.py
++++ b/examples/imx715_player.py
+@@ -71,6 +71,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -313,6 +314,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/linux_coe_imx274_player.py b/examples/linux_coe_imx274_player.py
+index 743af9e6..e1e5e1dd 100644
+--- a/examples/linux_coe_imx274_player.py
++++ b/examples/linux_coe_imx274_player.py
+@@ -84,6 +84,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -312,6 +313,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/linux_coe_single_vb1940_player.py b/examples/linux_coe_single_vb1940_player.py
+index 7a08eae0..f32dd6b8 100644
+--- a/examples/linux_coe_single_vb1940_player.py
++++ b/examples/linux_coe_single_vb1940_player.py
+@@ -52,6 +52,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -192,6 +193,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/linux_coe_stereo_vb1940_player.py b/examples/linux_coe_stereo_vb1940_player.py
+index 9a6fb928..bbfa71d4 100644
+--- a/examples/linux_coe_stereo_vb1940_player.py
++++ b/examples/linux_coe_stereo_vb1940_player.py
+@@ -73,6 +73,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -340,6 +341,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+         graph.add_flow(
+             demosaic.output,
+diff --git a/examples/linux_hawk_dual_link_player.cpp b/examples/linux_hawk_dual_link_player.cpp
+index d63569cd..2989ca14 100644
+--- a/examples/linux_hawk_dual_link_player.cpp
++++ b/examples/linux_hawk_dual_link_player.cpp
+@@ -62,6 +62,7 @@
+ #include <hololink/operators/image_processor/image_processor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -404,6 +405,7 @@ int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& signals)
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+             graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/linux_hawk_dual_link_player.py b/examples/linux_hawk_dual_link_player.py
+index 21d3c5ff..48df4b0f 100755
+--- a/examples/linux_hawk_dual_link_player.py
++++ b/examples/linux_hawk_dual_link_player.py
+@@ -78,6 +78,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Only for resolve_generic_geometry_from_dimensions (see its own comment
+ 
+@@ -230,6 +231,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/linux_hawk_single_link_player.cpp b/examples/linux_hawk_single_link_player.cpp
+index a6933532..471dc4f2 100644
+--- a/examples/linux_hawk_single_link_player.cpp
++++ b/examples/linux_hawk_single_link_player.cpp
+@@ -61,6 +61,7 @@
+ #include <hololink/operators/image_processor/image_processor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -399,6 +400,7 @@ int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& signals)
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+             graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/linux_hawk_single_link_player.py b/examples/linux_hawk_single_link_player.py
+index 08e7d204..3b45b89a 100644
+--- a/examples/linux_hawk_single_link_player.py
++++ b/examples/linux_hawk_single_link_player.py
+@@ -78,6 +78,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Only for resolve_generic_geometry_from_dimensions (see its own comment
+ 
+@@ -233,6 +234,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/linux_imx274_frame_validation.py b/examples/linux_imx274_frame_validation.py
+index 4a8a4a5f..291625a5 100644
+--- a/examples/linux_imx274_frame_validation.py
++++ b/examples/linux_imx274_frame_validation.py
+@@ -93,6 +93,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -441,6 +442,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/linux_imx274_latency.py b/examples/linux_imx274_latency.py
+index 5d441179..430c0ad0 100644
+--- a/examples/linux_imx274_latency.py
++++ b/examples/linux_imx274_latency.py
+@@ -56,6 +56,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -297,6 +298,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(
+             image_processor.tensor,
+             demosaic.input,
+diff --git a/examples/linux_imx274_player.cpp b/examples/linux_imx274_player.cpp
+index 59e3701e..62534fd5 100644
+--- a/examples/linux_imx274_player.cpp
++++ b/examples/linux_imx274_player.cpp
+@@ -52,6 +52,7 @@
+ #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -138,6 +139,7 @@ int run_player(const PlayerOptions& options, holoscan::ManagedShutdownSignals& s
+         .generate_alpha = true,
+         .alpha_value = 65535U,
+     });
++    hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+     holoscan::CompileOptions compile_options;
+     holoscan::visualization::LayerStack layers;
+diff --git a/examples/linux_imx274_player.py b/examples/linux_imx274_player.py
+index 97ff15ea..7b5342ac 100644
+--- a/examples/linux_imx274_player.py
++++ b/examples/linux_imx274_player.py
+@@ -50,6 +50,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -191,6 +192,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/linux_imx477_player.py b/examples/linux_imx477_player.py
+index e2adc055..2990f4f1 100644
+--- a/examples/linux_imx477_player.py
++++ b/examples/linux_imx477_player.py
+@@ -50,6 +50,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -183,6 +184,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/linux_imx715_player.py b/examples/linux_imx715_player.py
+index 3e91ffb2..153ebb45 100644
+--- a/examples/linux_imx715_player.py
++++ b/examples/linux_imx715_player.py
+@@ -70,6 +70,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -309,6 +310,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/linux_ox08d10_player.py b/examples/linux_ox08d10_player.py
+index 61f14ad7..781866d6 100644
+--- a/examples/linux_ox08d10_player.py
++++ b/examples/linux_ox08d10_player.py
+@@ -97,6 +97,7 @@ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visuali
+ from cuda.bindings import driver as cuda_driver
+ from hololink.sensors.ox08d10 import ox08d10_mode
+ from hololink.sensors.ox08d10.ox08d10_cam import Ox08d10Cam
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # native downstream operators (CsiToBayerOp/ImageProcessorOp)
+ 
+@@ -442,6 +443,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/linux_single_network_multi_imx477_player.py b/examples/linux_single_network_multi_imx477_player.py
+index 064cdd83..50990006 100644
+--- a/examples/linux_single_network_multi_imx477_player.py
++++ b/examples/linux_single_network_multi_imx477_player.py
+@@ -58,6 +58,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -366,6 +367,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+             graph.add_flow(
+                 demosaic.output,
+diff --git a/examples/linux_single_network_stereo_hawk_player.cpp b/examples/linux_single_network_stereo_hawk_player.cpp
+index 4e0ab7e7..40774e07 100644
+--- a/examples/linux_single_network_stereo_hawk_player.cpp
++++ b/examples/linux_single_network_stereo_hawk_player.cpp
+@@ -80,6 +80,7 @@
+ #include <hololink/operators/image_processor/image_processor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -573,6 +574,7 @@ int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& signals)
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(receiver->tensor, skew_probe->input_tensor, hx::pipeline_edge());
+             graph.add_flow(receiver->metadata, skew_probe->input_metadata, hx::pipeline_edge());
+diff --git a/examples/linux_single_network_stereo_hawk_player.py b/examples/linux_single_network_stereo_hawk_player.py
+index 160d458d..f8ab43a2 100644
+--- a/examples/linux_single_network_stereo_hawk_player.py
++++ b/examples/linux_single_network_stereo_hawk_player.py
+@@ -98,6 +98,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Only for resolve_generic_geometry_from_dimensions.
+ import hololink_module
+@@ -345,6 +346,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/linux_single_network_stereo_imx274_player.cpp b/examples/linux_single_network_stereo_imx274_player.cpp
+index 41f16dc9..58fcaf73 100644
+--- a/examples/linux_single_network_stereo_imx274_player.cpp
++++ b/examples/linux_single_network_stereo_imx274_player.cpp
+@@ -64,6 +64,7 @@
+ #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -282,6 +283,7 @@ int run_player(hololink::args::VariablesMap& variables_map, holoscan::ManagedShu
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         if (print_timestamps) {
+             auto printer = graph.op<TimestampPrinterOp>(fmt::format("timestamp_printer_{}", name));
+diff --git a/examples/linux_single_network_stereo_imx274_player.py b/examples/linux_single_network_stereo_imx274_player.py
+index fd0d4256..082da80e 100644
+--- a/examples/linux_single_network_stereo_imx274_player.py
++++ b/examples/linux_single_network_stereo_imx274_player.py
+@@ -58,6 +58,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -263,6 +264,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+         graph.add_flow(
+             demosaic.output,
+diff --git a/examples/linux_single_network_stereo_imx477_player.py b/examples/linux_single_network_stereo_imx477_player.py
+index 3ceeef36..c0f9fce8 100644
+--- a/examples/linux_single_network_stereo_imx477_player.py
++++ b/examples/linux_single_network_stereo_imx477_player.py
+@@ -64,6 +64,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -329,6 +330,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+             graph.add_flow(
+                 demosaic.output,
+diff --git a/examples/linux_single_network_stereo_vb1940_player.py b/examples/linux_single_network_stereo_vb1940_player.py
+index b237c5f2..bbfaa3e0 100644
+--- a/examples/linux_single_network_stereo_vb1940_player.py
++++ b/examples/linux_single_network_stereo_vb1940_player.py
+@@ -57,6 +57,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -338,6 +339,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+             graph.add_flow(
+                 demosaic.output,
+diff --git a/examples/linux_sub_frame_imx274_player.cpp b/examples/linux_sub_frame_imx274_player.cpp
+index ff395cbc..0709bea1 100644
+--- a/examples/linux_sub_frame_imx274_player.cpp
++++ b/examples/linux_sub_frame_imx274_player.cpp
+@@ -76,6 +76,7 @@
+ #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -291,6 +292,7 @@ static int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& s
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         holoscan::CompileOptions compile_options;
+         holoscan::visualization::LayerStack layers;
+diff --git a/examples/linux_sub_frame_imx274_player.py b/examples/linux_sub_frame_imx274_player.py
+index 03689cf6..01ebc705 100644
+--- a/examples/linux_sub_frame_imx274_player.py
++++ b/examples/linux_sub_frame_imx274_player.py
+@@ -50,6 +50,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -249,6 +250,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+ 
+         frame_limiter = graph.op(FrameLimitOp, "frame_limit", frame_limit=frame_limit)
+ 
+diff --git a/examples/linux_tsn_imx274_player.py b/examples/linux_tsn_imx274_player.py
+index 13d63672..b23ad49f 100644
+--- a/examples/linux_tsn_imx274_player.py
++++ b/examples/linux_tsn_imx274_player.py
+@@ -53,6 +53,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -187,6 +188,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/linux_vb1940_player.py b/examples/linux_vb1940_player.py
+index f9ba6aec..e969fad5 100644
+--- a/examples/linux_vb1940_player.py
++++ b/examples/linux_vb1940_player.py
+@@ -50,6 +50,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -180,6 +181,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/module_fusa_coe_imx274_player.cpp b/examples/module_fusa_coe_imx274_player.cpp
+index 2fb069c7..bf29d97f 100644
+--- a/examples/module_fusa_coe_imx274_player.cpp
++++ b/examples/module_fusa_coe_imx274_player.cpp
+@@ -63,6 +63,7 @@
+ #include "hololink/module/sensors/imx274/imx274_mode.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -465,6 +466,7 @@ int main(int argc, char** argv)
+                     .generate_alpha = true,
+                     .alpha_value = 65535U,
+                 });
++                hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+                 if (packetizer_enabled) {
+                     auto converter = graph.op<hololink::module::operators::PackedFormatConverterOp>(
+diff --git a/examples/module_fusa_coe_vb1940_player.cpp b/examples/module_fusa_coe_vb1940_player.cpp
+index 3dd9c7e8..265b5ce4 100644
+--- a/examples/module_fusa_coe_vb1940_player.cpp
++++ b/examples/module_fusa_coe_vb1940_player.cpp
+@@ -59,6 +59,7 @@
+ #include "hololink/module/sensors/vb1940/vb1940_cam.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -430,6 +431,7 @@ int main(int argc, char** argv)
+                     .generate_alpha = true,
+                     .alpha_value = 65535U,
+                 });
++                hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+                 if (packetizer_enabled) {
+                     auto converter = graph.op<hololink::module::operators::PackedFormatConverterOp>(
+diff --git a/examples/module_imx274_player.cpp b/examples/module_imx274_player.cpp
+index 54fc13e8..f4e1c2fc 100644
+--- a/examples/module_imx274_player.cpp
++++ b/examples/module_imx274_player.cpp
+@@ -61,6 +61,7 @@
+ #include "hololink/module/sensors/imx274/imx274_mode.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -278,6 +279,7 @@ int main(int argc, char** argv)
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+         graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/module_linux_imx274_player.cpp b/examples/module_linux_imx274_player.cpp
+index 5452bc53..68219ec4 100644
+--- a/examples/module_linux_imx274_player.cpp
++++ b/examples/module_linux_imx274_player.cpp
+@@ -56,6 +56,7 @@
+ #include "hololink/module/sensors/imx274/imx274_mode.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -273,6 +274,7 @@ int main(int argc, char** argv)
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+         graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/module_linux_imx274_player.py b/examples/module_linux_imx274_player.py
+index 88657d48..b3b8e032 100644
+--- a/examples/module_linux_imx274_player.py
++++ b/examples/module_linux_imx274_player.py
+@@ -58,6 +58,7 @@ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
+ from hololink_module.sensors.imx274 import imx274_mode as adapter_imx274_mode
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink_module
+ 
+@@ -240,6 +241,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/module_linux_vb1940_player.cpp b/examples/module_linux_vb1940_player.cpp
+index 05e46936..d043fb2b 100644
+--- a/examples/module_linux_vb1940_player.cpp
++++ b/examples/module_linux_vb1940_player.cpp
+@@ -49,6 +49,7 @@
+ #include "hololink/module/sensors/vb1940/vb1940_cam.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -241,6 +242,7 @@ int main(int argc, char** argv)
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+         graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/module_linux_vb1940_player.py b/examples/module_linux_vb1940_player.py
+index eeff602b..dd80ec16 100644
+--- a/examples/module_linux_vb1940_player.py
++++ b/examples/module_linux_vb1940_player.py
+@@ -57,6 +57,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink_module
+ 
+@@ -226,6 +227,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/module_quad_imx274_player.cpp b/examples/module_quad_imx274_player.cpp
+index 280b981b..b785ce2a 100644
+--- a/examples/module_quad_imx274_player.cpp
++++ b/examples/module_quad_imx274_player.cpp
+@@ -60,6 +60,7 @@
+ #include "hololink/module/sensors/imx274/imx274_mode.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -319,6 +320,7 @@ int main(int argc, char** argv)
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+             graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/module_quad_imx274_player.py b/examples/module_quad_imx274_player.py
+index 15437003..82424a06 100644
+--- a/examples/module_quad_imx274_player.py
++++ b/examples/module_quad_imx274_player.py
+@@ -78,6 +78,7 @@ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
+ from hololink_module.sensors.imx274 import imx274_mode as adapter_imx274_mode
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink_module
+ 
+@@ -367,6 +368,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+             graph.add_flow(
+                 demosaic.output,
+diff --git a/examples/module_stereo_vb1940_player.cpp b/examples/module_stereo_vb1940_player.cpp
+index 3d865233..59546f08 100644
+--- a/examples/module_stereo_vb1940_player.cpp
++++ b/examples/module_stereo_vb1940_player.cpp
+@@ -68,6 +68,7 @@
+ #include "hololink/module/sensors/vb1940/vb1940_cam.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ #include "vsync_start_op.hpp"
+ 
+ namespace hx = hololink::examples;
+@@ -364,6 +365,7 @@ int main(int argc, char** argv)
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+             graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/module_vb1940_player.cpp b/examples/module_vb1940_player.cpp
+index 62291eba..8b2d3304 100644
+--- a/examples/module_vb1940_player.cpp
++++ b/examples/module_vb1940_player.cpp
+@@ -48,6 +48,7 @@
+ #include "hololink/module/sensors/vb1940/vb1940_cam.hpp"
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -240,6 +241,7 @@ int main(int argc, char** argv)
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+         graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/native_imx274_player.py b/examples/native_imx274_player.py
+index e248a188..f730d688 100644
+--- a/examples/native_imx274_player.py
++++ b/examples/native_imx274_player.py
+@@ -58,6 +58,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -199,6 +200,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/ox08d10_player.py b/examples/ox08d10_player.py
+index 78e67e4a..11a94a18 100644
+--- a/examples/ox08d10_player.py
++++ b/examples/ox08d10_player.py
+@@ -97,6 +97,7 @@ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visuali
+ from cuda.bindings import driver as cuda_driver
+ from hololink.sensors.ox08d10 import ox08d10_mode
+ from hololink.sensors.ox08d10.ox08d10_cam import Ox08d10Cam
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # native downstream operators (CsiToBayerOp/ImageProcessorOp)
+ 
+@@ -442,6 +443,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+         if headless:
+diff --git a/examples/reconnecting_imx274_player.py b/examples/reconnecting_imx274_player.py
+index 21c1940a..8bebe573 100644
+--- a/examples/reconnecting_imx274_player.py
++++ b/examples/reconnecting_imx274_player.py
+@@ -100,6 +100,7 @@ import PIL.Image
+ from cuda.bindings import driver as cuda_driver
+ from hololink_module.sensors import csi
+ from hololink_module.sensors.imx274 import imx274_mode
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink_module
+ 
+@@ -521,6 +522,10 @@ def _build_leg(graph, name, index, cu_context, channel, aligner, fallback_buffer
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     leg_tensor_operators = [
+diff --git a/examples/rgba16_support.hpp b/examples/rgba16_support.hpp
+new file mode 100644
+index 00000000..f9905083
+--- /dev/null
++++ b/examples/rgba16_support.hpp
+@@ -0,0 +1,25 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <holoscan/core/graph.hpp>
++#include <holoscan/sensor_io/sensor_schema_package.hpp>
++
++namespace hololink::examples {
++
++// State the fixed output mode of a 16-bit Bayer demosaic with alpha enabled.
++inline void assert_rgba16_output(holoscan::Graph& graph,
++    const holoscan::Output<holoscan::schema::ImageT>& output)
++{
++#if __has_include(<holoscan/core/schema_field.hpp>)
++    graph.configure(output).produces_field(holoscan::schema::ImageFields::encoding,
++        { holoscan::schema::ImageEncoding_RGBA16 });
++#else
++    // HSDK 5.0 has no schema field assertions.
++    (void)graph;
++    (void)output;
++#endif
++}
++
++} // namespace hololink::examples
+diff --git a/examples/single_network_multi_imx477_player.py b/examples/single_network_multi_imx477_player.py
+index 94bbceae..dc5e7a2a 100644
+--- a/examples/single_network_multi_imx477_player.py
++++ b/examples/single_network_multi_imx477_player.py
+@@ -60,6 +60,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -372,6 +373,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+             graph.add_flow(
+                 demosaic.output,
+diff --git a/examples/single_network_stereo_hawk_player.cpp b/examples/single_network_stereo_hawk_player.cpp
+index 1c707970..6f9b937c 100644
+--- a/examples/single_network_stereo_hawk_player.cpp
++++ b/examples/single_network_stereo_hawk_player.cpp
+@@ -80,6 +80,7 @@
+ #include <hololink/operators/image_processor/image_processor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -577,6 +578,7 @@ int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& signals)
+                 .generate_alpha = true,
+                 .alpha_value = 65535U,
+             });
++            hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+             graph.add_flow(receiver->tensor, skew_probe->input_tensor, hx::pipeline_edge());
+             graph.add_flow(receiver->metadata, skew_probe->input_metadata, hx::pipeline_edge());
+diff --git a/examples/single_network_stereo_hawk_player.py b/examples/single_network_stereo_hawk_player.py
+index d9ab1390..309457e3 100644
+--- a/examples/single_network_stereo_hawk_player.py
++++ b/examples/single_network_stereo_hawk_player.py
+@@ -100,6 +100,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl  # Only for resolve_generic_geometry_from_dimensions.
+ import hololink_module
+@@ -347,6 +348,10 @@ def _compose_pipeline(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/single_network_stereo_imx274_player.py b/examples/single_network_stereo_imx274_player.py
+index 944a227e..b3c82644 100644
+--- a/examples/single_network_stereo_imx274_player.py
++++ b/examples/single_network_stereo_imx274_player.py
+@@ -54,6 +54,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -255,6 +256,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+         graph.add_flow(
+             demosaic.output,
+diff --git a/examples/single_network_stereo_vb1940_player.cpp b/examples/single_network_stereo_vb1940_player.cpp
+index 5bb4df15..b31a0736 100644
+--- a/examples/single_network_stereo_vb1940_player.cpp
++++ b/examples/single_network_stereo_vb1940_player.cpp
+@@ -64,6 +64,7 @@
+ #include <hololink/sensors/camera/vb1940/native_vb1940_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -310,6 +311,7 @@ int run_player(hololink::args::VariablesMap& variables_map, holoscan::ManagedShu
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         if (print_timestamps) {
+             auto printer = graph.op<TimestampPrinterOp>(fmt::format("timestamp_printer_{}", name));
+diff --git a/examples/single_network_stereo_vb1940_player.py b/examples/single_network_stereo_vb1940_player.py
+index feec8792..5d552627 100644
+--- a/examples/single_network_stereo_vb1940_player.py
++++ b/examples/single_network_stereo_vb1940_player.py
+@@ -64,6 +64,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -287,6 +288,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+         graph.add_flow(
+             demosaic.output,
+diff --git a/examples/stereo_imx274_frame_validation.py b/examples/stereo_imx274_frame_validation.py
+index fe581ed4..fa550ab6 100644
+--- a/examples/stereo_imx274_frame_validation.py
++++ b/examples/stereo_imx274_frame_validation.py
+@@ -86,6 +86,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -933,6 +934,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(
+                 image_processor_operator.tensor, demosaic.input, queue_depth=4
+             )
+diff --git a/examples/stereo_imx274_player.py b/examples/stereo_imx274_player.py
+index 6871785d..32aa3b3e 100644
+--- a/examples/stereo_imx274_player.py
++++ b/examples/stereo_imx274_player.py
+@@ -60,6 +60,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -270,6 +271,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+         graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+         graph.add_flow(
+             demosaic.output,
+diff --git a/examples/stereo_imx477_player.py b/examples/stereo_imx477_player.py
+index f5aac7aa..c4a25ddf 100644
+--- a/examples/stereo_imx477_player.py
++++ b/examples/stereo_imx477_player.py
+@@ -67,6 +67,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -344,6 +345,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+             graph.add_flow(
+                 demosaic.output,
+diff --git a/examples/sub_frame_imx274_player.cpp b/examples/sub_frame_imx274_player.cpp
+index 4722ed8e..8dd0abc4 100644
+--- a/examples/sub_frame_imx274_player.cpp
++++ b/examples/sub_frame_imx274_player.cpp
+@@ -77,6 +77,7 @@
+ #include <hololink/sensors/camera/imx274/native_imx274_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -316,6 +317,7 @@ static int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& s
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         holoscan::CompileOptions compile_options;
+         holoscan::visualization::LayerStack layers;
+diff --git a/examples/sub_frame_imx274_player.py b/examples/sub_frame_imx274_player.py
+index aa5d95ab..58e0079f 100644
+--- a/examples/sub_frame_imx274_player.py
++++ b/examples/sub_frame_imx274_player.py
+@@ -53,6 +53,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -276,6 +277,10 @@ def run(
+             generate_alpha=True,
+             alpha_value=65535,
+         )
++        if hasattr(graph.configure(demosaic.output), "produces_field"):
++            graph.configure(demosaic.output).produces_field(
++                "encoding", ImageEncoding.RGBA16
++            )
+ 
+         frame_limiter = graph.op(FrameLimitOp, "frame_limit", frame_limit=frame_limit)
+ 
+diff --git a/examples/sub_frame_vb1940_player.cpp b/examples/sub_frame_vb1940_player.cpp
+index 88364576..8eea28cd 100644
+--- a/examples/sub_frame_vb1940_player.cpp
++++ b/examples/sub_frame_vb1940_player.cpp
+@@ -77,6 +77,7 @@
+ // SubFrameVisualizerOp draws the bands, not HolovizOp.
+ #define HOLOLINK_PLAYER_SUPPORT_NO_DISPLAY
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -231,6 +232,7 @@ static int run_player(int argc, char** argv, holoscan::ManagedShutdownSignals& s
+             .generate_alpha = true,
+             .alpha_value = 65535U,
+         });
++        hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+         // The bands are drawn at their row offset into a camera-sized image, so the display
+         // takes the camera's dimensions. As in HSDK4, the exclusive display presents in shared
+diff --git a/examples/tsn_imx274_player.py b/examples/tsn_imx274_player.py
+index 3652ed87..40475132 100644
+--- a/examples/tsn_imx274_player.py
++++ b/examples/tsn_imx274_player.py
+@@ -61,6 +61,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -199,6 +200,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/vb1940_fusa_nvcomp_crc_validation.py b/examples/vb1940_fusa_nvcomp_crc_validation.py
+index 4958b953..c0a421a9 100644
+--- a/examples/vb1940_fusa_nvcomp_crc_validation.py
++++ b/examples/vb1940_fusa_nvcomp_crc_validation.py
+@@ -40,6 +40,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -530,6 +531,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     record_metadata = graph.op(
+diff --git a/examples/vb1940_fusa_pva_crc_validation.py b/examples/vb1940_fusa_pva_crc_validation.py
+index 9bfb29d6..3b5ab5d0 100644
+--- a/examples/vb1940_fusa_pva_crc_validation.py
++++ b/examples/vb1940_fusa_pva_crc_validation.py
+@@ -45,6 +45,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -667,6 +668,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     record_metadata = graph.op(
+diff --git a/examples/vb1940_player.cpp b/examples/vb1940_player.cpp
+index a8952b80..6b62411b 100644
+--- a/examples/vb1940_player.cpp
++++ b/examples/vb1940_player.cpp
+@@ -52,6 +52,7 @@
+ #include <hololink/sensors/camera/vb1940/native_vb1940_sensor.hpp>
+ 
+ #include "player_support.hpp"
++#include "rgba16_support.hpp"
+ 
+ namespace hx = hololink::examples;
+ 
+@@ -157,6 +158,7 @@ int run_player(hololink::args::VariablesMap& variables_map, uint32_t use_sensor,
+         .generate_alpha = true,
+         .alpha_value = 65535U,
+     });
++    hololink::examples::assert_rgba16_output(graph, demosaic->output);
+ 
+     graph.add_flow(receiver->tensor, csi->input_tensor, hx::pipeline_edge());
+     graph.add_flow(receiver->metadata, csi->input_metadata, hx::pipeline_edge());
+diff --git a/examples/vb1940_player.py b/examples/vb1940_player.py
+index 88cc96fc..c964aae2 100644
+--- a/examples/vb1940_player.py
++++ b/examples/vb1940_player.py
+@@ -49,6 +49,7 @@ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
+ from cuda.bindings import driver as cuda_driver
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -186,6 +187,10 @@ def run(
+         generate_alpha=True,
+         alpha_value=65535,
+     )
++    if hasattr(graph.configure(demosaic.output), "produces_field"):
++        graph.configure(demosaic.output).produces_field(
++            "encoding", ImageEncoding.RGBA16
++        )
+     graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+ 
+     if headless:
+diff --git a/examples/vb1940_stereo_imu_player.py b/examples/vb1940_stereo_imu_player.py
+index dfa14564..28408d3a 100644
+--- a/examples/vb1940_stereo_imu_player.py
++++ b/examples/vb1940_stereo_imu_player.py
+@@ -58,6 +58,7 @@ import hololink.sensors.vb1940  # noqa: F401
+ import holoscan as hs
+ import holoscan_vision as hv
+ import holoscan_visualization as hz  # noqa: F401 -- registers "holoscan.visualization.HolovizOp"
++from holoscan.schema.image import ImageEncoding
+ 
+ import hololink as hl
+ 
+@@ -367,6 +368,10 @@ def run(
+                 generate_alpha=True,
+                 alpha_value=65535,
+             )
++            if hasattr(graph.configure(demosaic.output), "produces_field"):
++                graph.configure(demosaic.output).produces_field(
++                    "encoding", ImageEncoding.RGBA16
++                )
+             graph.add_flow(image_processor.tensor, demosaic.input, queue_depth=4)
+             graph.add_flow(
+                 demosaic.output,

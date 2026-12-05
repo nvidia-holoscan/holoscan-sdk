@@ -5,6 +5,8 @@ include "tensor.fbs";
 
 namespace prepared_schema_test;
 
+enum OptionalMode:byte { Idle, Active }
+
 struct Calibration { scale: float; revision: uint; }
 table Child { label: string (id: 0); }
 table Metadata {
@@ -22,6 +24,7 @@ table Packet {
   calibration: Calibration (id: 5);
   first: holoscan.schema.Tensor (id: 6);
   second: holoscan.schema.Tensor (id: 7);
+  optional_mode: OptionalMode = null (id: 8);
 }
 root_type Packet;
 file_identifier "PRPD";

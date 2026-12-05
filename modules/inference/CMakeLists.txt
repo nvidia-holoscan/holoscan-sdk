@@ -80,5 +80,20 @@ if(NOT BUILD_SHARED_LIBS)
     )
 endif()
 
+# Ship this module's legal files with its own package.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-inference"
+    RENAME NOTICE
+    COMPONENT ${HOLOSCAN_INFERENCE_INSTALL_COMPONENT}
+)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-inference"
+    COMPONENT ${HOLOSCAN_INFERENCE_INSTALL_COMPONENT}
+)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-inference"
+    RENAME copyright
+    COMPONENT ${HOLOSCAN_INFERENCE_INSTALL_COMPONENT}
+)
 unset(_holoscan_inference_cmake_install_dir)
 unset(_holoscan_inference_package_dir)

@@ -1,17 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// The LUT layer of HolovizRenderBackend: a kR8Unorm segmentation-mask frame colorized through
-// an RGBA float palette. The mask travels like an image-layer frame (async copy into a
-// per-slot exported texture); the palette is kept authoritative on the host (LutFrameData
-// with an empty `lut` span keeps the previous palette) and re-staged into the current
-// slot's palette buffer each drawn frame — a few KB, and it makes "keep previous" exact
-// across frame slots with no cross-slot coherence bookkeeping.
+// The LUT layer of HolovizRenderBackend: a device index mask colorized through an RGBA float
+// palette. lut_index.cu converts each frame's mask, of any LutIndexType, into clamped palette
+// indices in a per-slot R32Uint texture through a CUDA surface. The palette holds up to the
+// declared capacity (lut_size, or the size of color_lut) and starts as the declared color_lut.
+// A frame may replace it with a palette of any size up to the capacity (LutFrameData::lut); an
+// empty span keeps it. Until the layer has a palette it draws nothing. The host copy is
+// authoritative, and each slot's device copy is re-staged only when it is older than the host
+// copy.
 
 #pragma once
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include <cuda.h>
@@ -25,6 +28,7 @@
 #include <holoviz/expected.hpp>
 #include <holoviz/image.hpp>
 #include <holoviz/pipeline.hpp>
+#include "holoviz_op/backends/cuda_surface.hpp"
 #include "holoviz_op/backends/frame_data.hpp"
 #include "holoviz_op/types.hpp"
 
@@ -34,12 +38,15 @@ struct HolovizLUTLayerState {
   LUTLayerDesc desc;
 
   struct Slot {
-    holoviz::Image mask;      ///< kR8Unorm, kExported | kSampled, declared max extent
-    CUarray array = nullptr;  ///< mip 0, for the per-frame mask copy
+    holoviz::Image mask;      ///< kR32Uint, kExported | kSampled, declared max extent
+    CUarray array = nullptr;  ///< mip 0 of the mask
+    CudaSurface surface;      ///< over array; destroyed before the mask
+    /// palette_generation this slot's device palette holds; 0 = never staged.
+    uint64_t palette_generation = 0;
   };
   std::vector<Slot> slots;
 
-  holoviz::Buffer palette_pool;  ///< kExported; lut_size * 4 floats per slot
+  holoviz::Buffer palette_pool;  ///< kExported; 4 floats per entry of capacity, per slot
   CUdeviceptr palette_ptr = 0;
   size_t palette_stride_bytes = 0;
   /// Pinned staging, one palette region per frame slot (palette_stride_bytes each):
@@ -48,8 +55,10 @@ struct HolovizLUTLayerState {
   /// of slot s's region is fenced by begin_frame()'s command-list reset().
   float* palette_staging = nullptr;
   size_t palette_slot_floats = 0;   ///< palette_stride_bytes / sizeof(float): per-slot stride
-  std::vector<float> palette_host;  ///< authoritative palette (lut_size * 4)
-  bool palette_ever_set = false;
+  size_t palette_capacity = 0;      ///< most entries the palette may hold
+  std::vector<float> palette_host;  ///< authoritative palette (4 floats per current entry)
+  /// Incremented on each palette change; 0 = no palette yet.
+  uint64_t palette_generation = 0;
 
   CUevent producer_ready = nullptr;
 

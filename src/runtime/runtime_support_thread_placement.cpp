@@ -18,7 +18,7 @@ namespace {
 
 [[nodiscard]] expected<void, Error> fail_support_thread_placement(
     SupportThreadRole role, RuntimeSupportThreadPlacementPhase phase, Error error,
-    const CPUAffinity& requested, std::optional<CPUAffinity> observed,
+    std::optional<CPUAffinity> requested, std::optional<CPUAffinity> observed,
     RuntimeSupportThreadPlacementFailure* failure) {
   if (failure != nullptr) {
     *failure = RuntimeSupportThreadPlacementFailure{
@@ -26,7 +26,7 @@ namespace {
         .role = role,
         .phase = phase,
         .error = error,
-        .requested = requested,
+        .requested = std::move(requested),
         .observed = std::move(observed),
     };
   }
@@ -52,8 +52,11 @@ std::string_view runtime_support_thread_placement_phase_name(
 
 std::string runtime_support_thread_placement_required(
     const RuntimeSupportThreadPlacementFailure& failure) {
-  return "role=" + std::string(support_thread_role_name(failure.role)) +
-         ",requested=" + support_thread_affinity_summary(failure.requested);
+  std::string result = "role=" + std::string(support_thread_role_name(failure.role));
+  if (failure.requested) {
+    result += ",requested=" + support_thread_affinity_summary(*failure.requested);
+  }
+  return result;
 }
 
 std::string runtime_support_thread_placement_provided(
@@ -68,7 +71,8 @@ std::string runtime_support_thread_placement_provided(
 
 expected<void, Error> apply_support_thread_affinity(
     std::span<const SupportThreadAffinityPlanRecord> records, SupportThreadRole role,
-    RuntimeSupportThreadPlacementFailure* failure, std::optional<CPUAffinity>* previous_affinity) {
+    RuntimeSupportThreadPlacementFailure* failure, std::optional<CPUAffinity>* previous_affinity,
+    const CPUAffinity* unbound_affinity) {
   if (failure != nullptr) {
     *failure = RuntimeSupportThreadPlacementFailure{};
   }
@@ -77,7 +81,21 @@ expected<void, Error> apply_support_thread_affinity(
   }
   const auto found = std::find_if(
       records.begin(), records.end(), [role](const auto& record) { return record.role == role; });
-  if (found == records.end()) {
+  if (found == records.end() && unbound_affinity == nullptr) {
+#if defined(__linux__)
+    if (previous_affinity != nullptr) {
+      auto previous = LinuxThreadController::snapshot();
+      if (!previous) {
+        return fail_support_thread_placement(role,
+                                             RuntimeSupportThreadPlacementPhase::kReadback,
+                                             std::move(previous).error(),
+                                             std::nullopt,
+                                             std::nullopt,
+                                             failure);
+      }
+      *previous_affinity = std::move(previous->affinity);
+    }
+#endif
     return {};
   }
   const auto invalid_record = [&] {
@@ -85,13 +103,22 @@ expected<void, Error> apply_support_thread_affinity(
         role,
         RuntimeSupportThreadPlacementPhase::kValidate,
         Error{ErrorCode::kInvalidArgument, "invalid Runtime support-thread affinity record"},
-        found->requested.affinity.value_or(CPUAffinity{}),
+        found != records.end() ? found->requested.affinity.value_or(CPUAffinity{}) : CPUAffinity{},
         std::nullopt,
         failure);
   };
-  const auto& accepted = found->accepted;
-  if (found->disposition != PlanDisposition::kAccepted || found->reason || !accepted.has_value()) {
-    return invalid_record();
+  ThreadPlacement baseline;
+  const ThreadPlacement* accepted = nullptr;
+  if (found != records.end()) {
+    const auto& record_placement = found->accepted;
+    if (found->disposition != PlanDisposition::kAccepted || found->reason ||
+        !record_placement.has_value()) {
+      return invalid_record();
+    }
+    accepted = &*record_placement;
+  } else {
+    baseline.affinity = *unbound_affinity;
+    accepted = &baseline;
   }
   const auto& affinity = accepted->affinity;
   if (!affinity.has_value()) {

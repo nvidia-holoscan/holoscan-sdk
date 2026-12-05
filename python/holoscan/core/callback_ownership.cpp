@@ -113,8 +113,29 @@ int PythonCallbackState::traverse(visitproc visit, void* arg) const noexcept {
   return 0;
 }
 
+nb::handle PythonObjectState::value() const {
+  if (value_ == nullptr)
+    throw RuntimeError{Error{ErrorCode::kNotReady, "HOSTED_PYTHON_OBJECT_RELEASED"}};
+  return nb::handle{value_};
+}
+void PythonObjectState::adopt() noexcept {
+  Py_INCREF(value_);
+  ++owners_;
+}
+void PythonObjectState::release() noexcept {
+  PyObject* released = value_;
+  if (--owners_ == 0U)
+    value_ = nullptr;
+  Py_DECREF(released);
+}
+int PythonObjectState::traverse(visitproc visit, void* arg) const noexcept {
+  // NOLINTNEXTLINE(misc-const-correctness)
+  Py_VISIT(value_);
+  return 0;
+}
+
 PythonCallbackOwners::~PythonCallbackOwners() {
-  if (states_.empty() || !nb::is_alive()) {
+  if (empty() || !nb::is_alive()) {
     return;
   }
   const nb::gil_scoped_acquire gil;
@@ -133,19 +154,38 @@ void PythonCallbackOwners::adopt(const std::shared_ptr<PythonCallbackState>& sta
   states_.push_back(state);
 }
 
-void PythonCallbackOwners::adopt_all(const PythonCallbackOwners& other) {
+void PythonCallbackOwners::reserve_objects(std::size_t additional) {
+  objects_.reserve(objects_.size() + additional);
+}
+void PythonCallbackOwners::adopt(const std::shared_ptr<PythonObjectState>& state) noexcept {
+  state->adopt();
+  objects_.push_back(state);
+}
+void PythonCallbackOwners::reserve_all(const PythonCallbackOwners& other,
+                                       std::size_t extra_objects) {
   reserve(other.states_.size());
-  for (const auto& state : other.states_) {
+  reserve_objects(other.objects_.size() + extra_objects);
+}
+void PythonCallbackOwners::adopt_reserved(const PythonCallbackOwners& other) noexcept {
+  for (const auto& state : other.states_)
     adopt(state);
-  }
+  for (const auto& state : other.objects_)
+    adopt(state);
+}
+void PythonCallbackOwners::adopt_all(const PythonCallbackOwners& other) {
+  reserve_all(other);
+  adopt_reserved(other);
 }
 
 void PythonCallbackOwners::clear() noexcept {
   // Release from a detached list: dropping a callable can re-enter this owner set.
   auto states = std::exchange(states_, {});
+  auto objects = std::exchange(objects_, {});
   for (const auto& state : states) {
     state->release();
   }
+  for (const auto& state : objects)
+    state->release();
 }
 
 int PythonCallbackOwners::traverse(visitproc visit, void* arg) const noexcept {
@@ -154,10 +194,16 @@ int PythonCallbackOwners::traverse(visitproc visit, void* arg) const noexcept {
       return result;
     }
   }
+  for (const auto& state : objects_) {
+    if (const int result = state->traverse(visit, arg); result != 0)
+      return result;
+  }
   return 0;
 }
 
 PythonCallbackOwners* python_callback_owners(nb::handle front, bool create) {
+  if (nb::isinstance<CallbackOwnersObject>(front))
+    return &nb::cast<CallbackOwnersObject&>(front).owners;
   const nb::dict attributes = nb::cast<nb::dict>(front.attr("__dict__"));
   if (attributes.contains(kCallbackOwnersAttribute)) {
     return &nb::cast<CallbackOwnersObject&>(attributes[kCallbackOwnersAttribute]).owners;
@@ -170,9 +216,28 @@ PythonCallbackOwners* python_callback_owners(nb::handle front, bool create) {
   return &nb::cast<CallbackOwnersObject&>(owners).owners;
 }
 
+nb::object make_python_object_carrier(nb::handle source, nb::handle fixed) {
+  nb::object result = nb::type<CallbackOwnersObject>()();
+  auto& owners = nb::cast<CallbackOwnersObject&>(result).owners;
+  if (source.is_valid() && !source.is_none())
+    owners.adopt_all(nb::cast<CallbackOwnersObject&>(source).owners);
+  if (fixed.is_valid() && !fixed.is_none()) {
+    auto state = std::make_shared<PythonObjectState>(fixed);
+    owners.reserve_objects(1U);
+    owners.adopt(state);
+  }
+  return result;
+}
+
+void adopt_python_object_carrier(nb::handle front, nb::handle carrier) {
+  python_callback_owners(front, true)->adopt_all(nb::cast<CallbackOwnersObject&>(carrier).owners);
+}
+
 void init_callback_ownership(nb::module_& module) {
-  nb::class_<CallbackOwnersObject>(
-      module, "_ConstructorCallbackOwners", nb::type_slots(callback_owners_slots.data()))
+  nb::class_<CallbackOwnersObject>(module,
+                                   "_ConstructorCallbackOwners",
+                                   nb::is_weak_referenceable(),
+                                   nb::type_slots(callback_owners_slots.data()))
       .def(nb::init<>());
 }
 

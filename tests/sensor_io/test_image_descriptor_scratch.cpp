@@ -39,6 +39,8 @@ schema::ImageT populated_image() {
   source.height = 8;
   source.encoding = schema::ImageEncoding_R8_G8_B8;
   source.color_space = schema::ColorSpace_REC2020_PQ;
+  source.color_range = schema::ColorRange_LIMITED;
+  source.chroma_location = schema::ChromaLocation_LEFT;
   source.significant_bits = 7;
   source.roi_offset_x = 3;
   source.roi_offset_y = 5;
@@ -82,6 +84,8 @@ TEST(ImageDescriptorScratch, CopiesEveryMetadataFieldWithoutAllocationOrTensorRe
   EXPECT_EQ(image.height, 8);
   EXPECT_EQ(image.encoding, source.encoding);
   EXPECT_EQ(image.color_space, source.color_space);
+  EXPECT_EQ(image.color_range, source.color_range);
+  EXPECT_EQ(image.chroma_location, source.chroma_location);
   EXPECT_EQ(image.significant_bits, 7U);
   EXPECT_EQ(image.roi_offset_x, 3);
   EXPECT_EQ(image.roi_offset_y, 5);
@@ -124,7 +128,9 @@ TEST(ImageDescriptorScratch, OptionalTransitionsResetAndMovesPreservePreparedCap
       valid = other->copy_metadata_from(absent_header).has_value() && valid;
       valid = !other->image().header && other->image().plane_layouts.empty() && valid;
       other->reset();
-      valid = !other->image().header && other->image().width == 0 && valid;
+      valid = !other->image().header && other->image().width == 0 &&
+              other->image().color_range == schema::ColorRange_UNSPECIFIED &&
+              other->image().chroma_location == schema::ChromaLocation_UNSPECIFIED && valid;
       valid = other->copy_metadata_from(source).has_value() && valid;
       valid = other->image().header.get() == header &&
               other->image().header->stamp.get() == stamp && !other->image().data && valid;

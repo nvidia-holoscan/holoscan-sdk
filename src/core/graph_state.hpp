@@ -28,6 +28,7 @@
 namespace holoscan::detail {
 
 class GraphMutationRollback;
+struct ResourceDeclarationDescriptor;
 
 enum class CompositionState : std::uint8_t {
   kUncomposed,
@@ -67,6 +68,7 @@ struct OperatorStorage {
   VertexId vertex{};
   std::vector<GraphPortId> ports;
   OperatorRef plan_ref{};
+  std::vector<std::shared_ptr<const ResourceDeclarationDescriptor>> resource_bindings;
 };
 
 struct ExternalTopicStorage {
@@ -88,6 +90,8 @@ struct EmbeddedOperatorMapping {
   VertexId vertex{};
   std::shared_ptr<OperatorFactoryBase> factory;
   std::shared_ptr<const ParameterInputEvidenceState> parameter_input_evidence;
+  std::shared_ptr<const void> authoring_registration;
+  std::vector<std::shared_ptr<const ResourceDeclarationDescriptor>> resource_bindings;
 };
 
 struct EmbeddedGraphStorage {

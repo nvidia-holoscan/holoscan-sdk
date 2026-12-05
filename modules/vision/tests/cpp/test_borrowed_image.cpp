@@ -13,6 +13,7 @@
 #include <memory>
 #include <new>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include <holoscan/core/compile.hpp>
@@ -25,16 +26,19 @@
 #include <holoscan/sensor_io/image_descriptor_scratch.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
 #include <holoscan/time/realtime_clock.hpp>
+#include <holoscan/vision/color_space_converter_op.hpp>
 #include <holoscan/vision/convert_to_op.hpp>
 #include <holoscan/vision/copy_make_border_op.hpp>
 #include <holoscan/vision/custom_crop_op.hpp>
 #include <holoscan/vision/normalize_op.hpp>
+#include <holoscan/vision/pixel_format_converter_op.hpp>
 #include <holoscan/vision/reformat_op.hpp>
 #include <holoscan/vision/remap_op.hpp>
 #include <holoscan/vision/resize_op.hpp>
 
 #include "common/allocation_counter.hpp"
 #include "common/cuda_test_utils.hpp"
+#include "operator_test_fixture.hpp"
 
 namespace holoscan::vision {
 namespace {
@@ -62,6 +66,10 @@ void check_start_retry() {
   for (std::size_t fail_after = 0; fail_after <= scratch_allocations; ++fail_after) {
     SCOPED_TRACE(fail_after);
     Op operation;
+    if constexpr (std::is_same_v<Op, ColorSpaceConverterOp>) {
+      test::SyntheticOperatorFixture fixture{operation};
+      ASSERT_TRUE(fixture.bind_initial_params({.output_color_space = schema::ColorSpace_SRGB}));
+    }
     bool failed = false;
     ErrorCode code = ErrorCode::kFailure;
     {
@@ -101,13 +109,15 @@ TEST(VisionBorrowedImage, EveryImageOperatorRetriesPartialStartAndReusesPrepared
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
   check_start_retry<ResizeOp>();
   check_start_retry<ConvertToOp>();
+  check_start_retry<PixelFormatConverterOp>();
+  check_start_retry<ColorSpaceConverterOp>();
   check_start_retry<CopyMakeBorderOp>();
   check_start_retry<CustomCropOp>();
   check_start_retry<NormalizeOp>();
   check_start_retry<ReformatOp>();
   check_start_retry<RemapOp>();
   // BayerDemosaicOp is deliberately not exercised by check_start_retry<Op>(): unlike the other
-  // seven Image operators, its start() has no CV-CUDA operation to construct after preparing the
+  // Image operators, its start() has no CV-CUDA operation to construct after preparing the
   // scratch (NPP's Bayer kernels are stateless free functions), so there is no "first allocation
   // after scratch preparation" for the fail_after == scratch_allocations case to fail. Its own
   // scratch-creation failure path is exercised indirectly by every BayerDemosaicOpValidation case,

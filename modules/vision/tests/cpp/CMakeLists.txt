@@ -13,6 +13,10 @@ endif()
 get_target_property(_holoscan_vision_source_dir vision SOURCE_DIR)
 
 add_executable(holoscan_vision_tests
+    test_conversion_backend.cpp
+    test_conversion_pipeline.cpp
+    test_pixel_conversion.cpp
+    test_color_conversion.cpp
     test_capacity_api.cpp
     test_operator_catalog.cpp
     test_pipeline.cpp

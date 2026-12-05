@@ -706,7 +706,6 @@ LifecyclePlanLowering lower_lifecycle_plan(
       if (!graph) {
         append_lifecycle_graph_diagnostic(result, graph.error());
       } else {
-        // REQ: COMPILE-008
         append_checkpoints(*graph, plan_generation, result);
         append_dependencies(lowered->input, plan_generation, result);
       }

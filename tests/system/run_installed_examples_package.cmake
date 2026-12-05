@@ -92,6 +92,16 @@ set(sdk_build_command
         descriptor_tensor_external_topic_client
         config_file
 )
+if(HOLOSCAN_READINESS_EXAMPLES_ENABLED)
+    list(APPEND sdk_build_command
+        fd_wait_modes condition_modes configured_capture callback_notifications pipe_burst_test)
+    if(HOLOSCAN_PYTHON_COMPONENT_ENABLED)
+        list(APPEND sdk_build_command readiness_demo_native)
+    endif()
+endif()
+if(HOLOSCAN_RDMA_EXAMPLES_ENABLED)
+    list(APPEND sdk_build_command rdma_admission)
+endif()
 if(HOLOSCAN_TESTING_COMPONENT_ENABLED)
     list(APPEND sdk_build_command
         operator_testing operator_testing_tensor operator_testing_image operator_testing_device
@@ -117,6 +127,16 @@ if(NOT sdk_build_result EQUAL 0)
     message(FATAL_ERROR "Failed to build SDK targets required by the installed examples")
 endif()
 
+# The fetched nanobind source has no package-version file. Prepare its genuine upstream
+# installation for the standalone project's versioned find, without changing SDK install rules.
+if(HOLOSCAN_READINESS_EXAMPLES_ENABLED AND HOLOSCAN_PYTHON_COMPONENT_ENABLED)
+    include("${CMAKE_CURRENT_LIST_DIR}/../cmake/prepare_nanobind_package.cmake")
+    holoscan_prepare_test_nanobind(HOLOSCAN_NANOBIND_DIR
+        "${HOLOSCAN_NANOBIND_SOURCE_DIR}"
+        "${HOLOSCAN_EXAMPLES_WORK_DIR}/nanobind-dependency"
+        "${HOLOSCAN_GENERATOR}")
+endif()
+
 # Seed the explicit build-target output with a stale graph ID. The component installer must ignore
 # this tree, generate a fresh bundle from the already-built executable, and install only that bundle.
 set(sdk_artifact_output
@@ -138,6 +158,15 @@ set(installed_example_components
     holoscan-config
     holoscan-config-io
 )
+if(HOLOSCAN_READINESS_EXAMPLES_ENABLED)
+    list(APPEND installed_example_components holoscan-essential holoscan-essential-examples)
+    if(HOLOSCAN_PYTHON_COMPONENT_ENABLED)
+        list(APPEND installed_example_components holoscan-essential-python_libs)
+    endif()
+endif()
+if(HOLOSCAN_RDMA_EXAMPLES_ENABLED)
+    list(APPEND installed_example_components holoscan-rdma-readiness holoscan-rdma-readiness-examples)
+endif()
 if(HOLOSCAN_TESTING_COMPONENT_ENABLED)
     list(APPEND installed_example_components holoscan-testing holoscan-testing-examples)
 endif()
@@ -656,7 +685,6 @@ set(configure_command
     "-DCMAKE_INSTALL_DATADIR:STRING=${custom_examples_data_dir}"
     "-DBUILD_TESTING:BOOL=ON"
     "-DHOLOSCAN_INSTALL_EXAMPLE_SOURCE:BOOL=OFF"
-    "-DHOLOSCAN_BUILD_PYTHON_EXAMPLES:BOOL=${HOLOSCAN_PYTHON_COMPONENT_ENABLED}"
 )
 if(DEFINED HOLOSCAN_CONSUMER_CACHE AND NOT HOLOSCAN_CONSUMER_CACHE STREQUAL "")
     list(APPEND configure_command -C "${HOLOSCAN_CONSUMER_CACHE}")
@@ -665,6 +693,11 @@ if(HOLOSCAN_PYTHON_COMPONENT_ENABLED)
     list(APPEND configure_command
         "-DPython3_EXECUTABLE:FILEPATH=${HOLOSCAN_PYTHON_EXECUTABLE}"
     )
+    if(HOLOSCAN_READINESS_EXAMPLES_ENABLED)
+        list(APPEND configure_command
+            "-DPython_EXECUTABLE:FILEPATH=${HOLOSCAN_PYTHON_EXECUTABLE}"
+            "-Dnanobind_DIR:PATH=${HOLOSCAN_NANOBIND_DIR}")
+    endif()
 endif()
 if(DEFINED HOLOSCAN_GENERATOR_PLATFORM AND NOT HOLOSCAN_GENERATOR_PLATFORM STREQUAL "")
     list(APPEND configure_command -A "${HOLOSCAN_GENERATOR_PLATFORM}")
@@ -707,13 +740,24 @@ if(DEFINED CMAKE_BUILD_TYPE AND NOT CMAKE_BUILD_TYPE STREQUAL "")
     list(APPEND configure_command "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}")
 endif()
 
-execute_process(
-    COMMAND ${configure_command}
-    RESULT_VARIABLE configure_result
-    TIMEOUT 300
-)
-if(NOT configure_result EQUAL 0)
-    message(FATAL_ERROR "Failed to configure the complete isolated installed examples tree")
+# Automatic defaults must remain automatic when the same installed project is configured again.
+foreach(configure_repeat RANGE 1 2)
+    execute_process(
+        COMMAND ${configure_command}
+        RESULT_VARIABLE configure_result
+        TIMEOUT 300
+    )
+    if(NOT configure_result EQUAL 0)
+        message(FATAL_ERROR "Failed to configure the complete isolated installed examples tree")
+    endif()
+    file(STRINGS "${examples_build_dir}/CMakeCache.txt" python_example_override
+        REGEX "^HOLOSCAN_BUILD_PYTHON_EXAMPLES:")
+    if(python_example_override)
+        message(FATAL_ERROR "Automatic Python example choice leaked into the consumer cache")
+    endif()
+endforeach()
+if(HOLOSCAN_READINESS_EXAMPLES_ENABLED)
+    include("${CMAKE_CURRENT_LIST_DIR}/check_installed_readiness_examples.cmake")
 endif()
 
 # An SDK that advertises Python support must reject an explicitly requested Python example when
@@ -925,6 +969,9 @@ if(HOLOSCAN_PYTHON_COMPONENT_ENABLED)
     list(APPEND installed_example_tests
         EXAMPLE_PYTHON_FIRST_PIPELINE_TEST
         EXAMPLE_PYTHON_COMPILE_AND_CHECK_TEST)
+endif()
+if(HOLOSCAN_READINESS_EXAMPLES_ENABLED)
+    list(APPEND installed_example_tests ${installed_readiness_tests})
 endif()
 # These smoke tests are not among the reference applications, but execute the experimental POD
 # example and any available descriptor-Tensor external-topic example from the relocated installed

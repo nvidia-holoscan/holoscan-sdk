@@ -17,7 +17,7 @@ multi-model dispatch manager.
 <Warning>
   `InferenceOp` and `InferenceOpParams`, declared in
   `<holoscan/operators/inference/inference.hpp>`, are the public, supported API
-  of this module in Holoscan SDK 5.0. The HoloInfer library beneath the operator
+  of this module. The HoloInfer library beneath the operator
   is internal: the `holoinfer` libraries and utility headers that install with
   the module carry no source or ABI compatibility promise, and they may change
   in any release. Write applications against the operator.
@@ -86,9 +86,29 @@ The `allocator` field cannot be populated from YAML; assign it in code after
 loading when a non-default allocator is required. Both loaders report a
 missing required key with `std::runtime_error`.
 
+## Discover and process boundaries
+
+`InferenceOp` binds its output element types, ranks, and any static byte spans
+when it loads the model during Discover. The Discover barrier proves connected
+Tensor requirements before allocation. Loading or binding failures fail startup
+at that stage; an Allocate-only restart retains the loaded models, including
+when its candidate rolls back.
+
+Discover bindings are process-local. An `InferenceOp` output may cross a process
+boundary when its setup envelope proves the remote consumer's requirements.
+If the envelope leaves required evidence unstated, compilation follows
+`missing_tensor_evidence`: Warn with `PORT_CONTRACT_RELAXED` through SDK 5.2,
+or rejection under explicit Reject and the SDK 5.3 default. No remote Discover
+obligation is recorded, and placing a preserving relay in the consumer's process
+does not carry the producer's bindings across that boundary. State the necessary
+setup promises or application assertions; colocate the operators only when the
+consumer must rely on process-local Discover evidence. A remote consumer that
+binds its own requirement at Discover remains unsupported and reports
+`PORT_CONTRACT_LIFECYCLE_CROSS_PROCESS_UNSUPPORTED`.
+
 ## Dispatch selection
 
-At `start()` the operator inspects its configuration and selects one of seven
+During Discover the operator loads its models, inspects its configuration, and selects one of seven
 dispatch kinds. There is no user-facing opt-in; the fast paths apply
 automatically when every model uses the `trt` backend, inputs are
 device-resident, and no model's output feeds another model's input:
@@ -107,9 +127,9 @@ When a configuration is unsafe for the requested path, the operator degrades
 one rung at a time and logs a `fallback triggered — <REASON>` warning that
 names the requested and selected paths and suggests a fix. Configuration-time
 rungs include a stream pool smaller than the model count (demote to
-sequential), chained models or host inputs (use `kStandard`), and
-dynamic-shape parallel dispatch with CUDA Graphs but no green-context pool
-(serialize). One runtime rung swaps a blocking-mode pool stream for a
+sequential), chained models, host inputs, or host model outputs with more
+than one model (use `kStandard`), and dynamic-shape parallel dispatch with
+CUDA Graphs but no green-context pool (serialize). One runtime rung swaps a blocking-mode pool stream for a
 non-blocking one when CUDA Graphs require it.
 
 <Tip>

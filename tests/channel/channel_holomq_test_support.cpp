@@ -15,7 +15,11 @@
 #include <utility>
 
 #include <cuda.h>
+#include "support/subprocess.hpp"
+
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 namespace holoscan::channel_test {
 namespace {
@@ -23,12 +27,17 @@ namespace {
 std::string make_holomq_socket_path(const std::string& prefix) {
   static std::atomic<std::uint64_t> next_socket_id{0U};
   const std::uint64_t socket_id = next_socket_id.fetch_add(1U, std::memory_order_relaxed);
-  return "/tmp/" + prefix + "_" + std::to_string(static_cast<long long>(::getpid())) + "_" +
+  return "/tmp/" + prefix + "_" +
+         std::to_string(static_cast<long long>(holoscan::test::subprocess::process_id())) + "_" +
          std::to_string(socket_id) + ".sock";
 }
 
 void cleanup_holomq_socket_path(const std::string& socket_path) noexcept {
+#if defined(_WIN32)
+  static_cast<void>(socket_path);
+#else
   static_cast<void>(::unlink(socket_path.c_str()));
+#endif
 }
 
 }  // namespace

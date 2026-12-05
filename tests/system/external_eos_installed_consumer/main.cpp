@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <iostream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -59,7 +60,24 @@ struct ClientState {
   bool session_returned{};
   bool client_finished{};
   bool succeeded{};
+  std::string_view stage{"connection"};
 };
+
+[[nodiscard]] std::string_view termination_name(holoscan::RunTermination termination) {
+  switch (termination) {
+    case holoscan::RunTermination::kRunning:
+      return "kRunning";
+    case holoscan::RunTermination::kCompleted:
+      return "kCompleted";
+    case holoscan::RunTermination::kRequestedCompleted:
+      return "kRequestedCompleted";
+    case holoscan::RunTermination::kStopped:
+      return "kStopped";
+    case holoscan::RunTermination::kFailed:
+      return "kFailed";
+  }
+  return "unknown";
+}
 
 [[nodiscard]] std::string unique_endpoint_name(std::string_view stem) {
   static std::atomic<std::uint64_t> ordinal{};
@@ -98,9 +116,16 @@ struct ClientState {
 }
 
 template <typename Publisher, typename Subscriber>
-[[nodiscard]] bool wait_for_connection(Publisher& publisher, Subscriber& subscriber) {
+[[nodiscard]] bool wait_for_connection(Publisher& publisher, Subscriber& subscriber,
+                                       ClientState& state) {
   const auto deadline = std::chrono::steady_clock::now() + 10s;
   while (std::chrono::steady_clock::now() < deadline) {
+    {
+      const std::lock_guard lock{state.mutex};
+      if (state.session_returned) {
+        return false;
+      }
+    }
     auto publisher_updated = publisher.update_connections();
     auto subscriber_updated = subscriber.has_samples();
     if (!publisher_updated || !subscriber_updated) {
@@ -128,9 +153,13 @@ template <typename Subscriber>
   return Result{holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kTimeout})};
 }
 
-[[nodiscard]] bool run_once(const InstalledEosPlan& installed, std::uint32_t value) {
+[[nodiscard]] bool run_once(const InstalledEosPlan& installed, std::uint32_t value,
+                            std::uint32_t generation) {
+  const auto started = std::chrono::steady_clock::now();
   auto runtime = holoscan::ChannelRuntime::create();
   if (!runtime) {
+    std::cerr << "external EOS generation=" << generation
+              << " client runtime setup failed: " << runtime.error().message << '\n';
     return false;
   }
   auto publisher = runtime->create_publisher<std::uint32_t>(installed.plan.endpoint_catalog(),
@@ -138,6 +167,9 @@ template <typename Subscriber>
   auto subscriber = runtime->create_subscriber<std::uint32_t>(installed.plan.endpoint_catalog(),
                                                               installed.export_name);
   if (!publisher || !subscriber) {
+    std::cerr << "external EOS generation=" << generation << " client endpoint setup failed: "
+              << (publisher ? "publisher ok" : publisher.error().message) << "; "
+              << (subscriber ? "subscriber ok" : subscriber.error().message) << '\n';
     return false;
   }
 
@@ -146,31 +178,38 @@ template <typename Subscriber>
                       subscriber = std::move(*subscriber),
                       value,
                       &state]() mutable {
-    bool succeeded = wait_for_connection(publisher, subscriber);
+    std::string_view stage{"connection"};
+    bool succeeded = wait_for_connection(publisher, subscriber, state);
     if (succeeded) {
+      stage = "emit and producer close";
       auto emitted = publisher.emit(value);
       auto producer_closed = publisher.close();
       succeeded = emitted && producer_closed;
     }
     if (succeeded) {
+      stage = "receive value";
       auto received = receive_until(subscriber);
       succeeded = received && received->data == value;
     }
     if (succeeded) {
+      stage = "receive EOS";
       auto remote_end_of_stream = receive_until(subscriber);
       succeeded = !remote_end_of_stream &&
                   remote_end_of_stream.error().code == holoscan::ErrorCode::kClosed;
     }
     if (succeeded) {
+      stage = "session completion";
       std::unique_lock lock{state.mutex};
       succeeded = state.ready.wait_for(lock, 10s, [&state] { return state.session_returned; });
     }
     if (succeeded) {
+      stage = "subscriber close";
       succeeded = static_cast<bool>(subscriber.close());
     }
     {
       const std::lock_guard lock{state.mutex};
       state.succeeded = succeeded;
+      state.stage = stage;
       state.client_finished = true;
     }
     state.ready.notify_all();
@@ -190,6 +229,22 @@ template <typename Subscriber>
   }
   session.wait();
   const holoscan::RunTermination termination = session.termination();
+  if (termination != holoscan::RunTermination::kCompleted || !session.diagnostics().empty() ||
+      !completed_before_deadline) {
+    // Report the runtime outcome before joining a client still inside its connection deadline.
+    std::cerr << "external EOS generation=" << generation
+              << " runtime outcome before client join: termination="
+              << termination_name(termination)
+              << " completed_before_deadline=" << completed_before_deadline << " elapsed_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - started)
+                     .count()
+              << '\n';
+    const auto report = holoscan::format_diagnostics(session.diagnostics(), installed.plan.graph());
+    if (!report.empty()) {
+      std::cerr << report << '\n';
+    }
+  }
   {
     const std::lock_guard lock{state.mutex};
     state.session_returned = true;
@@ -200,6 +255,10 @@ template <typename Subscriber>
   {
     const std::lock_guard lock{state.mutex};
     client_succeeded = state.client_finished && state.succeeded;
+    if (!client_succeeded) {
+      std::cerr << "external EOS generation=" << generation << " client failed at " << state.stage
+                << '\n';
+    }
   }
   return completed_before_deadline && termination == holoscan::RunTermination::kCompleted &&
          session.diagnostics().empty() && client_succeeded;
@@ -216,7 +275,7 @@ int main() {
     return 1;
   }
   InstalledExternalEosForwarder::compute_calls.store(0U, std::memory_order_relaxed);
-  if (!run_once(installed, 17U) || !run_once(installed, 29U)) {
+  if (!run_once(installed, 17U, 1U) || !run_once(installed, 29U, 2U)) {
     return 2;
   }
   return InstalledExternalEosForwarder::compute_calls.load(std::memory_order_relaxed) == 2U ? 0 : 3;

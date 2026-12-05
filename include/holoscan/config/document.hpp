@@ -484,7 +484,8 @@ class HOLOSCAN_CONFIG_EXPORT ConfigValue {
   friend class Document;
   friend class Edit;
   friend class ConfigIoAccess;
-  friend ConfigResult<ConfigValue> try_merge_config_values(const ConfigValue&, const ConfigValue&);
+  friend HOLOSCAN_CONFIG_EXPORT ConfigResult<ConfigValue> try_merge_config_values(
+      const ConfigValue&, const ConfigValue&);
 };
 
 /// @brief Describe one key/value input to checked object construction.
@@ -598,8 +599,8 @@ class HOLOSCAN_CONFIG_EXPORT ConfigView {
 
   friend class ConfigValue;
   friend class Document;
-  friend ConfigResult<std::vector<std::byte>> try_encode_semantic_value_v1(ConfigView,
-                                                                           SemanticEncodeOptions);
+  friend HOLOSCAN_CONFIG_EXPORT ConfigResult<std::vector<std::byte>> try_encode_semantic_value_v1(
+      ConfigView, SemanticEncodeOptions);
 };
 
 /// @brief Own an RFC 6901 JSON Pointer path.

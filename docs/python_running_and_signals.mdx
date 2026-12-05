@@ -32,12 +32,18 @@ if session.termination is not hs.RunTermination.STOPPED:
 ```
 
 `request_stop()` is thread-safe, nonblocking, and idempotent. It requests ordinary cooperative
-cleanup; it does not wait. `wait()` returns `True` after the session reaches terminal state, or
-`False` when its timeout expires. A successful wait does not request stop.
+cleanup; it does not wait. A finite `wait(timeout=...)` returns `True` for terminal observation,
+which can precede physical joining; `False` means its observation deadline expired. Unbounded
+`wait()` finishes joining. None of these waits requests stop. Releasing the GIL during a synchronous
+wait allows other Python threads to run, but still blocks the calling event loop.
 
-Exiting the context manager requests stop and waits even when the body raises. If a session loses
-its last Python reference elsewhere, cleanup is delegated to ordinary thread context rather than
-performed from a runtime callback.
+Exiting the synchronous context manager requests stop and waits even when the body raises. Implicit
+destruction on a running event loop or in a Runtime callback delegates cleanup to ordinary thread
+context and retains callback owners until joining finishes. This also applies to sessions created
+outside asyncio and never awaited. Destruction warns with `ResourceWarning` about an unclosed running
+session where Python calls are safe; warning failures do not prevent cleanup. Prefer explicit scoped
+ownership so completion remains observable. Synchronous `close()` and context exit still block the
+calling thread, including an event loop thread.
 
 ## Understand Ctrl-C and the GIL
 
@@ -102,6 +108,57 @@ if session.termination is hs.RunTermination.FAILED:
 
 Prefer `run_async()` for recurring graphs or applications that need responsive Python-side stop
 control.
+
+## asyncio ownership and passive waits
+
+`hs.run_async` starts a normal native session; it is not a coroutine. Own that session with
+`async with` and await `session.wait_async(timeout=...)` from one open event loop. After that loop
+closes, another loop can observe the same native completion; an open but stopped loop retains
+ownership. A passive timeout or
+cancelled waiter leaves the run active. Each waiter's cancellation is independent. `True` means
+cleanup and joining are complete, even if `session.termination` is `FAILED`; failure diagnostics
+remain inspectable rather than automatically raised.
+
+Async attachment failures preserve the native completion for a later attempt. A custom loop that
+persistently rejects `remove_reader` cannot recover a partially installed reader until that loop
+closes; use a loop with working reader registration and removal.
+
+Owning async-context exit requests stop and finishes cleanup before returning or propagating
+cancellation, including cancellation repeated during exit. It yields the event loop while native
+joining and hosted callbacks finish. The bounded `examples/external_readiness/async_readiness.py`
+demonstration verifies event-loop heartbeats during a coordinated Stop callback, passive-wait
+cancellation, fresh bindings and Operators on Plan reuse, and finite `channel.aio` output delivery.
+
+Terminal observation and joining are separate boundaries. If a run has frozen its outcome while
+the join owner is still finishing, `session.wait(timeout=0)` can return `True` while
+`session.is_joined` is `False` and `await session.wait_async(timeout=0)` returns `False`. Zero waits
+attach completion observation and allow native joining to progress. Await again to obtain the
+cleanup guarantee. The read-only `is_joined` property only samples full join; it does not start a
+join, reclaim Python callback roots, or retrieve a cached completion error.
+A fully joined failed run instead yields async `True` with `termination == FAILED` and nonempty
+diagnostics. Native completion errors, including a completion's own `TimeoutError`, still raise on
+async waits and owning exit, even after the join flag is set. Do not turn either distinction into a
+success test.
+
+## Reuse and interpreter shutdown
+
+Normal runs, stop/join, and either kind of context exit leave the graph and Plan reusable. Each
+new run reconstructs Operators and consumes fresh `RunBindings`. Holoscan's interpreter exit
+handler is a terminal process boundary: it closes admission on existing and fresh Plans, settles
+starts already admitted, stops and joins process-owned runs, and only then safely releases retained
+Python state. A later atexit handler cannot start another run. A fork child must not join or release
+inherited parent runs; create and own new child resources instead.
+
+If shutdown takes more than five seconds, native progress messages report outstanding admitted
+starts or each run still awaiting cleanup. Reports identify the active lifecycle stage or resource
+factory operation when that metadata is available. They repeat at a five-second observation cadence;
+this interval does not limit cleanup or permit releasing live callbacks. A message saying
+"join pending; no active tracked lifecycle/provider stage" can also occur while compute or thread
+teardown is still running. It does not describe compute activity. Missing progress metadata or a
+reporting failure does not change the full-join requirement.
+
+See [External readiness](/holoscan/sdk-user-guide/building-operators/external-readiness#own-a-run-from-asyncio)
+for native device observation versus asyncio output-sample consumption.
 
 ## Recap
 

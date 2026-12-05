@@ -34,6 +34,44 @@ def first_pipeline_graph():
 
 
 # REQ: PY-API-004
+def test_named_partition_iteration_and_lookup_outlive_authoring_graph():
+    """Resolve distinct named partitions and retain their members after Graph retirement."""
+    # Key setup: two authored partitions cover different members of one pipeline.
+    #
+    #   [source] --uint32--> [doubler --uint32--> sink]
+    graph = hs.Graph("named-partition-lookup", default_clock=hs.RealtimeClock)
+    source = graph.op(COUNTER, "source", limit=10)
+    doubler = graph.op(DOUBLER, "doubler")
+    sink = graph.op(SINK, "sink")
+    graph.add_flow(source.out, doubler["in"], queue_depth=4)
+    graph.add_flow(doubler.out, sink["in"], queue_depth=4)
+    graph.partition("producer").add(source)
+    graph.partition("processing").add(doubler, sink)
+    plan = hs.compile(graph)
+    assert plan.ok, plan.json()
+    partitions = plan.partitions
+    producer = partitions.lookup_named("producer")
+    processing = partitions.lookup_named("processing")
+    # Key assertion: names, membership lookup, and iteration agree for both distinct rows.
+    assert producer.operator_paths == ["source"]
+    assert set(processing.operator_paths) == {"doubler", "sink"}
+    assert partitions.of(source).operator_paths == producer.operator_paths
+    assert partitions.of(doubler).operator_paths == processing.operator_paths
+    assert partitions.of(sink).operator_paths == processing.operator_paths
+    expected = [partition.operator_paths for partition in partitions]
+    assert len(expected) == 2
+    assert sorted(expected) == sorted([producer.operator_paths, processing.operator_paths])
+    with pytest.raises(hs.errors.NotFoundError):
+        partitions.lookup_named("missing-pipeline")
+    del graph, source, doubler, sink
+    gc.collect()
+    assert producer.operator_paths == ["source"]
+    assert partitions.lookup_named("producer").operator_paths == producer.operator_paths
+    assert partitions.lookup_named("processing").operator_paths == processing.operator_paths
+    assert [partition.operator_paths for partition in partitions] == expected
+
+
+# REQ: PY-API-004
 def test_plan_matches_independently_authored_cpp_and_outlives_graph():
     # Key setup: Compile the canonical pipeline and retain its plan beyond graph lifetime.
     #
@@ -112,10 +150,11 @@ def test_partition_lookup_preserves_operator_graph_identity_and_generation():
 
 # REQ: PY-API-004
 def test_rejected_plan_exposes_complete_diagnostics_and_compile_error():
-    # Key setup: Compile a clock-triggered source without a default clock.
+    # Key setup: Keep a clock declaration unselected so the compiler cannot choose a default.
     #
     #   source
     graph = hs.Graph("missing-clock")
+    graph.add_clock(hs.RealtimeClock, "unselected")
     graph.op(COUNTER, "source")
 
     plan = hs.compile(graph)
@@ -276,3 +315,10 @@ def test_clean_plan_filters_diagnostics_and_options_are_value_objects():
 
     with pytest.raises(TypeError):
         hs.lifecycle.LifecycleTransactionOptions()
+
+
+def test_shipped_tensor_memory_derivation_disposition_alias():
+    assert (
+        hs.execution.TensorMemoryKindDerivationUpdateDisposition
+        is hs.execution.TensorFactDerivationUpdateDisposition
+    )

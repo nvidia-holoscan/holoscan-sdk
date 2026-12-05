@@ -20,7 +20,7 @@ void lower_external_channel_services(
     const RuntimePackageCapabilityView& package_capabilities,
     std::span<const VertexProcessPlacementPlanRecord> process_placements,
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets,
-    std::span<const ExecutionPartitionRecord> execution_partitions,
-    PhysicalTopologyFacts& topology);
+    std::span<const ExecutionPartitionRecord> execution_partitions, PhysicalTopologyFacts& topology,
+    MissingEvidencePolicy missing_tensor_evidence);
 
 }  // namespace holoscan::detail

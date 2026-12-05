@@ -301,7 +301,7 @@ template <typename EntryT, typename RowT>
 
 }  // namespace
 
-class AuthoringRegistry::Impl {
+class AuthoringRegistryV6::Impl {
  public:
   struct OperatorEntry {
     explicit OperatorEntry(RegisteredOperatorType candidate)
@@ -747,6 +747,37 @@ OpaquePortConfigurator& OpaquePortConfigurator::diagnostic_alias(std::string_vie
   return *this;
 }
 
+OpaquePortConfigurator& OpaquePortConfigurator::expects_tensor(const TensorInputSpec& spec) {
+  if (direction_ != PortDirection::kInput) {
+    throw RuntimeError{
+        Error{ErrorCode::kInvalidArgument, "GRAPH_PORT_CONFIGURATOR_DIRECTION_MISMATCH"}};
+  }
+  apply_graph_configuration(holoscan::detail::graph_configure_input_tensor_spec(
+      require_live_state(), port_, port_handle_identity_.get(), spec));
+  return *this;
+}
+
+OpaquePortConfigurator& OpaquePortConfigurator::produces_tensor(const TensorOutputSpec& spec) {
+  if (direction_ != PortDirection::kOutput) {
+    throw RuntimeError{
+        Error{ErrorCode::kInvalidArgument, "GRAPH_PORT_CONFIGURATOR_DIRECTION_MISMATCH"}};
+  }
+  apply_graph_configuration(holoscan::detail::graph_configure_output_tensor_spec(
+      require_live_state(), port_, port_handle_identity_.get(), spec));
+  return *this;
+}
+
+OpaquePortConfigurator& OpaquePortConfigurator::produces_field(
+    const holoscan::detail::AuthoredSchemaFieldConstraint& field) {
+  if (direction_ != PortDirection::kOutput) {
+    throw RuntimeError{
+        Error{ErrorCode::kInvalidArgument, "GRAPH_PORT_CONFIGURATOR_DIRECTION_MISMATCH"}};
+  }
+  apply_graph_configuration(holoscan::detail::graph_configure_output_field(
+      require_live_state(), port_, port_handle_identity_.get(), field));
+  return *this;
+}
+
 bool OpaqueFlowRef::graph_valid() const noexcept {
   auto state = state_.lock();
   return state &&
@@ -791,7 +822,7 @@ OpaqueFlowRef& OpaqueFlowRef::max_inflight_samples(std::uint32_t count) {
       require_graph_state(state_, "GRAPH_HANDLE_INVALID"), edge_, handle_identity_.get(), count));
   return *this;
 }
-AuthoringRegistry::AuthoringRegistry() : impl_(std::make_unique<Impl>()) {
+AuthoringRegistryV6::AuthoringRegistryV6() : impl_(std::make_unique<Impl>()) {
   // Core owns the built-in callback type's stable name in every registry from the start, so no
   // provider row can claim it first and callback-row admission never depends on import order.
   const ConstructorHandleDescriptor& callback = callback_handle_type().descriptor();
@@ -820,10 +851,10 @@ AuthoringRegistry::AuthoringRegistry() : impl_(std::make_unique<Impl>()) {
   add_clock(detail::make_registered_clock<SyntheticClock>("holoscan.SyntheticClock"));
 }
 
-AuthoringRegistry::~AuthoringRegistry() = default;
+AuthoringRegistryV6::~AuthoringRegistryV6() = default;
 
-void AuthoringRegistry::record_automatic_registration_failure(
-    AuthoringRegistry* registry) noexcept {
+void AuthoringRegistryV6::record_automatic_registration_failure(
+    AuthoringRegistryV6* registry) noexcept {
   if (registry == nullptr) {
     process_automatic_registration_failure_latch().store(true, std::memory_order_relaxed);
     return;
@@ -833,7 +864,7 @@ void AuthoringRegistry::record_automatic_registration_failure(
 
 // Keep the callback inventory as one auditable linear validation sequence.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-expected<void, Error> AuthoringRegistry::register_operator(RegisteredOperatorType row) {
+expected<void, Error> AuthoringRegistryV6::register_operator(RegisteredOperatorType row) {
   const std::string_view invalid_field = [&]() -> std::string_view {
     if (row.name.empty())
       return "name";
@@ -915,7 +946,7 @@ expected<void, Error> AuthoringRegistry::register_operator(RegisteredOperatorTyp
 }
 
 expected<std::reference_wrapper<const ConstructorHandleDescriptor>, Error>
-AuthoringRegistry::constructor_handle_type(std::string_view name) const {
+AuthoringRegistryV6::constructor_handle_type(std::string_view name) const {
   const std::lock_guard lock(impl_->mutex);
   const auto found = impl_->constructor_handle_types.find(name);
   if (found == impl_->constructor_handle_types.end()) {
@@ -924,7 +955,7 @@ AuthoringRegistry::constructor_handle_type(std::string_view name) const {
   return std::cref(*found->second);
 }
 
-expected<void, Error> AuthoringRegistry::register_graph(RegisteredGraphType row) {
+expected<void, Error> AuthoringRegistryV6::register_graph(RegisteredGraphType row) {
   if (row.name.empty() || row.param_type == nullptr || row.embed == nullptr ||
       row.embed_from_assignments == nullptr || row.ports == nullptr ||
       !valid_parameter_introspection(row)) {
@@ -1053,7 +1084,7 @@ expected<RegisteredOperatorAddition, Error> add_registered_operator(
   return std::move(*context.result);
 }
 
-expected<void, Error> AuthoringRegistry::register_payload(RegisteredPayloadType row) {
+expected<void, Error> AuthoringRegistryV6::register_payload(RegisteredPayloadType row) {
   const RegisteredChannelThunks* const channel = row.channel;
   if (row.name.empty() || row.bind_spec_input == nullptr || row.bind_spec_output == nullptr ||
       channel == nullptr || channel->create_publisher == nullptr ||
@@ -1107,7 +1138,7 @@ expected<void, Error> AuthoringRegistry::register_payload(RegisteredPayloadType 
   return {};
 }
 
-expected<void, Error> AuthoringRegistry::install_payload_facade(RegisteredPayloadType row) {
+expected<void, Error> AuthoringRegistryV6::install_payload_facade(RegisteredPayloadType row) {
   if (!row.generated_schema_facade || row.name.empty() || row.add_flow == nullptr ||
       row.export_input == nullptr || row.export_output == nullptr ||
       row.configure_input == nullptr || row.configure_output == nullptr ||
@@ -1157,7 +1188,7 @@ expected<void, Error> AuthoringRegistry::install_payload_facade(RegisteredPayloa
   return {};
 }
 
-expected<void, Error> AuthoringRegistry::register_clock(RegisteredClockType row) {
+expected<void, Error> AuthoringRegistryV6::register_clock(RegisteredClockType row) {
   if (row.name.empty() || row.add_to_graph == nullptr) {
     return make_unexpected(invalid_row("clock"));
   }
@@ -1170,7 +1201,7 @@ expected<void, Error> AuthoringRegistry::register_clock(RegisteredClockType row)
   return {};
 }
 
-bool AuthoringRegistry::register_operator_automatically(RegisteredOperatorType row) noexcept {
+bool AuthoringRegistryV6::register_operator_automatically(RegisteredOperatorType row) noexcept {
   try {
     auto result = register_operator(std::move(row));
     if (result) {
@@ -1192,7 +1223,7 @@ bool AuthoringRegistry::register_operator_automatically(RegisteredOperatorType r
   return false;
 }
 
-bool AuthoringRegistry::register_graph_automatically(RegisteredGraphType row) noexcept {
+bool AuthoringRegistryV6::register_graph_automatically(RegisteredGraphType row) noexcept {
   try {
     auto result = register_graph(std::move(row));
     if (result) {
@@ -1214,7 +1245,7 @@ bool AuthoringRegistry::register_graph_automatically(RegisteredGraphType row) no
   return false;
 }
 
-bool AuthoringRegistry::register_payload_automatically(RegisteredPayloadType row) noexcept {
+bool AuthoringRegistryV6::register_payload_automatically(RegisteredPayloadType row) noexcept {
   try {
     auto result = register_payload(std::move(row));
     if (result) {
@@ -1236,7 +1267,7 @@ bool AuthoringRegistry::register_payload_automatically(RegisteredPayloadType row
   return false;
 }
 
-bool AuthoringRegistry::install_payload_facade_automatically(RegisteredPayloadType row) noexcept {
+bool AuthoringRegistryV6::install_payload_facade_automatically(RegisteredPayloadType row) noexcept {
   try {
     auto result = install_payload_facade(std::move(row));
     if (result) {
@@ -1258,7 +1289,7 @@ bool AuthoringRegistry::install_payload_facade_automatically(RegisteredPayloadTy
   return false;
 }
 
-bool AuthoringRegistry::register_clock_automatically(RegisteredClockType row) noexcept {
+bool AuthoringRegistryV6::register_clock_automatically(RegisteredClockType row) noexcept {
   try {
     auto result = register_clock(std::move(row));
     if (result) {
@@ -1280,7 +1311,7 @@ bool AuthoringRegistry::register_clock_automatically(RegisteredClockType row) no
   return false;
 }
 
-expected<void, Error> AuthoringRegistry::registration_status() const {
+expected<void, Error> AuthoringRegistryV6::registration_status() const {
   const std::lock_guard lock(impl_->mutex);
   if (!impl_->registration_errors.empty()) {
     return make_unexpected(impl_->registration_errors.front());
@@ -1293,7 +1324,7 @@ expected<void, Error> AuthoringRegistry::registration_status() const {
 }
 
 expected<std::reference_wrapper<const RegisteredOperatorType>, Error>
-AuthoringRegistry::operator_type(std::string_view name) const {
+AuthoringRegistryV6::operator_type(std::string_view name) const {
   const std::lock_guard lock(impl_->mutex);
   const auto found = impl_->operators.find(name);
   if (found == impl_->operators.end()) {
@@ -1302,7 +1333,7 @@ AuthoringRegistry::operator_type(std::string_view name) const {
   return std::cref(found->second->row);
 }
 
-expected<std::reference_wrapper<const RegisteredGraphType>, Error> AuthoringRegistry::graph_type(
+expected<std::reference_wrapper<const RegisteredGraphType>, Error> AuthoringRegistryV6::graph_type(
     std::string_view name) const {
   const std::lock_guard lock(impl_->mutex);
   const auto found = impl_->graphs.find(name);
@@ -1313,7 +1344,7 @@ expected<std::reference_wrapper<const RegisteredGraphType>, Error> AuthoringRegi
 }
 
 expected<std::reference_wrapper<const RegisteredPayloadType>, Error>
-AuthoringRegistry::payload_type(std::string_view name) const {
+AuthoringRegistryV6::payload_type(std::string_view name) const {
   const std::lock_guard lock(impl_->mutex);
   const auto found = impl_->payloads.find(name);
   if (found == impl_->payloads.end()) {
@@ -1323,7 +1354,7 @@ AuthoringRegistry::payload_type(std::string_view name) const {
 }
 
 expected<std::reference_wrapper<const RegisteredPayloadType>, Error>
-AuthoringRegistry::payload_type(const PayloadIdentityRecord& identity) const {
+AuthoringRegistryV6::payload_type(const PayloadIdentityRecord& identity) const {
   const std::lock_guard lock(impl_->mutex);
   const auto found =
       std::find_if(impl_->payloads.begin(), impl_->payloads.end(), [&](const auto& candidate) {
@@ -1335,7 +1366,7 @@ AuthoringRegistry::payload_type(const PayloadIdentityRecord& identity) const {
   return std::cref(*found->second->row);
 }
 
-expected<std::reference_wrapper<const RegisteredClockType>, Error> AuthoringRegistry::clock_type(
+expected<std::reference_wrapper<const RegisteredClockType>, Error> AuthoringRegistryV6::clock_type(
     std::string_view name) const {
   const std::lock_guard lock(impl_->mutex);
   const auto found = impl_->clocks.find(name);
@@ -1345,18 +1376,18 @@ expected<std::reference_wrapper<const RegisteredClockType>, Error> AuthoringRegi
   return std::cref(found->second->row);
 }
 
-std::vector<std::reference_wrapper<const RegisteredOperatorType>> AuthoringRegistry::operators()
+std::vector<std::reference_wrapper<const RegisteredOperatorType>> AuthoringRegistryV6::operators()
     const {
   const std::lock_guard lock(impl_->mutex);
   return enumerate_rows<Impl::OperatorEntry, RegisteredOperatorType>(impl_->operators);
 }
 
-std::vector<std::reference_wrapper<const RegisteredGraphType>> AuthoringRegistry::graphs() const {
+std::vector<std::reference_wrapper<const RegisteredGraphType>> AuthoringRegistryV6::graphs() const {
   const std::lock_guard lock(impl_->mutex);
   return enumerate_rows<Impl::GraphEntry, RegisteredGraphType>(impl_->graphs);
 }
 
-std::vector<std::reference_wrapper<const RegisteredPayloadType>> AuthoringRegistry::payloads()
+std::vector<std::reference_wrapper<const RegisteredPayloadType>> AuthoringRegistryV6::payloads()
     const {
   const std::lock_guard lock(impl_->mutex);
   std::vector<std::reference_wrapper<const RegisteredPayloadType>> result;
@@ -1368,12 +1399,12 @@ std::vector<std::reference_wrapper<const RegisteredPayloadType>> AuthoringRegist
   return result;
 }
 
-std::vector<std::reference_wrapper<const RegisteredClockType>> AuthoringRegistry::clocks() const {
+std::vector<std::reference_wrapper<const RegisteredClockType>> AuthoringRegistryV6::clocks() const {
   const std::lock_guard lock(impl_->mutex);
   return enumerate_rows<Impl::ClockEntry, RegisteredClockType>(impl_->clocks);
 }
 
-expected<RegisteredOperatorDescription, Error> AuthoringRegistry::describe_operator(
+expected<RegisteredOperatorDescription, Error> AuthoringRegistryV6::describe_operator(
     std::string_view name) {
   RegisteredOperatorType row;
   {
@@ -1455,7 +1486,7 @@ expected<RegisteredOperatorDescription, Error> AuthoringRegistry::describe_opera
   return description.value_or(harvested);
 }
 
-expected<RegisteredGraphDescription, Error> AuthoringRegistry::describe_graph(
+expected<RegisteredGraphDescription, Error> AuthoringRegistryV6::describe_graph(
     std::string_view name) {
   RegisteredGraphType row;
   {
@@ -1513,8 +1544,8 @@ expected<RegisteredGraphDescription, Error> AuthoringRegistry::describe_graph(
   return found->second->description.value_or(harvested);
 }
 
-AuthoringRegistry& authoring_registry() {
-  static AuthoringRegistry registry;
+AuthoringRegistryV6& authoring_registry_v6() {
+  static AuthoringRegistryV6 registry;
   return registry;
 }
 

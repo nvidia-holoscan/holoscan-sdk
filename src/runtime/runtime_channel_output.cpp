@@ -12,12 +12,15 @@
 #include <thread>
 #include <utility>
 
+#include <fmt/format.h>
+
 #include <holoscan/profiler/nvtx3.hpp>
 
 #include "../channel/channel_common.hpp"
 #include "../channel/holomq_tensor.hpp"
 #include "../channel/payload_descriptor_wire.hpp"
 #include "../channel/pod_codec.hpp"
+#include "../core/schema_field_comparison.hpp"
 #include "runtime_channel_session_impl.hpp"
 #include "runtime_fixture_observation.hpp"
 
@@ -101,8 +104,7 @@ RuntimeChannelSession::Impl::ProcessLocalPublicationScope::
 void RuntimeChannelSession::Impl::ProcessLocalPublicationScope::accept(
     const std::uint32_t deliveries,
     const std::span<SubscriberState* const> activation_cut_subscribers,
-    const std::span<SubscriberState* const> emit_recipients,
-    const std::uint64_t publication_sequence) noexcept {
+    const std::span<SubscriberState* const> emit_recipients) noexcept {
   if (session_ != nullptr) {
     Impl* const session = session_;
     session_->record_process_local_publication(deliveries, activation_cut_subscribers);
@@ -111,8 +113,7 @@ void RuntimeChannelSession::Impl::ProcessLocalPublicationScope::accept(
     }
     finish();
     if (emit_admitted_) {
-      session->materialize_experimental_publication(
-          DrainScope::kRecipients, emit_recipients, publication_sequence);
+      session->admit_emit_recipients(DrainScope::kRecipients, emit_recipients);
     }
   }
 }
@@ -130,7 +131,7 @@ void RuntimeChannelSession::Impl::ProcessLocalPublicationScope::invalidate() noe
     }
     finish();
     if (emit_admitted_) {
-      session->materialize_experimental_publication(DrainScope::kInventory);
+      session->admit_emit_recipients(DrainScope::kInventory);
     }
   }
 }
@@ -200,6 +201,46 @@ RuntimeChannelSession::Impl::OutputState::classify_connection_refresh(
   return make_unexpected(Error{ErrorCode::kPublicationIndeterminate});
 }
 
+template <typename Probe>
+[[nodiscard]] RuntimeChannelSession::Impl::CrossLaneWait
+RuntimeChannelSession::Impl::bounded_cross_lane_wait(const Probe& probe) noexcept {
+  constexpr std::uint32_t kYieldAttempts = 64U;
+  constexpr std::chrono::microseconds kPollPeriod{20};
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::nanoseconds{RuntimeChannelBindingAccess::kGraphBlockingRetryBudgetNs};
+  for (std::uint32_t attempt = 0U;; ++attempt) {
+    if (cancel_requested_.load(std::memory_order_acquire) ||
+        terminal_error_.load(std::memory_order_acquire) != ErrorCode::kSuccess) {
+      return CrossLaneWait::kExpired;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return CrossLaneWait::kExpired;
+    }
+    // Checked after the budget, so only a wait that the stop actually ends counts as cancelled.
+    if (publication_stop_requested()) {
+      // An accepted stop closes callback admission, so the recipient may never retire again.
+      count_phase(phase_counters_, RuntimePhaseCounter::kChannelPublicationStopAborts);
+      channel_internal::note_publication_cancelled();
+      return CrossLaneWait::kStopped;
+    }
+    if (attempt < kYieldAttempts) {
+      std::this_thread::yield();
+    } else {
+      std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(deadline - now, kPollPeriod));
+    }
+    switch (probe()) {
+      case CrossLaneProbe::kReady:
+        return CrossLaneWait::kReady;
+      case CrossLaneProbe::kAbandon:
+        return CrossLaneWait::kExpired;
+      case CrossLaneProbe::kWait:
+        break;
+    }
+  }
+}
+
 [[nodiscard]] bool RuntimeChannelSession::Impl::wait_for_direct_capacity(
     SubscriberState& subscriber) noexcept {
   const auto has_capacity = [&]() noexcept {
@@ -210,45 +251,18 @@ RuntimeChannelSession::Impl::OutputState::classify_connection_refresh(
     return true;
   }
   count_phase(phase_counters_, RuntimePhaseCounter::kChannelDirectPublicationCapacityWaits);
-  // Yield briefly for a consumer that is already retiring, then poll at a short fixed period.
-  constexpr std::uint32_t kYieldAttempts = 64U;
-  constexpr std::chrono::microseconds kPollPeriod{20};
-  const auto deadline =
-      std::chrono::steady_clock::now() +
-      std::chrono::nanoseconds{RuntimeChannelBindingAccess::kGraphBlockingRetryBudgetNs};
-  for (std::uint32_t attempt = 0U;; ++attempt) {
-    if (cancel_requested_.load(std::memory_order_acquire) ||
-        terminal_error_.load(std::memory_order_acquire) != ErrorCode::kSuccess) {
-      break;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      break;
-    }
-    // Checked after the budget, so only a wait that the stop actually ends counts as cancelled.
-    if (publication_stop_requested()) {
-      // An accepted stop closes callback admission, so the consumer may never retire again.
-      count_phase(phase_counters_, RuntimePhaseCounter::kChannelPublicationStopAborts);
-      channel_internal::note_publication_cancelled();
-      return false;
-    }
-    if (attempt < kYieldAttempts) {
-      std::this_thread::yield();
-    } else {
-      std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(deadline - now, kPollPeriod));
-    }
-    if (has_capacity()) {
-      return true;
-    }
+  const CrossLaneWait waited = bounded_cross_lane_wait(
+      [&]() noexcept { return has_capacity() ? CrossLaneProbe::kReady : CrossLaneProbe::kWait; });
+  if (waited == CrossLaneWait::kExpired) {
+    count_phase(phase_counters_,
+                RuntimePhaseCounter::kChannelDirectPublicationCapacityWaitsExpired);
   }
-  count_phase(phase_counters_, RuntimePhaseCounter::kChannelDirectPublicationCapacityWaitsExpired);
-  return false;
+  return waited == CrossLaneWait::kReady;
 }
 
-// Keep credit scanning, same-lane refusal, and bounded cancellation polling together so a
-// wait never outlives its retry budget or treats a blocked recipient as able to make progress.
+// Keep credit scanning and same-lane refusal together so a wait never treats a blocked recipient
+// on the producer's lane as able to make progress.
 template <typename Endpoints>
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::await_publication_credits(
     const Endpoints& endpoints) noexcept {
   const auto first_without_credit = [&]() noexcept -> const SubscriberState* {
@@ -272,42 +286,15 @@ template <typename Endpoints>
   }
   count_phase(phase_counters_, RuntimePhaseCounter::kChannelPublicationCreditWaits);
   // A recipient on this producer's lane cannot retire while its producer waits.
-  if (blocked->credit_cross_lane && owner_progress_wake_enabled()) {
-    constexpr std::uint32_t kYieldAttempts = 64U;
-    constexpr std::chrono::microseconds kPollPeriod{20};
-    const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::nanoseconds{RuntimeChannelBindingAccess::kGraphBlockingRetryBudgetNs};
-    for (std::uint32_t attempt = 0U;; ++attempt) {
-      if (cancel_requested_.load(std::memory_order_acquire) ||
-          terminal_error_.load(std::memory_order_acquire) != ErrorCode::kSuccess) {
-        break;
-      }
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= deadline) {
-        break;
-      }
-      // Checked after the budget, so only a wait that the stop actually ends counts as cancelled.
-      if (publication_stop_requested()) {
-        // An accepted stop closes callback admission, so the recipient may never retire again.
-        count_phase(phase_counters_, RuntimePhaseCounter::kChannelPublicationStopAborts);
-        channel_internal::note_publication_cancelled();
-        break;
-      }
-      if (attempt < kYieldAttempts) {
-        std::this_thread::yield();
-      } else {
-        std::this_thread::sleep_for(
-            std::min<std::chrono::nanoseconds>(deadline - now, kPollPeriod));
-      }
-      blocked = first_without_credit();
-      if (blocked == nullptr) {
-        return {};
-      }
-      if (!blocked->credit_cross_lane) {
-        break;
-      }
-    }
+  if (blocked->blocking_cross_lane && owner_progress_wake_enabled() &&
+      bounded_cross_lane_wait([&]() noexcept {
+        blocked = first_without_credit();
+        if (blocked == nullptr) {
+          return CrossLaneProbe::kReady;
+        }
+        return blocked->blocking_cross_lane ? CrossLaneProbe::kWait : CrossLaneProbe::kAbandon;
+      }) == CrossLaneWait::kReady) {
+    return {};
   }
   count_phase(phase_counters_, RuntimePhaseCounter::kChannelPublicationCreditRejections);
   return make_unexpected(Error{ErrorCode::kBackpressured});
@@ -315,7 +302,7 @@ template <typename Endpoints>
 
 [[nodiscard]] bool RuntimeChannelSession::Impl::direct_recipient_has_capacity(
     SubscriberState& subscriber) noexcept {
-  if (subscriber.direct_cross_lane && owner_progress_wake_enabled()) {
+  if (subscriber.blocking_cross_lane && owner_progress_wake_enabled()) {
     return wait_for_direct_capacity(subscriber);
   }
   const std::scoped_lock lock{subscriber.mutex};
@@ -329,10 +316,12 @@ RuntimeChannelSession::Impl::OutputState::commit_direct_publication(
     RetainOperation&& retain) noexcept {
   // Wait before the store, which may consume a Tensor sample. An expired budget reports the same
   // pre-submit pressure the store would, with publication authority and the sequence retained.
-  if (subscriber.direct_cross_lane && state.session->owner_progress_wake_enabled() &&
+  if (subscriber.blocking_cross_lane && state.session->owner_progress_wake_enabled() &&
       !state.session->wait_for_direct_capacity(subscriber)) {
     return make_unexpected(Error{ErrorCode::kBackpressured});
   }
+  // The store and its owner wake are duplicated in store_direct_recipients(); keep them in step.
+  // A shared helper added a result copy to every direct publication.
   const bool capture_continuation = state.direct_continuation_capture;
   const bool signal_progress = state.session->owner_progress_wake_enabled();
   const bool observe_readiness = capture_continuation || signal_progress;
@@ -427,14 +416,9 @@ RuntimeChannelSession::Impl::OutputState::commit_direct_fanout_publication(
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::OutputState::emit_payload(
     std::span<const std::byte> payload, SampleMetadata metadata,
     const channel_internal::InlinePayloadEncoder* const encoder) noexcept {
-  if (!active) {
-    return make_unexpected(Error{ErrorCode::kStaleEndpoint});
-  }
-  if (emitted_this_activation == max_emits_per_activation) {
-    return make_unexpected(Error{ErrorCode::kResourceExhausted});
-  }
-  if (next_sequence == std::numeric_limits<std::uint64_t>::max()) {
-    return make_unexpected(Error{ErrorCode::kResourceExhausted});
+  if (const ErrorCode refused = emit_authority_refusal(*this); refused != ErrorCode::kSuccess)
+      [[unlikely]] {
+    return make_unexpected(Error{refused});
   }
   const bool direct_encode = encoder != nullptr;
   if ((direct_encode &&
@@ -443,14 +427,10 @@ RuntimeChannelSession::Impl::OutputState::commit_direct_fanout_publication(
         encoder->encode == nullptr || direct_subscriber != nullptr ||
         process_local_schema_identity || endpoints.size() != 1U)) ||
       (!direct_encode && payload.empty()) || payload.size() > type_ops->wire_capacity ||
-      (type_ops->codec_family == RuntimePayloadCodecFamily::kInlinePod &&
+      ((type_ops->codec_family == RuntimePayloadCodecFamily::kInlinePod ||
+        type_ops->codec_family == RuntimePayloadCodecFamily::kCustomPod) &&
        payload.size() != type_ops->wire_capacity)) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
-  }
-  if (type_ops->codec_family == RuntimePayloadCodecFamily::kCustomPod) {
-    if (payload.size() != type_ops->wire_capacity) {
-      return make_unexpected(Error{ErrorCode::kInvalidArgument});
-    }
   }
   std::span<const std::byte> process_local_schema_payload;
   if (process_local_schema_identity) {
@@ -467,11 +447,12 @@ RuntimeChannelSession::Impl::OutputState::commit_direct_fanout_publication(
       return make_unexpected(std::move(envelope).error());
     }
     std::copy(payload.begin(), payload.end(), frame.begin() + kSchemaEnvelopeHeaderSize);
+    process_local_schema_payload = frame;
     if (next_process_local_schema_corruption) {
-      corrupt_process_local_schema_frame(frame, *next_process_local_schema_corruption);
+      process_local_schema_payload =
+          corrupt_process_local_schema_frame(frame, *next_process_local_schema_corruption);
       next_process_local_schema_corruption.reset();
     }
-    process_local_schema_payload = frame;
   }
   metadata.version = SampleMetadataVersion{};
   metadata.sequence = next_sequence;
@@ -503,18 +484,10 @@ RuntimeChannelSession::Impl::OutputState::commit_direct_fanout_publication(
         !direct_encode) {
       return make_unexpected(Error{ErrorCode::kProtocolError});
     }
-    if (!endpoint.refresh_before_emit) {
-      continue;
-    }
-    if (endpoint.plan_capture_clock.valid() != endpoint.catalog_capture_clock.valid()) {
-      return make_unexpected(Error{ErrorCode::kProtocolError});
-    }
-    if (endpoint.plan_capture_clock.valid()) {
-      if (metadata.source_clock_id != endpoint.plan_capture_clock) {
-        return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    if (endpoint.refresh_before_emit) {
+      if (auto valid = validate_catalog_capture_projection(endpoint, metadata); !valid) {
+        return valid;
       }
-    } else if (metadata.source_clock_id.valid() || metadata.capture_timestamp_ns != 0) {
-      return make_unexpected(Error{ErrorCode::kInvalidArgument});
     }
   }
 
@@ -588,18 +561,13 @@ RuntimeChannelSession::Impl::OutputState::commit_direct_fanout_publication(
         endpoint.last_sent_sequence = metadata.sequence;
         publication.accept(published.recipient_count,
                            endpoint.activation_cut_subscribers,
-                           endpoint.emit_recipients,
-                           metadata.sequence);
+                           endpoint.emit_recipients);
         endpoint.terminal_obligated |= published.recipient_count != 0U;
         if (published.recipient_count != endpoint.expected_recipient_count &&
             (endpoint.peer_required || published.recipient_count != 0U)) {
           record_emit();
-          if (published.recipient_count < endpoint.expected_recipient_count) {
-            return make_unexpected(make_publication_partial_error(
-                published.recipient_count, endpoint.expected_recipient_count));
-          }
-          return make_unexpected(
-              Error{ErrorCode::kProtocolError, "RUNTIME_PUBLICATION_RECIPIENT_COUNT_EXCESS"});
+          return make_unexpected(publication_recipient_count_error(
+              published.recipient_count, endpoint.expected_recipient_count));
         }
         // An optional endpoint with no attached peer is an intentional local drop. No remote
         // observer exists, so it must neither fail the activation nor make a later pre-submit
@@ -646,19 +614,6 @@ RuntimeChannelSession::Impl::OutputState::commit_direct_fanout_publication(
                           port,
                           next_sequence);
   record_emit();
-  return {};
-}
-
-[[nodiscard]] expected<void, Error>
-RuntimeChannelSession::Impl::OutputState::validate_emit_authority(
-    const OutputState& state) noexcept {
-  if (!state.active) {
-    return make_unexpected(Error{ErrorCode::kStaleEndpoint});
-  }
-  if (state.emitted_this_activation == state.max_emits_per_activation ||
-      state.next_sequence == std::numeric_limits<std::uint64_t>::max()) {
-    return make_unexpected(Error{ErrorCode::kResourceExhausted});
-  }
   return {};
 }
 
@@ -713,15 +668,8 @@ RuntimeChannelSession::Impl::OutputState::validate_catalog_tensor_metadata(
   // Plan and endpoint catalogs use independently dense clock IDs. Validate every projection
   // before any fanout arm can accept the sample so a provenance mismatch remains pre-submit.
   for (const auto& endpoint : state.catalog_tensor_endpoints) {
-    if (endpoint.plan_capture_clock.valid() != endpoint.catalog_capture_clock.valid()) {
-      return make_unexpected(Error{ErrorCode::kProtocolError});
-    }
-    if (endpoint.plan_capture_clock.valid()) {
-      if (metadata.source_clock_id != endpoint.plan_capture_clock) {
-        return make_unexpected(Error{ErrorCode::kInvalidArgument});
-      }
-    } else if (metadata.source_clock_id.valid() || metadata.capture_timestamp_ns != 0) {
-      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    if (auto valid = validate_catalog_capture_projection(endpoint, metadata); !valid) {
+      return valid;
     }
   }
   return {};
@@ -742,17 +690,16 @@ RuntimeChannelSession::Impl::OutputState::emit_internal_tensor_endpoints(OutputS
       return credited;
     }
   }
-  for (std::size_t index = 0U; index + 1U < state.tensor_endpoints.size(); ++index) {
-    auto& endpoint = state.tensor_endpoints[index];
+  // Publish to one endpoint and settle its admission; `sample` is copied or consumed.
+  const auto publish = [&](TensorEndpointState& endpoint,
+                           auto&& sample,
+                           const std::size_t accepted_count) -> expected<void, Error> {
     ProcessLocalPublicationScope publication{
         *state.session, endpoint.process_local_transport, state.owner, endpoint.emit_admitted};
-    auto published = endpoint.publisher.emit_sample(normalized);
+    auto published = endpoint.publisher.lock()->emit_sample(std::forward<decltype(sample)>(sample));
     if (published) {
       endpoint.last_sent_sequence = publication_sequence;
-      publication.accept(*published,
-                         endpoint.activation_cut_subscribers,
-                         endpoint.emit_recipients,
-                         publication_sequence);
+      publication.accept(*published, endpoint.activation_cut_subscribers, endpoint.emit_recipients);
     } else if (publication_error_consumes_authority(published.error().code)) {
       endpoint.last_sent_sequence = publication_sequence;
       publication.invalidate();
@@ -763,30 +710,18 @@ RuntimeChannelSession::Impl::OutputState::emit_internal_tensor_endpoints(OutputS
     if (!classified) {
       return classified;
     }
-    inject_tensor_fanout_failure(state, index + 1U);
+    inject_tensor_fanout_failure(state, accepted_count);
+    return {};
+  };
+  // Every endpoint but the last shares the sample; the last consumes it.
+  const std::size_t last = state.tensor_endpoints.size() - 1U;
+  for (std::size_t index = 0U; index < last; ++index) {
+    if (auto published = publish(state.tensor_endpoints[index], normalized, index + 1U);
+        !published) {
+      return published;
+    }
   }
-  auto& endpoint = state.tensor_endpoints.back();
-  ProcessLocalPublicationScope publication{
-      *state.session, endpoint.process_local_transport, state.owner, endpoint.emit_admitted};
-  auto published = endpoint.publisher.emit_sample(std::move(normalized));
-  if (published) {
-    endpoint.last_sent_sequence = publication_sequence;
-    publication.accept(*published,
-                       endpoint.activation_cut_subscribers,
-                       endpoint.emit_recipients,
-                       publication_sequence);
-  } else if (publication_error_consumes_authority(published.error().code)) {
-    endpoint.last_sent_sequence = publication_sequence;
-    publication.invalidate();
-  } else {
-    publication.reject();
-  }
-  auto classified = classify_tensor_publication(state, std::move(published), submitted);
-  if (!classified) {
-    return classified;
-  }
-  inject_tensor_fanout_failure(state, state.tensor_endpoints.size());
-  return {};
+  return publish(state.tensor_endpoints[last], std::move(normalized), last + 1U);
 }
 
 [[nodiscard]] expected<RuntimeChannelSession::Impl::OutputState::CatalogTensorFanoutPreparation,
@@ -796,24 +731,24 @@ RuntimeChannelSession::Impl::OutputState::prepare_catalog_tensor_fanout(OutputSt
   CatalogTensorFanoutPreparation preparation;
   for (std::size_t index = 0U; index < state.catalog_tensor_endpoints.size(); ++index) {
     auto& endpoint = state.catalog_tensor_endpoints[index];
+    const auto publisher = endpoint.publisher.lock();
     endpoint.active_for_current_fanout = endpoint.peer_required;
     // Optional endpoints retain their pre-submit skip semantics. Required endpoints defer
     // topology admission to HoloMQ's exact recipient-count gate, avoiding a redundant shared
     // dynamic-config read on the ordinary publication path.
-    if (!endpoint.peer_required && !endpoint.publisher.has_subscribers()) {
-      auto refreshed =
-          state.classify_connection_refresh(endpoint.publisher.update_connections(), false);
+    if (!endpoint.peer_required && !publisher->has_subscribers()) {
+      auto refreshed = state.classify_connection_refresh(publisher->update_connections(), false);
       if (!refreshed) {
         return make_unexpected(std::move(refreshed).error());
       }
-      if (!endpoint.publisher.has_subscribers()) {
+      if (!publisher->has_subscribers()) {
         continue;
       }
     }
     endpoint.active_for_current_fanout = true;
 
-    auto disposition = channel_internal::TensorPublishLoanAccess::classify_foreign_tensor(
-        endpoint.publisher, supplied);
+    auto disposition =
+        channel_internal::TensorPublishLoanAccess::classify_foreign_tensor(*publisher, supplied);
     if (!disposition) {
       return make_unexpected(std::move(disposition).error());
     }
@@ -831,7 +766,7 @@ RuntimeChannelSession::Impl::OutputState::prepare_catalog_tensor_fanout(OutputSt
     const TensorConsumerScope staging_scope{staging_endpoint.staging_stream,
                                             &staging_endpoint.staging_lifetime};
     auto staged = channel_internal::TensorPublishLoanAccess::stage_foreign_tensor(
-        state.catalog_tensor_endpoints[preparation.staging_index].publisher,
+        *state.catalog_tensor_endpoints[preparation.staging_index].publisher.lock(),
         supplied,
         TensorAccess::readiness_stream(supplied),
         state.catalog_tensor_endpoints[preparation.staging_index].staging_stream);
@@ -869,10 +804,10 @@ RuntimeChannelSession::Impl::OutputState::emit_catalog_tensor_endpoint(
   expected<std::uint32_t, Error> published = make_unexpected(Error{ErrorCode::kFailure});
   if (!preparation.copy_required) {
     published = channel_internal::TensorPublishLoanAccess::emit_prevalidated_exportable_tensor(
-        endpoint.publisher, supplied, endpoint_metadata);
+        *endpoint.publisher.lock(), supplied, endpoint_metadata);
   } else if (preparation.staged_copy) {
     published = channel_internal::TensorPublishLoanAccess::emit_prevalidated_exportable_tensor(
-        endpoint.publisher, preparation.staged_copy->tensor, endpoint_metadata);
+        *endpoint.publisher.lock(), preparation.staged_copy->tensor, endpoint_metadata);
   }
   if (!endpoint.peer_required && !published && published.error().code == ErrorCode::kNotReady) {
     // The optional peer disappeared after preparation but before submit. HoloMQ proved the
@@ -1023,14 +958,69 @@ void RuntimeChannelSession::Impl::OutputState::capture_tensor_rejection(
   *tensor_failure = mismatch;
 }
 
+[[nodiscard]] const SchemaFieldConstraintRecord*
+RuntimeChannelSession::Impl::first_unadmitted_schema_field(
+    const RuntimePortTypeOps& type_ops, const void* payload,
+    const std::span<const SchemaFieldConstraintRecord> fields, std::int64_t& value) noexcept {
+  for (const auto& field : fields) {
+    value = -1;
+    const bool read = type_ops.schema_enum_field_value != nullptr &&
+                      type_ops.schema_enum_field_value(payload, field.field_id, &value);
+    if (!read) {
+      value = -1;
+    }
+    const bool admitted =
+        read && value >= 0 && value <= std::int64_t{kMaximumSchemaFieldValue} &&
+        (field.values & (std::uint64_t{1U} << static_cast<std::uint32_t>(value))) != 0U;
+    if (!admitted) {
+      return &field;
+    }
+  }
+  return nullptr;
+}
+
+void RuntimeChannelSession::Impl::capture_schema_field_mismatch(
+    const SchemaFieldConstraintRecord& field, const std::int64_t value,
+    TensorContractMismatchCapture& mismatch) noexcept {
+  const auto index = static_cast<std::size_t>(value);
+  const std::string_view name = value >= 0 && index < field.value_names.size()
+                                    ? field.value_names[index]
+                                    : std::string_view{};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+#endif
+    static_cast<void>(
+        capture_tensor_mismatch(&mismatch,
+                                field.field_name,
+                                name.empty() ? std::to_string(value) : std::string{name},
+                                schema_field_values_name(field.values, field.value_names)));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  } catch (...) {
+    mismatch.truncated = true;
+  }
+#endif
+}
+
+void RuntimeChannelSession::Impl::OutputState::capture_recipient_rejection(
+    const SubscriberState& recipient, const Tensor& tensor, const TensorAccessSnapshot& snapshot,
+    const SampleMetadata& metadata) noexcept {
+  if (tensor_failure == nullptr || tensor_failure->port) {
+    return;
+  }
+  TensorContractMismatchCapture mismatch;
+  capture_recipient_mismatch(recipient, tensor, snapshot, metadata, mismatch);
+  mismatch.port = port;
+  *tensor_failure = mismatch;
+}
+
 // Keep contract validation and every recipient preflight before the first publication so
 // direct and transported legs cannot partially accept a Tensor rejected by a sibling.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::OutputState::emit_tensor_sample(
     OutputState& state, const Sample<Tensor>& supplied) noexcept {
-  auto authority = validate_emit_authority(state);
-  if (!authority) {
-    return authority;
+  if (const ErrorCode refused = emit_authority_refusal(state); refused != ErrorCode::kSuccess)
+      [[unlikely]] {
+    return make_unexpected(Error{refused});
   }
   if (state.direct_subscriber == nullptr && state.tensor_endpoints.empty() &&
       state.catalog_tensor_endpoints.empty()) {
@@ -1089,7 +1079,8 @@ void RuntimeChannelSession::Impl::OutputState::capture_tensor_rejection(
         for (const SubscriberState* const recipient : state.direct_recipients()) {
           if (!tensor_recipient_admits(
                   *recipient, normalized.data, snapshot, normalized.metadata)) {
-            state.capture_tensor_rejection(supplied.data, snapshot, true, false);
+            state.capture_recipient_rejection(
+                *recipient, normalized.data, snapshot, normalized.metadata);
             return make_unexpected(Error{ErrorCode::kInvalidArgument});
           }
         }
@@ -1135,181 +1126,59 @@ void RuntimeChannelSession::Impl::OutputState::capture_tensor_rejection(
 #endif
 }
 
-[[nodiscard]] expected<void, Error>
-// Descriptor fanout is one encode, reservation, and per-endpoint publication transaction.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
-RuntimeChannelSession::Impl::OutputState::emit_tensor_schema_fanout(
-    OutputState& state, const void* payload, const std::span<const Tensor> tensors,
-    const std::span<std::byte> destination, const SampleMetadata& metadata,
-    const bool require_direct_export) noexcept {
-  const auto encode_payload =
-      [&](const SampleMetadata& endpoint_metadata,
-          const std::uint64_t endpoint_generation) -> expected<std::size_t, Error> {
-    expected<std::size_t, Error> encoded = make_unexpected(Error{ErrorCode::kProtocolError});
-    if (require_direct_export) {
-      if (tensors.size() == 1U && state.type_ops->encode_descriptor_tensor_loan != nullptr) {
-        encoded = state.type_ops->encode_descriptor_tensor_loan(
-            payload, tensors.front(), endpoint_metadata, endpoint_generation, destination);
-      } else if (state.type_ops->encode_descriptor_tensor_loans != nullptr) {
-        encoded = state.type_ops->encode_descriptor_tensor_loans(
-            payload, tensors, endpoint_metadata, endpoint_generation, destination);
-      }
-    } else if (state.type_ops->encode_descriptor_tensor_sample != nullptr) {
-      encoded = state.type_ops->encode_descriptor_tensor_sample(
-          payload, endpoint_metadata, endpoint_generation, destination);
-    }
-    if (!encoded || *encoded == 0U || *encoded > destination.size() ||
-        state.type_ops->descriptor_offset > *encoded ||
-        tensors.size() * sizeof(PayloadDescriptor) > *encoded - state.type_ops->descriptor_offset) {
-      return encoded ? make_unexpected(Error{ErrorCode::kProtocolError})
-                     : make_unexpected(std::move(encoded).error());
-    }
-    return *encoded;
-  };
-
-  bool submitted = false;
-  bool destination_has_shared_encoding = false;
-  std::size_t shared_encoded_size = 0U;
-  for (const auto& endpoint : state.tensor_schema_endpoints) {
-    if (endpoint.refresh_before_emit &&
-        (endpoint.plan_capture_clock.valid() != endpoint.catalog_capture_clock.valid() ||
-         (endpoint.plan_capture_clock.valid() &&
-          metadata.source_clock_id != endpoint.plan_capture_clock) ||
-         (!endpoint.plan_capture_clock.valid() &&
-          (metadata.source_clock_id.valid() || metadata.capture_timestamp_ns != 0)))) {
-      return make_unexpected(Error{ErrorCode::kInvalidArgument});
-    }
+Error publication_recipient_count_error(const std::uint32_t delivered,
+                                        const std::uint32_t expected) noexcept {
+  if (delivered < expected) {
+    return make_publication_partial_error(delivered, expected);
   }
-  for (auto& endpoint : state.tensor_schema_endpoints) {
-    SampleMetadata endpoint_metadata = metadata;
-    if (endpoint.refresh_before_emit) {
-      auto refreshed =
-          state.classify_connection_refresh(endpoint.publisher->update_connections(), submitted);
-      if (!refreshed) {
-        return make_unexpected(std::move(refreshed).error());
-      }
-      if (!endpoint.peer_required && !endpoint.publisher->has_subscribers()) {
-        continue;
-      }
-      // Output activation serialization is the sole writer for this endpoint, so this peek
-      // remains valid through the immediately following publication.
-      auto endpoint_sequence = endpoint.publisher->next_operation_sequence();
-      if (!endpoint_sequence) {
-        return classify_tensor_failure(state, std::move(endpoint_sequence).error(), submitted);
-      }
-      endpoint_metadata.sequence = *endpoint_sequence;
-      if (endpoint.plan_capture_clock.valid()) {
-        endpoint_metadata.source_clock_id = endpoint.catalog_capture_clock;
-      }
-      state.session->project_publication_coordinate(endpoint_metadata);
-    }
-    const std::uint64_t endpoint_generation =
-        endpoint.refresh_before_emit ? channel_internal::kCompatibilitySchemaEndpointGeneration
-                                     : state.session->plan_generation_;
-    std::size_t encoded_size = shared_encoded_size;
-    if (endpoint.refresh_before_emit || !destination_has_shared_encoding) {
-      auto encoded = encode_payload(endpoint_metadata, endpoint_generation);
-      if (!encoded) {
-        if (!submitted) {
-          return make_unexpected(std::move(encoded).error());
-        }
-        return classify_tensor_failure(state, std::move(encoded).error(), true);
-      }
-      encoded_size = *encoded;
-      destination_has_shared_encoding = !endpoint.refresh_before_emit;
-      if (destination_has_shared_encoding) {
-        shared_encoded_size = encoded_size;
-      }
-    }
-    auto reserved = endpoint.publisher->reserve_tensors(tensors, require_direct_export);
-    if (!reserved) {
-      return classify_tensor_failure(state, std::move(reserved).error(), submitted);
-    }
-    if (reserved->field_count != tensors.size()) {
-      endpoint.publisher->release_tensor(std::move(*reserved));
-      return classify_tensor_failure(state, Error{ErrorCode::kProtocolError}, submitted);
-    }
-    for (std::size_t index = 0U; index < tensors.size(); ++index) {
-      auto* field = reserved->field_at(index);
-      if (field == nullptr) {
-        endpoint.publisher->release_tensor(std::move(*reserved));
-        return classify_tensor_failure(state, Error{ErrorCode::kProtocolError}, submitted);
-      }
-      field->descriptor.schema_id = state.tensor_schema_id;
-      auto descriptor_encoded = channel_internal::encode_payload_descriptor_wire(
-          field->descriptor,
-          destination.subspan(state.type_ops->descriptor_offset + index * sizeof(PayloadDescriptor),
-                              sizeof(PayloadDescriptor)));
-      if (!descriptor_encoded) {
-        endpoint.publisher->release_tensor(std::move(*reserved));
-        return classify_tensor_failure(state, std::move(descriptor_encoded).error(), submitted);
-      }
-    }
-    ProcessLocalPublicationScope publication{
-        *state.session, endpoint.process_local_transport, state.owner, endpoint.emit_admitted};
-    auto published = endpoint.publisher->publish_payload(
-        destination.first(encoded_size), std::move(*reserved), endpoint_metadata);
-    if (!published) {
-      if (publication_error_consumes_authority(published.error().code)) {
-        endpoint.last_sent_sequence = endpoint_metadata.sequence;
-        publication.invalidate();
-      } else {
-        publication.reject();
-      }
-      return classify_tensor_failure(state, std::move(published).error(), submitted);
-    }
-    endpoint.last_sent_sequence = endpoint_metadata.sequence;
-    publication.accept(*published, endpoint.activation_cut_subscribers, endpoint.emit_recipients);
-    endpoint.terminal_obligated |= *published != 0U;
-    if (*published != endpoint.expected_recipient_count) {
-      state.record_emit();
-      if (*published < endpoint.expected_recipient_count) {
-        return make_unexpected(
-            make_publication_partial_error(*published, endpoint.expected_recipient_count));
-      }
-      return make_unexpected(
-          Error{ErrorCode::kProtocolError, "RUNTIME_PUBLICATION_RECIPIENT_COUNT_EXCESS"});
-    }
-    submitted = true;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+#endif
+    return Error{ErrorCode::kProtocolError,
+                 fmt::format("RUNTIME_PUBLICATION_RECIPIENT_COUNT_EXCESS delivered={} expected={}",
+                             delivered,
+                             expected)};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  } catch (...) {
+    return Error{ErrorCode::kProtocolError};
   }
-  state.record_emit();
-  return {};
+#endif
 }
 
 [[nodiscard]] expected<std::size_t, Error>
-RuntimeChannelSession::Impl::OutputState::encode_tensor_schema_transport(
-    void* opaque, const std::span<std::byte> destination,
-    const channel_internal::TensorSchemaPayloadReservation& reservation) noexcept {
-  auto& context = *static_cast<TensorSchemaEncodeContext*>(opaque);
-  const OutputState& state = *context.output;
+RuntimeChannelSession::Impl::OutputState::encode_schema_root(
+    const OutputState& state, const void* payload, const std::span<const Tensor> tensors,
+    const SampleMetadata& metadata, const std::uint64_t endpoint_generation,
+    const std::span<std::byte> destination, const bool separate_tensor) noexcept {
+  const RuntimePortTypeOps& ops = *state.type_ops;
   expected<std::size_t, Error> encoded = make_unexpected(Error{ErrorCode::kProtocolError});
-  if (context.separate_tensor) {
-    if (context.tensors.size() == 1U && state.type_ops->encode_descriptor_tensor_loan != nullptr) {
-      encoded = state.type_ops->encode_descriptor_tensor_loan(context.payload,
-                                                              context.tensors.front(),
-                                                              context.metadata,
-                                                              context.endpoint_generation,
-                                                              destination);
-    } else if (state.type_ops->encode_descriptor_tensor_loans != nullptr) {
-      encoded = state.type_ops->encode_descriptor_tensor_loans(context.payload,
-                                                               context.tensors,
-                                                               context.metadata,
-                                                               context.endpoint_generation,
-                                                               destination);
+  if (separate_tensor) {
+    if (tensors.size() == 1U && ops.encode_descriptor_tensor_loan != nullptr) {
+      encoded = ops.encode_descriptor_tensor_loan(
+          payload, tensors.front(), metadata, endpoint_generation, destination);
+    } else if (ops.encode_descriptor_tensor_loans != nullptr) {
+      encoded = ops.encode_descriptor_tensor_loans(
+          payload, tensors, metadata, endpoint_generation, destination);
     }
-  } else if (state.type_ops->encode_descriptor_tensor_sample != nullptr) {
-    encoded = state.type_ops->encode_descriptor_tensor_sample(
-        context.payload, context.metadata, context.endpoint_generation, destination);
+  } else if (ops.encode_descriptor_tensor_sample != nullptr) {
+    encoded =
+        ops.encode_descriptor_tensor_sample(payload, metadata, endpoint_generation, destination);
   }
-  if (!encoded || *encoded == 0U || *encoded > destination.size() ||
-      reservation.field_count != context.tensors.size() ||
-      state.type_ops->descriptor_offset > *encoded ||
-      context.tensors.size() * sizeof(PayloadDescriptor) >
-          *encoded - state.type_ops->descriptor_offset) {
-    return encoded ? make_unexpected(Error{ErrorCode::kProtocolError})
-                   : make_unexpected(std::move(encoded).error());
+  if (!encoded) {
+    return make_unexpected(std::move(encoded).error());
   }
-  for (std::size_t index = 0U; index < context.tensors.size(); ++index) {
+  if (*encoded == 0U || *encoded > destination.size() || ops.descriptor_offset > *encoded ||
+      tensors.size() * sizeof(PayloadDescriptor) > *encoded - ops.descriptor_offset) {
+    return make_unexpected(Error{ErrorCode::kProtocolError});
+  }
+  return *encoded;
+}
+
+[[nodiscard]] expected<void, Error>
+RuntimeChannelSession::Impl::OutputState::write_reserved_descriptors(
+    const OutputState& state, const channel_internal::TensorSchemaPayloadReservation& reservation,
+    const std::size_t field_count, const std::span<std::byte> destination) noexcept {
+  for (std::size_t index = 0U; index < field_count; ++index) {
     const auto* field = reservation.field_at(index);
     if (field == nullptr) {
       return make_unexpected(Error{ErrorCode::kProtocolError});
@@ -1324,6 +1193,183 @@ RuntimeChannelSession::Impl::OutputState::encode_tensor_schema_transport(
       return make_unexpected(std::move(descriptor_encoded).error());
     }
   }
+  return {};
+}
+
+[[nodiscard]] expected<bool, Error> RuntimeChannelSession::Impl::OutputState::prepare_schema_leg(
+    OutputState& state, TensorSchemaEndpointState& endpoint,
+    channel_internal::TensorSchemaPayloadPublisher& publisher, SampleMetadata& endpoint_metadata,
+    const bool submitted) noexcept {
+  if (!endpoint.refresh_before_emit) {
+    return true;
+  }
+  auto refreshed = state.classify_connection_refresh(publisher.update_connections(), submitted);
+  if (!refreshed) {
+    return make_unexpected(std::move(refreshed).error());
+  }
+  if (!endpoint.peer_required && !publisher.has_subscribers()) {
+    return false;
+  }
+  // Output activation serialization is the sole writer for this endpoint, so this peek remains
+  // valid through the leg's publication.
+  auto endpoint_sequence = publisher.next_operation_sequence();
+  if (!endpoint_sequence) {
+    return make_unexpected(
+        classify_tensor_failure(state, std::move(endpoint_sequence).error(), submitted).error());
+  }
+  endpoint_metadata.sequence = *endpoint_sequence;
+  if (endpoint.plan_capture_clock.valid()) {
+    endpoint_metadata.source_clock_id = endpoint.catalog_capture_clock;
+  }
+  state.session->project_publication_coordinate(endpoint_metadata);
+  return true;
+}
+
+[[nodiscard]] expected<bool, Error>
+RuntimeChannelSession::Impl::OutputState::settle_schema_publication(
+    OutputState& state, TensorSchemaEndpointState& endpoint,
+    ProcessLocalPublicationScope& publication, expected<std::uint32_t, Error> published,
+    const std::uint64_t sequence, const bool submitted) noexcept {
+  if (!endpoint.peer_required && !published && published.error().code == ErrorCode::kNotReady) {
+    // The optional peer left after preparation but before submit. HoloMQ rejected the sample
+    // before submission, so this is the same local drop as a peer absent at preparation.
+    publication.reject();
+    return false;
+  }
+  if (!published) {
+    // An error that consumes publication authority spent the sequence: the sample may be in
+    // flight, so publication credits count it.
+    if (publication_error_consumes_authority(published.error().code)) {
+      endpoint.last_sent_sequence = sequence;
+      publication.invalidate();
+    } else {
+      publication.reject();
+    }
+    auto failed = classify_tensor_failure(state, std::move(published).error(), submitted);
+    return make_unexpected(std::move(failed).error());
+  }
+  endpoint.last_sent_sequence = sequence;
+  publication.accept(*published, endpoint.activation_cut_subscribers, endpoint.emit_recipients);
+  endpoint.terminal_obligated |= *published != 0U;
+  // As on the inline path, an optional endpoint whose backend reports no recipients is an
+  // intentional local drop, not a short publication.
+  if (*published != endpoint.expected_recipient_count &&
+      (endpoint.peer_required || *published != 0U)) {
+    state.record_emit();
+    return make_unexpected(
+        publication_recipient_count_error(*published, endpoint.expected_recipient_count));
+  }
+  return *published != 0U;
+}
+
+[[nodiscard]] expected<void, Error>
+// Descriptor fanout is one encode, reservation, and per-endpoint publication transaction.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+RuntimeChannelSession::Impl::OutputState::emit_tensor_schema_fanout(
+    OutputState& state, const void* payload, const std::span<const Tensor> tensors,
+    const std::span<std::byte> destination, const SampleMetadata& metadata,
+    const bool require_direct_export) noexcept {
+  for (const auto& endpoint : state.tensor_schema_endpoints) {
+    if (endpoint.refresh_before_emit) {
+      if (auto valid = validate_catalog_capture_projection(endpoint, metadata); !valid) {
+        return valid;
+      }
+    }
+  }
+  bool submitted = false;
+  bool destination_has_shared_encoding = false;
+  std::size_t shared_encoded_size = 0U;
+  for (auto& endpoint : state.tensor_schema_endpoints) {
+    SampleMetadata endpoint_metadata = metadata;
+    std::optional<ProcessLocalPublicationScope> publication;
+    expected<std::uint32_t, Error> published = make_unexpected(Error{ErrorCode::kFailure});
+    {
+      const auto publisher = endpoint.publisher.lock();
+      auto prepared = prepare_schema_leg(state, endpoint, *publisher, endpoint_metadata, submitted);
+      if (!prepared) {
+        return make_unexpected(std::move(prepared).error());
+      }
+      if (!*prepared) {
+        continue;
+      }
+      std::size_t encoded_size = shared_encoded_size;
+      if (endpoint.refresh_before_emit || !destination_has_shared_encoding) {
+        auto encoded = encode_schema_root(
+            state,
+            payload,
+            tensors,
+            endpoint_metadata,
+            endpoint.refresh_before_emit ? channel_internal::kCompatibilitySchemaEndpointGeneration
+                                         : state.session->plan_generation_,
+            destination,
+            require_direct_export);
+        if (!encoded) {
+          if (!submitted) {
+            return make_unexpected(std::move(encoded).error());
+          }
+          return classify_tensor_failure(state, std::move(encoded).error(), true);
+        }
+        encoded_size = *encoded;
+        destination_has_shared_encoding = !endpoint.refresh_before_emit;
+        if (destination_has_shared_encoding) {
+          shared_encoded_size = encoded_size;
+        }
+      }
+      auto reserved = publisher->reserve_tensors(tensors, require_direct_export);
+      if (!reserved) {
+        return classify_tensor_failure(state, std::move(reserved).error(), submitted);
+      }
+      if (reserved->field_count != tensors.size()) {
+        publisher->release_tensor(std::move(*reserved));
+        return classify_tensor_failure(state, Error{ErrorCode::kProtocolError}, submitted);
+      }
+      if (auto written = write_reserved_descriptors(state, *reserved, tensors.size(), destination);
+          !written) {
+        publisher->release_tensor(std::move(*reserved));
+        return classify_tensor_failure(state, std::move(written).error(), submitted);
+      }
+      publication.emplace(
+          *state.session, endpoint.process_local_transport, state.owner, endpoint.emit_admitted);
+      published = publisher->publish_payload(
+          destination.first(encoded_size), std::move(*reserved), endpoint_metadata);
+    }
+    // Subscriber materialization runs after the publisher gate is released.
+    auto settled = settle_schema_publication(
+        state, endpoint, *publication, std::move(published), endpoint_metadata.sequence, submitted);
+    if (!settled) {
+      return make_unexpected(std::move(settled).error());
+    }
+    // An optional endpoint's unobserved drop leaves a later leg's failure pre-submit.
+    submitted = submitted || *settled;
+  }
+  state.record_emit();
+  return {};
+}
+
+[[nodiscard]] expected<std::size_t, Error>
+RuntimeChannelSession::Impl::OutputState::encode_tensor_schema_transport(
+    void* opaque, const std::span<std::byte> destination,
+    const channel_internal::TensorSchemaPayloadReservation& reservation) noexcept {
+  auto& context = *static_cast<TensorSchemaEncodeContext*>(opaque);
+  const OutputState& state = *context.output;
+  auto encoded = encode_schema_root(state,
+                                    context.payload,
+                                    context.tensors,
+                                    context.metadata,
+                                    context.endpoint_generation,
+                                    destination,
+                                    context.separate_tensor);
+  if (!encoded) {
+    return encoded;
+  }
+  if (reservation.field_count != context.tensors.size()) {
+    return make_unexpected(Error{ErrorCode::kProtocolError});
+  }
+  if (auto written =
+          write_reserved_descriptors(state, reservation, context.tensors.size(), destination);
+      !written) {
+    return make_unexpected(std::move(written).error());
+  }
   return *encoded;
 }
 
@@ -1337,77 +1383,53 @@ RuntimeChannelSession::Impl::OutputState::emit_tensor_schema_direct_loan(
     return make_unexpected(Error{ErrorCode::kProtocolError});
   }
   auto& endpoint = state.tensor_schema_endpoints.front();
-  SampleMetadata endpoint_metadata = metadata;
   if (endpoint.refresh_before_emit) {
-    if (endpoint.plan_capture_clock.valid() != endpoint.catalog_capture_clock.valid() ||
-        (endpoint.plan_capture_clock.valid() &&
-         endpoint_metadata.source_clock_id != endpoint.plan_capture_clock) ||
-        (!endpoint.plan_capture_clock.valid() && (endpoint_metadata.source_clock_id.valid() ||
-                                                  endpoint_metadata.capture_timestamp_ns != 0))) {
-      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    if (auto valid = validate_catalog_capture_projection(endpoint, metadata); !valid) {
+      return valid;
     }
-    auto refreshed =
-        state.classify_connection_refresh(endpoint.publisher->update_connections(), false);
-    if (!refreshed) {
-      return make_unexpected(std::move(refreshed).error());
+  }
+  SampleMetadata endpoint_metadata = metadata;
+  std::optional<ProcessLocalPublicationScope> publication;
+  expected<std::uint32_t, Error> published = make_unexpected(Error{ErrorCode::kFailure});
+  {
+    const auto publisher = endpoint.publisher.lock();
+    auto prepared = prepare_schema_leg(state, endpoint, *publisher, endpoint_metadata, false);
+    if (!prepared) {
+      return make_unexpected(std::move(prepared).error());
     }
-    if (!endpoint.peer_required && !endpoint.publisher->has_subscribers()) {
+    if (!*prepared) {
       state.record_emit();
       return {};
     }
-    // Output activation serialization is the sole writer for this endpoint, so this peek
-    // remains valid through the immediately following publication.
-    auto endpoint_sequence = endpoint.publisher->next_operation_sequence();
-    if (!endpoint_sequence) {
-      return classify_tensor_failure(state, std::move(endpoint_sequence).error(), false);
+    auto reservation = publisher->reserve_tensors(tensors, require_direct_export);
+    if (!reservation) {
+      return classify_tensor_failure(state, std::move(reservation).error(), false);
     }
-    endpoint_metadata.sequence = *endpoint_sequence;
-    if (endpoint.plan_capture_clock.valid()) {
-      endpoint_metadata.source_clock_id = endpoint.catalog_capture_clock;
-    }
-    state.session->project_publication_coordinate(endpoint_metadata);
+    TensorSchemaEncodeContext context{
+        .output = &state,
+        .payload = payload,
+        .tensors = tensors,
+        .metadata = endpoint_metadata,
+        .endpoint_generation = endpoint.refresh_before_emit
+                                   ? channel_internal::kCompatibilitySchemaEndpointGeneration
+                                   : state.session->plan_generation_,
+        .separate_tensor = require_direct_export,
+    };
+    const channel_internal::TensorSchemaPayloadEncoder encoder{
+        .state = &context,
+        .encode = &encode_tensor_schema_transport,
+        .capacity = state.type_ops->wire_capacity,
+    };
+    publication.emplace(
+        *state.session, endpoint.process_local_transport, state.owner, endpoint.emit_admitted);
+    published =
+        publisher->publish_encoded_payload(encoder, std::move(*reservation), endpoint_metadata);
   }
-  auto reservation = endpoint.publisher->reserve_tensors(tensors, require_direct_export);
-  if (!reservation) {
-    return classify_tensor_failure(state, std::move(reservation).error(), false);
-  }
-  TensorSchemaEncodeContext context{
-      .output = &state,
-      .payload = payload,
-      .tensors = tensors,
-      .metadata = endpoint_metadata,
-      .endpoint_generation = endpoint.refresh_before_emit
-                                 ? channel_internal::kCompatibilitySchemaEndpointGeneration
-                                 : state.session->plan_generation_,
-      .separate_tensor = require_direct_export,
-  };
-  const channel_internal::TensorSchemaPayloadEncoder encoder{
-      .state = &context,
-      .encode = &encode_tensor_schema_transport,
-      .capacity = state.type_ops->wire_capacity,
-  };
-  ProcessLocalPublicationScope publication{
-      *state.session, endpoint.process_local_transport, state.owner, endpoint.emit_admitted};
-  auto published = endpoint.publisher->publish_encoded_payload(
-      encoder, std::move(*reservation), endpoint_metadata);
-  if (!published) {
-    if (publication_error_consumes_authority(published.error().code)) {
-      endpoint.last_sent_sequence = endpoint_metadata.sequence;
-      publication.invalidate();
-    } else {
-      publication.reject();
-    }
-    return classify_tensor_failure(state, std::move(published).error(), false);
-  }
-  endpoint.last_sent_sequence = endpoint_metadata.sequence;
-  publication.accept(*published, endpoint.activation_cut_subscribers, endpoint.emit_recipients);
-  endpoint.terminal_obligated |= *published != 0U;
-  if (*published != endpoint.expected_recipient_count) {
-    state.record_emit();
-    return make_unexpected(
-        *published < endpoint.expected_recipient_count
-            ? make_publication_partial_error(*published, endpoint.expected_recipient_count)
-            : Error{ErrorCode::kProtocolError, "RUNTIME_PUBLICATION_RECIPIENT_COUNT_EXCESS"});
+  // Subscriber materialization runs after the publisher gate is released.
+  auto settled = settle_schema_publication(
+      state, endpoint, *publication, std::move(published), endpoint_metadata.sequence, false);
+  if (!settled) {
+    return make_unexpected(std::move(settled).error());
   }
   state.record_emit();
   return {};
@@ -1419,9 +1441,9 @@ RuntimeChannelSession::Impl::OutputState::emit_tensor_schema_direct_loan(
 RuntimeChannelSession::Impl::OutputState::emit_tensor_schema_value(
     OutputState& state, const void* payload, const std::span<const Tensor> tensors,
     const SampleMetadata& metadata, const bool separate_tensor) noexcept {
-  auto authority = validate_emit_authority(state);
-  if (!authority) {
-    return authority;
+  if (const ErrorCode refused = emit_authority_refusal(state); refused != ErrorCode::kSuccess)
+      [[unlikely]] {
+    return make_unexpected(Error{refused});
   }
   const std::size_t tensor_count = state.type_ops->descriptor_tensor_static_count;
   SubscriberState* const projected_subscriber = state.direct_subscriber;
@@ -1453,10 +1475,27 @@ RuntimeChannelSession::Impl::OutputState::emit_tensor_schema_value(
       !state.type_ops->descriptor_metadata_fits(payload)) {
     return make_unexpected(Error{ErrorCode::kResourceExhausted});
   }
+  auto fields = validate_schema_fields(state, payload);
+  if (!fields) {
+    return fields;
+  }
   std::uint64_t aggregate_byte_size = 0U;
   std::uint64_t selected_byte_size = 0U;
   for (std::size_t index = 0U; index < tensor_count; ++index) {
     const TensorAccessSnapshot snapshot = TensorAccess::snapshot(tensors[index]);
+    if (tensor_count == 1U && state.tensor_contract &&
+        !tensor_matches_port_contract(tensors[index], snapshot, *state.tensor_contract)) {
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    }
+    for (const auto& field : state.tensor_field_contracts) {
+      if (field.tensor_index == index &&
+          ((field.tensor_contract &&
+            !tensor_matches_port_contract(tensors[index], snapshot, *field.tensor_contract)) ||
+           (field.tensor_layout &&
+            !tensor_matches_port_layout(tensors[index], snapshot, *field.tensor_layout)))) {
+        return make_unexpected(Error{ErrorCode::kInvalidArgument});
+      }
+    }
     const bool matches =
         state.tensor_fields.empty()
             ? tensor_snapshot_matches_plan(snapshot,
@@ -1522,29 +1561,15 @@ RuntimeChannelSession::Impl::OutputState::emit_tensor_schema_value(
     return emit_tensor_schema_fanout(
         state, payload, tensors, destination, normalized, separate_tensor);
   }
-  expected<std::size_t, Error> encoded = make_unexpected(Error{ErrorCode::kProtocolError});
-  if (separate_tensor) {
-    if (tensor_count == 1U && state.type_ops->encode_descriptor_tensor_loan != nullptr) {
-      encoded = state.type_ops->encode_descriptor_tensor_loan(
-          payload, tensors.front(), normalized, state.session->plan_generation_, destination);
-    } else {
-      encoded = state.type_ops->encode_descriptor_tensor_loans(
-          payload, tensors, normalized, state.session->plan_generation_, destination);
-    }
-  } else {
-    if (state.type_ops->encode_descriptor_tensor_sample == nullptr) {
-      return make_unexpected(Error{ErrorCode::kProtocolError});
-    }
-    encoded = state.type_ops->encode_descriptor_tensor_sample(
-        payload, normalized, state.session->plan_generation_, destination);
-  }
+  auto encoded = encode_schema_root(state,
+                                    payload,
+                                    tensors,
+                                    normalized,
+                                    state.session->plan_generation_,
+                                    destination,
+                                    separate_tensor);
   if (!encoded) {
     return make_unexpected(std::move(encoded).error());
-  }
-  if (*encoded == 0U || *encoded > state.type_ops->wire_capacity ||
-      state.type_ops->descriptor_offset > *encoded ||
-      tensor_count * sizeof(PayloadDescriptor) > *encoded - state.type_ops->descriptor_offset) {
-    return make_unexpected(Error{ErrorCode::kProtocolError});
   }
   // A direct output's only schema endpoints are a mixed-locality family's cross-process and
   // exported legs, which materialization admits only beside drop-oldest recipients.
@@ -1593,57 +1618,46 @@ RuntimeChannelSession::Impl::OutputState::emit_mixed_locality_tensor_schema(
   const auto release_pending = [&]() noexcept {
     for (auto& endpoint : state.tensor_schema_endpoints) {
       if (endpoint.pending_reservation) {
-        endpoint.publisher->release_tensor(std::move(*endpoint.pending_reservation));
+        endpoint.publisher.lock()->release_tensor(std::move(*endpoint.pending_reservation));
         endpoint.pending_reservation.reset();
       }
     }
   };
   for (const auto& endpoint : state.tensor_schema_endpoints) {
-    if (endpoint.refresh_before_emit &&
-        (endpoint.plan_capture_clock.valid() != endpoint.catalog_capture_clock.valid() ||
-         (endpoint.plan_capture_clock.valid() &&
-          metadata.source_clock_id != endpoint.plan_capture_clock) ||
-         (!endpoint.plan_capture_clock.valid() &&
-          (metadata.source_clock_id.valid() || metadata.capture_timestamp_ns != 0)))) {
-      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    if (endpoint.refresh_before_emit) {
+      if (auto valid = validate_catalog_capture_projection(endpoint, metadata); !valid) {
+        return valid;
+      }
     }
   }
   for (auto& endpoint : state.tensor_schema_endpoints) {
-    endpoint.pending_metadata = metadata;
-    if (endpoint.refresh_before_emit) {
-      auto refreshed =
-          state.classify_connection_refresh(endpoint.publisher->update_connections(), false);
-      if (!refreshed) {
-        release_pending();
-        return make_unexpected(std::move(refreshed).error());
+    auto prepared = [&]() -> expected<void, Error> {
+      const auto publisher = endpoint.publisher.lock();
+      endpoint.pending_metadata = metadata;
+      auto ready =
+          prepare_schema_leg(state, endpoint, *publisher, endpoint.pending_metadata, false);
+      if (!ready) {
+        return make_unexpected(std::move(ready).error());
       }
-      if (!endpoint.peer_required && !endpoint.publisher->has_subscribers()) {
-        continue;
+      if (!*ready) {
+        return {};
       }
-      // Output activation serialization is the sole writer for this endpoint, so this peek
-      // remains valid through the publication below.
-      auto endpoint_sequence = endpoint.publisher->next_operation_sequence();
-      if (!endpoint_sequence) {
-        release_pending();
-        return classify_tensor_failure(state, std::move(endpoint_sequence).error(), false);
+      auto reserved = publisher->reserve_tensors(tensors, separate_tensor);
+      if (!reserved) {
+        return classify_tensor_failure(state, std::move(reserved).error(), false);
       }
-      endpoint.pending_metadata.sequence = *endpoint_sequence;
-      if (endpoint.plan_capture_clock.valid()) {
-        endpoint.pending_metadata.source_clock_id = endpoint.catalog_capture_clock;
+      if (reserved->field_count != tensors.size()) {
+        publisher->release_tensor(std::move(*reserved));
+        return make_unexpected(Error{ErrorCode::kProtocolError});
       }
-      state.session->project_publication_coordinate(endpoint.pending_metadata);
-    }
-    auto reserved = endpoint.publisher->reserve_tensors(tensors, separate_tensor);
-    if (!reserved) {
+      endpoint.pending_reservation.emplace(std::move(*reserved));
+      return {};
+    }();
+    if (!prepared) {
+      // Rollback visits other endpoints only after this endpoint's token has been released.
       release_pending();
-      return classify_tensor_failure(state, std::move(reserved).error(), false);
+      return prepared;
     }
-    if (reserved->field_count != tensors.size()) {
-      endpoint.publisher->release_tensor(std::move(*reserved));
-      release_pending();
-      return make_unexpected(Error{ErrorCode::kProtocolError});
-    }
-    endpoint.pending_reservation.emplace(std::move(*reserved));
   }
 
   auto retain = [&](SubscriberState& subscriber) noexcept {
@@ -1666,28 +1680,15 @@ RuntimeChannelSession::Impl::OutputState::emit_mixed_locality_tensor_schema(
     }
     std::size_t encoded_size = shared_encoded_size;
     if (endpoint.refresh_before_emit || !shared_encoding) {
-      const std::uint64_t generation =
+      auto encoded = encode_schema_root(
+          state,
+          payload,
+          tensors,
+          endpoint.pending_metadata,
           endpoint.refresh_before_emit ? channel_internal::kCompatibilitySchemaEndpointGeneration
-                                       : state.session->plan_generation_;
-      expected<std::size_t, Error> encoded = make_unexpected(Error{ErrorCode::kProtocolError});
-      if (separate_tensor) {
-        if (tensors.size() == 1U && state.type_ops->encode_descriptor_tensor_loan != nullptr) {
-          encoded = state.type_ops->encode_descriptor_tensor_loan(
-              payload, tensors.front(), endpoint.pending_metadata, generation, destination);
-        } else if (state.type_ops->encode_descriptor_tensor_loans != nullptr) {
-          encoded = state.type_ops->encode_descriptor_tensor_loans(
-              payload, tensors, endpoint.pending_metadata, generation, destination);
-        }
-      } else if (state.type_ops->encode_descriptor_tensor_sample != nullptr) {
-        encoded = state.type_ops->encode_descriptor_tensor_sample(
-            payload, endpoint.pending_metadata, generation, destination);
-      }
-      if (encoded && (*encoded == 0U || *encoded > destination.size() ||
-                      state.type_ops->descriptor_offset > *encoded ||
-                      tensors.size() * sizeof(PayloadDescriptor) >
-                          *encoded - state.type_ops->descriptor_offset)) {
-        encoded = make_unexpected(Error{ErrorCode::kProtocolError});
-      }
+                                       : state.session->plan_generation_,
+          destination,
+          separate_tensor);
       if (!encoded) {
         release_pending();
         return classify_tensor_failure(state, std::move(encoded).error(), true);
@@ -1699,50 +1700,27 @@ RuntimeChannelSession::Impl::OutputState::emit_mixed_locality_tensor_schema(
       }
     }
     auto& reservation = *endpoint.pending_reservation;
-    for (std::size_t index = 0U; index < tensors.size(); ++index) {
-      auto* field = reservation.field_at(index);
-      if (field == nullptr) {
-        release_pending();
-        return classify_tensor_failure(state, Error{ErrorCode::kProtocolError}, true);
-      }
-      field->descriptor.schema_id = state.tensor_schema_id;
-      auto descriptor_encoded = channel_internal::encode_payload_descriptor_wire(
-          field->descriptor,
-          destination.subspan(state.type_ops->descriptor_offset + index * sizeof(PayloadDescriptor),
-                              sizeof(PayloadDescriptor)));
-      if (!descriptor_encoded) {
-        release_pending();
-        return classify_tensor_failure(state, std::move(descriptor_encoded).error(), true);
-      }
+    if (auto written = write_reserved_descriptors(state, reservation, tensors.size(), destination);
+        !written) {
+      release_pending();
+      return classify_tensor_failure(state, std::move(written).error(), true);
     }
     ProcessLocalPublicationScope publication{
         *state.session, endpoint.process_local_transport, state.owner, endpoint.emit_admitted};
     channel_internal::TensorSchemaPayloadReservation published_reservation = std::move(reservation);
     endpoint.pending_reservation.reset();
-    auto published = endpoint.publisher->publish_payload(destination.first(encoded_size),
-                                                         std::move(published_reservation),
-                                                         endpoint.pending_metadata);
-    if (!published) {
-      if (publication_error_consumes_authority(published.error().code)) {
-        publication.invalidate();
-      } else {
-        publication.reject();
-      }
+    auto published = endpoint.publisher.lock()->publish_payload(destination.first(encoded_size),
+                                                                std::move(published_reservation),
+                                                                endpoint.pending_metadata);
+    auto settled = settle_schema_publication(state,
+                                             endpoint,
+                                             publication,
+                                             std::move(published),
+                                             endpoint.pending_metadata.sequence,
+                                             true);
+    if (!settled) {
       release_pending();
-      return classify_tensor_failure(state, std::move(published).error(), true);
-    }
-    endpoint.last_sent_sequence = endpoint.pending_metadata.sequence;
-    publication.accept(*published, endpoint.activation_cut_subscribers, endpoint.emit_recipients);
-    endpoint.terminal_obligated |= *published != 0U;
-    if (*published != endpoint.expected_recipient_count) {
-      release_pending();
-      state.record_emit();
-      if (*published < endpoint.expected_recipient_count) {
-        return make_unexpected(
-            make_publication_partial_error(*published, endpoint.expected_recipient_count));
-      }
-      return make_unexpected(
-          Error{ErrorCode::kProtocolError, "RUNTIME_PUBLICATION_RECIPIENT_COUNT_EXCESS"});
+      return make_unexpected(std::move(settled).error());
     }
   }
   state.record_emit();
@@ -1794,11 +1772,50 @@ RuntimeChannelSession::Impl::OutputState::encode_generated_schema(
 }
 
 [[nodiscard]] expected<void, Error>
+RuntimeChannelSession::Impl::OutputState::validate_schema_fields(OutputState& state,
+                                                                 const void* payload) noexcept {
+  // Each promised enum field value is checked, like each promised Tensor fact, and so is each
+  // direct recipient's requirement that the promise does not prove. A transported recipient
+  // checks its own at ingress.
+  std::int64_t field_value = -1;
+  if (const auto* field = first_unadmitted_schema_field(
+          *state.type_ops, payload, state.field_constraints, field_value);
+      field != nullptr) [[unlikely]] {
+    if (state.tensor_failure != nullptr && !state.tensor_failure->port) {
+      TensorContractMismatchCapture mismatch;
+      capture_schema_field_mismatch(*field, field_value, mismatch);
+      mismatch.port = state.port;
+      *state.tensor_failure = mismatch;
+    }
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  for (const SubscriberState* const recipient : state.direct_recipients()) {
+    if (const auto* field = first_unadmitted_schema_field(
+            *state.type_ops, payload, recipient->field_requirements, field_value);
+        field != nullptr) [[unlikely]] {
+      if (state.tensor_failure != nullptr && !state.tensor_failure->port) {
+        TensorContractMismatchCapture mismatch;
+        capture_schema_field_mismatch(*field, field_value, mismatch);
+        mismatch.port = state.port;
+        mismatch.related_port = recipient->target;
+        *state.tensor_failure = mismatch;
+      }
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] expected<void, Error>
 RuntimeChannelSession::Impl::OutputState::emit_generated_schema_payload(
     OutputState& state, const void* payload, const SampleMetadata& metadata,
     const std::uint64_t emitted_sequence) noexcept {
   if (state.type_ops->encode_payload == nullptr || state.encode_scratch.data() == nullptr) {
     return make_unexpected(Error{ErrorCode::kProtocolError});
+  }
+  auto fields = validate_schema_fields(state, payload);
+  if (!fields) {
+    return fields;
   }
   GeneratedSchemaEncodeContext context{
       .output = &state,
@@ -1829,12 +1846,9 @@ RuntimeChannelSession::Impl::OutputState::emit_generated_schema_payload(
 [[nodiscard]] expected<void, Error>
 RuntimeChannelSession::Impl::OutputState::emit_process_local_object(
     OutputState& state, const void* payload, SampleMetadata metadata) noexcept {
-  if (!state.active) {
-    return make_unexpected(Error{ErrorCode::kStaleEndpoint});
-  }
-  if (state.emitted_this_activation == state.max_emits_per_activation ||
-      state.next_sequence == std::numeric_limits<std::uint64_t>::max()) {
-    return make_unexpected(Error{ErrorCode::kResourceExhausted});
+  if (const ErrorCode refused = emit_authority_refusal(state); refused != ErrorCode::kSuccess)
+      [[unlikely]] {
+    return make_unexpected(Error{refused});
   }
   if (payload == nullptr || state.direct_subscriber == nullptr || !state.endpoints.empty() ||
       state.process_local_schema_identity.has_value()) {
@@ -1877,6 +1891,8 @@ RuntimeChannelSession::Impl::OutputState::emit_non_tensor_sample(
   } else if (state.type_ops->codec_family == RuntimePayloadCodecFamily::kGeneratedSchema) {
     emitted = emit_generated_schema_payload(state, payload, metadata, emitted_sequence);
   } else if (state.type_ops->codec_family == RuntimePayloadCodecFamily::kCustomPod) {
+    // This encode-and-publish step is duplicated in emit_loan(); keep the copies in step. A shared
+    // helper added a call to every inline emit.
     if (!state.pod_identity || state.encode_scratch.data() == nullptr) {
       return make_unexpected(Error{ErrorCode::kProtocolError});
     }
@@ -1941,6 +1957,13 @@ void RuntimeChannelSession::Impl::OutputState::note_publication_failure(Error& e
 #endif
 }
 
+void RuntimeChannelSession::Impl::OutputState::finish_failed_emit(Error& error) noexcept {
+  if (error.code == ErrorCode::kBackpressured) {
+    count_phase(phase_counters, RuntimePhaseCounter::kChannelEmitBackpressured);
+  }
+  note_publication_failure(error);
+}
+
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::OutputState::emit_sample(
     void* opaque, const void* sample) noexcept {
   auto& state = *static_cast<OutputState*>(opaque);
@@ -1960,14 +1983,7 @@ void RuntimeChannelSession::Impl::OutputState::note_publication_failure(Error& e
     return state.tensor_schema_payload() ? emit_tensor_schema_sample(state, payload, *metadata)
                                          : emit_non_tensor_sample(state, payload, *metadata);
   }();
-  if (published) {
-    count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitAccepted);
-  } else {
-    if (published.error().code == ErrorCode::kBackpressured) {
-      count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitBackpressured);
-    }
-    state.note_publication_failure(published.error());
-  }
+  state.finish_emit(published);
   return published;
 }
 
@@ -1986,14 +2002,7 @@ void RuntimeChannelSession::Impl::OutputState::note_publication_failure(Error& e
     // Reuse the owning path's authority, sequence, tracing and byte-size accounting unchanged.
     return emit_non_tensor_sample(state, payload, metadata_from_options(options, 0U));
   }();
-  if (published) {
-    count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitAccepted);
-  } else {
-    if (published.error().code == ErrorCode::kBackpressured) {
-      count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitBackpressured);
-    }
-    state.note_publication_failure(published.error());
-  }
+  state.finish_emit(published);
   return published;
 }
 
@@ -2013,14 +2022,7 @@ RuntimeChannelSession::Impl::OutputState::emit_descriptor_tensor(void* opaque,
     return emit_tensor_schema_value(
         state, descriptor, tensors, metadata_from_options(options, snapshot.byte_size), true);
   }();
-  if (published) {
-    count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitAccepted);
-  } else {
-    if (published.error().code == ErrorCode::kBackpressured) {
-      count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitBackpressured);
-    }
-    state.note_publication_failure(published.error());
-  }
+  state.finish_emit(published);
   return published;
 }
 
@@ -2046,14 +2048,7 @@ RuntimeChannelSession::Impl::OutputState::emit_descriptor_tensors(
     return emit_tensor_schema_value(
         state, descriptor, tensors, metadata_from_options(options, byte_size), true);
   }();
-  if (published) {
-    count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitAccepted);
-  } else {
-    if (published.error().code == ErrorCode::kBackpressured) {
-      count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitBackpressured);
-    }
-    state.note_publication_failure(published.error());
-  }
+  state.finish_emit(published);
   return published;
 }
 
@@ -2106,6 +2101,7 @@ RuntimeChannelSession::Impl::OutputState::allocate(void* opaque) noexcept {
     published = emit_generated_schema_payload(
         state, loan->value.data(), metadata_from_options(options, 0U), emitted_sequence);
   } else if (state.type_ops->codec_family == RuntimePayloadCodecFamily::kCustomPod) {
+    // Duplicates the encode-and-publish step of emit_non_tensor_sample(); keep them in step.
     if (!state.pod_identity || state.encode_scratch.data() == nullptr) {
       return make_unexpected(Error{ErrorCode::kProtocolError});
     }
@@ -2140,13 +2136,8 @@ RuntimeChannelSession::Impl::OutputState::allocate(void* opaque) noexcept {
                             RuntimePhaseTracePoint::kInlinePayloadEmitCompleted,
                             state.port,
                             emitted_sequence);
-    count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitAccepted);
-  } else {
-    if (published.error().code == ErrorCode::kBackpressured) {
-      count_phase(state.phase_counters, RuntimePhaseCounter::kChannelEmitBackpressured);
-    }
-    state.note_publication_failure(published.error());
   }
+  state.finish_emit(published);
   return published;
 }
 
@@ -2193,12 +2184,30 @@ expected<void, Error> RuntimeChannelSession::Impl::OutputState::observed_emit_lo
   return result;
 }
 
+expected<EmitAttempt, Error> RuntimeChannelSession::Impl::OutputState::observed_try_value(
+    void* opaque, const void*, EmitOptions) noexcept {
+  auto& state = *static_cast<OutputState*>(opaque);
+  if (!state.active)
+    return make_unexpected(Error{ErrorCode::kStaleEndpoint});
+  // Controlled-clock observation requires OnClock, which cannot opt into continuation.
+  // Refuse explicitly without attempting publication or changing the observation ledger.
+  return make_unexpected(state.direct_attempt_unsupported_error(
+      "controlled_clock_fixture_requires_ordinary_emit", "use ordinary emit"));
+}
+
+expected<EmitAttempt, Error> RuntimeChannelSession::Impl::OutputState::observed_try_sample(
+    void* opaque, const void*) noexcept {
+  return observed_try_value(opaque, nullptr, {});
+}
+
 const RuntimeOutputBindingOps RuntimeChannelSession::Impl::OutputState::kObservedBindingOps{
     .emit_sample = &observed_emit_sample,
     .emit_descriptor_tensor = &emit_descriptor_tensor,
     .emit_descriptor_tensors = &emit_descriptor_tensors,
     .allocate = &allocate,
     .emit_loan = &observed_emit_loan,
+    .try_emit_value = &observed_try_value,
+    .try_emit_sample = &observed_try_sample,
 };
 
 const RuntimeOutputBindingOps RuntimeChannelSession::Impl::OutputState::kBindingOps{
@@ -2208,6 +2217,302 @@ const RuntimeOutputBindingOps RuntimeChannelSession::Impl::OutputState::kBinding
     .emit_descriptor_tensors = &emit_descriptor_tensors,
     .allocate = &allocate,
     .emit_loan = &emit_loan,
+    .try_emit_value = &try_value,
+    .try_emit_sample = &try_sample,
 };
+
+RuntimeChannelSession::Impl::DirectPublicationAttempt::DirectPublicationAttempt(
+    OutputState& state) noexcept
+    : output(state),
+      run(state.session->run_generation_),
+      activation_generation(state.active_generation) {}
+
+RuntimeChannelSession::Impl::DirectPublicationAttempt::~DirectPublicationAttempt() {
+  if (reserved != 0U) {
+    auto released = output.session->rollback_direct_attempt(*this);
+    if (!released) {
+      output.poison_direct_attempt(released.error().code);
+    }
+  }
+}
+
+expected<void, Error>
+RuntimeChannelSession::Impl::OutputState::prepare_direct_attempt_storage() noexcept {
+  const auto recipients = direct_recipients();
+  const auto family = type_ops->codec_family;
+  if (active || !direct_attempt_claims.empty()) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  const auto unsupported = [&](const char* reason) -> expected<void, Error> {
+    direct_attempt_unsupported_reason = reason;
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  };
+  if (recipients.empty())
+    return unsupported("no_direct_recipient");
+  if (recipients.size() > std::numeric_limits<std::uint32_t>::max())
+    return unsupported("recipient_count_unrepresentable");
+  if (has_endpoints())
+    return unsupported("transport_endpoint");
+  if (tensor_schema_payload())
+    return unsupported("tensor_schema");
+  if (tensor_payload() && recipients.size() != 1U)
+    return unsupported("tensor_fanout");
+  if (!tensor_payload() && family != RuntimePayloadCodecFamily::kInlinePod &&
+      family != RuntimePayloadCodecFamily::kCustomPod &&
+      family != RuntimePayloadCodecFamily::kGeneratedSchema &&
+      family != RuntimePayloadCodecFamily::kProcessLocalObject)
+    return unsupported("payload_family");
+  for (const auto* subscriber : recipients) {
+    if (subscriber == nullptr || !subscriber->direct_process_local || subscriber->source != port ||
+        subscriber->source_owner != owner)
+      return unsupported("direct_recipient_identity");
+    if (subscriber->queue_policy != QueuePolicy::kBlocking)
+      return unsupported("queue_policy_requires_blocking");
+    if (subscriber->direct_ingress_capacity != 0U ||
+        subscriber->active_direct_ingress_capacity != 0U)
+      return unsupported("direct_ingress_capacity");
+    if (subscriber->active_typed_slot_capacity == 0U)
+      return unsupported("typed_slot_capacity_missing");
+    if (subscriber->endpoint != nullptr || subscriber->tensor_endpoint.has_value() ||
+        subscriber->tensor_schema_endpoint != nullptr)
+      return unsupported("recipient_endpoint");
+    if (subscriber->externally_driven_import)
+      return unsupported("external_import");
+  }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+#endif
+    direct_attempt_claims.resize(recipients.size());
+    direct_attempt_reservation_order.resize(recipients.size());
+    for (std::size_t i = 0U; i < recipients.size(); ++i) {
+      direct_attempt_claims[i].subscriber = recipients[i];
+      direct_attempt_reservation_order[i] = i;
+    }
+    std::ranges::sort(direct_attempt_reservation_order, [&](std::size_t left, std::size_t right) {
+      const auto& lhs = *recipients[left];
+      const auto& rhs = *recipients[right];
+      if (lhs.owner != rhs.owner)
+        return lhs.owner.value < rhs.owner.value;
+      if (lhs.target != rhs.target)
+        return lhs.target.value() < rhs.target.value();
+      return lhs.edge.value < rhs.edge.value;
+    });
+    return {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  } catch (...) {
+    direct_attempt_claims.clear();
+    direct_attempt_reservation_order.clear();
+    return make_unexpected(Error{ErrorCode::kResourceExhausted});
+  }
+#endif
+}
+
+void RuntimeChannelSession::Impl::OutputState::poison_direct_attempt(ErrorCode error) noexcept {
+  if (direct_attempt_error == ErrorCode::kSuccess) {
+    direct_attempt_error = error;
+    if (direct_attempt_failure_sink.poison != nullptr) {
+      direct_attempt_failure_sink.poison(direct_attempt_failure_sink.state, error);
+    }
+  }
+  session->fail(Error{error}, owner);
+}
+
+expected<RuntimeChannelSession::Impl::DirectAttemptOutcome, Error>
+RuntimeChannelSession::Impl::OutputState::finish_direct_attempt(
+    DirectPublicationAttempt& attempt, expected<void, Error> result) noexcept {
+  auto released = session->rollback_direct_attempt(attempt);
+  const bool rollback_failed = !released;
+  if (rollback_failed) {
+    result = make_unexpected(std::move(released).error());
+  }
+  if (!result) {
+    const auto code = result.error().code;
+    if (attempt.delivered != 0U || code == ErrorCode::kPublicationPartial ||
+        code == ErrorCode::kPublicationIndeterminate) {
+      record_emit();
+      auto error =
+          attempt.delivered != 0U
+              ? make_publication_partial_error(
+                    attempt.delivered, static_cast<std::uint32_t>(direct_attempt_claims.size()))
+              : std::move(result).error();
+      poison_direct_attempt(error.code);
+      return make_unexpected(std::move(error));
+    }
+    if (rollback_failed) {
+      poison_direct_attempt(result.error().code);
+    }
+    return make_unexpected(std::move(result).error());
+  }
+  record_emit();
+  return DirectAttemptOutcome::kCommitted;
+}
+
+template <typename Store>
+expected<RuntimeChannelSession::Impl::DirectAttemptOutcome, Error>
+RuntimeChannelSession::Impl::OutputState::try_direct_publication(SampleMetadata metadata,
+                                                                 const Store& store) noexcept {
+  if (const ErrorCode refused = emit_authority_refusal(*this); refused != ErrorCode::kSuccess) {
+    return make_unexpected(Error{refused});
+  }
+  // Validate caller-controlled coordinates before capacity can classify this attempt as blocked.
+  if ((static_cast<std::uint32_t>(metadata.flags) & ~0x3U) != 0U ||
+      (!metadata.source_clock_id.valid() && metadata.capture_timestamp_ns != 0)) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  for (const auto& claim : direct_attempt_claims) {
+    const auto capture_clock = claim.subscriber->input->capture_clock;
+    if (metadata.source_clock_id.valid() && capture_clock.valid() &&
+        metadata.source_clock_id != capture_clock) {
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    }
+  }
+  DirectPublicationAttempt attempt{*this};
+  auto reserved = session->reserve_direct_attempt(*this, attempt);
+  if (!reserved) {
+    return make_unexpected(std::move(reserved).error());
+  }
+  if (!*reserved) {
+    return DirectAttemptOutcome::kBlocked;
+  }
+  metadata.version = SampleMetadataVersion{};
+  metadata.sequence = next_sequence;
+  metadata.payload_kind = type_ops->payload_kind;
+  if (auto stamped = session->stamp_publication_coordinate(metadata); !stamped) {
+    return finish_direct_attempt(attempt, make_unexpected(std::move(stamped).error()));
+  }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+#endif
+    // Empty blocking slots never displace payloads. Retain no cleanup objects on the blocked path.
+    DeferredSampleReleases releases{*type_ops, 0U};
+    for (std::size_t i = 0U; i < direct_attempt_claims.size(); ++i) {
+      if (fail_direct_after_commits_for_test == attempt.delivered) {
+        fail_direct_after_commits_for_test.reset();
+        return finish_direct_attempt(attempt, make_unexpected(Error{ErrorCode::kFailure}));
+      }
+      auto& subscriber = *direct_attempt_claims[i].subscriber;
+      const bool capture =
+          direct_continuation_capture &&
+          (&subscriber == direct_continuation_subscriber || direct_attempt_claims.size() == 1U);
+      const auto prior = subscriber.input->readiness_revision.load(std::memory_order_acquire);
+      // Borrow the callable for every recipient; repeated invocation must not consume it.
+      auto stored = store(attempt, i, metadata, releases);
+      if (!stored) {
+        return finish_direct_attempt(attempt, make_unexpected(std::move(stored).error()));
+      }
+      ++attempt.delivered;
+      const auto revision = subscriber.input->readiness_revision.load(std::memory_order_acquire);
+      if (revision != prior) {
+        session->signal_owner_data_progress(subscriber);
+      }
+      if (capture) {
+        session->note_direct_continuation_publication(
+            *this, subscriber, metadata.sequence, prior, revision);
+      }
+    }
+    return finish_direct_attempt(attempt, {});
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  } catch (...) {
+    return finish_direct_attempt(attempt, make_unexpected(Error{ErrorCode::kFailure}));
+  }
+#endif
+}
+
+expected<RuntimeChannelSession::Impl::DirectAttemptOutcome, Error>
+RuntimeChannelSession::Impl::OutputState::try_emit_payload(std::span<const std::byte> payload,
+                                                           SampleMetadata metadata) noexcept {
+  const bool schema = type_ops->codec_family == RuntimePayloadCodecFamily::kGeneratedSchema;
+  if (tensor_payload() || tensor_schema_payload() ||
+      type_ops->codec_family == RuntimePayloadCodecFamily::kProcessLocalObject || payload.empty() ||
+      payload.size() > type_ops->wire_capacity ||
+      (!schema && payload.size() != type_ops->wire_capacity)) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  if (schema &&
+      (!process_local_schema_identity || process_local_schema_scratch.data() == nullptr)) {
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  }
+  metadata.byte_size = static_cast<std::uint32_t>(payload.size());
+  std::span<const std::byte> retained = payload;
+  return try_direct_publication(
+      metadata,
+      [&](DirectPublicationAttempt& attempt,
+          std::size_t i,
+          SampleMetadata normalized,
+          DeferredSampleReleases& releases) {
+        if (schema && i == 0U) {
+          const std::span<std::byte> frame{
+              static_cast<std::byte*>(process_local_schema_scratch.data()),
+              kSchemaEnvelopeHeaderSize + payload.size()};
+          auto encoded =
+              channel_internal::encode_schema_envelope(frame.first(kSchemaEnvelopeHeaderSize),
+                                                       *process_local_schema_identity,
+                                                       payload.size());
+          if (!encoded)
+            return expected<void, Error>{make_unexpected(encoded.error())};
+          std::copy(payload.begin(), payload.end(), frame.begin() + kSchemaEnvelopeHeaderSize);
+          retained = frame;
+        }
+        return session->store_reserved_inline(attempt, i, retained, normalized, releases);
+      });
+}
+
+expected<RuntimeChannelSession::Impl::DirectAttemptOutcome, Error>
+RuntimeChannelSession::Impl::OutputState::try_emit_process_local_object(
+    OutputState& state, const void* payload, SampleMetadata metadata) noexcept {
+  if (payload == nullptr ||
+      state.type_ops->codec_family != RuntimePayloadCodecFamily::kProcessLocalObject) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  metadata.byte_size = 0U;
+  return state.try_direct_publication(metadata,
+                                      [&](DirectPublicationAttempt& attempt,
+                                          std::size_t i,
+                                          SampleMetadata normalized,
+                                          DeferredSampleReleases& releases) {
+                                        return state.session->store_reserved_object(
+                                            attempt, i, payload, normalized, releases);
+                                      });
+}
+
+expected<RuntimeChannelSession::Impl::DirectAttemptOutcome, Error>
+RuntimeChannelSession::Impl::OutputState::try_emit_tensor_sample(
+    OutputState& state, const Sample<Tensor>& supplied) noexcept {
+  return try_emit_tensor_value(state, supplied.data, supplied.metadata);
+}
+
+expected<RuntimeChannelSession::Impl::DirectAttemptOutcome, Error>
+RuntimeChannelSession::Impl::OutputState::try_emit_tensor_value(OutputState& state,
+                                                                const Tensor& value,
+                                                                SampleMetadata metadata) noexcept {
+  if ((value.device().device_type == kDLCUDA || value.device().device_type == kDLCUDAManaged) &&
+      !value.has_readiness_stream_contract()) {
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  }
+  if (!state.tensor_payload() || state.direct_recipients().size() != 1U) {
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  }
+  const TensorAccessSnapshot snapshot = TensorAccess::snapshot(value);
+  if (!tensor_snapshot_matches_plan(
+          snapshot, state.tensor_max_byte_span, state.tensor_memory_kind, state.tensor_device) ||
+      (state.tensor_contract &&
+       !tensor_matches_port_contract(value, snapshot, *state.tensor_contract)) ||
+      !tensor_recipient_admits(*state.direct_subscriber, value, snapshot, metadata)) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  metadata.byte_size = snapshot.byte_size;
+  return state.try_direct_publication(metadata,
+                                      [&](DirectPublicationAttempt& attempt,
+                                          std::size_t,
+                                          SampleMetadata normalized,
+                                          DeferredSampleReleases& releases) {
+                                        // Construct the owning copy only after every destination is
+                                        // reserved.
+                                        Sample<Tensor> retained{value, normalized};
+                                        retained.metadata = normalized;
+                                        return state.session->store_reserved_tensor(
+                                            attempt, retained, releases);
+                                      });
+}
 
 }  // namespace holoscan::detail

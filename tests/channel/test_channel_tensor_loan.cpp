@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#if !defined(_WIN32)
 #include <poll.h>
+#include <sched.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -15,6 +18,7 @@
 #include <holomq/pubsub_options.hpp>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -22,11 +26,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -40,17 +47,23 @@
 #include <holoscan/memory/block_memory_pool.hpp>
 #include <holoscan/memory/tensor_storage.hpp>
 
+#include "../../src/holomq/buffer_pool/sync/stream_release.hpp"
 #include "../common/allocation_counter.hpp"
 #include "../common/cuda_test_utils.hpp"
 #include "channel/channel_common.hpp"
 #include "channel/channel_tensor_loan_internal.hpp"
+#include "channel/channel_tensor_peer_wait.hpp"
 #include "channel/channel_tensor_test_access.hpp"
 #include "channel/channel_tensor_transport_payload.hpp"
 #include "channel/endpoint_catalog_state.hpp"
 #include "channel/holomq_tensor.hpp"
+#if defined(_WIN32)
+#include "channel_holomq_test_support.hpp"
+#endif
 #include "channel_test_support.hpp"
 #include "core/domain/tensor_access.hpp"
 #include "runtime/channel_runtime_binding_access.hpp"
+#include "runtime/runtime_tensor_publisher.hpp"
 
 namespace holoscan {
 namespace {
@@ -791,6 +804,48 @@ TEST(ExternalTensorLoanRuntime, CatalogProtectedTerminalRechecksFinalDataAfterIn
   EXPECT_EQ(terminal->metadata.sequence, 2U);
 }
 
+// REQ: RUNTIME-100
+TEST(ExternalTensorLoanRuntime, MaintenanceDoesNotSendOrConsumeOperationSequence) {
+  test::skip_without_cuda_device();
+  const auto name = channel_test::make_unique_channel_name();
+  auto imports = make_tensor_import_catalog(name, 2U);
+  auto exports = make_tensor_export_catalog(name);
+  ASSERT_TRUE(imports);
+  ASSERT_TRUE(exports);
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto created = runtime->create_publisher<Tensor>(*imports, name);
+  auto subscriber = runtime->create_subscriber<Tensor>(*exports, name);
+  ASSERT_TRUE(created);
+  ASSERT_TRUE(subscriber);
+  ASSERT_TRUE(wait_for_tensor_subscriber(*created, *subscriber));
+  const detail::RuntimeTensorPublisher<ChannelPublisher<Tensor>> publisher{std::move(*created)};
+  auto* maintenance = publisher.maintenance();
+  ASSERT_NE(maintenance, nullptr);
+  EXPECT_TRUE(maintenance->needs_cuda_context());
+  const std::array<std::int64_t, 1U> shape{8};
+  for (std::uint64_t sequence = 1U; sequence <= 2U; ++sequence) {
+    for (std::size_t attempt = 0U; attempt < 128U; ++attempt) {
+      auto result = maintenance->try_reclaim();
+      ASSERT_TRUE(result);
+      ASSERT_TRUE(*result);
+    }
+    auto empty = subscriber->receive_sample();
+    ASSERT_FALSE(empty);
+    EXPECT_EQ(empty.error().code, ErrorCode::kNotReady);
+    const auto locked = publisher.lock();
+    auto loan = locked->loan_tensor(
+        TensorLoanRequest{.shape = shape, .dtype = DLDataType{kDLUInt, 8U, 1U}});
+    ASSERT_TRUE(loan);
+    ASSERT_TRUE(loan->write_host_and_commit(
+        [](const auto& writer) { std::memset(writer.data(), 0x5a, writer.byte_size()); }));
+    ASSERT_TRUE(locked->emit(std::move(*loan)));
+    auto received = subscriber->receive_sample();
+    ASSERT_TRUE(received);
+    EXPECT_EQ(received->metadata.sequence, sequence);
+  }
+}
+
 // REQ: CHAN-069
 // REQ: CHAN-081
 TEST(ExternalTensorLoanRuntime, OrdinaryHealthModeRejectsWithoutMutatingLiveLoanState) {
@@ -1001,7 +1056,8 @@ TEST(ExternalTensorLoanRuntime, MonitoredHealthSharesOrderWithoutMutatingTensorL
 // may continue from a health state that cannot be known to match the subscriber.
 // REQ: CHAN-111
 TEST(ExternalTensorLoanRuntime, IndeterminateHealthPublicationClosesCatalogPublisher) {
-  const std::string endpoint_name = "tensor-health-indeterminate-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-health-indeterminate-" + std::to_string(holoscan::test::subprocess::process_id());
   const ClockHealthOptions monitored{
       .capability = ClockHealthCapability::kStatusReports,
       .requirement = ClockHealthRequirement::kFreshHealthyReport,
@@ -1108,7 +1164,8 @@ TEST(ExternalTensorLoanRuntime, FinitePoolCopiesRequestAndCancelReturnsTheExactS
 // REQ: CHAN-114
 // REQ: CHAN-133
 TEST(ExternalTensorLoanRuntime, PublisherCreditIsIndependentFromQueueAndBorrowedBacking) {
-  const std::string endpoint_name = "tensor-publisher-credit-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-publisher-credit-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name,
                                                    1U,
                                                    InterfaceTensorEmitPolicy::kCopyIfNeeded,
@@ -1527,7 +1584,8 @@ TEST(ExternalTensorLoanRuntime, PublicationRetainsSlotUntilReceivedTensorRetires
 // REQ: EXTERNAL-004
 TEST(ExternalTensorLoanRuntime, CatalogSubscriberAttachesByStableNameAndRetainsReadOnlyStorage) {
   //   publisher_runtime/publisher --[import catalog]--> subscriber_runtime/subscriber
-  const std::string endpoint_name = "tensor-public-subscriber-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-public-subscriber-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
   auto export_catalog = make_tensor_export_catalog(endpoint_name);
   ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
@@ -1619,7 +1677,8 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberAttachesByStableNameAndRetainsR
 // REQ: EXTERNAL-006
 TEST(ExternalTensorLoanRuntime, WarmedCatalogReceiveUsesNoHostHeapAllocation) {
   //   publisher --[pool depth=2, max_borrowed=1]--> subscriber [queue depth=2]
-  const std::string endpoint_name = "tensor-warm-receive-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-warm-receive-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(
       endpoint_name, 2U, InterfaceTensorEmitPolicy::kCopyIfNeeded, ClockHealthOptions{}, 2U, 1U);
   auto export_catalog =
@@ -1703,7 +1762,8 @@ TEST(ExternalTensorLoanRuntime, WarmedCatalogReceiveUsesNoHostHeapAllocation) {
 // REQ: EXTERNAL-004
 TEST(ExternalTensorLoanRuntime, CatalogSubscriberRetainsRuntimeImportContext) {
   //   subscriber (ChannelRuntime destroyed after create) <-- publisher (created later)
-  const std::string endpoint_name = "tensor-retained-runtime-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-retained-runtime-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
   auto export_catalog = make_tensor_export_catalog(endpoint_name);
   ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
@@ -1750,8 +1810,20 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberRetainsRuntimeImportContext) {
 // REQ: EXTERNAL-004
 TEST(ExternalTensorLoanRuntime, CatalogSubscriberRejectsPayloadOutsideFrozenTensorContract) {
   //   raw HoloMQ publisher (uint16/4-element payload) --> ChannelSubscriber (uint8 contract)
-  const std::string endpoint_name = "tensor-contract-mismatch-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-contract-mismatch-" + std::to_string(holoscan::test::subprocess::process_id());
+#if defined(_WIN32)
+  test::skip_without_cuda_device();
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  // Windows has no pageable VMM export; exercise the admitted pinned DEVICEMAP profile.
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  auto export_catalog = make_tensor_export_catalog(endpoint_name, 1U, MemoryKind::kPinnedHost);
+#else
   auto export_catalog = make_tensor_export_catalog(endpoint_name);
+#endif
   ASSERT_TRUE(export_catalog) << runtime_error_message(export_catalog.error());
   auto endpoint = export_catalog->endpoint(endpoint_name);
   ASSERT_TRUE(endpoint) << runtime_error_message(endpoint.error());
@@ -1764,9 +1836,19 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberRejectsPayloadOutsideFrozenTens
   ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
 
   ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+#if defined(_WIN32)
+  // The Windows DEVICEMAP profile does not use POSIX VMM fd export.
+  auto publisher_context = holomq::ContextBuilder().with_vmm_fd_export(false).create();
+#else
   auto publisher_context = holomq::ContextBuilder().with_vmm_fd_export(true).create();
+#endif
   ASSERT_TRUE(publisher_context) << publisher_context.error().message;
+#if defined(_WIN32)
+  // Match the catalog with a raw publisher backed by pinned DEVICEMAP memory.
+  auto pool = channel_test::make_holomq_pinned_host_pool(*publisher_context, 16U, 2U);
+#else
   auto pool = publisher_context->create_host_buffer_pool(16U, 2U);
+#endif
   ASSERT_TRUE(pool) << pool.error().message;
 
   const holomq::PubSubServiceOptions service_options{
@@ -1895,7 +1977,20 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberPreservesPaddedSpanDescriptorsA
   }
   const auto cuda_context = test::ScopedCudaPrimaryContext::create();
   ASSERT_TRUE(cuda_context);
-  const std::string endpoint_name = "tensor-padded-span-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-padded-span-" + std::to_string(holoscan::test::subprocess::process_id());
+#if defined(_WIN32)
+  // Windows has no pageable VMM export; exercise the admitted pinned DEVICEMAP profile.
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  auto catalog = make_tensor_export_catalog(endpoint_name,
+                                            1U,
+                                            MemoryKind::kPinnedHost,
+                                            {},
+                                            1U,
+                                            QueuePolicy::kBlocking,
+                                            TensorStridePolicy::kBoundedStrided);
+#else
   auto catalog = make_tensor_export_catalog(endpoint_name,
                                             1U,
                                             MemoryKind::kHost,
@@ -1903,6 +1998,7 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberPreservesPaddedSpanDescriptorsA
                                             1U,
                                             QueuePolicy::kBlocking,
                                             TensorStridePolicy::kBoundedStrided);
+#endif
   ASSERT_TRUE(catalog) << runtime_error_message(catalog.error());
   auto endpoint = catalog->endpoint(endpoint_name);
   ASSERT_TRUE(endpoint) << runtime_error_message(endpoint.error());
@@ -1913,9 +2009,19 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberPreservesPaddedSpanDescriptorsA
   ASSERT_TRUE(runtime) << runtime_error_message(runtime.error());
   auto subscriber = runtime->create_subscriber<Tensor>(*endpoint);
   ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+#if defined(_WIN32)
+  // The Windows DEVICEMAP profile does not use POSIX VMM fd export.
+  auto publisher_context = holomq::ContextBuilder().with_vmm_fd_export(false).create();
+#else
   auto publisher_context = holomq::ContextBuilder().with_vmm_fd_export(true).create();
+#endif
   ASSERT_TRUE(publisher_context) << publisher_context.error().message;
+#if defined(_WIN32)
+  // Match the catalog with a raw publisher backed by pinned DEVICEMAP memory.
+  auto pool = channel_test::make_holomq_pinned_host_pool(*publisher_context, 16U, 1U);
+#else
   auto pool = publisher_context->create_host_buffer_pool(16U, 1U);
+#endif
   ASSERT_TRUE(pool) << pool.error().message;
   // Keep the backing lease alive throughout both raw publications and imported views.
   auto buffer = pool->acquire();
@@ -1992,7 +2098,12 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberPreservesPaddedSpanDescriptorsA
     EXPECT_EQ(received->metadata.byte_size, 5U);
     EXPECT_EQ(received->data.nbytes(), 4U);
     EXPECT_TRUE(received->data.is_read_only());
+#if defined(_WIN32)
+    // The pinned Windows profile materializes as CUDA host memory.
+    EXPECT_EQ(received->data.device().device_type, kDLCUDAHost);
+#else
     EXPECT_EQ(received->data.device().device_type, kDLCPU);
+#endif
     ASSERT_EQ(received->data.shape_span().size(), 2U);
     EXPECT_EQ(received->data.shape_span()[0], 2);
     EXPECT_EQ(received->data.shape_span()[1], 2);
@@ -2012,14 +2123,32 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberPreservesPaddedSpanDescriptorsA
 // Data and terminal records share one publisher operation sequence. Equal sequence heads are
 // therefore ambiguous and must fail before either lane can expose a value.
 // REQ: EXTERNAL-004
+// REQ: EXTERNAL-006
 TEST(ExternalTensorLoanRuntime, CatalogSubscriberRejectsDataTerminalSequenceTie) {
-  const std::string endpoint_name = "tensor-data-terminal-tie-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-data-terminal-tie-" + std::to_string(holoscan::test::subprocess::process_id());
+#if defined(_WIN32)
+  test::skip_without_cuda_device();
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  // Windows has no pageable VMM export; exercise the admitted pinned DEVICEMAP profile.
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  auto export_catalog = make_tensor_export_catalog(endpoint_name,
+                                                   1U,
+                                                   MemoryKind::kPinnedHost,
+                                                   TopicAttachPolicy{},
+                                                   std::nullopt,
+                                                   QueuePolicy::kDropOldest);
+#else
   auto export_catalog = make_tensor_export_catalog(endpoint_name,
                                                    1U,
                                                    MemoryKind::kHost,
                                                    TopicAttachPolicy{},
                                                    std::nullopt,
                                                    QueuePolicy::kDropOldest);
+#endif
   ASSERT_TRUE(export_catalog) << runtime_error_message(export_catalog.error());
   auto endpoint = export_catalog->endpoint(endpoint_name);
   ASSERT_TRUE(endpoint) << runtime_error_message(endpoint.error());
@@ -2032,9 +2161,19 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberRejectsDataTerminalSequenceTie)
   ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
 
   ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+#if defined(_WIN32)
+  // The Windows DEVICEMAP profile does not use POSIX VMM fd export.
+  auto publisher_context = holomq::ContextBuilder().with_vmm_fd_export(false).create();
+#else
   auto publisher_context = holomq::ContextBuilder().with_vmm_fd_export(true).create();
+#endif
   ASSERT_TRUE(publisher_context) << publisher_context.error().message;
+#if defined(_WIN32)
+  // Match the catalog with a raw publisher backed by pinned DEVICEMAP memory.
+  auto pool = channel_test::make_holomq_pinned_host_pool(*publisher_context, 16U, 2U);
+#else
   auto pool = publisher_context->create_host_buffer_pool(16U, 2U);
+#endif
   ASSERT_TRUE(pool) << pool.error().message;
 
   ChannelOptions wire_options{};
@@ -2139,11 +2278,13 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberRejectsDataTerminalSequenceTie)
 // REQ: EXTERNAL-004
 // REQ: CHAN-142
 // REQ: CHAN-150
+// REQ: CHAN-148
 TEST(ExternalTensorLoanRuntime, CatalogSubscriberFencesARecreatedProducerIncarnation) {
   //   first_publisher  --> subscriber  [epoch A, sequence 1]
   //   first_publisher destroyed, second_publisher created
   //   second_publisher --> subscriber  [epoch B, sequence 1 → expect kStaleEndpoint]
-  const std::string endpoint_name = "tensor-recreated-producer-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-recreated-producer-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
   auto export_catalog = make_tensor_export_catalog(endpoint_name);
   ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
@@ -2192,7 +2333,12 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberFencesARecreatedProducerIncarna
     EXPECT_EQ(*static_cast<const std::byte*>(first_received->data.data()), std::byte{0x31});
   }
   auto readiness = subscriber->readiness();
+#if HOLOMQ_HAS_NATIVE_DESCRIPTOR_READINESS
   ASSERT_TRUE(readiness) << runtime_error_message(readiness.error());
+#else
+  ASSERT_FALSE(readiness);
+  EXPECT_EQ(readiness.error().code, ErrorCode::kNotSupported);
+#endif
 
   // Reclaim the first publisher's sole transport and physical slot before destroying its service.
   bool reclaimed = false;
@@ -2222,10 +2368,13 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberFencesARecreatedProducerIncarna
   auto second_emitted = publish_byte(second_publisher, std::byte{0x52});
   ASSERT_TRUE(second_emitted) << runtime_error_message(second_emitted.error());
 
+#if HOLOMQ_HAS_NATIVE_DESCRIPTOR_READINESS
   pollfd descriptor{.fd = readiness->descriptor(), .events = POLLIN, .revents = 0};
   ASSERT_EQ(::poll(&descriptor, 1, 2000), 1);
   EXPECT_NE(descriptor.revents & POLLIN, 0);
   ASSERT_TRUE(readiness->acknowledge());
+
+#endif
 
   expected<Sample<Tensor>, Error> fenced = make_unexpected(Error{ErrorCode::kNotReady});
   const auto receive_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
@@ -2248,9 +2397,11 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberFencesARecreatedProducerIncarna
 // REQ: EXTERNAL-003
 // REQ: EXTERNAL-008
 // REQ: EXTERNAL-004
+// REQ: RUNTIME-100
 TEST(ExternalTensorLoanRuntime, CatalogCloseIsOrderedAndConsumesPublisherAuthority) {
   //   publisher --[1 data sample]--> subscriber --[close marker]--> kClosed (ordered)
-  const std::string endpoint_name = "tensor-explicit-eos-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-explicit-eos-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name,
                                                    1U,
                                                    InterfaceTensorEmitPolicy::kCopyIfNeeded,
@@ -2270,6 +2421,7 @@ TEST(ExternalTensorLoanRuntime, CatalogCloseIsOrderedAndConsumesPublisherAuthori
   ASSERT_TRUE(subscriber_runtime) << runtime_error_message(subscriber_runtime.error());
   auto publisher = publisher_runtime->create_publisher<Tensor>(*import_catalog, endpoint_name);
   ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  ASSERT_TRUE(channel_internal::bind_tensor_publisher_maintenance(*publisher));
   auto unobserved_close = publisher->close();
   ASSERT_FALSE(unobserved_close);
   EXPECT_EQ(unobserved_close.error().code, ErrorCode::kNotReady);
@@ -2294,6 +2446,7 @@ TEST(ExternalTensorLoanRuntime, CatalogCloseIsOrderedAndConsumesPublisherAuthori
   // service must preserve the data record rather than replacing it.
   auto closed = publisher->close();
   ASSERT_TRUE(closed) << runtime_error_message(closed.error());
+  EXPECT_FALSE(channel_internal::bind_tensor_publisher_maintenance(*publisher));
 
   {
     auto received = subscriber->receive_sample();
@@ -2333,6 +2486,100 @@ TEST(ExternalTensorLoanRuntime, CatalogCloseIsOrderedAndConsumesPublisherAuthori
   EXPECT_FALSE(subscriber->has_publishers());
 }
 
+// Runtime export catalogs admit no health channel. This separate admitted monitored publisher
+// proves data/health remain live after private close and facade destruction until claims retire.
+// It is native-control evidence, not a health-enabled Runtime export topology.
+// REQ: RUNTIME-100
+TEST(ExternalTensorLoanRuntime, PrivateCloseRetainsNativeDataAndHealthUntilClaimsRetire) {
+  test::skip_without_cuda_device();
+  using namespace std::chrono_literals;
+  const auto name = channel_test::make_unique_channel_name();
+  const ClockHealthOptions health{.capability = ClockHealthCapability::kStatusReports,
+                                  .requirement = ClockHealthRequirement::kFreshHealthyReport,
+                                  .max_report_age = 5s};
+  auto catalog = make_tensor_import_catalog(
+      name, 1U, InterfaceTensorEmitPolicy::kCopyIfNeeded, health, 2U, 1U);
+  ASSERT_TRUE(catalog);
+  auto endpoint = catalog->endpoint(name);
+  ASSERT_TRUE(endpoint);
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto created = runtime->create_publisher<Tensor>(*endpoint);
+  ASSERT_TRUE(created);
+  auto subscriber = detail::RuntimeChannelBindingAccess::create_catalog_tensor_subscriber(
+      *runtime, *endpoint, 1U);
+  ASSERT_TRUE(subscriber);
+  std::optional<detail::RuntimeTensorPublisher<ChannelPublisher<Tensor>>> publisher{
+      std::in_place, std::move(*created)};
+  ASSERT_TRUE(wait_for_tensor_subscriber(*publisher->lock(), *subscriber));
+  {
+    const auto locked = publisher->lock();
+    ASSERT_TRUE(locked->report_clock_health(ClockHealthReport::healthy()));
+    const std::array<std::int64_t, 1U> shape{8};
+    auto loan = locked->loan_tensor(
+        TensorLoanRequest{.shape = shape, .dtype = DLDataType{kDLUInt, 8U, 1U}});
+    ASSERT_TRUE(loan);
+    ASSERT_TRUE(loan->write_host_and_commit(
+        [](const auto& writer) { std::memset(writer.data(), 0x6a, writer.byte_size()); }));
+    ASSERT_TRUE(locked->emit(std::move(*loan)));
+    ASSERT_TRUE(channel_internal::TensorPublishLoanAccess::close_stream(*locked));
+  }
+  const auto expect_native_presence = [&](bool connected) {
+    auto presence =
+        detail::RuntimeChannelBindingAccess::tensor_native_publisher_presence_for_test(*subscriber);
+    ASSERT_TRUE(presence);
+    EXPECT_EQ(presence->data, connected);
+    ASSERT_TRUE(presence->health.has_value());
+    EXPECT_EQ(*presence->health, connected);
+  };
+  expect_native_presence(true);
+  const auto receive = [&] {
+    auto result = subscriber->receive_sample();
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!result && result.error().code == ErrorCode::kNotReady &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+      result = subscriber->receive_sample();
+    }
+    return result;
+  };
+  auto data = receive();
+  ASSERT_TRUE(data) << runtime_error_message(data.error());
+  EXPECT_EQ(data->metadata.sequence, 2U);
+  auto terminal = receive();
+  ASSERT_FALSE(terminal);
+  EXPECT_EQ(terminal.error().code, ErrorCode::kClosed);
+  EXPECT_EQ(
+      detail::RuntimeChannelBindingAccess::accepted_tensor_end_of_stream_sequence(*subscriber), 3U);
+  EXPECT_FALSE(subscriber->has_publishers());
+  auto* maintenance = publisher->maintenance();
+  ASSERT_NE(maintenance, nullptr);
+  for (std::size_t attempt = 0U; attempt < 128U; ++attempt) {
+    auto reclaimed = maintenance->try_reclaim();
+    ASSERT_TRUE(reclaimed);
+    EXPECT_TRUE(*reclaimed);
+  }
+  expect_native_presence(true);
+  publisher.reset();
+  // After the facade is destroyed, the closed-publisher reclaimer owns the control until the
+  // downstream physical claim retires. Session maintenance no longer borrows this publisher.
+  expect_native_presence(true);
+  ASSERT_EQ(data->data.nbytes(), 8);
+  EXPECT_EQ(data->data.data_as<std::uint8_t>()[0], 0x6a);
+  data->data = Tensor{};
+  const auto disconnected = [&] {
+    auto presence =
+        detail::RuntimeChannelBindingAccess::tensor_native_publisher_presence_for_test(*subscriber);
+    return presence && !presence->data && presence->health && !*presence->health;
+  };
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!disconnected() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_TRUE(disconnected());
+  expect_native_presence(false);
+}
+
 // Every post-submit terminal result is observed only after HoloMQ accepted the EOS. Each result
 // therefore consumes both control-state and public-facade close authority.
 // REQ: CHAN-078
@@ -2345,8 +2592,9 @@ TEST(ExternalTensorLoanRuntime, CatalogCloseConsumesAuthorityOnEveryTerminalPost
       ErrorCode::kInvalidArgument,
   };
   for (std::size_t index = 0U; index < kTerminalCodes.size(); ++index) {
-    const std::string endpoint_name =
-        "tensor-terminal-close-" + std::to_string(::getpid()) + "-" + std::to_string(index);
+    const std::string endpoint_name = "tensor-terminal-close-" +
+                                      std::to_string(holoscan::test::subprocess::process_id()) +
+                                      "-" + std::to_string(index);
     auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
     auto export_catalog = make_tensor_export_catalog(endpoint_name);
     ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
@@ -2394,8 +2642,9 @@ TEST(ExternalTensorLoanRuntime, CatalogDataAdvancesSequenceOnEveryTerminalPostSu
       .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U},
   };
   for (std::size_t index = 0U; index < kTerminalCodes.size(); ++index) {
-    const std::string endpoint_name =
-        "tensor-terminal-data-" + std::to_string(::getpid()) + "-" + std::to_string(index);
+    const std::string endpoint_name = "tensor-terminal-data-" +
+                                      std::to_string(holoscan::test::subprocess::process_id()) +
+                                      "-" + std::to_string(index);
     auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
     auto export_catalog = make_tensor_export_catalog(endpoint_name);
     ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
@@ -2450,7 +2699,8 @@ TEST(ExternalTensorLoanRuntime, CatalogDataAdvancesSequenceOnEveryTerminalPostSu
 // REQ: EXTERNAL-004
 TEST(ExternalTensorLoanRuntime, RequiredSubscriberObservesPublisherCreatedDuringFiniteWait) {
   //   subscriber (blocked in required-peer wait) <-- publisher (created mid-wait via barrier)
-  const std::string endpoint_name = "tensor-required-late-publisher-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-required-late-publisher-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
   auto export_catalog = make_tensor_export_catalog(endpoint_name,
                                                    1U,
@@ -2504,7 +2754,8 @@ TEST(ExternalTensorLoanRuntime, RequiredSubscriberObservesPublisherCreatedDuring
 // required subscriber's connection loop observes a live publisher snapshot.
 // REQ: CHAN-136
 TEST(ExternalTensorLoanRuntime, RequiredSubscriberAcceptsRetainedEosAfterPublisherRetires) {
-  const std::string endpoint_name = "tensor-required-retained-eos-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-required-retained-eos-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
   auto export_catalog = make_tensor_export_catalog(endpoint_name,
                                                    1U,
@@ -2560,7 +2811,8 @@ TEST(ExternalTensorLoanRuntime, RequiredSubscriberAcceptsRetainedEosAfterPublish
 // REQ: EXTERNAL-001
 // REQ: EXTERNAL-004
 TEST(ExternalTensorLoanRuntime, CatalogSubscriberFailsClosedOutsideTheAttachmentContract) {
-  const std::string endpoint_name = "tensor-public-negative-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-public-negative-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
   auto unsupported_export_catalog =
       make_tensor_export_catalog(endpoint_name, 1U, MemoryKind::kCudaManaged);
@@ -2611,9 +2863,12 @@ TEST(ExternalTensorLoanRuntime, CatalogSubscriberFailsClosedOutsideTheAttachment
 // required attach can therefore be retried after the publisher appears without exhausting a
 // monotonic recipient slot that this transport mode never uses.
 // REQ: EXTERNAL-001
-// REQ: EXTERNAL-004
+// REQ: EXTERNAL-006
+// REQ: EXTERNAL-011
 TEST(ExternalTensorLoanRuntime, RequiredSubscriberCanRetryAfterAttachTimeout) {
-  const std::string endpoint_name = "tensor-required-retry-" + std::to_string(::getpid());
+  // Key setup: time out a required subscriber, then create its publisher in a second Runtime.
+  const std::string endpoint_name =
+      "tensor-required-retry-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name, 1U);
   auto export_catalog = make_tensor_export_catalog(endpoint_name,
                                                    1U,
@@ -2633,6 +2888,7 @@ TEST(ExternalTensorLoanRuntime, RequiredSubscriberCanRetryAfterAttachTimeout) {
       ChannelAttachOptions{.timeout = std::chrono::milliseconds{2}});
   ASSERT_FALSE(timed_out);
   EXPECT_EQ(timed_out.error().code, ErrorCode::kTimeout);
+  EXPECT_EQ(timed_out.error().message, "ENDPOINT_REQUIRED_PEER_TIMEOUT");
 
   auto publisher_runtime = ChannelRuntime::create();
   ASSERT_TRUE(publisher_runtime) << runtime_error_message(publisher_runtime.error());
@@ -2641,6 +2897,7 @@ TEST(ExternalTensorLoanRuntime, RequiredSubscriberCanRetryAfterAttachTimeout) {
 
   auto retried = subscriber_runtime->create_subscriber<Tensor>(*export_catalog, endpoint_name);
   ASSERT_TRUE(retried) << runtime_error_message(retried.error());
+  // Key assertion: checked timeout preserves the finite recipient capacity for a later attach.
   EXPECT_TRUE(retried->has_publishers());
 }
 
@@ -2651,14 +2908,16 @@ TEST(ExternalTensorLoanRuntime, RequiredSubscriberCanRetryAfterAttachTimeout) {
 // REQ: CHAN-082
 // REQ: CHAN-088
 TEST(ExternalTensorLoanRuntime, CatalogLoanCrossesAnExecBoundaryThroughOpaqueBufferHandle) {
-  //   parent (publisher) --[fork+exec, pipe handshake]--> child (raw HoloMQ subscriber)
-  //   Proves the endpoint-owned host pool exports BufferHandles that survive an exec() boundary.
+  //   parent (publisher) --[fresh process, pipe handshake]--> child (raw HoloMQ subscriber)
+  //   Proves the endpoint-owned host pool exports BufferHandles that survive a fresh process
+  //   boundary.
   const char* const child_exe = HOLOSCAN_CHANNEL_TENSOR_INTERPROCESS_CHILD_EXE;
   ASSERT_NE(child_exe[0], '\0') << "HOLOSCAN_CHANNEL_TENSOR_INTERPROCESS_CHILD_EXE not configured";
 
   constexpr std::uint32_t kSeed = 0x51000000U;
   constexpr std::size_t kByteCount = 16U;
-  const std::string endpoint_name = "tensor-catalog-process-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-catalog-process-" + std::to_string(holoscan::test::subprocess::process_id());
   auto catalog = make_tensor_import_catalog(endpoint_name, 1U);
   ASSERT_TRUE(catalog) << runtime_error_message(catalog.error());
   auto endpoint = catalog->endpoint(endpoint_name);
@@ -2668,41 +2927,21 @@ TEST(ExternalTensorLoanRuntime, CatalogLoanCrossesAnExecBoundaryThroughOpaqueBuf
   const std::string service_name =
       detail::ChannelEndpointCatalogAccess::backend_service_binding(*endpoint);
 
-  std::array<int, 2U> result_pipe{};
-  std::array<int, 2U> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    const std::string expected_bytes = std::to_string(kByteCount);
-    const std::string expected_seed = std::to_string(kSeed);
-    const std::string max_queue_depth =
-        std::to_string(endpoint_record->service_static.max_subscriber_depth);
-    const std::string max_borrowed =
-        std::to_string(endpoint_record->service_static.max_subscriber_borrowed);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_NAME", service_name.c_str(), 1));
-    static_cast<void>(
-        ::setenv("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES", expected_bytes.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED", expected_seed.c_str(), 1));
-    static_cast<void>(
-        ::setenv("HOLOSCAN_CHANNEL_TENSOR_MAX_QUEUE_DEPTH", max_queue_depth.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_MAX_BORROWED", max_borrowed.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_TENSOR_EVENT_WAKE",
-                               endpoint_record->service_static.event_wake ? "1" : "0",
-                               1));
-    ::execl(child_exe, "channel_tensor_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup(child, result_pipe[0], start_pipe[1]);
+  auto child_cleanup = ChildProcessCleanup::spawn(
+      child_exe,
+      {{"HOLOSCAN_CHANNEL_TENSOR_NAME", service_name},
+       {"HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES", std::to_string(kByteCount)},
+       {"HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED", std::to_string(kSeed)},
+       {"HOLOSCAN_CHANNEL_TENSOR_MAX_QUEUE_DEPTH",
+        std::to_string(endpoint_record->service_static.max_subscriber_depth)},
+       {"HOLOSCAN_CHANNEL_TENSOR_MAX_BORROWED",
+        std::to_string(endpoint_record->service_static.max_subscriber_borrowed)},
+       {"HOLOSCAN_CHANNEL_TENSOR_EVENT_WAKE",
+        endpoint_record->service_static.event_wake ? "1" : "0"}},
+      "HOLOSCAN_CHANNEL_TENSOR_RESULT_FD",
+      "HOLOSCAN_CHANNEL_TENSOR_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto runtime = ChannelRuntime::create();
   ASSERT_TRUE(runtime) << runtime_error_message(runtime.error());
@@ -2715,10 +2954,10 @@ TEST(ExternalTensorLoanRuntime, CatalogLoanCrossesAnExecBoundaryThroughOpaqueBuf
   std::uint8_t ready_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ready_code, sizeof(ready_code)));
   if (ready_code != 1U) {
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    FAIL() << "Tensor child failed before subscriber-ready handshake; exit=" << WEXITSTATUS(status)
+    ASSERT_TRUE(status.exited);
+    FAIL() << "Tensor child failed before subscriber-ready handshake; exit=" << status.exit_code
            << " validation code " << static_cast<unsigned>(ready_code);
   }
   ASSERT_TRUE(wait_for_tensor_subscribers(*publisher));
@@ -2743,10 +2982,10 @@ TEST(ExternalTensorLoanRuntime, CatalogLoanCrossesAnExecBoundaryThroughOpaqueBuf
   std::uint8_t child_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "
                             << static_cast<unsigned>(child_code);
 }
@@ -2887,13 +3126,16 @@ TEST(ExternalTensorLoanRuntime,
   EXPECT_EQ(next_received->metadata.sequence, 2U);
 }
 
-// TA-T41/TA-T48/TA-T49: semantic metadata survives field-for-field, output-owned fields are
-// replaced, and both malformed metadata and duplicate capture-time sources consume safely before
-// publication without leaking the finite slot.
-// REQ: CHAN-082
+// REQ: CHAN-111
+// REQ: CHAN-129
 TEST(ExternalTensorLoanRuntime, SampleMetadataAndCaptureConflictFollowConsumingPrecedence) {
   //   publisher --[emit_sample / emit_captured variants]--> subscriber (field-for-field check)
   auto catalog = make_tensor_import_catalog("tensor-metadata", 1U);
+  ASSERT_TRUE(catalog) << runtime_error_message(catalog.error());
+  auto records = detail::ChannelEndpointCatalogAccess::state(*catalog)->endpoints;
+  records.front().capture_time_clock = ClockKey{"sensor_clock"};
+  catalog = detail::ChannelEndpointCatalogAccess::normalize(
+      std::string{catalog->scope()}, std::move(records), {}, {}, true);
   ASSERT_TRUE(catalog) << runtime_error_message(catalog.error());
   auto endpoint = catalog->endpoint("tensor-metadata");
   ASSERT_TRUE(endpoint);
@@ -2920,6 +3162,7 @@ TEST(ExternalTensorLoanRuntime, SampleMetadataAndCaptureConflictFollowConsumingP
     if (!writer) {
       return make_unexpected(std::move(writer).error());
     }
+    std::memset(writer->data(), 0x6B, writer->byte_size());
     auto committed = std::move(writer).value().commit();
     if (!committed) {
       return make_unexpected(std::move(committed).error());
@@ -2929,8 +3172,14 @@ TEST(ExternalTensorLoanRuntime, SampleMetadataAndCaptureConflictFollowConsumingP
 
   auto valid = make_ready();
   ASSERT_TRUE(valid) << runtime_error_message(valid.error());
+  auto capture = publisher->make_capture_time(1234567);
+  ASSERT_TRUE(capture) << runtime_error_message(capture.error());
+  EXPECT_EQ(capture->clock_id, detail::ChannelEndpointCatalogAccess::capture_clock_id(*endpoint));
+  EXPECT_TRUE(capture->clock_id.valid());
   SampleMetadata metadata{
       .sequence = 99U,
+      .capture_timestamp_ns = capture->timestamp_ns,
+      .source_clock_id = capture->clock_id,
       .publish_timestamp_ns = 1234,
       .publish_clock_id = ClockId{9U},
       .trace_id = 42U,
@@ -2947,8 +3196,10 @@ TEST(ExternalTensorLoanRuntime, SampleMetadataAndCaptureConflictFollowConsumingP
     auto received = subscriber->receive_sample();
     ASSERT_TRUE(received) << runtime_error_message(received.error());
     // Key assertion: pass-through fields (frame_id, trace_id, flags) survive unchanged while
-    //                output-owned fields (sequence, byte_size, payload_kind, timestamps) are
+    //                output-owned fields (sequence, byte_size, payload_kind, publication time) are
     //                replaced by the publisher.
+    EXPECT_EQ(received->metadata.capture_timestamp_ns, capture->timestamp_ns);
+    EXPECT_EQ(received->metadata.source_clock_id, capture->clock_id);
     EXPECT_EQ(received->metadata.sequence, 1U);
     EXPECT_EQ(received->metadata.frame_id, metadata.frame_id);
     EXPECT_EQ(received->metadata.trace_id, metadata.trace_id);
@@ -2975,8 +3226,152 @@ TEST(ExternalTensorLoanRuntime, SampleMetadataAndCaptureConflictFollowConsumingP
   ASSERT_FALSE(conflicted);
   EXPECT_EQ(conflicted.error().code, ErrorCode::kInvalidArgument);
 
+  auto captured = make_ready();
+  ASSERT_TRUE(captured) << runtime_error_message(captured.error());
+  auto emitted_captured = publisher->emit_captured(std::move(*captured), 7654321);
+  ASSERT_TRUE(emitted_captured) << runtime_error_message(emitted_captured.error());
+  {
+    auto received = subscriber->receive_sample();
+    ASSERT_TRUE(received) << runtime_error_message(received.error());
+    EXPECT_EQ(received->metadata.sequence, 2U);
+    EXPECT_EQ(received->metadata.capture_timestamp_ns, 7654321);
+    EXPECT_EQ(received->metadata.source_clock_id, capture->clock_id);
+    EXPECT_EQ(received->data.nbytes(), 8);
+    EXPECT_EQ(static_cast<const std::uint8_t*>(received->data.data())[0], 0x6B);
+  }
+
   auto recycled = publisher->loan_tensor(request);
   ASSERT_TRUE(recycled) << runtime_error_message(recycled.error());
+}
+
+// REQ: EXTERNAL-011
+TEST(ExternalTensorLoanRuntime, RequiredPublisherPeerWaitUsesTheShorteningOnlyBound) {
+  using namespace std::chrono_literals;
+  struct Peer {
+    bool connected{};
+    expected<void, Error> update_connections() noexcept { return {}; }
+    bool has_subscribers() const noexcept { return connected; }
+  };
+  struct WaitCase {
+    std::optional<std::chrono::nanoseconds> caller_bound;
+    std::chrono::nanoseconds expected_bound;
+  };
+  const std::array<WaitCase, 4U> cases{{{20ms, 20ms}, {std::nullopt, 1s}, {1s, 1s}, {2s, 1s}}};
+  // Missing data alone, both monitored lanes, or just the monitored health lane.
+  for (unsigned missing = 0U; missing < 3U; ++missing) {
+    SCOPED_TRACE(missing);
+    for (const auto& [caller_bound, expected_bound] : cases) {
+      SCOPED_TRACE(caller_bound ? caller_bound->count() : -1);
+      Peer data{.connected = missing == 2U};
+      Peer health;
+      // Any preceding startup cost is outside the peer-wait clock.
+      auto now = std::chrono::steady_clock::time_point{7s};
+      const auto started = now;
+      std::vector<std::chrono::nanoseconds> pauses;
+      auto result = channel_internal::wait_for_required_tensor_peers(
+          1s,
+          caller_bound,
+          data,
+          missing == 0U ? nullptr : &health,
+          [&] { return now; },
+          [&](const std::chrono::nanoseconds delay) {
+            pauses.push_back(delay);
+            now += delay;
+          });
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error().code, ErrorCode::kTimeout);
+      EXPECT_EQ(result.error().message,
+                missing == 0U   ? "ENDPOINT_REQUIRED_PEER_TIMEOUT|missing=data_subscriber"
+                : missing == 1U ? "ENDPOINT_REQUIRED_PEER_TIMEOUT|missing="
+                                  "data_subscriber,clock_health_subscriber"
+                                : "ENDPOINT_REQUIRED_PEER_TIMEOUT|missing=clock_health_subscriber");
+      EXPECT_EQ(now - started, expected_bound);
+      EXPECT_EQ(pauses.size(), static_cast<std::size_t>(expected_bound / 1ms));
+      for (const auto delay : pauses) {
+        EXPECT_EQ(delay, 1ms);
+      }
+    }
+  }
+}
+
+// REQ: EXTERNAL-001
+// REQ: EXTERNAL-006
+// REQ: EXTERNAL-011
+TEST(ExternalTensorLoanRuntime, RequiredPublisherTimeoutCanRetryWithAllRequiredPeers) {
+  // Key setup: a required publisher first lacks data, then (when monitored) only health.
+  //   publisher --[data + optional health]--> independently attached subscribers
+  using namespace std::chrono_literals;
+  for (const bool monitored : {false, true}) {
+    SCOPED_TRACE(monitored);
+    const std::string name = channel_test::make_unique_channel_name();
+    const ClockHealthOptions health =
+        monitored ? ClockHealthOptions{.capability = ClockHealthCapability::kStatusReports,
+                                       .requirement = ClockHealthRequirement::kFreshHealthyReport,
+                                       .max_report_age = 5s}
+                  : ClockHealthOptions{};
+    auto original =
+        make_tensor_import_catalog(name, 1U, InterfaceTensorEmitPolicy::kCopyIfNeeded, health);
+    ASSERT_TRUE(original);
+    auto records = detail::ChannelEndpointCatalogAccess::state(*original)->endpoints;
+    records.front().attach = TopicAttachPolicy{.peer = PeerRequirement::kRequired, .max_wait = 1s};
+    auto catalog = detail::ChannelEndpointCatalogAccess::normalize(std::string{original->scope()},
+                                                                   std::move(records));
+    ASSERT_TRUE(catalog) << runtime_error_message(catalog.error());
+    auto endpoint = catalog->endpoint(name);
+    ASSERT_TRUE(endpoint);
+    auto runtime = ChannelRuntime::create();
+    ASSERT_TRUE(runtime);
+    const ChannelAttachOptions shortened{.timeout = 20ms};
+    auto absent = runtime->create_publisher<Tensor>(*endpoint, shortened);
+    ASSERT_FALSE(absent);
+    EXPECT_EQ(absent.error().code, ErrorCode::kTimeout);
+    EXPECT_EQ(absent.error().message,
+              monitored ? "ENDPOINT_REQUIRED_PEER_TIMEOUT|missing="
+                          "data_subscriber,clock_health_subscriber"
+                        : "ENDPOINT_REQUIRED_PEER_TIMEOUT|missing=data_subscriber");
+    EXPECT_EQ(absent.error().message.substr(0U, absent.error().message.find('|')),
+              "ENDPOINT_REQUIRED_PEER_TIMEOUT");
+    // The controlled-clock test separately verifies the peer-wait budget. Endpoint setup
+    // and teardown can take longer under parallel load without violating that budget.
+
+    auto subscriber =
+        channel_internal::TensorPublisherTestAccess::create_catalog_subscriber(*runtime, *endpoint);
+    ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+    std::unique_ptr<channel_internal::InlinePayloadSubscriber> health_subscriber;
+    if (monitored) {
+      // A data peer alone must not satisfy a monitored endpoint's attachment contract.
+      auto data_only = runtime->create_publisher<Tensor>(*endpoint, shortened);
+      ASSERT_FALSE(data_only);
+      EXPECT_EQ(data_only.error().code, ErrorCode::kTimeout);
+      EXPECT_EQ(data_only.error().message,
+                "ENDPOINT_REQUIRED_PEER_TIMEOUT|missing=clock_health_subscriber");
+      EXPECT_EQ(data_only.error().message.substr(0U, data_only.error().message.find('|')),
+                "ENDPOINT_REQUIRED_PEER_TIMEOUT");
+      auto created =
+          channel_internal::TensorPublisherTestAccess::create_catalog_clock_health_subscriber(
+              *runtime, *endpoint);
+      ASSERT_TRUE(created) << runtime_error_message(created.error());
+      health_subscriber = std::move(*created);
+    }
+    auto publisher = runtime->create_publisher<Tensor>(*endpoint);
+    ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+    ASSERT_TRUE(
+        monitored ? wait_for_tensor_catalog_subscribers(*publisher, *subscriber, *health_subscriber)
+                  : wait_for_tensor_subscriber(*publisher, *subscriber));
+    const std::array<std::int64_t, 1U> shape{8};
+    auto loan = publisher->loan_tensor(TensorLoanRequest{
+        .shape = shape, .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U}});
+    ASSERT_TRUE(loan) << runtime_error_message(loan.error());
+    ASSERT_TRUE(loan->write_host_and_commit([](const TensorLoanWriteGuard& writer) {
+      std::memset(writer.data(), 0x5A, writer.byte_size());
+    }));
+    ASSERT_TRUE(publisher->emit(std::move(*loan)));
+    auto received = subscriber->receive();
+    ASSERT_TRUE(received) << runtime_error_message(received.error());
+    // Key assertion: the failed attachments leave capacity reusable and both required lanes
+    // permit real data once present; diagnostics identify the missing subscriber.
+    EXPECT_EQ(static_cast<const std::uint8_t*>(received->data())[0], 0x5A);
+  }
 }
 
 // TA-T19/TA-T20/TA-T21: foreign storage is copied only through the explicit policy-gated verb.
@@ -3140,13 +3535,15 @@ TEST(ExternalTensorLoanRuntime, EmitCopyOrdersDeviceSourceBeforeHostCatalogPubli
   EXPECT_EQ(std::memcmp(received->data(), expected.data(), expected.size()), 0);
 }
 
+// REQ: CHAN-095
 TEST(ExternalTensorLoanRuntime, PinnedCatalogReadinessWorksOnFreshHostThread) {
   test::skip_without_cuda_device();
   if (testing::Test::IsSkipped()) {
     return;
   }
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-  const std::string endpoint_name = "tensor-pinned-fresh-host-" + std::to_string(::getpid());
+  const std::string endpoint_name =
+      "tensor-pinned-fresh-host-" + std::to_string(holoscan::test::subprocess::process_id());
   auto import_catalog = make_tensor_import_catalog(endpoint_name,
                                                    1U,
                                                    InterfaceTensorEmitPolicy::kCopyIfNeeded,
@@ -3854,6 +4251,158 @@ TEST(ExternalTensorLoanRuntime, DeviceStagingUsesSeparateOrderedCopyStream) {
       std::ranges::all_of(observed, [](std::byte value) { return value == std::byte{0x6B}; }));
 }
 
+// The loan API only borrows the writer stream, so a caller may destroy it as soon as commit
+// returns. The published slot retires later, after the consumer releases it, and releasing its
+// buffer must not touch the destroyed stream.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntime, DeviceSlotRetiresAfterCallerDestroysWriterStream) {
+  //   writer_stream (destroyed after commit) --> device catalog pool --> subscriber
+  test::skip_without_cuda_device();
+
+  const std::string endpoint_name = channel_test::make_unique_channel_name();
+  auto import_catalog = make_tensor_import_catalog(endpoint_name,
+                                                   1U,
+                                                   InterfaceTensorEmitPolicy::kCopyIfNeeded,
+                                                   {},
+                                                   1U,
+                                                   1U,
+                                                   MemoryKind::kCudaDevice);
+  auto export_catalog = make_tensor_export_catalog(endpoint_name, 1U, MemoryKind::kCudaDevice);
+  ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
+  ASSERT_TRUE(export_catalog) << runtime_error_message(export_catalog.error());
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime) << runtime_error_message(runtime.error());
+  auto publisher = runtime->create_publisher<Tensor>(*import_catalog, endpoint_name);
+  auto subscriber = runtime->create_subscriber<Tensor>(*export_catalog, endpoint_name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+  ASSERT_TRUE(wait_for_tensor_subscriber(*publisher, *subscriber));
+
+  constexpr std::size_t kByteCount = 8U;
+  const std::array<std::int64_t, 1U> shape{static_cast<std::int64_t>(kByteCount)};
+  const TensorLoanRequest request{
+      .shape = shape,
+      .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U},
+  };
+  {
+    test::UniqueCudaStream writer_stream;
+    ASSERT_EQ(test::create_non_blocking_cuda_stream(writer_stream), cudaSuccess);
+    auto loan = publisher->loan_tensor(request);
+    ASSERT_TRUE(loan) << runtime_error_message(loan.error());
+    auto writer = loan->write(::cuda::stream_ref{writer_stream.get()});
+    ASSERT_TRUE(writer) << runtime_error_message(writer.error());
+    ASSERT_EQ(cudaMemsetAsync(writer->data(), 0x5A, kByteCount, writer_stream.get()), cudaSuccess);
+    ASSERT_TRUE(std::move(*writer).commit());
+    auto emitted = publisher->emit(std::move(*loan));
+    ASSERT_TRUE(emitted) << runtime_error_message(emitted.error());
+    // Key setup: the caller destroys its writer stream here, before the consumer has the sample.
+  }
+
+  test::UniqueCudaStream consumer_stream;
+  ASSERT_EQ(test::create_non_blocking_cuda_stream(consumer_stream), cudaSuccess);
+  std::array<std::byte, kByteCount> actual{};
+  {
+    auto received = subscriber->receive_sample();
+    ASSERT_TRUE(received) << runtime_error_message(received.error());
+    ASSERT_TRUE(received->data.synchronize_for_consumer_stream(consumer_stream.get()));
+    ASSERT_EQ(cudaMemcpyAsync(actual.data(),
+                              received->data.data(),
+                              actual.size(),
+                              cudaMemcpyDeviceToHost,
+                              consumer_stream.get()),
+              cudaSuccess);
+    ASSERT_TRUE(received->data.set_deallocation_stream(consumer_stream.get()));
+    ASSERT_EQ(cudaStreamSynchronize(consumer_stream.get()), cudaSuccess);
+  }
+  EXPECT_TRUE(
+      std::ranges::all_of(actual, [](std::byte value) { return value == std::byte{0x5A}; }));
+
+  // Key assertion: polling retires the published slot after its writer stream is gone, and the
+  // slot can be loaned again.
+  for (std::size_t poll = 0U; poll < 50U; ++poll) {
+    ASSERT_TRUE(publisher->update_connections());
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  auto reused = publisher->loan_tensor(request);
+  ASSERT_TRUE(reused) << runtime_error_message(reused.error());
+  ASSERT_TRUE(std::move(*reused).cancel());
+  ASSERT_TRUE(publisher->close());
+}
+
+// A copy staged on a caller-owned stream is ordered for consumers by a publisher-owned stream, so
+// the slot never registers the caller's stream for its later release.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntime, CallerStreamCopyRegistersPublisherReadinessStream) {
+  //   device source (producer_stream) --[D2D copy]--> device catalog slot
+  //   producer_stream is destroyed before the staged slot retires.
+  test::skip_without_cuda_device();
+
+  const std::string endpoint_name = channel_test::make_unique_channel_name();
+  auto catalog = make_tensor_import_catalog(endpoint_name,
+                                            1U,
+                                            InterfaceTensorEmitPolicy::kCopyIfNeeded,
+                                            {},
+                                            1U,
+                                            1U,
+                                            MemoryKind::kCudaDevice);
+  ASSERT_TRUE(catalog) << runtime_error_message(catalog.error());
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime) << runtime_error_message(runtime.error());
+  auto publisher = runtime->create_publisher<Tensor>(*catalog, endpoint_name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+
+  int device_ordinal = -1;
+  ASSERT_EQ(cudaGetDevice(&device_ordinal), cudaSuccess);
+  constexpr std::size_t kByteCount = 8U;
+  const std::array<std::int64_t, 1U> shape{static_cast<std::int64_t>(kByteCount)};
+  const DLDataType dtype{.code = kDLUInt, .bits = 8U, .lanes = 1U};
+  auto source_pool =
+      std::make_shared<BlockMemoryPool>(MemoryStorageType::kDevice, kByteCount, 1U, device_ordinal);
+  ASSERT_TRUE(source_pool->initialize_pool());
+  // The slot retains its source until it retires, so allocate the source on a stream that
+  // outlives the slot.
+  test::UniqueCudaStream allocation_stream;
+  test::UniqueCudaStream consumer_stream;
+  ASSERT_EQ(test::create_non_blocking_cuda_stream(allocation_stream), cudaSuccess);
+  ASSERT_EQ(test::create_non_blocking_cuda_stream(consumer_stream), cudaSuccess);
+  std::optional<channel_internal::StagedTensorCopy> staged;
+  {
+    test::UniqueCudaStream producer_stream;
+    ASSERT_EQ(test::create_non_blocking_cuda_stream(producer_stream), cudaSuccess);
+    auto source = make_tensor(shape,
+                              dtype,
+                              std::nullopt,
+                              MemoryStorageType::kDevice,
+                              source_pool,
+                              ::cuda::stream_ref{allocation_stream.get()});
+    ASSERT_EQ(cudaStreamSynchronize(allocation_stream.get()), cudaSuccess);
+    ASSERT_TRUE(source) << runtime_error_message(source.error());
+    auto source_data = source->mutable_data();
+    ASSERT_TRUE(source_data) << runtime_error_message(source_data.error());
+    ASSERT_EQ(cudaMemsetAsync(*source_data, 0x3C, kByteCount, producer_stream.get()), cudaSuccess);
+    auto copied = channel_internal::TensorPublishLoanAccess::stage_foreign_tensor(
+        *publisher, make_contractless_device_tensor(*source), producer_stream.get(), nullptr);
+    ASSERT_TRUE(copied) << runtime_error_message(copied.error());
+    staged.emplace(std::move(*copied));
+
+    // Key assertion: consumers wait on a publisher-owned stream rather than the caller's.
+    const cudaStream_t readiness = detail::TensorAccess::readiness_stream(staged->tensor);
+    EXPECT_NE(readiness, nullptr);
+    EXPECT_NE(readiness, producer_stream.get());
+    ASSERT_EQ(cudaStreamSynchronize(producer_stream.get()), cudaSuccess);
+  }
+
+  // The producer stream is gone. Consumers still observe the copied bytes, and the slot retires
+  // afterwards through the publisher's stream.
+  std::array<std::byte, kByteCount> observed{};
+  ASSERT_TRUE(staged->tensor.copy_to_host(observed.data(), observed.size(), consumer_stream.get()));
+  EXPECT_TRUE(
+      std::ranges::all_of(observed, [](std::byte value) { return value == std::byte{0x3C}; }));
+  staged.reset();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
 // TA-T12/TA-T15/TA-T24: consuming a loan while its writer is live invalidates publication, and the
 // final writer transition returns the exact slot rather than leaking one unit of pool capacity.
 // REQ: CHAN-082
@@ -4014,6 +4563,65 @@ TEST(ExternalTensorLoanRuntime, InvalidRequestAndForeignPublisherDoNotLeakCapaci
   ASSERT_TRUE(recycled) << runtime_error_message(recycled.error());
 }
 
+// Catalog publication carries the addressed span, including padding, and returns finite backing
+// capacity after each imported view is retired.
+// REQ: CHAN-081
+// REQ: EXTERNAL-012
+// REQ: EXTERNAL-006
+TEST(ExternalTensorLoanRuntime, PaddedLoanPublishesAddressedSpanAndReusesBacking) {
+  const std::string endpoint_name =
+      "tensor-padded-loan-" + std::to_string(holoscan::test::subprocess::process_id());
+  auto import_catalog = make_strided_tensor_import_catalog(endpoint_name);
+  auto export_catalog = make_tensor_export_catalog(endpoint_name,
+                                                   1U,
+                                                   MemoryKind::kHost,
+                                                   {},
+                                                   1U,
+                                                   QueuePolicy::kBlocking,
+                                                   TensorStridePolicy::kBoundedStrided);
+  ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
+  ASSERT_TRUE(export_catalog) << runtime_error_message(export_catalog.error());
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime) << runtime_error_message(runtime.error());
+  auto publisher = runtime->create_publisher<Tensor>(*import_catalog, endpoint_name);
+  auto subscriber = runtime->create_subscriber<Tensor>(*export_catalog, endpoint_name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+  ASSERT_TRUE(wait_for_tensor_subscriber(*publisher, *subscriber));
+
+  constexpr std::array<std::int64_t, 2U> kShape{2, 2};
+  constexpr std::array<std::int64_t, 2U> kStrides{3, 1};
+  for (std::uint8_t value = 1U; value <= 2U; ++value) {
+    // Key setup: a 2x2 uint8 loan with (3, 1) byte strides occupies five addressed bytes.
+    auto loan = publisher->loan_tensor(TensorLoanRequest{
+        .shape = kShape,
+        .dtype = DLDataType{kDLUInt, 8U, 1U},
+        .byte_strides = TensorByteStridesSpan{kStrides},
+    });
+    ASSERT_TRUE(loan) << runtime_error_message(loan.error());
+    ASSERT_EQ(loan->byte_size(), 5U);
+    auto writer = loan->write_host();
+    ASSERT_TRUE(writer) << runtime_error_message(writer.error());
+    const std::array<std::uint8_t, 5U> bytes{value, 22U, 0xEEU, 33U, 44U};
+    std::memcpy(writer->data(), bytes.data(), bytes.size());
+    ASSERT_TRUE(std::move(*writer).commit());
+    auto emitted = publisher->emit(std::move(*loan));
+    ASSERT_TRUE(emitted) << runtime_error_message(emitted.error());
+    ASSERT_EQ(*emitted, 1U);
+
+    auto received = subscriber->receive_sample();
+    ASSERT_TRUE(received) << runtime_error_message(received.error());
+    // Key assertion: publication includes padding while Tensor nbytes counts four logical bytes.
+    EXPECT_EQ(received->metadata.byte_size, 5U);
+    EXPECT_EQ(received->data.nbytes(), 4);
+    EXPECT_TRUE(received->data.is_read_only());
+    ASSERT_EQ(received->data.dlpack_strides_span().size(), 2U);
+    EXPECT_EQ(received->data.dlpack_strides_span()[0], 3);
+    EXPECT_EQ(received->data.dlpack_strides_span()[1], 1);
+    EXPECT_EQ(std::memcmp(received->data.data(), bytes.data(), bytes.size()), 0);
+  }
+}
+
 // Bounded-strided loans accept ordinary axis permutations but reject layouts where logical
 // elements alias the same storage.
 // REQ: CHAN-081
@@ -4046,6 +4654,530 @@ TEST(ExternalTensorLoanRuntime, RejectsOverlappingBoundedStrides) {
   });
   ASSERT_TRUE(transposed) << runtime_error_message(transposed.error());
   EXPECT_EQ(transposed->byte_size(), 4U);
+}
+
+// Waits up to two seconds for the number of unfreed catalog Tensor publishers to reach expected.
+[[nodiscard]] bool wait_for_live_catalog_publishers(const std::size_t expected) {
+  using namespace std::chrono_literals;
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (channel_internal::TensorPublisherTestAccess::live_catalog_publisher_count() != expected) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(1ms);
+  }
+  return true;
+}
+
+[[nodiscard]] std::size_t open_descriptor_count() {
+#if defined(_WIN32)
+  const auto count = test::subprocess::process_handle_count();
+  if (!count) {
+    throw std::runtime_error("GetProcessHandleCount failed for publisher resource census");
+  }
+  return *count;
+#else
+  std::size_t count = 0U;
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    static_cast<void>(entry);
+    ++count;
+  }
+  return count;
+#endif
+}
+
+// Publishes one sample on a fresh runtime, closes the publisher while the subscriber still holds
+// that sample, and then releases it.
+void publish_and_close_while_sample_is_held(const MemoryKind memory_kind) {
+  const std::string endpoint_name = channel_test::make_unique_channel_name();
+  auto import_catalog = make_tensor_import_catalog(
+      endpoint_name, 1U, InterfaceTensorEmitPolicy::kCopyIfNeeded, {}, 1U, 1U, memory_kind);
+  auto export_catalog = make_tensor_export_catalog(endpoint_name, 1U, memory_kind);
+  ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
+  ASSERT_TRUE(export_catalog) << runtime_error_message(export_catalog.error());
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime) << runtime_error_message(runtime.error());
+  auto publisher = runtime->create_publisher<Tensor>(*import_catalog, endpoint_name);
+  auto subscriber = runtime->create_subscriber<Tensor>(*export_catalog, endpoint_name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+  ASSERT_TRUE(wait_for_tensor_subscriber(*publisher, *subscriber));
+
+  const std::array<std::int64_t, 1U> shape{8};
+  auto loan = publisher->loan_tensor(TensorLoanRequest{
+      .shape = shape,
+      .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U},
+  });
+  ASSERT_TRUE(loan) << runtime_error_message(loan.error());
+  if (memory_kind == MemoryKind::kCudaDevice) {
+    // The caller's writer stream ends before the slot retires.
+    test::UniqueCudaStream writer_stream;
+    ASSERT_EQ(test::create_non_blocking_cuda_stream(writer_stream), cudaSuccess);
+    auto writer = loan->write(::cuda::stream_ref{writer_stream.get()});
+    ASSERT_TRUE(writer) << runtime_error_message(writer.error());
+    ASSERT_EQ(cudaMemsetAsync(writer->data(), 0x2D, writer->byte_size(), writer_stream.get()),
+              cudaSuccess);
+    ASSERT_TRUE(std::move(*writer).commit());
+  } else {
+    auto writer = loan->write_host();
+    ASSERT_TRUE(writer) << runtime_error_message(writer.error());
+    std::memset(writer->data(), 0x2D, writer->byte_size());
+    ASSERT_TRUE(std::move(*writer).commit());
+  }
+  ASSERT_TRUE(publisher->emit(std::move(*loan)));
+
+  auto received = subscriber->receive_sample();
+  ASSERT_TRUE(received) << runtime_error_message(received.error());
+  ASSERT_TRUE(publisher->close());
+}
+
+// A publisher closed while its last sample is still queued for a consumer stays alive, because
+// the consumer has not yet imported that sample from the publisher's pool. Once the consumer
+// receives and returns it, the publisher is freed without any further call on it.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntime, ClosedPublisherIsFreedAfterConsumerTakesQueuedSample) {
+  //   publisher --emit, close()--> parked --(subscriber receives, returns sample)--> freed
+  ASSERT_TRUE(wait_for_live_catalog_publishers(0U));
+  // Queue depth two leaves room for end of stream behind the queued sample.
+  const std::string endpoint_name = channel_test::make_unique_channel_name();
+  auto import_catalog = make_tensor_import_catalog(
+      endpoint_name, 1U, InterfaceTensorEmitPolicy::kCopyIfNeeded, {}, 2U, 2U);
+  auto export_catalog = make_tensor_export_catalog(endpoint_name, 2U);
+  ASSERT_TRUE(import_catalog) << runtime_error_message(import_catalog.error());
+  ASSERT_TRUE(export_catalog) << runtime_error_message(export_catalog.error());
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime) << runtime_error_message(runtime.error());
+  auto publisher = runtime->create_publisher<Tensor>(*import_catalog, endpoint_name);
+  auto subscriber = runtime->create_subscriber<Tensor>(*export_catalog, endpoint_name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+  ASSERT_TRUE(wait_for_tensor_subscriber(*publisher, *subscriber));
+
+  const std::array<std::int64_t, 1U> shape{8};
+  auto loan = publisher->loan_tensor(TensorLoanRequest{
+      .shape = shape,
+      .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U},
+  });
+  ASSERT_TRUE(loan) << runtime_error_message(loan.error());
+  auto writer = loan->write_host();
+  ASSERT_TRUE(writer) << runtime_error_message(writer.error());
+  std::memset(writer->data(), 0x4E, writer->byte_size());
+  ASSERT_TRUE(std::move(*writer).commit());
+  ASSERT_TRUE(publisher->emit(std::move(*loan)));
+
+  // Key setup: close while the sample is still queued, then let the reclaimer poll.
+  ASSERT_TRUE(publisher->close());
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+  EXPECT_EQ(channel_internal::TensorPublisherTestAccess::live_catalog_publisher_count(), 1U);
+
+  {
+    auto received = subscriber->receive_sample();
+    ASSERT_TRUE(received) << runtime_error_message(received.error());
+    const auto* bytes = static_cast<const std::byte*>(received->data.data());
+    for (std::size_t index = 0U; index < 8U; ++index) {
+      EXPECT_EQ(bytes[index], std::byte{0x4E});
+    }
+  }
+
+  // Key assertion: once the consumer returns the sample, the closed publisher is freed.
+  EXPECT_TRUE(wait_for_live_catalog_publishers(0U));
+}
+
+// Close before the first receipt, then re-export the imported Tensor across a completed poll.
+// A fresh context must still resolve the original backing, including generation/FD resources.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntime, ForwardedTensorRetainsClosedPublisherBacking) {
+  std::vector<MemoryKind> kinds{MemoryKind::kHost};
+  if (test::has_cuda_device()) {
+    kinds.push_back(MemoryKind::kPinnedHost);
+    kinds.push_back(MemoryKind::kCudaDevice);
+  }
+  for (const auto kind : kinds) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    for (const bool close_before_receipt : {true, false}) {
+      SCOPED_TRACE(close_before_receipt);
+      ASSERT_TRUE(wait_for_live_catalog_publishers(0U));
+      {
+        const auto name = channel_test::make_unique_channel_name();
+        auto imports = make_tensor_import_catalog(
+            name, 1U, InterfaceTensorEmitPolicy::kCopyIfNeeded, {}, 2U, 2U, kind);
+        auto exports = make_tensor_export_catalog(name, 2U, kind);
+        ASSERT_TRUE(imports);
+        ASSERT_TRUE(exports);
+        auto runtime = ChannelRuntime::create();
+        ASSERT_TRUE(runtime);
+        auto publisher = runtime->create_publisher<Tensor>(*imports, name);
+        auto subscriber = runtime->create_subscriber<Tensor>(*exports, name);
+        ASSERT_TRUE(publisher);
+        ASSERT_TRUE(subscriber);
+        ASSERT_TRUE(wait_for_tensor_subscriber(*publisher, *subscriber));
+        const std::array<std::int64_t, 1U> shape{8};
+        auto loan = publisher->loan_tensor(TensorLoanRequest{
+            .shape = shape, .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U}});
+        ASSERT_TRUE(loan);
+        test::UniqueCudaStream stream;
+        if (kind == MemoryKind::kCudaDevice) {
+          ASSERT_EQ(test::create_non_blocking_cuda_stream(stream), cudaSuccess);
+          auto writer = loan->write(::cuda::stream_ref{stream.get()});
+          ASSERT_TRUE(writer);
+          ASSERT_EQ(cudaMemsetAsync(writer->data(), 0x6A, 8U, stream.get()), cudaSuccess);
+          ASSERT_TRUE(std::move(*writer).commit());
+        } else {
+          auto writer = loan->write_host();
+          ASSERT_TRUE(writer);
+          std::memset(writer->data(), 0x6A, 8U);
+          ASSERT_TRUE(std::move(*writer).commit());
+        }
+        ASSERT_TRUE(publisher->emit(std::move(*loan)));
+        if (close_before_receipt) {
+          ASSERT_TRUE(publisher->close());
+        }
+        auto first_hop = subscriber->receive_sample();
+        ASSERT_TRUE(first_hop) << runtime_error_message(first_hop.error());
+        if (!close_before_receipt) {
+          // Retire the original transport reference before close. Even without a published
+          // logical slot, the imported Tensor's physical claim must retain export backing.
+          ASSERT_TRUE(publisher->update_connections());
+          ASSERT_TRUE(publisher->close());
+        }
+        auto forwarded = channel_internal::export_holomq_tensor_descriptor(first_hop->data);
+        ASSERT_TRUE(forwarded);
+
+        // There is just one closed control. Two more completed polls prove the transport has
+        // returned its sample while the first hop's independent physical claim stays live.
+        const auto polls =
+            channel_internal::TensorPublisherTestAccess::completed_reclaimer_poll_count();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (channel_internal::TensorPublisherTestAccess::completed_reclaimer_poll_count() <
+                   polls + 2U &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        ASSERT_GE(channel_internal::TensorPublisherTestAccess::completed_reclaimer_poll_count(),
+                  polls + 2U);
+        EXPECT_EQ(channel_internal::TensorPublisherTestAccess::live_catalog_publisher_count(), 1U);
+        auto fresh_context = holomq::ContextBuilder().create();
+        ASSERT_TRUE(fresh_context);
+        auto imported = fresh_context->import_buffer_unsynchronized(forwarded->buffer_handle);
+        ASSERT_TRUE(imported) << imported.error().message;
+        auto second_hop = channel_internal::make_tensor_from_holomq_const_buffer(
+            *forwarded, std::move(*imported));
+        ASSERT_TRUE(second_hop);
+        std::array<std::byte, 8U> observed{};
+        ASSERT_TRUE(second_hop->copy_to_host(observed.data(), observed.size(), stream.get()));
+        EXPECT_TRUE(
+            std::ranges::all_of(observed, [](auto byte) { return byte == std::byte{0x6A}; }));
+      }
+      EXPECT_TRUE(wait_for_live_catalog_publishers(0U));
+    }
+  }
+}
+
+// Independently acquired loans may commit A then B but publish B first. A device gate on A
+// must not delay B; cleanup always opens the gate before synchronizing or destroying streams.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntime, IndependentLoansDoNotShareReadinessOrdering) {
+  if (!test::has_cuda_device()) {
+    GTEST_SKIP() << "No CUDA device";
+  }
+  test::UniqueCudaStream slow;
+  test::UniqueCudaStream fast;
+  test::UniqueCudaStream consumer;
+  ASSERT_EQ(test::create_non_blocking_cuda_stream(slow), cudaSuccess);
+  ASSERT_EQ(test::create_non_blocking_cuda_stream(fast), cudaSuccess);
+  ASSERT_EQ(test::create_non_blocking_cuda_stream(consumer), cudaSuccess);
+  struct Gate {
+    std::uint32_t* word{};
+    CUdeviceptr device_word{};
+    cudaStream_t stream{};
+    ~Gate() {
+      if (word != nullptr) {
+        std::atomic_ref<std::uint32_t>(*word).store(1U, std::memory_order_release);
+        static_cast<void>(cudaStreamSynchronize(stream));
+        static_cast<void>(cuMemFreeHost(word));
+      }
+    }
+  } gate;
+  gate.stream = slow.get();
+  ASSERT_EQ(
+      cuMemHostAlloc(
+          reinterpret_cast<void**>(&gate.word), sizeof(*gate.word), CU_MEMHOSTALLOC_DEVICEMAP),
+      CUDA_SUCCESS);
+  *gate.word = 0U;
+  ASSERT_EQ(cuMemHostGetDevicePointer(&gate.device_word, gate.word, 0), CUDA_SUCCESS);
+  const auto name = channel_test::make_unique_channel_name();
+  auto imports = make_tensor_import_catalog(
+      name, 2U, InterfaceTensorEmitPolicy::kCopyIfNeeded, {}, 2U, 2U, MemoryKind::kCudaDevice);
+  auto exports = make_tensor_export_catalog(name, 2U, MemoryKind::kCudaDevice);
+  ASSERT_TRUE(imports);
+  ASSERT_TRUE(exports);
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto publisher = runtime->create_publisher<Tensor>(*imports, name);
+  auto subscriber = runtime->create_subscriber<Tensor>(*exports, name);
+  ASSERT_TRUE(publisher);
+  ASSERT_TRUE(subscriber);
+  ASSERT_TRUE(wait_for_tensor_subscriber(*publisher, *subscriber));
+  const std::array<std::int64_t, 1U> shape{8};
+  const TensorLoanRequest request{.shape = shape,
+                                  .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U}};
+  auto a = publisher->loan_tensor(request);
+  auto b = publisher->loan_tensor(request);
+  ASSERT_TRUE(a);
+  ASSERT_TRUE(b);
+  ASSERT_EQ(cuStreamWaitValue32(slow.get(), gate.device_word, 1U, CU_STREAM_WAIT_VALUE_EQ),
+            CUDA_SUCCESS);
+  auto writer_a = a->write(::cuda::stream_ref{slow.get()});
+  ASSERT_TRUE(writer_a);
+  ASSERT_EQ(cudaMemsetAsync(writer_a->data(), 0xA1, 8U, slow.get()), cudaSuccess);
+  ASSERT_TRUE(std::move(*writer_a).commit());
+  auto writer_b = b->write(::cuda::stream_ref{fast.get()});
+  ASSERT_TRUE(writer_b);
+  ASSERT_EQ(cudaMemsetAsync(writer_b->data(), 0xB2, 8U, fast.get()), cudaSuccess);
+  ASSERT_TRUE(std::move(*writer_b).commit());
+  ASSERT_TRUE(publisher->emit(std::move(*b)));
+  auto received = subscriber->receive_sample();
+  ASSERT_TRUE(received);
+  test::UniqueCudaEvent done;
+  ASSERT_EQ(test::create_cuda_event(done), cudaSuccess);
+  void* host_output{};
+  ASSERT_EQ(cudaMallocHost(&host_output, 8U), cudaSuccess);
+  const std::unique_ptr<void, test::CudaPinnedHostDeleter> observed{host_output};
+  struct CompleteBeforeUnwind {
+    Gate& gate;
+    cudaStream_t consumer;
+    ~CompleteBeforeUnwind() {
+      std::atomic_ref<std::uint32_t>(*gate.word).store(1U, std::memory_order_release);
+      static_cast<void>(cudaStreamSynchronize(consumer));
+    }
+  } complete{gate, consumer.get()};
+  auto copy = received->data.copy_to_host_async(observed.get(), 8U, consumer.get());
+  ASSERT_TRUE(copy);
+  ASSERT_EQ(cudaEventRecord(done.get(), consumer.get()), cudaSuccess);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+  cudaError_t status = cudaErrorNotReady;
+  while ((status = cudaEventQuery(done.get())) == cudaErrorNotReady &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  // Open A even on regression before any assertion can unwind consumer storage.
+  std::atomic_ref<std::uint32_t>(*gate.word).store(1U, std::memory_order_release);
+  EXPECT_EQ(status, cudaSuccess) << "B waited for independently loaned A";
+  ASSERT_EQ(cudaStreamSynchronize(consumer.get()), cudaSuccess);
+  const auto bytes = std::span{static_cast<const std::byte*>(observed.get()), 8U};
+  EXPECT_TRUE(std::ranges::all_of(bytes, [](auto byte) { return byte == std::byte{0xB2}; }));
+  ASSERT_TRUE(publisher->emit(std::move(*a)));
+}
+
+struct QueuedHostPublisher {
+  ChannelRuntime runtime;
+  ChannelSubscriber<Tensor> subscriber;
+  std::optional<ChannelPublisher<Tensor>> publisher;
+};
+
+[[nodiscard]] std::optional<QueuedHostPublisher> make_queued_host_publisher() {
+  const auto name = channel_test::make_unique_channel_name();
+  auto imports = make_tensor_import_catalog(name, 1U);
+  auto exports = make_tensor_export_catalog(name, 1U);
+  auto runtime = ChannelRuntime::create();
+  if (!imports || !exports || !runtime) {
+    return std::nullopt;
+  }
+  auto publisher = runtime->create_publisher<Tensor>(*imports, name);
+  auto subscriber = runtime->create_subscriber<Tensor>(*exports, name);
+  if (!publisher || !subscriber || !wait_for_tensor_subscriber(*publisher, *subscriber)) {
+    return std::nullopt;
+  }
+  const std::array<std::int64_t, 1U> shape{8};
+  auto loan = publisher->loan_tensor(TensorLoanRequest{
+      .shape = shape, .dtype = DLDataType{.code = kDLUInt, .bits = 8U, .lanes = 1U}});
+  if (!loan) {
+    return std::nullopt;
+  }
+  auto writer = loan->write_host();
+  if (!writer) {
+    return std::nullopt;
+  }
+  std::memset(writer->data(), 0x53, 8U);
+  if (!std::move(*writer).commit() || !publisher->emit(std::move(*loan))) {
+    return std::nullopt;
+  }
+  return QueuedHostPublisher{std::move(*runtime), std::move(*subscriber), std::move(*publisher)};
+}
+
+// Fresh processes exercise both allocation and thread-state allocation failures before any
+// CUDA endpoint has initialized the HoloMQ retirement worker. Startup is safely retryable.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntimeDeathTest, RetirementWorkerStartupFailureIsFallible) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  for (const std::size_t allocations_before_failure : {0U, 1U}) {
+    EXPECT_EXIT(
+        {
+          bool started{};
+          {
+            const test::ScopedAllocationFailure failure{allocations_before_failure};
+            started = holomq::EndpointStream::try_start_retirement_worker();
+          }
+          if (started || !holomq::EndpointStream::try_start_retirement_worker()) {
+            std::exit(1);
+          }
+          std::exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+  }
+}
+
+// Destruction under cold startup exhaustion keeps the backing reachable. A new context can
+// still receive the queued Tensor; no exception escapes the publisher's noexcept destructor.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntimeDeathTest, ReclaimerStartupFailureRetainsQueuedBacking) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  for (const std::size_t allocations_before_failure : {0U, 1U, 2U, 3U}) {
+    EXPECT_EXIT(
+        {
+          auto fixture = make_queued_host_publisher();
+          if (!fixture) {
+            std::exit(1);
+          }
+          {
+            const test::ScopedAllocationFailure failure{allocations_before_failure};
+            fixture->publisher.reset();
+          }
+          auto received = fixture->subscriber.receive_sample();
+          if (!received ||
+              static_cast<const std::byte*>(received->data.data())[0] != std::byte{0x53}) {
+            std::exit(2);
+          }
+          std::exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+  }
+}
+
+// The static owner predates the singleton. Its late destructor must be able to park after
+// shutdown, using an inert reclaimer whose mutex and stop flag still have valid lifetimes.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntimeDeathTest, StaticPublisherCanCloseAfterReclaimerShutdown) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        static auto early_owner = make_queued_host_publisher();
+        if (!early_owner || std::atexit([] {
+                              early_owner->publisher.reset();
+                              auto received = early_owner->subscriber.receive_sample();
+                              if (!received || static_cast<const std::byte*>(
+                                                   received->data.data())[0] != std::byte{0x53}) {
+                                std::_Exit(3);
+                              }
+                            }) != 0) {
+          std::exit(1);
+        }
+        auto later_owner = make_queued_host_publisher();
+        if (!later_owner) {
+          std::exit(2);
+        }
+        later_owner->publisher.reset();  // initializes the later atexit shutdown callback
+        std::exit(0);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// First startup on a pinned caller must restore both helpers to the same established CPU
+// allowance. Verify their observable masks in a fresh process with no previous workers.
+// REQ: THREAD-LINUX-012
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntimeDeathTest, ReclaimerRestoresAffinityFromPinnedCaller) {
+#if defined(__linux__)
+  cpu_set_t allowed{};
+  ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+  if (CPU_COUNT(&allowed) < 2) {
+    GTEST_SKIP() << "Requires two process-permitted CPUs";
+  }
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        auto fixture = make_queued_host_publisher();
+        if (!fixture) {
+          std::exit(1);
+        }
+        cpu_set_t pinned{};
+        CPU_ZERO(&pinned);
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+          if (CPU_ISSET(cpu, &allowed)) {
+            CPU_SET(cpu, &pinned);
+            break;
+          }
+        }
+        if (sched_setaffinity(0, sizeof(pinned), &pinned) != 0) {
+          std::exit(2);
+        }
+        fixture->publisher.reset();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (std::chrono::steady_clock::now() < deadline) {
+          std::optional<cpu_set_t> retire;
+          std::optional<cpu_set_t> reclaim;
+          for (const auto& task : std::filesystem::directory_iterator{"/proc/self/task"}) {
+            std::string name;
+            std::ifstream{task.path() / "comm"} >> name;
+            if (name == "holomq-retire" || name == "tensor-reclaim") {
+              cpu_set_t mask{};
+              const auto tid = static_cast<pid_t>(std::stoi(task.path().filename().string()));
+              if (sched_getaffinity(tid, sizeof(mask), &mask) == 0) {
+                (name == "holomq-retire" ? retire : reclaim) = mask;
+              }
+            }
+          }
+          if (retire && reclaim && CPU_EQUAL(&*retire, &*reclaim) &&
+              (!CPU_EQUAL(&*reclaim, &pinned) || CPU_COUNT(&*retire) == 1)) {
+            std::exit(0);
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        std::exit(3);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+#else
+  GTEST_SKIP() << "Requires Linux helper-affinity restoration, worker names, and /proc policy";
+#endif
+}
+
+// Creating, publishing through, and closing catalog Tensor publishers repeatedly in one process
+// frees each publisher's transport, pool, and runtime instead of accumulating file descriptors.
+// REQ: EXTERNAL-013
+TEST(ExternalTensorLoanRuntime, RepeatedClosedPublishersReturnTheirDescriptors) {
+  std::vector<MemoryKind> memory_kinds{MemoryKind::kHost};
+  if (test::has_cuda_device()) {
+    memory_kinds.push_back(MemoryKind::kPinnedHost);
+    memory_kinds.push_back(MemoryKind::kCudaDevice);
+  }
+  for (const MemoryKind memory_kind : memory_kinds) {
+    SCOPED_TRACE(static_cast<int>(memory_kind));
+    ASSERT_TRUE(wait_for_live_catalog_publishers(0U));
+    // Warm up lazily created process-wide resources before taking the baseline.
+    for (std::size_t round = 0U; round < 2U; ++round) {
+      ASSERT_NO_FATAL_FAILURE(publish_and_close_while_sample_is_held(memory_kind));
+    }
+    ASSERT_TRUE(wait_for_live_catalog_publishers(0U));
+    const std::size_t baseline = open_descriptor_count();
+
+    constexpr std::size_t kRounds = 10U;
+    for (std::size_t round = 0U; round < kRounds; ++round) {
+      ASSERT_NO_FATAL_FAILURE(publish_and_close_while_sample_is_held(memory_kind));
+    }
+
+    // Key assertion: every closed publisher is freed, and the descriptors each one held return.
+    // Unfreed publishers held 20 or more descriptors each.
+    ASSERT_TRUE(wait_for_live_catalog_publishers(0U));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (open_descriptor_count() > baseline + 4U && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    EXPECT_LE(open_descriptor_count(), baseline + 4U);
+  }
 }
 
 }  // namespace

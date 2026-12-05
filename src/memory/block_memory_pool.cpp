@@ -51,7 +51,7 @@ class BlockMemoryPool::FixedPoolUint64 {
 
   expected<uint64_t, Error> pop() {
     if (next_ == size_) {
-      return unexpected_runtime_error(ErrorCode::kFailure, "Block memory pool is empty");
+      return unexpected_runtime_error(ErrorCode::kResourceExhausted, "Block memory pool is empty");
     }
     return available_[next_++];
   }
@@ -301,11 +301,19 @@ expected<void, Error> BlockMemoryPool::is_available(uint64_t size, MemoryStorage
     return unexpected_runtime_error(ErrorCode::kInvalidArgument,
                                     "Requested storage type does not match pool storage type");
   }
+  if (size > config_.block_size) {
+    return unexpected_runtime_error(ErrorCode::kInvalidArgument,
+                                    "Requested allocation exceeds block size");
+  }
 
   const std::lock_guard<std::mutex> lock(stack_mutex_);
   reclaim_completed_deferred_blocks();
-  if (stack_ == nullptr || stack_->size() == 0 || size > config_.block_size) {
-    return unexpected_runtime_error(ErrorCode::kFailure, "Requested memory is not available");
+  if (stack_ == nullptr) {
+    return unexpected_runtime_error(ErrorCode::kFailure, "Block memory pool is not allocated");
+  }
+  if (stack_->size() == 0) {
+    return unexpected_runtime_error(ErrorCode::kResourceExhausted,
+                                    "Requested memory is not available");
   }
   return {};
 }

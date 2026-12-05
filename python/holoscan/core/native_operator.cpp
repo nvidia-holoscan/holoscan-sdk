@@ -5,6 +5,12 @@
 
 #include "native_operator.hpp"
 
+#include "../../../src/channel/process_identity.hpp"
+#include "callback_ownership.hpp"
+#include "readiness.hpp"
+#include "readiness_bridge.hpp"
+#include "resources.hpp"
+
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -39,16 +45,47 @@
 #include "module_name.hpp"
 #include "native_io.hpp"
 #include "payload.hpp"
+#include "tensor_authoring.hpp"
 
 namespace holoscan {
+
+nb::object PyHostedObject::borrow() const {
+  return state_ ? nb::borrow<nb::object>(state_->value()) : owned_.borrow();
+}
+
+std::shared_ptr<PythonObjectState> PyHostedObject::prepare_transfer(
+    PythonCallbackOwners& owners) const {
+  if (!owned_)
+    return {};
+  auto state = std::make_shared<PythonObjectState>(nb::handle{owned_.ptr()});
+  owners.adopt(state);
+  return state;
+}
+
+void PyHostedObject::commit_transfer(std::shared_ptr<PythonObjectState> state) noexcept {
+  if (!state)
+    return;
+  state_ = std::move(state);
+  // Preparation already owns the replacement reference; no last-ref finalizer can run here.
+  owned_ = GilSafeObject{};
+}
 
 PyLifecycleHookBindings::PyLifecycleHookBindings(nb::handle instance) : instance_(instance) {}
 
 void PyLifecycleHookBindings::reset() noexcept {
-  for (GilSafeObject& callback : callbacks_) {
-    callback = GilSafeObject{};
+  for (PyHostedObject& callback : callbacks_) {
+    callback = PyHostedObject{};
   }
   required_.fill(false);
+}
+
+std::array<PyHostedObject*, PyLifecycleHookBindings::kObjectCount>
+PyLifecycleHookBindings::objects() noexcept {
+  static_assert(kObjectCount == kStageCount + 1U);
+  std::array<PyHostedObject*, kObjectCount> result{&instance_};
+  for (std::size_t index = 0; index < callbacks_.size(); ++index)
+    result[index + 1U] = &callbacks_[index];
+  return result;
 }
 
 void PyLifecycleHookBindings::bind(LifecycleStage stage, std::string_view method, bool required) {
@@ -85,7 +122,7 @@ void PyLifecycleHookBindings::bind(LifecycleStage stage, std::string_view method
                              "PYTHON_LIFECYCLE_CALLBACK_SIGNATURE_INVALID method=" + owned_method +
                                  " detail=" + error.what()}};
   }
-  callbacks_[index] = GilSafeObject{std::move(callback)};
+  callbacks_[index] = PyHostedObject{callback};
   required_[index] = required;
 }
 
@@ -97,7 +134,7 @@ bool PyLifecycleHookBindings::required(LifecycleStage stage) const noexcept {
   return is_valid_lifecycle_stage(stage) && required_[static_cast<std::size_t>(stage)];
 }
 
-const GilSafeObject& PyLifecycleHookBindings::callback(LifecycleStage stage) const noexcept {
+const PyHostedObject& PyLifecycleHookBindings::callback(LifecycleStage stage) const noexcept {
   return callbacks_[static_cast<std::size_t>(stage)];
 }
 
@@ -505,13 +542,18 @@ class PyStateCapture {
  public:
   using HoloscanOperatorParameterCapture = void;
 
-  PyStateCapture(GilSafeObject type, GilSafeObject values, std::vector<NativePortDefinition> ports,
+  PyStateCapture(PyHostedObject type, PyHostedObject values,
+                 std::vector<NativePortDefinition> ports,
+                 std::vector<NativeSourceDefinition> sources,
+                 std::vector<NativeResourceDefinition> resources,
                  std::vector<NativeParamDefinition> parameter_definitions,
                  HostedParameterSnapshot parameters, bool explicit_baseline, bool gil_serialization,
                  std::string type_name)
       : type_(std::move(type)),
         values_(std::move(values)),
         ports_(std::move(ports)),
+        sources_(std::move(sources)),
+        resources_(std::move(resources)),
         parameter_definitions_(std::move(parameter_definitions)),
         parameters_(std::move(parameters)),
         explicit_baseline_(explicit_baseline),
@@ -530,9 +572,15 @@ class PyStateCapture {
   }
   [[nodiscard]] bool has_explicit_parameter_baseline() const noexcept { return explicit_baseline_; }
   [[nodiscard]] bool has_no_params() const noexcept { return !parameters_; }
-  [[nodiscard]] const GilSafeObject& type_object() const noexcept { return type_; }
-  [[nodiscard]] const GilSafeObject& values_object() const noexcept { return values_; }
+  [[nodiscard]] const PyHostedObject& type_object() const noexcept { return type_; }
+  [[nodiscard]] const PyHostedObject& values_object() const noexcept { return values_; }
   [[nodiscard]] const std::vector<NativePortDefinition>& ports() const noexcept { return ports_; }
+  [[nodiscard]] const std::vector<NativeSourceDefinition>& sources() const noexcept {
+    return sources_;
+  }
+  [[nodiscard]] const std::vector<NativeResourceDefinition>& resources() const noexcept {
+    return resources_;
+  }
   [[nodiscard]] const std::vector<NativeParamDefinition>& parameter_definitions() const noexcept {
     return parameter_definitions_;
   }
@@ -541,9 +589,11 @@ class PyStateCapture {
   [[nodiscard]] const std::string& type_name() const noexcept { return type_name_; }
 
  private:
-  GilSafeObject type_;
-  GilSafeObject values_;
+  PyHostedObject type_;
+  PyHostedObject values_;
   std::vector<NativePortDefinition> ports_;
+  std::vector<NativeSourceDefinition> sources_;
+  std::vector<NativeResourceDefinition> resources_;
   std::vector<NativeParamDefinition> parameter_definitions_;
   HostedParameterSnapshot parameters_;
   bool explicit_baseline_{};
@@ -551,9 +601,44 @@ class PyStateCapture {
   std::string type_name_;
 };
 
+void normalize_native_port_aliases(nb::handle type, std::vector<NativePortDefinition>& ports) {
+  for (const auto& port : ports) {
+    const bool exact = std::ranges::any_of(
+        ports, [&](const auto& candidate) { return candidate.port_name == port.attribute_name; });
+    const auto lookup_name = exact ? port.attribute_name : keyword_port_name(port.attribute_name);
+    for (const auto& other : ports) {
+      if (lookup_name == other.port_name && port.port_name != other.port_name) {
+        throw nb::value_error(("port attribute '" + port.attribute_name + "' names port '" +
+                               port.port_name + "' but collides with port '" + other.port_name +
+                               "'; rename the attribute or the explicit port name")
+                                  .c_str());
+      }
+    }
+  }
+  for (auto current = ports.begin(); current != ports.end();) {
+    auto prior = std::find_if(ports.begin(), current, [&](const auto& value) {
+      return value.port_name == current->port_name;
+    });
+    if (prior == current) {
+      ++current;
+      continue;
+    }
+    if (!nb::getattr(type, prior->attribute_name.c_str())
+             .is(nb::getattr(type, current->attribute_name.c_str()))) {
+      throw RuntimeError{Error{ErrorCode::kDuplicateName, "GRAPH_OPERATOR_PORT_NAME_DUPLICATE"}};
+    }
+    // Explicitly named aliases share one declaration and the same instance port cache.
+    prior->attribute_aliases.push_back(current->attribute_name);
+    current = ports.erase(current);
+  }
+}
+
 // Captures inherited descriptors and normalized constructor values before Core stores the operator.
-[[nodiscard]] PyStateCapture make_native_capture(nb::handle type, const nb::kwargs& kwargs) {
+[[nodiscard]] PyStateCapture make_native_capture(nb::handle type, const nb::kwargs& kwargs,
+                                                 PythonCallbackOwners& providers) {
   std::vector<NativePortDefinition> ports;
+  std::vector<NativeSourceDefinition> sources;
+  std::vector<NativeResourceDefinition> resources;
   std::vector<NativeParamDefinition> params;
   const nb::tuple mro = nb::cast<nb::tuple>(type.attr("__mro__"));
   for (std::size_t offset = 0U; offset < mro.size(); ++offset) {
@@ -564,23 +649,25 @@ class PyStateCapture {
       const std::string attribute_name = nb::cast<std::string>(item[0]);
       std::erase_if(ports,
                     [&](const auto& value) { return value.attribute_name == attribute_name; });
+      std::erase_if(sources,
+                    [&](const auto& value) { return value.attribute_name == attribute_name; });
+      std::erase_if(resources,
+                    [&](const auto& value) { return value.attribute_name == attribute_name; });
       std::erase_if(params,
                     [&](const auto& value) { return value.attribute_name == attribute_name; });
       if (auto port = native_port_definition(item[1], attribute_name)) {
         ports.push_back(std::move(*port));
+      } else if (auto source = native_source_definition(item[1], attribute_name)) {
+        sources.push_back(std::move(*source));
+      } else if (auto resource = native_resource_definition(item[1], attribute_name, providers)) {
+        resources.push_back(std::move(*resource));
       } else if (nb::isinstance<PyParamDescriptor>(item[1])) {
         auto& descriptor = nb::cast<PyParamDescriptor&>(item[1]);
         params.push_back(NativeParamDefinition{attribute_name, &descriptor});
       }
     }
   }
-  for (std::size_t index = 0U; index < ports.size(); ++index) {
-    if (std::ranges::any_of(std::span{ports}.first(index), [&](const auto& prior) {
-          return prior.port_name == ports[index].port_name;
-        })) {
-      throw RuntimeError{Error{ErrorCode::kDuplicateName, "GRAPH_OPERATOR_PORT_NAME_DUPLICATE"}};
-    }
-  }
+  normalize_native_port_aliases(type, ports);
 
   const nb::dict supplied = nb::cast<nb::dict>(kwargs);
   const nb::dict values;
@@ -617,9 +704,16 @@ class PyStateCapture {
   if (nb::hasattr(sys, "_is_gil_enabled")) {
     gil_enabled = nb::cast<bool>(sys.attr("_is_gil_enabled")());
   }
-  return PyStateCapture{GilSafeObject{type},
-                        GilSafeObject{values},
+  providers.reserve_objects(2U);
+  auto type_state = std::make_shared<PythonObjectState>(type);
+  auto values_state = std::make_shared<PythonObjectState>(values);
+  providers.adopt(type_state);
+  providers.adopt(values_state);
+  return PyStateCapture{PyHostedObject{std::move(type_state)},
+                        PyHostedObject{std::move(values_state)},
                         std::move(ports),
+                        std::move(sources),
+                        std::move(resources),
                         std::move(params),
                         std::move(snapshot),
                         supplied.size() != 0U,
@@ -658,7 +752,56 @@ class PyStateCapture {
 class PyLifecycleContext {
  public:
   PyLifecycleContext(LifecycleContext& context, bool has_parameters)
-      : context_(context), has_parameters_(has_parameters) {}
+      : context_(context),
+        has_parameters_(has_parameters),
+        owner_pid_(channel_internal::current_process_identity()) {}
+
+  [[nodiscard]] PyNotificationSender notification_sender(
+      const PyReadinessSource<NotificationSource>& source) const {
+    require_notification_sender_owner(owner_pid_);
+    return context_.with_value("PYTHON_LIFECYCLE_CONTEXT_EXPIRED", [&](LifecycleContext& context) {
+      auto result = context.notification_sender(source.native());
+      if (!result) {
+        throw RuntimeError{result.error()};
+      }
+      return PyNotificationSender{std::move(*result), owner_pid_};
+    });
+  }
+
+  void visit(void* state, python::ReadinessBridge::LifecycleVisitor visitor) {
+    context_.with_value("PYTHON_LIFECYCLE_CONTEXT_EXPIRED",
+                        [&](LifecycleContext& context) { visitor(state, context); });
+  }
+
+  [[nodiscard]] nb::object resource(const PyResourceSlot& slot) const {
+    return context_.with_value("PYTHON_LIFECYCLE_CONTEXT_EXPIRED", [&](LifecycleContext& context) {
+      return python_resource(context, slot);
+    });
+  }
+
+  [[nodiscard]] BindingOrigin binding_origin(nb::handle source) const {
+    if (nb::isinstance<PyReadinessSource<ReadableSource>>(source))
+      return source_binding_origin(nb::cast<const PyReadinessSource<ReadableSource>&>(source));
+    if (nb::isinstance<PyReadinessSource<NotificationSource>>(source))
+      return source_binding_origin(nb::cast<const PyReadinessSource<NotificationSource>&>(source));
+    if (nb::isinstance<PyReadinessSource<DoorbellSource>>(source))
+      return source_binding_origin(nb::cast<const PyReadinessSource<DoorbellSource>&>(source));
+    throw nb::type_error(
+        "binding_origin requires a ReadableSource, NotificationSource, or "
+        "DoorbellSource with a declared adapter; Conditions and resource slots "
+        "do not have a binding origin");
+  }
+
+  template <typename Source>
+  [[nodiscard]] BindingOrigin source_binding_origin(const PyReadinessSource<Source>& source) const {
+    return context_.with_value("PYTHON_LIFECYCLE_CONTEXT_EXPIRED", [&](LifecycleContext& context) {
+      auto result = context.binding_origin(source.native());
+      if (!result) {
+        throw RuntimeError{result.error()};
+      }
+      return *result;
+    });
+  }
 
   [[nodiscard]] nb::dict params() const {
     return context_.with_value("PYTHON_LIFECYCLE_CONTEXT_EXPIRED", [&](LifecycleContext& context) {
@@ -717,26 +860,53 @@ class PyLifecycleContext {
     });
   }
 
+  void bind_tensor_facts(const PyNativePort& port, PortDirection direction,
+                         const TensorRepresentation& representation,
+                         const PyTensorBounds* bounds) const {
+    context_.with_value("PYTHON_LIFECYCLE_CONTEXT_EXPIRED", [&](LifecycleContext& context) {
+      port.bind_lifecycle_tensor_facts(
+          context,
+          direction,
+          representation,
+          bounds != nullptr ? std::optional{bounds->value()} : std::nullopt);
+    });
+  }
+
   void invalidate() noexcept { context_.invalidate(); }
 
  private:
   PyCallbackBorrow<LifecycleContext> context_;
   bool has_parameters_{};
+  std::uint64_t owner_pid_;
 };
 
 // Owns one runtime Python instance and the callbacks exposed through the C-shaped host table.
 struct PyHostedCallbackContext {
-  GilSafeObject instance;
-  GilSafeObject setup;
-  GilSafeObject contract;
-  GilSafeObject compute;
-  GilSafeObject start;
-  GilSafeObject stop;
+  PyHostedObject instance;
+  PyHostedObject setup;
+  PyHostedObject contract;
+  PyHostedObject compute;
+  PyHostedObject start;
+  PyHostedObject stop;
   std::shared_ptr<PyNativeOperatorBindings> bindings;
   PyLifecycleHookBindings lifecycle;
   bool has_parameters{};
   std::array<char, kForeignOperatorMessageCapacity> error{};
   std::size_t error_size{};
+
+  void transfer(PythonCallbackOwners& owners) {
+    std::array<PyHostedObject*, PreparedNativeOperator::kMaximumPrototypeObjects> objects{
+        &instance, &setup, &contract, &compute, &start, &stop};
+    const auto lifecycle_objects = lifecycle.objects();
+    std::copy(lifecycle_objects.begin(), lifecycle_objects.end(), objects.begin() + 6);
+    std::array<std::shared_ptr<PythonObjectState>, objects.size()> prepared;
+    for (std::size_t index = 0; index < objects.size(); ++index)
+      prepared[index] = objects[index]->prepare_transfer(owners);
+    // All fallible state construction precedes native reference removal. The outer callback
+    // guard also retains this context until after Graph rollback releases the mutation lock.
+    for (std::size_t index = 0; index < objects.size(); ++index)
+      objects[index]->commit_transfer(std::move(prepared[index]));
+  }
 };
 
 // Copies callback failure text into bounded storage owned by the callback context.
@@ -895,6 +1065,8 @@ template <typename Function>
     instance.attr("__init__")();
     auto bindings = make_native_operator_bindings(
         capture.ports(),
+        capture.sources(),
+        capture.resources(),
         capture.parameters(),
         [parameters = capture.parameters(), definitions = capture.parameter_definitions()](
             nb::handle parameter, bool shape) {
@@ -910,16 +1082,16 @@ template <typename Function>
       throw RuntimeError{Error{ErrorCode::kInvalidArgument, "PYTHON_OPERATOR_COMPUTE_REQUIRED"}};
     }
     auto* context = new PyHostedCallbackContext{
-        .instance = GilSafeObject{instance},
-        .setup = nb::hasattr(instance, "setup") ? GilSafeObject{instance.attr("setup")}
-                                                : GilSafeObject{},
-        .contract = nb::hasattr(instance, "contract") ? GilSafeObject{instance.attr("contract")}
-                                                      : GilSafeObject{},
-        .compute = GilSafeObject{instance.attr("compute")},
-        .start = nb::hasattr(instance, "start") ? GilSafeObject{instance.attr("start")}
-                                                : GilSafeObject{},
-        .stop =
-            nb::hasattr(instance, "stop") ? GilSafeObject{instance.attr("stop")} : GilSafeObject{},
+        .instance = PyHostedObject{instance},
+        .setup = nb::hasattr(instance, "setup") ? PyHostedObject{instance.attr("setup")}
+                                                : PyHostedObject{},
+        .contract = nb::hasattr(instance, "contract") ? PyHostedObject{instance.attr("contract")}
+                                                      : PyHostedObject{},
+        .compute = PyHostedObject{instance.attr("compute")},
+        .start = nb::hasattr(instance, "start") ? PyHostedObject{instance.attr("start")}
+                                                : PyHostedObject{},
+        .stop = nb::hasattr(instance, "stop") ? PyHostedObject{instance.attr("stop")}
+                                              : PyHostedObject{},
         .bindings = std::move(bindings),
         .lifecycle = PyLifecycleHookBindings{instance},
         .has_parameters = static_cast<bool>(capture.parameters()),
@@ -1030,23 +1202,31 @@ template <typename Function>
   }
 }
 
+// Callback RAII covers every failure after native context creation, including option allocation.
+struct PreparedPythonCallbacks {
+  ForeignOperatorCallbacks callbacks;
+  PyHostedCallbackContext* context;
+};
+
+PreparedPythonCallbacks prepare_python_callbacks(const PyStateCapture& capture) {
+  auto table = make_python_callback_table(capture);
+  return {ForeignOperatorCallbacks{table}, static_cast<PyHostedCallbackContext*>(table.context)};
+}
+
 // Core operator adapter that hosts a fresh Python instance while exposing captured parameters. Its
 // `python.gil` domain is a compiler placement request rather than a runtime lock; see the capture's
 // `_is_gil_enabled` check for the free-threaded-Python opt-out.
 class PyHostedOperator final : public ForeignOperatorCore {
  public:
   explicit PyHostedOperator(const PyStateCapture& capture)
-      // Each argument expression is fully evaluated before another begins, so the callbacks owner
-      // is constructed before option creation can throw; the analyzer does not model that lifetime.
-      // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
-      : ForeignOperatorCore(
-            ForeignOperatorCallbacks{make_python_callback_table(capture)},
-            ForeignOperatorOptions{.serialization_domain =
-                                       capture.gil_serialization()
-                                           ? std::optional<std::string>{"python.gil"}
-                                           : std::nullopt}),
-        parameters_(capture.parameters()) {}
-  // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+      : PyHostedOperator(capture, prepare_python_callbacks(capture)) {}
+
+  [[nodiscard]] ForeignOperatorCallbacks retain_prototype_callbacks() const noexcept {
+    return callbacks_;
+  }
+  void transfer_prototype_objects(PythonCallbackOwners& owners) const {
+    context_->transfer(owners);
+  }
 
   void setup(OperatorSpec& spec) override {
     ForeignOperatorCore::setup(spec);
@@ -1060,6 +1240,17 @@ class PyHostedOperator final : public ForeignOperatorCore {
   }
 
  private:
+  PyHostedOperator(const PyStateCapture& capture, PreparedPythonCallbacks prepared)
+      : ForeignOperatorCore(
+            prepared.callbacks,
+            ForeignOperatorOptions{.serialization_domain =
+                                       capture.gil_serialization()
+                                           ? std::optional<std::string>{"python.gil"}
+                                           : std::nullopt}),
+        callbacks_(std::move(prepared.callbacks)),
+        context_(prepared.context),
+        parameters_(capture.parameters()) {}
+
   using LifecycleMethod = LifecycleStatus (PyHostedOperator::*)(LifecycleContext&) noexcept;
 
   void register_lifecycle_callback(OperatorSpec& spec, LifecycleStage stage,
@@ -1106,6 +1297,8 @@ class PyHostedOperator final : public ForeignOperatorCore {
   void replace_runtime_parameter_value_impl(const void*) noexcept override {}
   [[nodiscard]] bool has_no_params_impl() const noexcept override { return !parameters_; }
 
+  ForeignOperatorCallbacks callbacks_;
+  PyHostedCallbackContext* context_;
   HostedParameterSnapshot parameters_;
 };
 
@@ -1130,34 +1323,62 @@ std::optional<PreparedNativeOperator> prepare_native_operator(nb::handle type,
     return std::nullopt;
   }
   // Stored type-erased in PreparedNativeOperator::capture; add_native_operator() casts it back.
-  auto capture = std::make_shared<const PyStateCapture>(make_native_capture(type, parameters));
+  auto providers = std::make_shared<PythonCallbackOwners>();
+  auto capture =
+      std::make_shared<const PyStateCapture>(make_native_capture(type, parameters, *providers));
+  providers->reserve_objects(PreparedNativeOperator::kMaximumPrototypeObjects);
   nb::dict values = nb::cast<nb::dict>(
       nb::module_::import_("builtins").attr("dict")(capture->values_object().borrow()));
   std::string type_name = capture->type_name();
   HostedParameterSnapshot snapshot = capture->parameters();
-  return PreparedNativeOperator{
-      std::move(capture), std::move(type_name), std::move(snapshot), std::move(values)};
+  std::vector<std::pair<std::string, std::string>> aliases;
+  for (const auto& port : capture->ports()) {
+    aliases.emplace_back(port.attribute_name, port.port_name);
+    for (const auto& attribute : port.attribute_aliases) {
+      aliases.emplace_back(attribute, port.port_name);
+    }
+  }
+  return PreparedNativeOperator{std::move(capture),
+                                std::move(type_name),
+                                std::move(snapshot),
+                                std::move(values),
+                                std::move(providers),
+                                std::move(aliases)};
 }
 
 authoring::RegisteredOperatorAddition add_native_operator(Graph& graph,
                                                           std::string_view instance_name,
-                                                          const PreparedNativeOperator& prepared) {
+                                                          const PreparedNativeOperator& prepared,
+                                                          PythonCallbackOwners& destination) {
   struct Context {
     Graph& graph;
     std::string_view instance_name;
     const PyStateCapture& capture;
+    PythonCallbackOwners& owners;
+    PythonCallbackOwners& destination;
+    // Destroy only after graph_apply_atomic_mutation has released its Graph lock. Temporary
+    // object owners outlive this context, including a failed partial ownership transfer.
+    std::optional<ForeignOperatorCallbacks> retained_callbacks;
     std::optional<authoring::RegisteredOperatorAddition> result;
   } context{graph,
             instance_name,
             // prepare_native_operator() is the only producer, so the erased type is known.
             *std::static_pointer_cast<const PyStateCapture>(prepared.capture),
+            *prepared.providers,
+            destination,
+            std::nullopt,
             std::nullopt};
 
   const auto operation = [](void* opaque) -> expected<void, Error> {
     auto& call = *static_cast<Context*>(opaque);
     auto handle = call.graph.op<PyHostedOperator>(std::string{call.instance_name}, call.capture);
+    call.retained_callbacks.emplace(handle->retain_prototype_callbacks());
+    handle->transfer_prototype_objects(call.owners);
     auto reference = authoring::OpaqueOperatorRef::from_handle(handle);
     auto ports = reference.ports();
+    // User constructors/setup may author nested operators into this same Graph and consume the
+    // early reservation. Refresh the actual destination after every callback, before commit.
+    call.destination.reserve_all(call.owners);
     call.result.emplace(
         authoring::RegisteredOperatorAddition{std::move(reference), std::move(ports)});
     return {};
@@ -1177,6 +1398,15 @@ void mark_python_exit_started() noexcept {
   python_exit_started().store(true, std::memory_order_release);
 }
 
+bool python_exit_has_started() noexcept {
+  return python_exit_started().load(std::memory_order_acquire);
+}
+
+void python::visit_readiness_lifecycle(nb::handle value, void* state,
+                                       ReadinessBridge::LifecycleVisitor visitor) {
+  nb::cast<PyLifecycleContext&>(value).visit(state, visitor);
+}
+
 void init_native_operator(nb::module_& module) {
   auto native_operator_type = python::bind_class_in_module<PyNativeOperatorBase>(
       module,
@@ -1194,7 +1424,22 @@ void init_native_operator(nb::module_& module) {
       .def_prop_ro("run_generation", &PyLifecycleOperatorRef::run_generation);
   auto lifecycle_context_type = python::bind_class_in_module<PyLifecycleContext>(
       module, "holoscan.lifecycle", "LifecycleContext");
-  lifecycle_context_type.def_prop_ro("params", &PyLifecycleContext::params)
+  lifecycle_context_type
+      .def("resource",
+           &PyLifecycleContext::resource,
+           nb::arg("slot"),
+           nb::sig("def resource[T](self, slot: holoscan.ResourceSlot[T]) -> T | None"))
+      .def("binding_origin",
+           &PyLifecycleContext::binding_origin,
+           nb::arg("source"),
+           nb::sig(
+               "def binding_origin(self, source: holoscan.ReadableSource | "
+               "holoscan.NotificationSource | holoscan.DoorbellSource) -> holoscan.BindingOrigin"))
+      .def("notification_sender",
+           &PyLifecycleContext::notification_sender,
+           nb::arg("source"),
+           "Acquire native notification authority from this operator's live forward Arm callback.")
+      .def_prop_ro("params", &PyLifecycleContext::params)
       .def_prop_ro("params_generation", &PyLifecycleContext::params_generation)
       .def_prop_ro("transition_phase", &PyLifecycleContext::transition_phase)
       .def_prop_ro("stop_requested", &PyLifecycleContext::stop_requested)
@@ -1205,10 +1450,40 @@ void init_native_operator(nb::module_& module) {
            "Supply bounded detail for a returned failure status. The first report wins; detail "
            "reported by a successful callback is discarded.")
       .def("restart_target", &PyLifecycleContext::restart_target, nb::arg("operator_path"))
+      .def(
+          "bind_tensor_facts",
+          [](const PyLifecycleContext& self,
+             const PyNativePort& port,
+             const TensorRepresentation& representation,
+             const PyTensorBounds* bounds) {
+            self.bind_tensor_facts(port, PortDirection::kOutput, representation, bounds);
+          },
+          nb::arg("port"),
+          nb::arg("representation"),
+          nb::arg("bounds") = nb::none(),
+          "Bind the Tensor facts `port` declared with lifecycle_tensor_facts() for this stage. "
+          "Supply exactly the declared facts, and bounds exactly when TensorFact.BOUNDS is "
+          "declared; a restart must bind the facts bound at startup.")
+      .def(
+          "bind_tensor_requirement",
+          [](const PyLifecycleContext& self,
+             const PyNativePort& port,
+             const TensorRepresentation& representation,
+             const PyTensorBounds* bounds) {
+            self.bind_tensor_facts(port, PortDirection::kInput, representation, bounds);
+          },
+          nb::arg("port"),
+          nb::arg("representation"),
+          nb::arg("bounds") = nb::none(),
+          "Bind the Tensor requirement `port` declared with lifecycle_tensor_requirement() for "
+          "this stage.")
       .def("resolve_clock",
            &PyLifecycleContext::resolve_clock,
            nb::arg("clock") = nb::none(),
-           "Resolve the default or named clock in this callback Operator's owning Graph.");
+           "Resolve the default or named clock in this callback Operator's owning Graph.\n\n"
+           "Call from CONFIGURE through ARM and keep the returned ClockRef. Raises\n"
+           "LifecycleInvalidCallingContextError when called from RELEASE, and\n"
+           "NotFoundError when the owning Graph declares no such clock.");
 
   auto param_type = python::bind_class_in_module<PyParamDescriptor>(
       module,

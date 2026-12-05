@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Holoscan Inference Operator Example
 
-This example demonstrates `InferenceOp` with 8 configuration variants, from a single model up to
+The C++ and Python examples demonstrate `InferenceOp` with 8 shared configuration variants, from a single model up to
 concurrent multi-model dispatch with CUDA Graphs and context isolation. Build the SDK via
 `./run build`, then run:
 
@@ -38,7 +38,7 @@ see a GPU — `InferenceOp` requires CUDA and TensorRT.
 
 ## How to run
 
-From this directory (`public/modules/inference/examples`):
+From the directory containing the built C++ executable:
 
 ```sh
 ./holoinfer_example --config configs/<NN_config>.yaml [--ticks NUMBER_OF_TICKS]
@@ -47,6 +47,43 @@ From this directory (`public/modules/inference/examples`):
 `--config` is required; `--ticks` defaults to 10. Model paths in `configs/*.yaml` are resolved
 relative to the YAML file itself, so the command above also works with an absolute `--config` path
 run from any working directory.
+
+### Python variant
+
+The Python driver uses the same YAML files and models. It requires the matching Holoscan Core
+and Inference Python bindings, CuPy, PyYAML, and a visible CUDA device with TensorRT installed.
+The SDK development container provides these dependencies. Install CuPy and PyYAML separately
+when using an environment that does not already provide them.
+
+From the SDK source root, after building with `HOLOSCAN_BUILD_PYTHON=ON`:
+
+```sh
+./run launch --run-cmd 'PYTHONPATH=./python/lib python3 ../modules/inference/examples/python/holoinfer_example.py --config ../modules/inference/examples/configs/01_single_model.yaml --ticks 10'
+```
+
+For an installed SDK, from its `lib/holoscan/examples/inference` directory:
+
+```sh
+python3 python/holoinfer_example.py --config configs/01_single_model.yaml --ticks 10
+```
+
+Use any of the eight YAML files listed below with either driver. Both accept `--config` and
+`--ticks` (default 10), feed zero-filled float32 tensors on device 0, and report tick timings.
+The Python driver waits for every external output before sending the next input set. These
+examples check completion; their timings are illustrative and are not benchmark comparisons
+between languages. The dynamic configurations use a fixed shape during each run, matching the
+C++ driver.
+
+CTest registers one Python entry per C++ configuration, using two ticks and the same GPU resource
+lock and 120-second timeout. From the SDK source root:
+
+```sh
+./run launch --run-cmd 'ctest --output-on-failure -R "^HoloscanInferenceExample(Python)?[.]"'
+```
+
+Python entries require Python bindings to be enabled. Installed-source example builds default
+`HOLOSCAN_BUILD_PYTHON_EXAMPLES` to on when the selected SDK provides Python bindings; pass
+`-DHOLOSCAN_BUILD_PYTHON_EXAMPLES=OFF` to build only the C++ variant.
 
 ### YAML shape used in this example
 
@@ -166,6 +203,19 @@ falls back to runtime mutex-based capture serialization, which is safe and corre
 small amount of setup-time and steady-state synchronization overhead compared to context
 isolation.
 
+Scenarios 06 and 08 explicitly request two partitions with `sms_per_partition: [8, 8]`.
+These are exact SM counts, not automatic sizing. Before using them, query
+`holoscan::query_cuda_green_context_capability(holoscan::DeviceId{0})` on the target GPU.
+Each count must meet `min_sm_partition_size`, be divisible by `structured_sm_quantum`,
+and fit within the device's available resources and supported group count. Adjust the YAML
+for devices that require other sizes. Omitting the counts leaves the pool's single-entry
+default, which cannot satisfy a two-partition request. When isolation is unavailable,
+inference can still succeed through safe mutex-based fallback.
+
+The CPU YAML tests parse both shipped examples and verify that each requested partition has
+an explicit positive SM count. The eight example runs cover inference functionality; they
+accept safe fallback on devices that cannot admit the requested partition sizes.
+
 ## Troubleshooting
 
 - **TensorRT engine cache location:** the first run of a config builds a `.engine` file next to
@@ -179,4 +229,4 @@ isolation.
 - **Common config errors:** `model_path_map`, `input_map`, and `output_map` are required keys —
   `InferenceOpParams::from_yaml()` throws `std::runtime_error` naming the missing key. A model
   name that appears in `input_map`/`output_map` but not in `model_path_map` (or vice versa) is
-  rejected by `InferenceOp::start()` with a descriptive validation error.
+  rejected by `InferenceOp`'s Discover callback with a descriptive validation error.

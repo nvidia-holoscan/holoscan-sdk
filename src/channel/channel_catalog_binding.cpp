@@ -235,6 +235,9 @@ void corrupt_schema_frame(std::span<std::byte> frame,
     case CatalogSchemaFrameCorruption::kEnvelopeAbi:
       store_little<std::uint32_t>(frame, kEnvelopeOffset, 0U);
       break;
+    case CatalogSchemaFrameCorruption::kTruncatedPayload:
+      // The caller shortens the submitted span while retaining this valid envelope and prefix.
+      break;
   }
 }
 
@@ -627,6 +630,10 @@ class CatalogInlinePayloadPublisher final : public InlinePayloadPublisher {
       // and typed materialization path as a malformed peer publication.
       corrupt_schema_frame(std::span<std::byte>{encoded}.first(submitted_frame_size),
                            *next_schema_corruption_);
+      if (*next_schema_corruption_ == CatalogSchemaFrameCorruption::kTruncatedPayload) {
+        submitted_frame_size = std::min(
+            submitted_frame_size, kCatalogDataAttributionBytes + kSchemaEnvelopeHeaderSize + 4U);
+      }
       next_schema_corruption_.reset();
     }
     SampleMetadata metadata = supplied_metadata;
@@ -823,6 +830,7 @@ class CatalogInlinePayloadPublisher final : public InlinePayloadPublisher {
       case CatalogSchemaFrameCorruption::kEndpointGeneration:
       case CatalogSchemaFrameCorruption::kPayloadVerifier:
       case CatalogSchemaFrameCorruption::kEnvelopeAbi:
+      case CatalogSchemaFrameCorruption::kTruncatedPayload:
         next_schema_corruption_ = corruption;
         return {};
     }
@@ -869,6 +877,7 @@ class CatalogInlinePayloadPublisher final : public InlinePayloadPublisher {
 };
 
 class CatalogInlinePayloadSubscriber final : public InlinePayloadSubscriber,
+                                             public CatalogHealthWaitSetSubscriber,
                                              public ProtectedTerminalWaitSetSubscriber,
                                              public StagedDataWaitSetSubscriber {
  public:
@@ -981,13 +990,28 @@ class CatalogInlinePayloadSubscriber final : public InlinePayloadSubscriber,
   void release_payload_loan() noexcept override { borrowed_schema_payload_ = false; }
 
   [[nodiscard]] expected<std::uint64_t, Error> attach_wait_set(void* wait_set) override {
-    return data_->attach_wait_set(wait_set);
+    auto attached = data_->attach_wait_set(wait_set);
+    if (!attached) {
+      return make_unexpected(std::move(attached).error());
+    }
+    if (health_) {
+      auto health = health_->attach_wait_set(wait_set);
+      if (!health) {
+        static_cast<void>(data_->detach_wait_set());
+        return make_unexpected(std::move(health).error());
+      }
+      health_wait_handle_ = *health;
+    }
+    return attached;
   }
 
-  // Waiting is delegated wholesale to the inner data binding: it owns the transport lanes, so it
-  // owns both the event-wake capability and the runtime the wait context is built from. Readiness
-  // is not delegated; this composite's own has_samples additionally reports staged data that the
-  // transport lane has already surrendered.
+  [[nodiscard]] std::optional<std::uint64_t> clock_health_wait_handle() const noexcept override {
+    return health_wait_handle_;
+  }
+
+  // The data binding supplies the shared transport context and event-wake capability.
+  // Wait-set attachment also covers the optional health lane. Readiness additionally
+  // includes data already retained in this composite's bounded staging storage.
   [[nodiscard]] bool event_wake_enabled() const noexcept override {
     return data_->event_wake_enabled();
   }
@@ -1054,6 +1078,13 @@ class CatalogInlinePayloadSubscriber final : public InlinePayloadSubscriber,
   }
 
   [[nodiscard]] expected<void, Error> detach_wait_set() noexcept override {
+    if (health_) {
+      auto detached = health_->detach_wait_set();
+      if (!detached) {
+        return detached;
+      }
+    }
+    health_wait_handle_.reset();
     return data_->detach_wait_set();
   }
 
@@ -1513,6 +1544,7 @@ class CatalogInlinePayloadSubscriber final : public InlinePayloadSubscriber,
 
   std::unique_ptr<InlinePayloadSubscriber> data_;
   std::unique_ptr<InlinePayloadSubscriber> health_;
+  std::optional<std::uint64_t> health_wait_handle_;
   PayloadIdentityRecord payload_identity_;
   std::size_t native_payload_size_{};
   std::size_t wire_payload_size_{};

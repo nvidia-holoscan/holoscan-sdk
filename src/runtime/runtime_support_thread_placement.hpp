@@ -24,13 +24,13 @@ enum class RuntimeSupportThreadPlacementPhase : std::uint8_t {
   kVerify,
 };
 
-/// Own cold failure context for one explicit Runtime support-thread affinity.
+/// Own cold failure context for Runtime support-thread affinity setup.
 struct RuntimeSupportThreadPlacementFailure {
   bool present{};
   SupportThreadRole role{SupportThreadRole::kController};
   RuntimeSupportThreadPlacementPhase phase{RuntimeSupportThreadPlacementPhase::kValidate};
   Error error{ErrorCode::kSuccess};
-  CPUAffinity requested;
+  std::optional<CPUAffinity> requested;  ///< Absent when reading an unbound thread's baseline.
   std::optional<CPUAffinity> observed;
 };
 
@@ -45,12 +45,15 @@ struct RuntimeSupportThreadPlacementFailure {
 
 /// Apply and exactly read back one accepted Runtime support-thread affinity, when present.
 ///
-/// When \p previous_affinity is non-null and the role has an accepted binding, capture the
-/// calling thread's allowed CPU set before applying that binding. An absent binding leaves the
-/// output empty and performs no platform operation.
+/// On Linux, when \p previous_affinity is non-null, capture the calling thread's allowed CPU set
+/// even if the role is unbound, before any later inline-partition placement can narrow that set.
+/// An absent binding never applies placement unless \p unbound_affinity supplies a saved baseline.
+/// Without either optional argument it performs no platform operation. An explicit role record
+/// always takes precedence over the baseline and is validated before any capture or application.
 [[nodiscard]] expected<void, Error> apply_support_thread_affinity(
     std::span<const SupportThreadAffinityPlanRecord> records, SupportThreadRole role,
     RuntimeSupportThreadPlacementFailure* failure = nullptr,
-    std::optional<CPUAffinity>* previous_affinity = nullptr);
+    std::optional<CPUAffinity>* previous_affinity = nullptr,
+    const CPUAffinity* unbound_affinity = nullptr);
 
 }  // namespace holoscan::detail

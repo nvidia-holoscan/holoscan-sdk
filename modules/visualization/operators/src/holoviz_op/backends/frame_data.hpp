@@ -11,6 +11,7 @@
 #include <cuda.h>
 
 #include <holoscan/visualization/holoviz_op.hpp>
+#include "holoviz_op/backends/lut_index_type.hpp"
 #include "holoviz_op/types.hpp"
 
 namespace holoscan::visualization::backends {
@@ -103,15 +104,17 @@ struct TextFrameData {
   std::span<const TextRun> runs;
 };
 
-/// Frame data for a LutLayerSpec layer: a kR8Unorm index mask plus an optional palette
-/// update.
+/// Frame data for a LUT layer: a device index mask plus an optional palette update.
 struct LutFrameData {
   uint32_t width = 0;
   uint32_t height = 0;
+  /// Device indices; a row_pitch_bytes of 0 means tightly packed rows.
   ImagePlane mask;
   CUstream stream = nullptr;
-  /// lut_size * 4 RGBA floats; empty = keep the previously supplied palette.
+  /// A new palette: 4 RGBA floats per entry, at most the layer's capacity. Empty = keep the
+  /// current palette (the declared color_lut, or the last palette a frame supplied).
   std::span<const float> lut;
+  LutIndexType index_type = LutIndexType::kUint8;
 };
 
 }  // namespace holoscan::visualization::backends

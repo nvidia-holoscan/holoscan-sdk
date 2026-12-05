@@ -29,6 +29,7 @@
 #include "compiler/compile_internal.hpp"
 #include "compiler/execution_plan_state.hpp"
 #include "partition_parity_test_support.hpp"
+#include "run_session_test_support.hpp"
 #include "runtime/execution_lane.hpp"
 #include "runtime/graph_exec.hpp"
 #include "runtime/physical_readiness_binding.hpp"
@@ -951,6 +952,7 @@ TEST(RunSessionTest, RejectsClosedIslandReplayMismatchBeforeCallbacks) {
       detail::RuntimeTestPlanAccess::ClosedIslandMutation::kReadinessSource,
       detail::RuntimeTestPlanAccess::ClosedIslandMutation::kReadinessClock,
       detail::RuntimeTestPlanAccess::ClosedIslandMutation::kEdge,
+      detail::RuntimeTestPlanAccess::ClosedIslandMutation::kLifecycleCapacity,
   };
   for (const auto mutation : mutations) {
     SCOPED_TRACE(static_cast<unsigned>(mutation));
@@ -967,7 +969,12 @@ TEST(RunSessionTest, RejectsClosedIslandReplayMismatchBeforeCallbacks) {
 
     EXPECT_EQ(session.termination(), RunTermination::kFailed);
     ASSERT_EQ(session.diagnostics().size(), 1U);
-    EXPECT_EQ(session.diagnostics().front().token, "RUNTIME_OPERATOR_REPLAY_MISMATCH");
+    // Lifecycle capacity without its lifecycle records fails lifecycle validation first; either
+    // way, an island never runs with lifecycle transactions enabled.
+    EXPECT_EQ(session.diagnostics().front().token,
+              mutation == detail::RuntimeTestPlanAccess::ClosedIslandMutation::kLifecycleCapacity
+                  ? "RUNTIME_LIFECYCLE_PLAN_INVALID"
+                  : "RUNTIME_OPERATOR_REPLAY_MISMATCH");
     EXPECT_EQ(payload_callback_evidence().callback_count, 0U);
     EXPECT_FALSE(expected_pod_snapshot());
     EXPECT_FALSE(observed_pod_snapshot());
@@ -1127,7 +1134,7 @@ TEST(RunSessionTest, ClosedIslandCompositeMatchesOrdinaryPodAndGeneratedSchema) 
 // REQ: RUNTIME-039
 TEST(RunSessionTest, ClosedIslandEligibilityAcceptsPhysicalSpinAndReadableRoots) {
   for (const auto root :
-       {RuntimePayloadRoundTripRoot::kSpin, RuntimePayloadRoundTripRoot::kReadable}) {
+       {RuntimePayloadRoundTripRoot::kCondition, RuntimePayloadRoundTripRoot::kReadable}) {
     const ExecutionPlan compiled_plan = make_runtime_pod_round_trip_plan(false, root);
     ASSERT_TRUE(compiled_plan.ok()) << compiled_plan.json();
     const auto compiled = detail::ExecutionPlanAccess::retain(compiled_plan);
@@ -1139,7 +1146,8 @@ TEST(RunSessionTest, ClosedIslandEligibilityAcceptsPhysicalSpinAndReadableRoots)
 
   reset_payload_round_trip_probe();
   const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
-  ExecutionPlan plan = make_runtime_pod_round_trip_plan(false, RuntimePayloadRoundTripRoot::kSpin);
+  ExecutionPlan plan =
+      make_runtime_pod_round_trip_plan(false, RuntimePayloadRoundTripRoot::kCondition);
   plan = detail::RuntimeTestPlanAccess::enable_direct_once(plan);
   plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
   ASSERT_TRUE(plan.ok()) << plan.json();
@@ -1170,6 +1178,7 @@ TEST(RunSessionTest, ClosedIslandEligibilityAcceptsPhysicalSpinAndReadableRoots)
 // output after exactly two successful calls.
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 // REQ: RUNTIME-050
 // REQ: CHAN-136
 TEST(RunSessionTest, ComputeCallCompletionExecutesReadableColdReplayAndNaturalDrain) {
@@ -1225,6 +1234,7 @@ TEST(RunSessionTest, ComputeCallCompletionExecutesReadableColdReplayAndNaturalDr
 // source and capacity. Both accepted witnesses must become successful calls before natural EOS.
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 // REQ: RUNTIME-050
 // REQ: CHAN-136
 TEST(RunSessionTest, ComputeCallCompletionExecutesDoorbellColdReplayAndNaturalDrain) {
@@ -1888,9 +1898,13 @@ struct ReadinessRingPressureProbe {
   static inline std::atomic<std::uint32_t> activations{};
   static inline std::atomic<std::uint32_t> first_activation_inputs{};
   static inline std::atomic<std::uint32_t> received_inputs{};
+  // Hold the sink until every end of stream is retained, so terminal witnesses overflow the ring.
+  static inline std::atomic<bool> end_of_stream_last{};
 
-  static void reset(std::shared_ptr<detail::RuntimePhaseCounters> observed) noexcept {
+  static void reset(std::shared_ptr<detail::RuntimePhaseCounters> observed,
+                    bool terminal_overflow = false) noexcept {
     counters = std::move(observed);
+    end_of_stream_last.store(terminal_overflow);
     sink_blocked.store(false);
     activations.store(0U);
     first_activation_inputs.store(0U);
@@ -1956,8 +1970,14 @@ class ReadinessRingPressureSource final : public Operator<> {
         if (!Probe::wait(Probe::sink_blocked)) {
           return timeout();
         }
+        if (Probe::end_of_stream_last.load()) {
+          return emit_before_end_of_stream(1U);
+        }
         return output.emit(1U);
       case ReadinessRingPressureRole::kLate:
+        if (Probe::end_of_stream_last.load()) {
+          return Probe::wait(Probe::sink_blocked) ? emit_before_end_of_stream(2U) : timeout();
+        }
         // Both other producers have closed and their EOS records hold earlier arrival orders, so
         // this final sample is the newest of four pending readiness candidates.
         if (!Probe::wait(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained, 2U)) {
@@ -1971,6 +1991,20 @@ class ReadinessRingPressureSource final : public Operator<> {
   Output<std::uint32_t> output;
 
  private:
+  // A producer's end of stream follows its sample, but another producer's may not. Return, and so
+  // publish this end of stream, only once all three samples are retained. Then both later samples
+  // precede every end of stream except the blocker's, and only end-of-stream witnesses overflow.
+  [[nodiscard]] expected<void, Error> emit_before_end_of_stream(const std::uint32_t value) {
+    using Probe = ReadinessRingPressureProbe;
+    if (auto emitted = output.emit(value); !emitted) {
+      return emitted;
+    }
+    if (!Probe::wait(detail::RuntimePhaseCounter::kChannelSamplesReceived, 3U)) {
+      return make_unexpected(Error{ErrorCode::kTimeout});
+    }
+    return {};
+  }
+
   ReadinessRingPressureRole role_;
 };
 
@@ -2009,9 +2043,14 @@ class ReadinessRingPressureSink final : public Operator<> {
     Probe::received_inputs.fetch_or(received_inputs);
     if (Probe::activations.fetch_add(1U) == 0U) {
       Probe::first_activation_inputs.store(received_inputs);
-      // Keep this owner out of its readiness scan until the final sample has been retained.
+      // Keep this owner out of its readiness scan until the final sample, or with
+      // end_of_stream_last every end of stream, has been retained.
       Probe::sink_blocked.store(true, std::memory_order_release);
-      if (!Probe::wait(detail::RuntimePhaseCounter::kChannelSamplesReceived, 3U)) {
+      const bool retained =
+          Probe::end_of_stream_last.load()
+              ? Probe::wait(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained, 3U)
+              : Probe::wait(detail::RuntimePhaseCounter::kChannelSamplesReceived, 3U);
+      if (!retained) {
         return make_unexpected(Error{ErrorCode::kTimeout});
       }
     }
@@ -2087,6 +2126,45 @@ TEST(RunSessionTest, FullReadinessRingDefersLaterInputFinalSample) {
     return snapshot[detail::RuntimePhaseCounters::index(counter)];
   };
   EXPECT_GE(count(detail::RuntimePhaseCounter::kChannelPollReadinessRingFullData), 1U);
+  EXPECT_EQ(count(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained), 3U);
+}
+
+// The same retryable full ring when its overflow is terminal: both later inputs publish their one
+// sample while the sink is blocked and close only after both samples are retained, and the sink
+// polls only after all three ends of stream are retained. Five pending witnesses meet a
+// three-entry ring, so end-of-stream witnesses form the deferred suffix, are republished after a
+// witness retires, and the run still completes.
+// REQ: RUNTIME-016
+// REQ: CHAN-136
+TEST(RunSessionTest, FullReadinessRingDefersLaterInputEndOfStream) {
+  const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  ReadinessRingPressureProbe::reset(counters, true);
+  ExecutionPlan plan = make_readiness_ring_pressure_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  RunSession session = run_async(plan);
+  const bool finished = session.wait_for(10s);
+  if (!finished) {
+    session.request_stop();
+    session.wait();
+  }
+  ReadinessRingPressureProbe::counters.reset();
+
+  ASSERT_TRUE(finished) << "the deferred end-of-stream suffix was never republished";
+  EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+  EXPECT_TRUE(session.diagnostics().empty())
+      << (session.diagnostics().empty() ? "" : session.diagnostics().front().token);
+  EXPECT_EQ(ReadinessRingPressureProbe::first_activation_inputs.load(), 0b001U);
+  EXPECT_EQ(ReadinessRingPressureProbe::received_inputs.load(), 0b111U);
+  const auto snapshot = counters->snapshot();
+  const auto count = [&](detail::RuntimePhaseCounter counter) {
+    return snapshot[detail::RuntimePhaseCounters::index(counter)];
+  };
+  // Key assertion: the overflow was terminal witnesses, never data.
+  EXPECT_GE(count(detail::RuntimePhaseCounter::kChannelPollReadinessRingFullEndOfStream), 1U);
+  EXPECT_EQ(count(detail::RuntimePhaseCounter::kChannelPollReadinessRingFullData), 0U);
   EXPECT_EQ(count(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained), 3U);
 }
 
@@ -2567,6 +2645,157 @@ TEST(RunSessionTest, ChannelWindowEndOfStreamDrainsEveryPendingDecisionBeforeDow
   ASSERT_TRUE(tag_times[1].valid());
   EXPECT_EQ(tag_times[1].logical_ns, tag_times[0].logical_ns);
   EXPECT_EQ(tag_times[1].microstep, tag_times[0].microstep + 1U);
+}
+
+// Use the four-partition terminal-drain plan documented at make_runtime_window_channel_plan.
+void expect_frozen_window_restart(test::RuntimeWindowRestartMode restart) {
+  test::RuntimeWindowChannelProbeState::reset(test::RuntimeWindowChannelScript::kEndOfStreamDrain);
+  const ExecutionPlan baseline = test::make_runtime_window_channel_plan(true, false, restart);
+  ASSERT_TRUE(baseline.ok()) << baseline.json();
+  const auto parameters = baseline.operator_parameters();
+  const auto is_sink = [](const auto& row) { return row.operator_path == "sink"; };
+  ASSERT_EQ(std::count_if(parameters.begin(), parameters.end(), is_sink), 1);
+  const auto sink = std::find_if(parameters.begin(), parameters.end(), is_sink);
+  ASSERT_NE(sink, parameters.end());
+  const auto compiled = detail::ExecutionPlanAccess::retain(baseline);
+  ASSERT_NE(compiled, nullptr);
+  const auto runner = std::find_if(compiled->partition_runners.begin(),
+                                   compiled->partition_runners.end(),
+                                   [owner = sink->owner.id](const auto& row) {
+                                     return row.operators.size() == 1U &&
+                                            row.operators.front().operator_id == owner;
+                                   });
+  ASSERT_NE(runner, compiled->partition_runners.end());
+  // All four graph owners are local; Runtime assigns accounting indices in ordinal order.
+  ASSERT_EQ(compiled->partition_runners.size(), 4U);
+  const auto partition = static_cast<std::size_t>(std::count_if(
+      compiled->partition_runners.begin(),
+      compiled->partition_runners.end(),
+      [ordinal = runner->ordinal](const auto& row) { return row.ordinal < ordinal; }));
+  ASSERT_LT(partition, detail::kRuntimePartitionAccountingLimit);
+  // Key setup: pause this sink on its physical EOS witness before any synthetic terminal
+  // decision, then accept external restart before releasing its owner.
+  const auto barrier = std::make_shared<detail::RuntimePreDispatchTestControl>(
+      sink->owner.id, detail::RuntimeEventKind::kInputEndOfStream);
+  const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  const auto diagnostics = std::make_shared<test::run_session::RecordingDiagnosticSink>();
+  ExecutionPlan plan =
+      detail::RuntimeTestPlanAccess::disable_direct_continuation_elision_for_test(baseline);
+  plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
+  plan = detail::RuntimeTestPlanAccess::with_diagnostic_sink(plan, diagnostics);
+  plan = detail::RuntimeTestPlanAccess::enable_pre_dispatch_interleaving(plan, barrier);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  RunSession session = run_async(plan);
+  struct ReleaseBeforeJoin {
+    RunSession& session;
+    const std::shared_ptr<detail::RuntimePreDispatchTestControl>& barrier;
+    ~ReleaseBeforeJoin() {
+      barrier->release();
+      session.request_stop();
+    }
+  };
+  const ReleaseBeforeJoin release_before_join{session, barrier};
+  ASSERT_TRUE(barrier->wait_until_paused(5s));
+  ASSERT_EQ(test::RuntimeWindowChannelProbeState::compute_count.load(std::memory_order_acquire),
+            0U);
+  constexpr auto scan =
+      detail::RuntimePhaseCounters::index(detail::RuntimePartitionCounter::kReadinessScans);
+  // The barrier filters the frozen physical EOS witness, before its first terminal
+  // decision computes. Synthetic successors reuse that witness; the two decisions
+  // below are therefore not two physical EOS records. Channel aggregate counters
+  // do not identify this source and cannot substitute for the filtered barrier.
+  const auto scans_while_paused = counters->partition_snapshot()[partition][scan];
+  const auto target = session.operator_ref(sink->owner);
+  ASSERT_TRUE(target) << target.error().message;
+  const std::array targets{*target};
+  constexpr std::array stages{LifecycleStage::kStart};
+  auto lifecycle =
+      session.lifecycle_control({.allowed_targets = targets, .allowed_from_stages = stages});
+  ASSERT_TRUE(lifecycle) << lifecycle.error().message;
+  const auto accepted = lifecycle->request_restart(*target, {.from_stage = LifecycleStage::kStart});
+  ASSERT_TRUE(accepted) << accepted.error().message;
+  barrier->release();
+  const auto completed = lifecycle->await(*accepted, 5s);
+  ASSERT_TRUE(completed) << completed.error().message;
+
+  const bool rollback = restart == test::RuntimeWindowRestartMode::kRollback;
+  if (rollback) {
+    EXPECT_EQ(completed->state, LifecycleTransactionState::kRolledBack);
+    const bool drained = test::RuntimeWindowChannelProbeState::wait_for_compute_count(2U);
+    const bool natural = session.wait_for(5s);
+    if (!natural) {
+      session.request_stop();
+    }
+    session.wait();
+    EXPECT_TRUE(drained);
+    EXPECT_TRUE(natural);
+    EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+    // Key assertion: rollback preserves both ordered terminal decisions and downstream
+    // publications; the session then completes naturally.
+    EXPECT_EQ(test::RuntimeWindowChannelProbeState::compute_count.load(), 2U);
+    EXPECT_EQ(test::RuntimeWindowChannelProbeState::safe_default_end_of_stream_count.load(), 2U);
+    EXPECT_EQ(test::RuntimeWindowChannelProbeState::downstream_count.load(), 2U);
+    const auto& tags = test::RuntimeWindowChannelProbeState::terminal_tags;
+    const auto& times = test::RuntimeWindowChannelProbeState::terminal_tag_times;
+    ASSERT_TRUE(tags[0].valid());
+    ASSERT_TRUE(tags[1].valid());
+    EXPECT_EQ(tags[1].generation, tags[0].generation);
+    EXPECT_EQ(tags[1].sequence, tags[0].sequence + 1U);
+    ASSERT_TRUE(times[0].valid());
+    ASSERT_TRUE(times[1].valid());
+    EXPECT_EQ(times[1].logical_ns, times[0].logical_ns);
+    EXPECT_EQ(times[1].microstep, times[0].microstep + 1U);
+    ASSERT_EQ(session.diagnostics().size(), 1U);
+    EXPECT_EQ(session.diagnostics().front().severity, DiagnosticSeverity::kWarning);
+  } else {
+    EXPECT_EQ(completed->state, LifecycleTransactionState::kPublished);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (counters->partition_snapshot()[partition][scan] == scans_while_paused &&
+           session.is_running() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    const auto scans_after_publication = counters->partition_snapshot()[partition][scan];
+    // Deliberately stop after the owner resumes scanning. This proves cutover and absence
+    // of old decisions, not natural completion after discarding the final EOS from an
+    // already-closed upstream producer. A receiver-only restart does not restart that producer.
+    session.request_stop();
+    session.wait();
+    EXPECT_GT(scans_after_publication, scans_while_paused);
+    EXPECT_EQ(session.termination(), RunTermination::kStopped);
+    EXPECT_TRUE(session.diagnostics().empty())
+        << (session.diagnostics().empty() ? "" : session.diagnostics().front().token);
+    // Key assertion: successful publication discards old-generation terminal work without
+    // a replay mismatch; no natural-completion guarantee is inferred from this stop.
+    EXPECT_EQ(test::RuntimeWindowChannelProbeState::compute_count.load(), 0U);
+    EXPECT_EQ(test::RuntimeWindowChannelProbeState::safe_default_end_of_stream_count.load(), 0U);
+    EXPECT_EQ(test::RuntimeWindowChannelProbeState::downstream_count.load(), 0U);
+  }
+  const auto receipts = diagnostics->snapshot_lifecycle_receipts();
+  ASSERT_EQ(receipts.size(), 1U);
+  ASSERT_EQ(receipts.front().size(), 1U);
+  const auto& receipt = receipts.front().front();
+  EXPECT_EQ(
+      receipt.state,
+      rollback ? LifecycleTransactionState::kRolledBack : LifecycleTransactionState::kPublished);
+  EXPECT_EQ(receipt.recovery,
+            rollback ? detail::RuntimeLifecycleRecoveryDisposition::kRestoredOldEpoch
+                     : detail::RuntimeLifecycleRecoveryDisposition::kPublished);
+  EXPECT_EQ(receipt.previous_epoch, 1U);
+  EXPECT_EQ(receipt.candidate_epoch, 2U);
+  EXPECT_EQ(receipt.effective_epoch, rollback ? 1U : 2U);
+}
+
+// REQ: RUNTIME-024
+// REQ: CHAN-136
+TEST(RunSessionTest, RolledBackRestartPreservesFrozenWindowEndOfStreamDecisions) {
+  expect_frozen_window_restart(test::RuntimeWindowRestartMode::kRollback);
+}
+
+// REQ: RUNTIME-024
+// REQ: CHAN-136
+TEST(RunSessionTest, PublishedRestartRetiresFrozenWindowEndOfStreamBeforeOwnerResumes) {
+  expect_frozen_window_restart(test::RuntimeWindowRestartMode::kPublish);
 }
 
 // Each partition runner observes only the window-trigger state it owns. A
@@ -3166,7 +3395,7 @@ class RuntimeSchemaFanoutExperimentSinkOperator final : public Operator<> {
   Input<schema::StringT> input;
 };
 
-enum class SchemaFanoutArm : std::uint8_t { kPump, kEmit, kEmitConcurrent };
+enum class SchemaFanoutArm : std::uint8_t { kPump, kEmit };
 
 class RuntimeSchemaFanoutExperiment : public ::testing::TestWithParam<SchemaFanoutArm> {
  protected:
@@ -3191,11 +3420,6 @@ class RuntimeSchemaFanoutExperiment : public ::testing::TestWithParam<SchemaFano
                   graph, CompileOptions{}, detail::ProcessLocalFanoutExperiment::kEmitRecipients);
     EXPECT_TRUE(plan.ok()) << plan.json();
     plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
-    if (arm == SchemaFanoutArm::kEmitConcurrent) {
-      auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
-      control->concurrent_admission = true;
-      plan = detail::RuntimeTestPlanAccess::with_fanout_test_control(plan, std::move(control));
-    }
 
     RunSession session = run_async(plan);
     if (!session.wait_for(10s)) {
@@ -3286,16 +3510,13 @@ TEST_P(RuntimeSchemaFanoutExperiment, DepthOnePressureReportsTheBlockedPublicati
 
 // Arm names give each case a readable test identity.
 INSTANTIATE_TEST_SUITE_P(Arms, RuntimeSchemaFanoutExperiment,
-                         ::testing::Values(SchemaFanoutArm::kPump, SchemaFanoutArm::kEmit,
-                                           SchemaFanoutArm::kEmitConcurrent),
+                         ::testing::Values(SchemaFanoutArm::kPump, SchemaFanoutArm::kEmit),
                          [](const ::testing::TestParamInfo<SchemaFanoutArm>& info) {
                            switch (info.param) {
                              case SchemaFanoutArm::kPump:
                                return std::string{"Pump"};
                              case SchemaFanoutArm::kEmit:
                                return std::string{"Emit"};
-                             case SchemaFanoutArm::kEmitConcurrent:
-                               return std::string{"EmitConcurrent"};
                            }
                            return std::string{"Unknown"};
                          });

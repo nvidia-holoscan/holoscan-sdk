@@ -15,18 +15,18 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include <unistd.h>
-
 #include <holoscan/core/compile.hpp>
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/execution_plan.hpp>
+#include <holoscan/core/lifecycle.hpp>
 #include <holoscan/core/run.hpp>
 #include <holoscan/core/temporal_contract.hpp>
 #include <holoscan/time/realtime_clock.hpp>
@@ -803,19 +803,32 @@ struct CrossProcessTensorProbe {
 // emits only the resulting descriptor. Storage=kHost uses a host write; Storage=kPinnedHost
 // uses a cudaMemset+cudaMemcpy on the compute stream before committing the loan.
 // Instantiated as CrossProcessTensorSource and CrossProcessPinnedTensorSource.
-template <MemoryKind Storage, std::size_t SampleCount = 1U>
+template <MemoryKind Storage, std::size_t SampleCount = 1U, bool DiscoverDtype = false>
 class CrossProcessHostTensorSource final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
-    spec.output(output, "output")
-        .max_emits_per_compute(1U)
-        .produces_tensor(TensorOutputSpec{
-            .representation = {.memory_kind = Storage,
-                               .dtype = DLDataType{kDLUInt, 64U, 1U},
-                               .rank = 0U},
-            .bounds = tensor_bounds(sizeof(std::uint64_t)),
-            .storage = TensorOutputStorage::kRuntimePool,
-        });
+    auto& declaration =
+        spec.output(output, "output")
+            .max_emits_per_compute(1U)
+            .produces_tensor(TensorOutputSpec{
+                .representation = {.memory_kind = Storage,
+                                   .dtype = DiscoverDtype
+                                                ? std::nullopt
+                                                : std::optional{DLDataType{kDLUInt, 64U, 1U}},
+                                   .rank = 0U},
+                .bounds = tensor_bounds(sizeof(std::uint64_t)),
+                .storage = TensorOutputStorage::kRuntimePool,
+            });
+    if constexpr (DiscoverDtype) {
+      declaration.lifecycle_tensor_facts(LifecycleStage::kDiscover, TensorFact::kDtype);
+      spec.lifecycle().stage(LifecycleStage::kDiscover, &CrossProcessHostTensorSource::discover);
+    }
+  }
+
+  LifecycleStatus discover(LifecycleContext& context) noexcept {
+    const auto bound = context.bind_tensor_facts(
+        output, TensorRepresentation{.dtype = DLDataType{kDLUInt, 64U, 1U}});
+    return bound ? LifecycleStatus::kOk : LifecycleStatus::kFatalFailure;
   }
 
   [[nodiscard]] Contract contract() const override {
@@ -1373,70 +1386,79 @@ TEST(InterprocessPartitionBoundaryTest, ProcessLocalFanoutDeliversExactSequenceT
 //
 // REQ: CHAN-088
 // REQ: CHAN-093
+// REQ: COMPILE-121
 TEST(InterprocessPartitionBoundaryTest, DirectTensorLoanCrossesProcessGroupsWithoutPayloadCopy) {
-  CrossProcessTensorProbe::reset();
-  Graph graph{unique_runtime_graph_name("cross-process-direct-tensor")};
-  const ClockKey runtime_clock = graph.add_clock<RealtimeClock>("runtime-clock");
-  graph.set_default_clock(runtime_clock);
-  auto source = graph.op<CrossProcessTensorSource>("source");
-  auto target = graph.op<CrossProcessTensorSink>("target");
-  graph.add_flow(source->output, target->input, ConnectionOptions{.queue_depth = 1U});
+  for (const bool discover_dtype : {false, true}) {
+    SCOPED_TRACE(discover_dtype);
+    CrossProcessTensorProbe::reset();
+    Graph graph{unique_runtime_graph_name("cross-process-direct-tensor")};
+    const ClockKey runtime_clock = graph.add_clock<RealtimeClock>("runtime-clock");
+    graph.set_default_clock(runtime_clock);
+    const Output<Tensor>* source_output = nullptr;
+    if (discover_dtype)
+      source_output =
+          &graph.op<CrossProcessHostTensorSource<MemoryKind::kHost, 1U, true>>("source")->output;
+    else
+      source_output = &graph.op<CrossProcessTensorSource>("source")->output;
+    auto target = graph.op<CrossProcessTensorSink>("target");
+    graph.add_flow(*source_output, target->input, ConnectionOptions{.queue_depth = 1U});
 
-  // Key setup: compilation must bind the cross-process service to the direct output's
-  // physical pool (service.tensor_pool_id == tensor_allocations.front().pool_id).
-  const ExecutionPlan plan = detail::compile_with_process_placement(
-      graph, CompileOptions{}, split_source_target_placement());
-  ASSERT_TRUE(plan.ok()) << plan.json();
-  const auto* state = plan_state(plan);
-  ASSERT_NE(state, nullptr);
-  ASSERT_EQ(state->cross_process_channel_services.size(), 1U);
-  ASSERT_EQ(state->tensor_allocations.size(), 1U);
-  const auto& service = state->cross_process_channel_services.front();
-  EXPECT_EQ(service.tensor_pool_id, state->tensor_allocations.front().pool_id);
-  EXPECT_EQ(service.tensor_memory_kind, MemoryKind::kHost);
-  // Key assertion: queue occupancy and a taken-but-retained imported sample have distinct
-  // queue-depth-one contributors in addition to producer and retirement capacity. The importer's
-  // endpoint head takes one more fixed slot.
-  EXPECT_EQ(state->tensor_allocations.front().slot_count, 5U);
-  const auto imported_retention =
-      std::find_if(state->pool_capacity_dependencies.begin(),
-                   state->pool_capacity_dependencies.end(),
-                   [&](const auto& dependency) {
-                     return dependency.pool_id == state->tensor_allocations.front().pool_id &&
-                            dependency.origin == PoolClaimOrigin::kTransportRetention;
-                   });
-  ASSERT_NE(imported_retention, state->pool_capacity_dependencies.end());
-  EXPECT_EQ(imported_retention->source, PoolCapacityDependencySource::kQueueSizingRecipe);
-  EXPECT_EQ(imported_retention->mapping_multiplicity, 1U);
-  EXPECT_EQ(imported_retention->reasons,
-            (std::vector{TensorSlotClaimReason::kSubscriberBorrowOrImport,
-                         TensorSlotClaimReason::kDlpackOrFrameworkBorrow}));
+    // Key setup: compilation must bind the cross-process service to the direct output's
+    // physical pool (service.tensor_pool_id == tensor_allocations.front().pool_id).
+    const ExecutionPlan plan = detail::compile_with_process_placement(
+        graph, CompileOptions{}, split_source_target_placement());
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    const auto* state = plan_state(plan);
+    ASSERT_NE(state, nullptr);
+    ASSERT_EQ(state->cross_process_channel_services.size(), 1U);
+    ASSERT_EQ(state->tensor_allocations.size(), 1U);
+    const auto& service = state->cross_process_channel_services.front();
+    EXPECT_EQ(service.tensor_pool_id, state->tensor_allocations.front().pool_id);
+    EXPECT_EQ(service.tensor_memory_kind, MemoryKind::kHost);
+    // Key assertion: queue occupancy and a taken-but-retained imported sample have distinct
+    // queue-depth-one contributors in addition to producer and retirement capacity. The importer's
+    // endpoint head takes one more fixed slot.
+    EXPECT_EQ(state->tensor_allocations.front().slot_count, 5U);
+    const auto imported_retention =
+        std::find_if(state->pool_capacity_dependencies.begin(),
+                     state->pool_capacity_dependencies.end(),
+                     [&](const auto& dependency) {
+                       return dependency.pool_id == state->tensor_allocations.front().pool_id &&
+                              dependency.origin == PoolClaimOrigin::kTransportRetention;
+                     });
+    ASSERT_NE(imported_retention, state->pool_capacity_dependencies.end());
+    EXPECT_EQ(imported_retention->source, PoolCapacityDependencySource::kQueueSizingRecipe);
+    EXPECT_EQ(imported_retention->mapping_multiplicity, 1U);
+    EXPECT_EQ(imported_retention->reasons,
+              (std::vector{TensorSlotClaimReason::kSubscriberBorrowOrImport,
+                           TensorSlotClaimReason::kDlpackOrFrameworkBorrow}));
 
-  // Attach the receiving worker first, then let the producer write directly into its final
-  // exportable loan and publish only the resulting descriptor.
-  RunSession consumer = detail::run_async_worker(plan, service.target_process_group);
-  ASSERT_TRUE(CrossProcessTensorProbe::wait_for_sink_start());
-  RunSession producer = detail::run_async_worker(plan, service.source_process_group);
-  const bool started = CrossProcessTensorProbe::wait_for_starts();
-  const bool received = started && CrossProcessTensorProbe::wait_for_sample();
-  producer.request_stop();
-  consumer.request_stop();
-  producer.wait();
-  consumer.wait();
+    // Attach the receiving worker first, then let the producer write directly into its final
+    // exportable loan and publish only the resulting descriptor.
+    RunSession consumer = detail::run_async_worker(plan, service.target_process_group);
+    ASSERT_TRUE(CrossProcessTensorProbe::wait_for_sink_start());
+    RunSession producer = detail::run_async_worker(plan, service.source_process_group);
+    const bool started = CrossProcessTensorProbe::wait_for_starts();
+    const bool received = started && CrossProcessTensorProbe::wait_for_sample();
+    producer.request_stop();
+    consumer.request_stop();
+    producer.wait();
+    consumer.wait();
 
-  // Key assertion: the target observes the exact kValue bytes via a read-only imported lease
-  // with kDLCPU device type, proving no copy or pointer sharing occurred.
-  EXPECT_TRUE(received);
-  EXPECT_EQ(CrossProcessTensorProbe::value.load(std::memory_order_acquire),
-            CrossProcessTensorSource::kValue);
-  EXPECT_TRUE(CrossProcessTensorProbe::read_only.load(std::memory_order_acquire));
-  EXPECT_EQ(CrossProcessTensorProbe::device_type.load(std::memory_order_acquire), kDLCPU);
-  EXPECT_EQ(producer.termination(), RunTermination::kStopped);
-  EXPECT_EQ(consumer.termination(), RunTermination::kStopped);
-  EXPECT_TRUE(producer.diagnostics().empty())
-      << (producer.diagnostics().empty() ? "" : producer.diagnostics().front().token);
-  EXPECT_TRUE(consumer.diagnostics().empty())
-      << (consumer.diagnostics().empty() ? "" : consumer.diagnostics().front().token);
+    // Key assertion: the target observes the exact kValue bytes via a read-only imported lease
+    // with kDLCPU device type, proving no copy or pointer sharing occurred.
+    EXPECT_TRUE(received);
+    EXPECT_EQ(CrossProcessTensorProbe::value.load(std::memory_order_acquire),
+              CrossProcessTensorSource::kValue);
+    EXPECT_TRUE(CrossProcessTensorProbe::read_only.load(std::memory_order_acquire));
+    EXPECT_EQ(CrossProcessTensorProbe::device_type.load(std::memory_order_acquire), kDLCPU);
+    EXPECT_EQ(producer.termination(), RunTermination::kStopped);
+    EXPECT_EQ(consumer.termination(), RunTermination::kStopped);
+    EXPECT_TRUE(producer.diagnostics().empty())
+        << (producer.diagnostics().empty() ? "" : producer.diagnostics().front().token);
+    EXPECT_TRUE(consumer.diagnostics().empty())
+        << (consumer.diagnostics().empty() ? "" : consumer.diagnostics().front().token);
+  }
 }
 
 // A continuously clocked source must be able to cycle a finite direct-output export pool after the
@@ -1797,7 +1819,7 @@ template <typename Source, MemoryKind Storage>
         detail::RuntimeCompileEvidenceView{
             .package_capabilities = detail::runtime_package_capability_view(),
             .tensor_device_bindings = device_bindings,
-            .force_holomq_process_local_fanout = holomq_fanout,
+            .process_local_delivery = {.force_holomq_fanout = holomq_fanout},
         },
         placement());
   };

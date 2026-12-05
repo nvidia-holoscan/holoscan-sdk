@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -11,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <holoscan/profiler/nvtx3.hpp>
@@ -21,6 +23,7 @@
 #include "core/operator_runtime_access.hpp"
 #include "runtime_cuda_graph_diagnostics.hpp"
 #include "runtime_cuda_graph_region_resources.hpp"
+#include "runtime_gpu_resident_graph.hpp"
 #include "runtime_test_controls.hpp"
 
 namespace holoscan::detail {
@@ -29,6 +32,39 @@ namespace holoscan::detail {
 // one protocol so terminal paths cannot skip commit or rollback obligations.
 
 namespace {
+
+// The compute callback identity of a frozen activation: its witness source and coordinates and
+// the candidate's tag.
+[[nodiscard]] RuntimeCallbackIdentity frozen_callback_identity(
+    const RuntimeOperatorInstance& instance, const FrozenRuntimeCandidate& frozen) noexcept {
+  return RuntimeCallbackIdentity{
+      .context = RuntimeCallbackContext::kCompute,
+      .operator_id = instance.operator_id,
+      .source = frozen.witness.source,
+      .source_sequence = frozen.witness.source_sequence,
+      .tag = frozen.candidate.tag,
+      .tag_time = frozen.candidate.ready.tag_time,
+      .reference_time = frozen.witness.reference_time,
+      .state_generation = frozen.candidate.tag.generation,
+  };
+}
+
+// The same identity at retirement. A terminal successor can already own `frozen.candidate`, so
+// the tag comes from the completed activation that Dispatcher::select() copied into `selection`.
+[[nodiscard]] RuntimeCallbackIdentity retired_callback_identity(
+    const RuntimeOperatorInstance& instance, const FrozenRuntimeCandidate& frozen,
+    const DispatcherSelection& selection) noexcept {
+  return RuntimeCallbackIdentity{
+      .context = RuntimeCallbackContext::kCompute,
+      .operator_id = instance.operator_id,
+      .source = frozen.witness.source,
+      .source_sequence = frozen.witness.source_sequence,
+      .tag = selection.tag,
+      .tag_time = selection.ready.tag_time,
+      .reference_time = frozen.witness.reference_time,
+      .state_generation = selection.tag.generation,
+  };
+}
 
 class ScopedComputeCudaDevice final {
  public:
@@ -183,12 +219,19 @@ template <bool TraceCallback>
       task.admission = ComputeAdmissionDisposition::kMaxStartDelayReadFailed;
       return {};
     }
-    auto gate =
-        evaluate_runtime_max_start_delay(*task.max_start_delay,
-                                         task.source_decision_time,
-                                         task.reference_time,
-                                         *dispatch_time,
-                                         std::chrono::nanoseconds{task.max_start_delay_budget_ns});
+    // A private turn has no new input witness. Its budget starts at committed runnable
+    // eligibility in the run clock; never reinterpret that time as an input capture clock.
+    auto gate = task.work_turn ? evaluate_runtime_work_start_delay(
+                                     *task.max_start_delay,
+                                     task.reference_time,
+                                     *dispatch_time,
+                                     std::chrono::nanoseconds{task.max_start_delay_budget_ns})
+                               : evaluate_runtime_max_start_delay(
+                                     *task.max_start_delay,
+                                     task.source_decision_time,
+                                     task.reference_time,
+                                     *dispatch_time,
+                                     std::chrono::nanoseconds{task.max_start_delay_budget_ns});
     if (!gate) {
       task.admission_error = std::move(gate.error());
       task.admission = ComputeAdmissionDisposition::kMaxStartDelayEvaluationFailed;
@@ -229,6 +272,9 @@ template <bool TraceCallback>
     }
   }
   task.admission = ComputeAdmissionDisposition::kAdmitted;
+  if (task.context->work != nullptr) {
+    task.context->work->active = true;
+  }
   expected<void, Error> result;
   task.context->operator_path = task.instance->canonical_operator_path;
   if (task.instance->has_output_ports) {
@@ -253,6 +299,17 @@ template <bool TraceCallback>
               : task.instance->op.get();
       result = OperatorRuntimeAccess::invoke(*target, *task.context);
     }
+    // An ignored or caught action error cannot commit an earlier action or implicit completion.
+    if (task.context->work != nullptr && task.context->work->finish_action != nullptr)
+      static_cast<void>(task.context->work->finish_action(task.context->work->state));
+    if (task.context->work != nullptr && task.context->work->action_error != ErrorCode::kSuccess &&
+        result) {
+      result = make_unexpected(describe_work_error(Error{task.context->work->action_error},
+                                                   task.context->work->failure_reason,
+                                                   task.context->self,
+                                                   task.context->operator_path,
+                                                   task.context->work->failure_output));
+    }
     if (!result) {
       task.callback_failed = true;
       // Capture is consumed only for a failed callback. Reset on that cold path so successful
@@ -269,6 +326,9 @@ template <bool TraceCallback>
     result = make_unexpected(Error{failure_capture.causes[0].code});
   }
 #endif
+  if (task.context->work != nullptr) {
+    task.context->work->active = false;
+  }
   if constexpr (TraceCallback) {
     task.phase_counters->trace(RuntimePhaseTracePoint::kComputeCallbackReturned,
                                task.selection->receiver_index,
@@ -890,7 +950,7 @@ void RunSessionState::run_closed_island_activation_transaction(
       static_cast<void>(finish_input_selections(state, false));
       static_cast<void>(
           state.channels->retire_activation(instance.vertex, activation_generation, false));
-      append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", instance.vertex);
+      append_tensor_access_failure(instance, tensor_access.error());
       static_cast<void>(cancel_ready_sources(state));
       result.error = std::move(tensor_access.error());
       return;
@@ -905,6 +965,8 @@ void RunSessionState::run_closed_island_activation_transaction(
         state.channels->retire_activation(instance.vertex, activation_generation, false)
             .has_value();
     const bool dispatcher_completed = state.dispatcher->complete(selection).has_value();
+    // Closed islands own no bracketed window, so the ordinary path's
+    // retire_or_rearm_terminal_source(..., false) reduces to this retirement.
     const bool source_retired =
         dispatcher_completed && retire_frozen_source(state, frozen).has_value();
     parameters.release();
@@ -958,8 +1020,7 @@ void RunSessionState::run_closed_island_activation_transaction(
       test_control->successor_boundary();
     }
   }
-  if (stop_requested_.load(std::memory_order_acquire) || lifecycle_control_->enabled()) {
-    const bool stop_observed = stop_requested_.load(std::memory_order_acquire);
+  if (stop_requested_.load(std::memory_order_acquire)) {
     if (!retire_without_callback()) {
       append_diagnostic("RUNTIME_LIFECYCLE_CALLBACK_FAILED", instance.vertex);
       static_cast<void>(cancel_ready_sources(state));
@@ -967,8 +1028,7 @@ void RunSessionState::run_closed_island_activation_transaction(
       return;
     }
     result.activation_retired = true;
-    result.disposition = stop_observed ? ClosedIslandActivationDisposition::kStopped
-                                       : ClosedIslandActivationDisposition::kRestarted;
+    result.disposition = ClosedIslandActivationDisposition::kStopped;
     return;
   }
 
@@ -1012,7 +1072,10 @@ void RunSessionState::run_closed_island_activation_transaction(
       .cuda_device = instance.compute_device,
       .phase_counters = phase_counters_,
   };
-  if (arm_direct_continuation &&
+  // Duplicates the ordinary driver's arming in dispatch_ready_impl(), with the same guard: the
+  // checks above already rule out a missing Channel session and lifecycle control. A shared
+  // helper added a call to every activation, so keep the two copies in step instead.
+  if (arm_direct_continuation && !state.direct_chain.continuation_receipt &&
       !plan_->executable_factories.test_disable_direct_continuation_elision) {
     const auto target =
         state.channels->arm_direct_continuation(instance.vertex, instance.execution_lane);
@@ -1047,16 +1110,7 @@ void RunSessionState::run_closed_island_activation_transaction(
     }
   }
 
-  result.callback_identity = RuntimeCallbackIdentity{
-      .context = RuntimeCallbackContext::kCompute,
-      .operator_id = instance.operator_id,
-      .source = frozen.witness.source,
-      .source_sequence = frozen.witness.source_sequence,
-      .tag = frozen.candidate.tag,
-      .tag_time = frozen.candidate.ready.tag_time,
-      .reference_time = frozen.witness.reference_time,
-      .state_generation = frozen.candidate.tag.generation,
-  };
+  result.callback_identity = frozen_callback_identity(instance, frozen);
   count_phase(RuntimePhaseCounter::kComputeDispatches);
   trace_phase(RuntimePhaseTracePoint::kComputeDispatchStarted,
               selection.receiver_index,
@@ -1108,14 +1162,20 @@ void RunSessionState::run_closed_island_activation_transaction(
     return;
   }
 
+  // Duplicated in dispatch: read the publication evidence before retirement releases the
+  // activation.
+  const bool stopped_publication =
+      !computed &&
+      compute_failure_caused_by_stop(
+          state.channels, instance, invocation, activation_generation, computed.error());
   if (!computed) {
-    append_compute_diagnostics(instance, invocation, computed.error(), result.callback_identity);
+    append_compute_diagnostics(
+        instance, invocation, computed.error(), result.callback_identity, stopped_publication);
   }
   result.callback_attempted = true;
   result.callback_completed = computed.has_value();
   result.error = computed ? Error{ErrorCode::kSuccess} : std::move(computed.error());
   result.direct_continuation_receipt = std::move(invocation.direct_continuation_receipt);
-  result.direct_continuation_clock_failed = invocation.direct_continuation_clock_failed;
   const bool activation_retired =
       invocation.completion_index == kNoCompletionIndex &&
               frozen.witness.kind != RuntimeEventKind::kInputEndOfStream &&
@@ -1154,25 +1214,15 @@ void RunSessionState::run_closed_island_activation_transaction(
   result.activation_cut_completed = computed.has_value();
   if (!computed) {
     static_cast<void>(cancel_ready_sources(state));
+    // As in dispatch, a stop-caused publication failure ends the activation stopped; a failed
+    // retirement above still wins.
+    if (stopped_publication) {
+      result.disposition = ClosedIslandActivationDisposition::kStopped;
+    }
     return;
   }
   if (invocation.direct_continuation_error.code != ErrorCode::kSuccess) {
-    const RuntimeCallbackIdentity identity{
-        .operator_id = instance.operator_id,
-        .source = frozen.witness.source,
-        .source_sequence = frozen.witness.source_sequence,
-        .tag = frozen.candidate.tag,
-        .tag_time = frozen.candidate.ready.tag_time,
-        .reference_time = frozen.witness.reference_time,
-        .state_generation = frozen.candidate.tag.generation,
-    };
-    append_callback_diagnostic(invocation.direct_continuation_clock_failed
-                                   ? std::string_view{"RUNTIME_CLOCK_READ_FAILED"}
-                                   : std::string_view{"RUNTIME_READINESS_BINDING_UNAVAILABLE"},
-                               instance.vertex,
-                               "direct_continuation",
-                               invocation.direct_continuation_error,
-                               identity);
+    append_direct_continuation_failure(instance, invocation, result.callback_identity);
     static_cast<void>(cancel_ready_sources(state));
     result.error = std::move(invocation.direct_continuation_error);
     return;
@@ -1240,9 +1290,6 @@ void RunSessionState::run_direct_composite_lane(
     }
     report.stop_observed = report.stop_observed ||
                            transaction.disposition == ClosedIslandActivationDisposition::kStopped;
-    report.restart_observed =
-        report.restart_observed ||
-        transaction.disposition == ClosedIslandActivationDisposition::kRestarted;
   };
   const auto fail = [&]() noexcept {
     report.continuation = RuntimeDirectCompositeContinuationDisposition::kFailed;
@@ -1301,8 +1348,18 @@ void RunSessionState::run_direct_composite_lane(
   // so every poll target is this lane and no nested lane dispatch is possible. A source
   // re-notification that races the publication therefore competes with the successor under the
   // same coordinator ordering as the ordinary path instead of being bypassed by the receipt.
+  // The source arms only with no receipt staged (see its arming guard), so this cannot
+  // replace one.
+  assert(!state.direct_chain.continuation_receipt);
   state.direct_chain.continuation_receipt = receipt;
-  if (!freeze_ready_candidates(exec, state, binding.execution_lane)) {
+  // This existing composite entry has no owner-template axis. Select the same global capability
+  // without adding a wrapper or changing its ordinary ingress/ordering transaction.
+  const bool cooperative_work =
+      !plan_->operator_continuations.empty() || lifecycle_control_->work_admission_enabled();
+  const bool successor_ready =
+      cooperative_work ? freeze_ready_candidates<true>(exec, state, binding.execution_lane)
+                       : freeze_ready_candidates<false>(exec, state, binding.execution_lane);
+  if (!successor_ready) {
     report.first_error = Error{ErrorCode::kFailure, "RUNTIME_READINESS_BINDING_UNAVAILABLE"};
     fail();
     return;
@@ -1361,7 +1418,7 @@ void RunSessionState::run_direct_composite_lane(
 
 // Keep one scheduler source body. The cold owner-loop selection calls the specialization directly;
 // an ordinary dispatch batch neither constructs evidence records nor tests an observer pointer.
-template <bool Observed>
+template <bool Observed, bool CooperativeWork>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] RunTermination RunSessionState::dispatch_ready_impl(GraphExec& exec,
                                                                   ReadyRunState& state) noexcept {
@@ -1377,8 +1434,12 @@ template <bool Observed>
       // stop on the exact admission boundary without changing production plan identity.
       if (plan_->executable_factories.test_pre_dispatch_control != nullptr &&
           state.runner != nullptr && state.runner->operators.size() == 1U) {
-        plan_->executable_factories.test_pre_dispatch_control->candidate_frozen(
-            state.runner->operators.front().operator_id);
+        for (const auto& frozen : state.selection.frozen_candidates) {
+          if (!frozen.source_retired) {
+            plan_->executable_factories.test_pre_dispatch_control->candidate_frozen(
+                state.runner->operators.front().operator_id, frozen.witness.kind);
+          }
+        }
         if (stop_requested_.load(std::memory_order_acquire)) {
           state.dispatcher->cancel_all();
           static_cast<void>(cancel_ready_sources(state));
@@ -1386,9 +1447,9 @@ template <bool Observed>
         }
       }
       if (lifecycle_control_->has_pending()) {
-        // No activation is in progress at this boundary. Preserve the frozen prefix until the
-        // complete owner round retires; the controller-side restart fence cancels affected
-        // candidates, while unrelated candidates resume on the same stable owner afterward.
+        // No activation is in progress at this boundary. Preserve the frozen prefix while the
+        // controller resolves restart: rollback resumes it, and publication retires affected
+        // candidates. Unrelated candidates resume on the same stable owner afterward.
         return RunTermination::kCompleted;
       }
     }
@@ -1493,16 +1554,7 @@ template <bool Observed>
         }
         return {};
       };
-      const RuntimeCallbackIdentity identity{
-          .context = RuntimeCallbackContext::kCompute,
-          .operator_id = instance.operator_id,
-          .source = frozen->witness.source,
-          .source_sequence = frozen->witness.source_sequence,
-          .tag = frozen->candidate.tag,
-          .tag_time = frozen->candidate.ready.tag_time,
-          .reference_time = frozen->witness.reference_time,
-          .state_generation = frozen->candidate.tag.generation,
-      };
+      const RuntimeCallbackIdentity identity = frozen_callback_identity(instance, *frozen);
       const ExecutionLaneTask lane_task =
             composite_enabled
                 ? ExecutionLaneTask{
@@ -1547,11 +1599,8 @@ template <bool Observed>
       if (activation_result.disposition == ClosedIslandActivationDisposition::kStopped) {
         return RunTermination::kStopped;
       }
-      if (activation_result.disposition == ClosedIslandActivationDisposition::kRestarted) {
-        append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH", instance.vertex);
-        static_cast<void>(cancel_ready_sources(state));
-        return RunTermination::kFailed;
-      }
+      // Duplicated for the closed-island and ordinary results; a shared helper added a call to
+      // every activation.
       if (activation_result.direct_continuation_receipt &&
           state.channels->validate_direct_continuation_receipt(
               *activation_result.direct_continuation_receipt)) {
@@ -1568,19 +1617,52 @@ template <bool Observed>
           plan_->executable_factories.test_direct_continuation_control->receipt_staged();
         }
       }
-      if (!state.partition_owner_execution && lifecycle_control_->enabled() &&
-          !process_pending_restarts(exec, state)) {
-        append_lifecycle_diagnostics(exec);
-        static_cast<void>(cancel_ready_sources(state));
-        return RunTermination::kFailed;
-      }
-      const CausalFrontierDisposition frontier =
-          freeze_causal_successor(exec, state, selected->receiver_index, selected->ready.tag_time);
-      if (frontier == CausalFrontierDisposition::kFailed) {
+      if (freeze_causal_successor(
+              exec, state, selected->receiver_index, selected->ready.tag_time) ==
+          CausalFrontierDisposition::kFailed) {
         return RunTermination::kFailed;
       }
       continue;
     }
+    struct WorkAdmissionRetirement {
+      LifecycleControlState* control;
+      ReadyRunState& ready;
+      std::size_t receiver;
+      VertexId owner;
+      void release() noexcept {
+        if (control != nullptr) {
+          control->release_work(owner);
+          control = nullptr;
+        }
+      }
+      ~WorkAdmissionRetirement() {
+        if (control == nullptr)
+          return;
+        const auto* work = ready.continuation(receiver);
+        if (work == nullptr || work->phase == ReadyRunState::WorkPhase::kIdle ||
+            work->phase == ReadyRunState::WorkPhase::kFailed) {
+          release();
+        }
+      }
+    };
+    struct NoWorkAdmissionRetirement {
+      void release() noexcept {}
+    };
+    using AdmissionRetirement =
+        std::conditional_t<CooperativeWork, WorkAdmissionRetirement, NoWorkAdmissionRetirement>;
+    static_assert(CooperativeWork || std::is_trivially_destructible_v<AdmissionRetirement>);
+    [[maybe_unused]] AdmissionRetirement work_admission_retirement = [&]() -> AdmissionRetirement {
+      if constexpr (CooperativeWork) {
+        return {state.requires_work_admission(selected->receiver_index) ? lifecycle_control_.get()
+                                                                        : nullptr,
+                state,
+                selected->receiver_index,
+                instance.vertex};
+      } else {
+        return {};
+      }
+    }();
+    const bool is_work_turn = CooperativeWork && frozen->work_turn;
     FixtureActivationObservation<Observed> fixture_activation{
         fixture_observation_.get(), [&]() noexcept {
           return FixtureObservationRecord{
@@ -1648,7 +1730,49 @@ template <bool Observed>
     auto& predicate = state.predicates[selected->receiver_index];
     const PredicateTriggerPlanRecord* const predicate_trigger = instance.predicate_trigger;
     SelectionPreparation selection_preparation = SelectionPreparation::kReady;
-    if (predicate_trigger == nullptr) {
+    if (is_work_turn) {
+      auto* waiting = state.continuation(selected->receiver_index);
+      if (waiting != nullptr && waiting->waiting_output) {
+        if (plan_->executable_factories.test_continuation_capacity_control != nullptr)
+          plan_->executable_factories.test_continuation_capacity_control->before_recheck(
+              lifecycle_control_, instance.vertex);
+        bool publication_stopped = false;
+        auto ready =
+            state.channels == nullptr
+                ? expected<bool, Error>{make_unexpected(Error{ErrorCode::kInvalidArgument})}
+                : state.channels->cooperative_output_writable(waiting->waiting_output,
+                                                              &publication_stopped);
+        if (!ready) {
+          if (publication_stopped) {
+            static_cast<void>(cancel_ready_sources(state));
+            work_admission_retirement.release();
+            return RunTermination::kStopped;
+          }
+          append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex);
+          static_cast<void>(cancel_ready_sources(state));
+          return RunTermination::kFailed;
+        }
+        if (*ready && plan_->executable_factories.test_continuation_capacity_control != nullptr)
+          ready = plan_->executable_factories.test_continuation_capacity_control->before_entry(
+              selected->tag, waiting->first_runnable);
+        if (!*ready) {
+          // No callback entered. Retire this private scheduling candidate, not a physical source
+          // witness, and retain the pending turn's original runnable/deadline coordinate.
+          waiting->parked_turn = *frozen;
+          if (!state.dispatcher->complete(*selected) || !retire_frozen_source(state, *frozen)) {
+            append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex);
+            static_cast<void>(cancel_ready_sources(state));
+            return RunTermination::kFailed;
+          }
+          waiting->phase = ReadyRunState::WorkPhase::kCapacityWait;
+          fixture_activation.finish(FixtureCandidateOutcome::kSuppressed);
+          continue;
+        }
+      }
+      // A later turn has a fresh activation but no second claim on the original selected input.
+      // Applications may retain owning values, never this callback's selection facade.
+      selection_preparation = SelectionPreparation::kReady;
+    } else if (predicate_trigger == nullptr) {
       selection_preparation =
           prepare_nonpredicate_input_selections(state, instance, *frozen, semantic_reference);
     } else {
@@ -1694,29 +1818,7 @@ template <bool Observed>
         static_cast<void>(finish_input_selections(state, false));
         static_cast<void>(
             state.channels->retire_activation(instance.vertex, activation_generation, false));
-        const std::string_view token =
-            registered_token_or(tensor_access.error().message, "RUNTIME_PORT_BINDING_UNAVAILABLE");
-        if (token == kCUDAGraphRuntimeIngressMismatch && plan_ != nullptr) {
-          const auto* region =
-              find_unique_cuda_graph_execution_region_by_member(*plan_, instance.vertex);
-          const CUDAGraphRuntimeRegionIdentity identity{
-              .graph = region != nullptr ? region->graph : GraphId{},
-              .region = region != nullptr ? region->region : RegionId{},
-              .fused_operator = instance.vertex,
-          };
-          append_diagnostic(
-              token,
-              instance.vertex,
-              "cuda_graph_ingress",
-              nullptr,
-              "captured fixed Tensor address and shape",
-              cuda_graph_region_failure_evidence(identity, tensor_access.error()),
-              ::holoscan::DiagnosticSeverity::kError,
-              identity.graph,
-              region != nullptr && region->ingress ? region->ingress->target_port : PortId{});
-        } else {
-          append_diagnostic(token, instance.vertex);
-        }
+        append_tensor_access_failure(instance, tensor_access.error());
         static_cast<void>(cancel_ready_sources(state));
         return RunTermination::kFailed;
       }
@@ -1927,7 +2029,7 @@ template <bool Observed>
           static_cast<void>(finish_input_selections(state, false));
           static_cast<void>(
               state.channels->retire_activation(instance.vertex, activation_generation, false));
-          append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", instance.vertex);
+          append_tensor_access_failure(instance, tensor_access.error());
           static_cast<void>(cancel_ready_sources(state));
           return RunTermination::kFailed;
         }
@@ -1966,8 +2068,70 @@ template <bool Observed>
           state.activation_selections[selected->receiver_index].retire(selected->tag).has_value();
       return selectors_aborted && channel_retired && activation_retired;
     };
+    // The lane is synchronously joined before this dispatch scope ends. Clear the borrowed
+    // persistent work hook on every success/error return before work storage can be destroyed.
+    struct WorkPublicationScope {
+      RuntimeChannelSession* channels{};
+      VertexId owner{};
+      ~WorkPublicationScope() {
+        if (channels != nullptr)
+          channels->clear_continuation_work(owner);
+      }
+    };
+    struct NoWorkPublicationScope {};
+    using PublicationScope =
+        std::conditional_t<CooperativeWork, WorkPublicationScope, NoWorkPublicationScope>;
+    static_assert(CooperativeWork || std::is_trivially_destructible_v<PublicationScope>);
+    [[maybe_unused]] PublicationScope work_publication_scope;
     RuntimeRateCallbackBinding rate_binding{rate_state_.get(), instance.operator_id};
     ExecutionContextState context;
+    [[maybe_unused]] ReadyRunState::ContinuationReceiverState* work = nullptr;
+    if constexpr (CooperativeWork) {
+      work = state.continuation(selected->receiver_index);
+      if (work != nullptr) {
+        const auto expected_phase =
+            is_work_turn ? ReadyRunState::WorkPhase::kFrozen : ReadyRunState::WorkPhase::kIdle;
+        if (work->phase != expected_phase) {
+          static_cast<void>(abort_selection());
+          append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH", instance.vertex);
+          static_cast<void>(cancel_ready_sources(state));
+          return RunTermination::kFailed;
+        }
+        if (!is_work_turn) {
+          work->binding.origin = selected->tag;
+          work->binding.reason = frozen->witness.kind == RuntimeEventKind::kNotification
+                                     ? WorkActivationReason::kNotification
+                                     : WorkActivationReason::kInput;
+        } else if (!work->binding.origin.valid()) {
+          // The once-per-session seed is the first turn of its own source-free work item.
+          work->binding.origin = selected->tag;
+        }
+        work->phase = ReadyRunState::WorkPhase::kExecuting;
+        work->action = WorkAction::kNone;
+        work->binding.action_error = ErrorCode::kSuccess;
+        work->binding.failure_reason = WorkFailureReason::kNone;
+        work->binding.failure_output = 0U;
+        work->binding.state = work;
+        work->owner = self;
+        work->current_turn = selected->tag;
+        work->parked_turn.reset();
+        work->blocked.reset();
+        work->waiting_output = {};
+        if (state.channels != nullptr) {
+          auto bound = state.channels->bind_continuation_work(instance.vertex, &work->binding);
+          if (!bound) {
+            work->phase = ReadyRunState::WorkPhase::kFailed;
+            static_cast<void>(abort_selection());
+            append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex);
+            static_cast<void>(cancel_ready_sources(state));
+            return RunTermination::kFailed;
+          }
+        }
+        work_publication_scope.channels = state.channels;
+        work_publication_scope.owner = instance.vertex;
+        context.work = &work->binding;
+      }
+    }
     context.tag = selected->tag;
     context.tag_time = candidate.tag_time;
     context.activation_time = frozen->witness.reference_time;
@@ -2040,6 +2204,25 @@ template <bool Observed>
     };
     if (lifecycle_control_->enabled()) {
       context.restart_state = &restart_binding;
+      context.request_restart_admission = [](void* state,
+                                             OperatorRef target,
+                                             LifecycleRestartAdmissionOptions options) noexcept {
+        auto& binding = *static_cast<ComputeRestartBinding*>(state);
+        return binding.control->submit_admission(
+            target.id == binding.requester.id ? LifecycleRuntimeRequestOrigin::kComputeSelf
+                                              : LifecycleRuntimeRequestOrigin::kComputeCrossTarget,
+            binding.requester,
+            target,
+            options,
+            nullptr);
+      };
+      context.inspect_restart = [](void* state, LifecycleRestartReceipt receipt) noexcept {
+        return static_cast<ComputeRestartBinding*>(state)->control->inspect_admission(receipt);
+      };
+      context.withdraw_restart = [](void* state, LifecycleRestartReceipt receipt) noexcept {
+        auto& binding = *static_cast<ComputeRestartBinding*>(state);
+        return binding.control->withdraw_compute(receipt, binding.requester);
+      };
       context.request_restart =
           [](void* state, OperatorRef target, LifecycleRestartOptions options) noexcept {
             auto& binding = *static_cast<ComputeRestartBinding*>(state);
@@ -2064,6 +2247,7 @@ template <bool Observed>
         .source_decision_time = frozen->witness.source_decision_time,
         .reference_time = frozen->witness.reference_time,
         .max_start_delay_budget_ns = max_start_delay_budget_ns,
+        .work_turn = is_work_turn,
         .parameter_updates = &exec.parameter_updates(),
         .self = self,
         .parameter_generation = parameter_binding.pin(),
@@ -2071,8 +2255,10 @@ template <bool Observed>
         .cuda_device = instance.compute_device,
         .phase_counters = phase_counters_,
     };
-    if (state.channels != nullptr && !state.direct_chain.continuation_receipt &&
-        !lifecycle_control_->enabled() &&
+    // Duplicated in run_closed_island_activation_transaction(); keep the guard and both checks
+    // in step. A shared helper added a call to every activation.
+    if (state.channels != nullptr && state.continuation_receivers.empty() &&
+        !state.direct_chain.continuation_receipt && !lifecycle_control_->enabled() &&
         !plan_->executable_factories.test_disable_direct_continuation_elision) {
       const auto target =
           state.channels->arm_direct_continuation(instance.vertex, instance.execution_lane);
@@ -2108,16 +2294,7 @@ template <bool Observed>
                 selected->receiver_index,
                 frozen->witness.source,
                 frozen->witness.source_sequence);
-    const RuntimeCallbackIdentity source_identity{
-        .context = RuntimeCallbackContext::kCompute,
-        .operator_id = instance.operator_id,
-        .source = frozen->witness.source,
-        .source_sequence = frozen->witness.source_sequence,
-        .tag = frozen->candidate.tag,
-        .tag_time = frozen->candidate.ready.tag_time,
-        .reference_time = frozen->witness.reference_time,
-        .state_generation = frozen->candidate.tag.generation,
-    };
+    const RuntimeCallbackIdentity source_identity = frozen_callback_identity(instance, *frozen);
     const ExecutionLaneTask lane_task{
         .context = &invocation,
         .invoke = state.compute_lane_invoke,
@@ -2138,6 +2315,7 @@ template <bool Observed>
                                                MaxStartDelayGateDisposition::kInvokeNominal) {
       const RuntimeMaxStartDelayMissDiagnostic max_start_delay_detail{
           .present = true,
+          .runtime_runnable_coordinate = is_work_turn,
           .source_coordinate = max_start_delay->max_start_delay->source_coordinate,
           .source_decision_time = frozen->witness.source_decision_time,
           .reference_time = frozen->witness.reference_time,
@@ -2165,20 +2343,11 @@ template <bool Observed>
         return RunTermination::kFailed;
       case ComputeAdmissionDisposition::kMaxStartDelayEvaluationFailed: {
         static_cast<void>(abort_selection());
-        const RuntimeCallbackIdentity identity{
-            .operator_id = instance.operator_id,
-            .source = frozen->witness.source,
-            .source_sequence = frozen->witness.source_sequence,
-            .tag = frozen->candidate.tag,
-            .tag_time = frozen->candidate.ready.tag_time,
-            .reference_time = frozen->witness.reference_time,
-            .state_generation = frozen->candidate.tag.generation,
-        };
         append_callback_diagnostic("RUNTIME_MAX_START_DELAY_EVALUATION_FAILED",
                                    instance.vertex,
                                    "latest_start",
                                    invocation.admission_error,
-                                   identity);
+                                   source_identity);
         static_cast<void>(cancel_ready_sources(state));
         return RunTermination::kFailed;
       }
@@ -2233,7 +2402,8 @@ template <bool Observed>
       case ComputeAdmissionDisposition::kAdmitted:
         break;
     }
-    // S2: read the publication evidence before retirement releases the activation.
+    // Duplicated in run_closed_island_activation_transaction(): read the publication evidence
+    // before retirement releases the activation.
     const bool stopped_publication =
         !computed &&
         compute_failure_caused_by_stop(
@@ -2267,7 +2437,85 @@ template <bool Observed>
                                                      computed.has_value(),
                                                      invocation.completed_selection,
                                                      invocation.completion_index);
+    // Publish the next work state only after every original callback resource and channel cut
+    // retired successfully. The lane is joined here; no callback-visible facade crosses turns.
+    bool work_commit_failed = false;
+    bool work_publication_stopped = false;
+    if constexpr (CooperativeWork) {
+      if (work != nullptr) {
+        work->first_runnable = {};
+        if (!computed || !activation_retired) {
+          work->phase = ReadyRunState::WorkPhase::kFailed;
+        } else if (work->action == WorkAction::kSourceEndOfStream) {
+          auto sealed =
+              state.notifications == nullptr
+                  ? expected<void, Error>{make_unexpected(Error{ErrorCode::kInvalidArgument})}
+                  : state.notifications->seal_notifications(instance.vertex,
+                                                            work->notification_source);
+          if (!sealed) {
+            work->phase = ReadyRunState::WorkPhase::kFailed;
+            work_commit_failed = true;
+            append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex);
+          } else {
+            work->source_end_requested = true;
+            lifecycle_control_->mark_source_ended(instance.vertex);
+            work->phase = ReadyRunState::WorkPhase::kIdle;
+            work->binding.origin = {};
+          }
+        } else if (work->action == WorkAction::kWhenWritable) {
+          work->phase = ReadyRunState::WorkPhase::kCapacityWait;
+          work->binding.reason = WorkActivationReason::kContinuation;
+          // Registration is persistent before the complete predicate recheck. A capacity return
+          // before this point is observed here; a later one signals the existing owner wake.
+          auto ready =
+              state.channels == nullptr
+                  ? expected<bool, Error>{make_unexpected(Error{ErrorCode::kInvalidArgument})}
+                  : state.channels->cooperative_output_writable(work->waiting_output,
+                                                                &work_publication_stopped);
+          if (!ready && work_publication_stopped) {
+            work->phase = ReadyRunState::WorkPhase::kIdle;
+            work->binding.origin = {};
+          } else if (!ready) {
+            work->phase = ReadyRunState::WorkPhase::kFailed;
+            work_commit_failed = true;
+            append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", instance.vertex);
+          } else if (*ready) {
+            auto runnable = exec.now(work->reference_clock);
+            if (!runnable) {
+              work->phase = ReadyRunState::WorkPhase::kFailed;
+              work_commit_failed = true;
+              append_diagnostic("RUNTIME_CLOCK_READ_FAILED", instance.vertex);
+            } else {
+              work->first_runnable = *runnable;
+              work->phase = ReadyRunState::WorkPhase::kPending;
+            }
+          }
+        } else if (work->action == WorkAction::kContinue) {
+          const auto runnable = exec.now(work->reference_clock);
+          if (!runnable) {
+            work->phase = ReadyRunState::WorkPhase::kFailed;
+            work_commit_failed = true;
+            append_diagnostic("RUNTIME_CLOCK_READ_FAILED", instance.vertex);
+          } else {
+            work->first_runnable = *runnable;
+            work->phase = ReadyRunState::WorkPhase::kPending;
+            work->binding.reason = WorkActivationReason::kContinuation;
+          }
+        } else {
+          work->phase = ReadyRunState::WorkPhase::kIdle;
+          work->binding.origin = {};
+        }
+      }
+      if (work == nullptr || work->phase == ReadyRunState::WorkPhase::kIdle ||
+          work->phase == ReadyRunState::WorkPhase::kFailed) {
+        work_admission_retirement.release();
+      }
+    }
     invocation.callback_claim.release();
+    if (work_commit_failed) {
+      static_cast<void>(cancel_ready_sources(state));
+      return RunTermination::kFailed;
+    }
     if (!computed) {
       static_cast<void>(cancel_ready_sources(state));
       if (!stopped_publication) {
@@ -2289,24 +2537,13 @@ template <bool Observed>
     }
     fixture_activation.finish(FixtureCandidateOutcome::kRetired);
     if (invocation.direct_continuation_error.code != ErrorCode::kSuccess) {
-      const RuntimeCallbackIdentity identity{
-          .operator_id = instance.operator_id,
-          .source = frozen->witness.source,
-          .source_sequence = frozen->witness.source_sequence,
-          .tag = frozen->candidate.tag,
-          .tag_time = frozen->candidate.ready.tag_time,
-          .reference_time = frozen->witness.reference_time,
-          .state_generation = frozen->candidate.tag.generation,
-      };
-      append_callback_diagnostic(invocation.direct_continuation_clock_failed
-                                     ? std::string_view{"RUNTIME_CLOCK_READ_FAILED"}
-                                     : std::string_view{"RUNTIME_READINESS_BINDING_UNAVAILABLE"},
-                                 instance.vertex,
-                                 "direct_continuation",
-                                 invocation.direct_continuation_error,
-                                 identity);
+      append_direct_continuation_failure(instance, invocation, source_identity);
       static_cast<void>(cancel_ready_sources(state));
       return RunTermination::kFailed;
+    }
+    if (work_publication_stopped) {
+      static_cast<void>(cancel_ready_sources(state));
+      return RunTermination::kStopped;
     }
     if (!state.partition_owner_execution && lifecycle_control_->enabled() &&
         !process_pending_restarts(exec, state)) {
@@ -2314,6 +2551,8 @@ template <bool Observed>
       static_cast<void>(cancel_ready_sources(state));
       return RunTermination::kFailed;
     }
+    // Duplicated for the closed-island and ordinary results; a shared helper added a call to every
+    // activation.
     if (invocation.direct_continuation_receipt &&
         state.channels->validate_direct_continuation_receipt(
             *invocation.direct_continuation_receipt)) {
@@ -2329,13 +2568,50 @@ template <bool Observed>
         plan_->executable_factories.test_direct_continuation_control->receipt_staged();
       }
     }
-    const CausalFrontierDisposition frontier =
-        freeze_causal_successor(exec, state, selected->receiver_index, selected->ready.tag_time);
-    if (frontier == CausalFrontierDisposition::kFailed) {
+    if (freeze_causal_successor(exec, state, selected->receiver_index, selected->ready.tag_time) ==
+        CausalFrontierDisposition::kFailed) {
       return RunTermination::kFailed;
     }
   }
   return RunTermination::kCompleted;
+}
+
+void RunSessionState::append_tensor_access_failure(const RuntimeOperatorInstance& instance,
+                                                   const Error& error) noexcept {
+  const std::string_view token =
+      registered_token_or(error.message, "RUNTIME_PORT_BINDING_UNAVAILABLE");
+  if (token == kCUDAGraphRuntimeIngressMismatch && plan_ != nullptr) {
+    const auto* region = find_unique_cuda_graph_execution_region_by_member(*plan_, instance.vertex);
+    const CUDAGraphRuntimeRegionIdentity identity{
+        .graph = region != nullptr ? region->graph : GraphId{},
+        .region = region != nullptr ? region->region : RegionId{},
+        .fused_operator = instance.vertex,
+    };
+    append_diagnostic(
+        token,
+        instance.vertex,
+        "cuda_graph_ingress",
+        nullptr,
+        "captured fixed Tensor address and shape",
+        cuda_graph_region_failure_evidence(identity, error),
+        ::holoscan::DiagnosticSeverity::kError,
+        identity.graph,
+        region != nullptr && region->ingress ? region->ingress->target_port : PortId{});
+    return;
+  }
+  append_input_binding_failure(instance.vertex, PortId{}, "tensor_access", &error);
+}
+
+void RunSessionState::append_direct_continuation_failure(
+    const RuntimeOperatorInstance& instance, const ComputeLaneInvocation& invocation,
+    const RuntimeCallbackIdentity& identity) noexcept {
+  append_callback_diagnostic(invocation.direct_continuation_clock_failed
+                                 ? std::string_view{"RUNTIME_CLOCK_READ_FAILED"}
+                                 : std::string_view{"RUNTIME_READINESS_BINDING_UNAVAILABLE"},
+                             instance.vertex,
+                             "direct_continuation",
+                             invocation.direct_continuation_error,
+                             identity);
 }
 
 template <bool TraceCallback, bool ObserveFinalEntry>
@@ -2436,20 +2712,16 @@ RunSessionState::select_compute_lane_with_completion_invoke(
   if (state.channels != nullptr) {
     auto cut = state.channels->flush_process_local_activation_cut(instance.vertex);
     if (!cut) {
-      const RuntimeCallbackIdentity identity{
-          .operator_id = instance.operator_id,
-          .source = frozen.witness.source,
-          .source_sequence = frozen.witness.source_sequence,
-          .tag = selection.tag,
-          .tag_time = selection.ready.tag_time,
-          .reference_time = frozen.witness.reference_time,
-          .state_generation = selection.tag.generation,
-      };
       append_callback_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE",
                                  instance.vertex,
                                  "post_compute_channel_cut",
                                  cut.error(),
-                                 identity);
+                                 retired_callback_identity(instance, frozen, selection),
+                                 {},
+                                 nullptr,
+                                 ::holoscan::DiagnosticSeverity::kError,
+                                 DiagnosticOperation::kRuntime,
+                                 state.channels->terminal_failure_capture());
       return false;
     }
   }
@@ -2528,22 +2800,16 @@ RunSessionState::select_compute_lane_with_completion_invoke(
   if (state.channels != nullptr) {
     auto cut = state.channels->flush_process_local_activation_cut(instance.vertex);
     if (!cut) {
-      const RuntimeCallbackIdentity identity{
-          .operator_id = instance.operator_id,
-          .source = frozen.witness.source,
-          .source_sequence = frozen.witness.source_sequence,
-          // A terminal successor can already own `frozen.candidate`. Preserve the completed
-          // activation identity copied by Dispatcher::select() for this retirement diagnostic.
-          .tag = selection.tag,
-          .tag_time = selection.ready.tag_time,
-          .reference_time = frozen.witness.reference_time,
-          .state_generation = selection.tag.generation,
-      };
       append_callback_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE",
                                  instance.vertex,
                                  "post_compute_channel_cut",
                                  cut.error(),
-                                 identity);
+                                 retired_callback_identity(instance, frozen, selection),
+                                 {},
+                                 nullptr,
+                                 ::holoscan::DiagnosticSeverity::kError,
+                                 DiagnosticOperation::kRuntime,
+                                 state.channels->terminal_failure_capture());
       return false;
     }
   }
@@ -2559,10 +2825,20 @@ RunSessionState::select_compute_lane_with_completion_invoke(
       append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH", instance.vertex);
       return false;
     }
-    ++progress.successful_compute_calls;
+    if (instance.gpu_resident_graph != nullptr) {
+      progress.successful_compute_calls = instance.gpu_resident_graph->completed();
+    } else {
+      ++progress.successful_compute_calls;
+    }
     if (progress.successful_compute_calls == progress.configured_limit) {
       progress.limit_reached = true;
+      if (instance.gpu_resident_graph && gpu_resident_status_) {
+        gpu_resident_status_->close_partition(instance.partition);
+      }
       phase = OperatorCompletionPhase::kClosing;
+      // ComputeCalls completes this source generation. Record that authority before
+      // releasing the admitted callback, so a queued cut cannot reopen its pending EOS.
+      lifecycle_control_->mark_compute_calls_complete(instance.vertex);
       if (!cancel_completion_receiver(state, selection.receiver_index)) {
         return false;
       }
@@ -2627,9 +2903,13 @@ RunSessionState::select_compute_lane_with_completion_invoke(
 }
 
 // Definitions live in this translation unit; owner loops call the selected specialization directly.
-template RunTermination RunSessionState::dispatch_ready_impl<false>(GraphExec&,
-                                                                    ReadyRunState&) noexcept;
-template RunTermination RunSessionState::dispatch_ready_impl<true>(GraphExec&,
-                                                                   ReadyRunState&) noexcept;
+template RunTermination RunSessionState::dispatch_ready_impl<false, false>(GraphExec&,
+                                                                           ReadyRunState&) noexcept;
+template RunTermination RunSessionState::dispatch_ready_impl<false, true>(GraphExec&,
+                                                                          ReadyRunState&) noexcept;
+template RunTermination RunSessionState::dispatch_ready_impl<true, false>(GraphExec&,
+                                                                          ReadyRunState&) noexcept;
+template RunTermination RunSessionState::dispatch_ready_impl<true, true>(GraphExec&,
+                                                                         ReadyRunState&) noexcept;
 
 }  // namespace holoscan::detail

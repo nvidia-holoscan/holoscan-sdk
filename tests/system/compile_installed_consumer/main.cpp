@@ -8,6 +8,8 @@
 #include <concepts>
 #include <cstdint>
 #include <filesystem>
+#include <holoscan/core/condition.hpp>
+#include <iostream>
 #include <iterator>
 #include <ranges>
 #include <span>
@@ -38,7 +40,10 @@ namespace {
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
 // REQ: RUNTIME-055
+// REQ: COMPILE-136
 // Checks unwired selection and accessor errors using only installed public APIs.
 // Representative test: COMPILE.installed_package_consumer via validate_installed_optional_input.
 class InstalledOptionalInputOperator final : public holoscan::Operator<> {
@@ -114,11 +119,16 @@ class InstalledCompileOperator final : public holoscan::Operator<> {
 class InstalledCudaGraphOperator final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.cuda_graph_capture_eligible().spin_source(ready, "ready");
+    spec.cuda_graph_capture_eligible();
+    ready = holoscan::condition(
+        "ready",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
   }
   holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{ready});
+    result.trigger(holoscan::OnCondition{
+        ready, holoscan::ConditionFiring::kRisingEdge, ready_condition_clock_});
     return result;
   }
   holoscan::expected<void, holoscan::Error> compute(
@@ -126,7 +136,11 @@ class InstalledCudaGraphOperator final : public holoscan::Operator<> {
     return {};
   }
 
-  holoscan::SpinSource ready;
+  holoscan::ConditionBinding ready;
+
+  holoscan::ClockKey ready_condition_clock_;
+
+  bool condition_ready() const noexcept { return true; }
 };
 
 class InstalledClockImportGraph final : public holoscan::Graph {
@@ -388,6 +402,9 @@ static_assert(std::same_as<decltype(std::declval<const holoscan::ExecutionPlan&>
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 int main() {
   if (!validate_installed_optional_input()) {
     return 1;
@@ -531,10 +548,18 @@ int main() {
       plan.cuda_compute_stream_policy() !=
           holoscan::CudaComputeStreamPolicy::kPerExecutionPartition ||
       !plan.cuda_compute_streams().empty() || !plan.operator_cuda_stream_bindings().empty() ||
-      plan.profile_manifest().plan_schema_version != "holoscan.execution_plan.private.v9" ||
-      plan.json().find("\"schema\":\"holoscan.execution_plan.private.v9\"") ==
-          std::string_view::npos ||
       plan.json().find(kClockHealthReasonSchema) == std::string_view::npos) {
+    return 1;
+  }
+  constexpr std::string_view kExpectedPlanSchema = "holoscan.execution_plan.private.v14";
+  const auto actual_plan_schema = plan.profile_manifest().plan_schema_version;
+  const bool json_schema_matches =
+      plan.json().find("\"schema\":\"holoscan.execution_plan.private.v14\"") !=
+      std::string_view::npos;
+  if (actual_plan_schema != kExpectedPlanSchema || !json_schema_matches) {
+    std::cerr << "Installed compile consumer schema mismatch: expected " << kExpectedPlanSchema
+              << ", profile=" << actual_plan_schema << ", JSON schema match=" << json_schema_matches
+              << '\n';
     return 1;
   }
   holoscan::CompileOptions shared_stream_options;

@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -35,9 +37,14 @@
 #include <windows.h>
 #endif
 
-#include <holoscan/logger/logger.hpp>
+#include <magic_enum/magic_enum.hpp>
 
+#include <holoscan/logger/logger.hpp>
+#include <holoscan/time/realtime_clock.hpp>
+
+#include "../core/condition_internal.hpp"
 #include "../core/graph_compiler_access.hpp"
+#include "../core/resource_binding_internal.hpp"
 #include "clock_readiness_lowering.hpp"
 #include "closed_island_activation_plan.hpp"
 #include "compile_internal.hpp"
@@ -49,6 +56,7 @@
 #include "cuda_green_context_lowering.hpp"
 #include "cuda_service_stream_plan.hpp"
 #include "deployment_plan_lowering.hpp"
+#include "diagnostic_detail.hpp"
 #include "endpoint_catalog_lowering.hpp"
 #include "endpoint_clock_health_lowering.hpp"
 #include "execution_plan_contracts.hpp"
@@ -72,7 +80,8 @@
 #include "support_thread_affinity_contracts.hpp"
 #include "temporal_plan_lowering.hpp"
 #include "tensor_byte_span_derivation.hpp"
-#include "tensor_memory_kind_derivation.hpp"
+#include "tensor_fact_derivation.hpp"
+#include "tensor_fact_preservation.hpp"
 
 namespace holoscan {
 namespace {
@@ -93,6 +102,137 @@ namespace {
 }
 
 using detail::append_compiler_diagnostic;
+
+[[nodiscard]] std::string_view profile_label(Profile profile) {
+  auto name = magic_enum::enum_name(profile);
+  return name.starts_with("k") ? name.substr(1U) : name;
+}
+
+// Keep synthesis eligibility and its rejection explanation on one policy path.
+[[nodiscard]] std::string root_clock_synthesis_skip_reason(
+    const detail::GraphSnapshotData& snapshot, const CompileOptions& options,
+    std::span<const std::optional<Profile>> profiles) {
+  if (options.require_explicit_clock) {
+    return "require_explicit_clock is set";
+  }
+  if (options.profile != Profile::kStandard) {
+    return "compile profile " + std::string{profile_label(options.profile)};
+  }
+  const auto* root = detail::find_root_graph(snapshot);
+  if (root == nullptr) {
+    return "root graph is absent";
+  }
+  for (const auto& vertex : snapshot.vertices) {
+    if (vertex.graph != root->id) {
+      continue;
+    }
+    // Profile admission indexes canonical dense, one-based vertex IDs.
+    assert(vertex.id.value > 0U && vertex.id.value <= profiles.size());
+    if (vertex.id.value == 0U || vertex.id.value > profiles.size()) {
+      return "root operator profile index is invalid";
+    }
+    // Interface and topic boundaries take the profile of whatever they connect to, which may be a
+    // stricter embedded child; only root Operators decide root synthesis.
+    if (vertex.kind != VertexKind::kOperator) {
+      continue;
+    }
+    if (profiles[vertex.id.value - 1U] != Profile::kStandard) {
+      for (const auto& region : snapshot.regions) {
+        if (region.profile && *region.profile != Profile::kStandard &&
+            std::ranges::find(region.members, vertex.id) != region.members.end()) {
+          return "root operator \"" + vertex.name + "\" belongs to region \"" + region.name +
+                 "\" with profile " + std::string{profile_label(*region.profile)};
+        }
+      }
+      return "root operator \"" + vertex.name + "\" has no resolved Standard profile";
+    }
+  }
+  return {};
+}
+
+// Explain only an omitted root dependency, never a child scope or an authored clock.
+[[nodiscard]] std::string root_clock_synthesis_explanation(
+    const detail::GraphSnapshotData& snapshot, GraphId graph, const CompileOptions& options,
+    std::span<const std::optional<Profile>> profiles) {
+  const auto* root = detail::find_root_graph(snapshot);
+  if (root == nullptr || graph != root->id ||
+      std::ranges::any_of(snapshot.clocks,
+                          [&](const auto& clock) { return clock.graph == graph; }) ||
+      std::ranges::any_of(snapshot.clock_imports,
+                          [&](const auto& clock) { return clock.graph == graph; })) {
+    return {};
+  }
+  const auto reason = root_clock_synthesis_skip_reason(snapshot, options, profiles);
+  return reason.empty() ? std::string{} : "; automatic root clock disabled: " + reason;
+}
+
+// Resolve policy into the same snapshot/factory inventory used by ordinary clocks. Never
+// mutate authoring state or synthesize a domain for an embedded Graph.
+[[nodiscard]] bool synthesize_default_root_clock(
+    std::shared_ptr<const detail::GraphSnapshotData>& snapshot,
+    detail::ExecutableFactoryInventory& factories, const CompileOptions& options,
+    std::span<const std::optional<Profile>> profiles) {
+  const auto* root = detail::find_root_graph(*snapshot);
+  if (root == nullptr || !root_clock_synthesis_skip_reason(*snapshot, options, profiles).empty() ||
+      std::any_of(snapshot->clocks.begin(),
+                  snapshot->clocks.end(),
+                  [&](const auto& clock) { return clock.graph == root->id; }) ||
+      std::any_of(snapshot->clock_imports.begin(),
+                  snapshot->clock_imports.end(),
+                  [&](const auto& clock) { return clock.graph == root->id; })) {
+    return false;
+  }
+  const GraphId graph = root->id;
+  const ClockKey key = ClockKey::named("holoscan.default_realtime");
+  auto resolved = std::make_shared<detail::GraphSnapshotData>(*snapshot);
+  resolved->clocks.insert(resolved->clocks.begin(),
+                          ClockDeclarationRecord{.graph = graph, .key = key, .is_default = true});
+  auto capabilities = detail::clock_capabilities(RealtimeClock{}, graph, key);
+  capabilities.core_synthesized = true;
+  resolved->clock_capabilities.insert(resolved->clock_capabilities.begin(),
+                                      std::move(capabilities));
+  factories.clocks.insert(
+      factories.clocks.begin(),
+      detail::ExecutableClockFactoryRecord{
+          .graph = graph,
+          .key = key,
+          .factory = std::make_shared<detail::ClockFactoryModel<RealtimeClock>>()});
+  snapshot = std::move(resolved);
+  return true;
+}
+
+[[nodiscard]] bool root_temporal_default_required(
+    const detail::GraphSnapshotData& snapshot,
+    std::span<const detail::GraphCompilerAccess::TemporalReplay> contracts) {
+  const auto* root = detail::find_root_graph(snapshot);
+  if (root == nullptr) {
+    return false;
+  }
+  for (const auto& replay : contracts) {
+    const auto* vertex = detail::find_vertex(snapshot, replay.owner);
+    if (vertex == nullptr || vertex->graph != root->id) {
+      continue;
+    }
+    const auto& trigger = replay.contract.trigger;
+    switch (trigger.kind) {
+      case detail::TemporalTriggerKind::kAnyInput:
+      case detail::TemporalTriggerKind::kEach:
+        return true;
+      case detail::TemporalTriggerKind::kClock:
+      case detail::TemporalTriggerKind::kWindow:
+      case detail::TemporalTriggerKind::kAligned:
+      case detail::TemporalTriggerKind::kPredicate:
+      case detail::TemporalTriggerKind::kCondition:
+        if (trigger.clock.is_default()) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
 
 void publish_operator_hosts(const detail::GraphSnapshotData& snapshot,
                             PlanGenerationId plan_generation, detail::ExecutionPlanState& state) {
@@ -117,6 +257,110 @@ void publish_operator_hosts(const detail::GraphSnapshotData& snapshot,
   }
 }
 
+void append_readiness_provider_error(const detail::GraphSnapshotData& snapshot,
+                                     detail::ExecutionPlanState& state, std::size_t index,
+                                     std::string_view cause_token, std::string_view resource_name,
+                                     BindingSupply supply) {
+  const auto& row = state.readiness[index];
+  constexpr auto limit = detail::DiagnosticCapture::kTextCapacity;
+  const bool condition = row.condition.has_value();
+  const char* supply_name = supply == BindingSupply::kExternalOrOperatorDefault
+                                ? "ExternalOrOperatorDefault"
+                                : "Operator";
+  std::array<char, limit> message{};
+  const int size = std::snprintf(
+      message.data(),
+      message.size(),
+      "%.*s source=%.*s resource=%.*s supply=%s required=%s provided=%s remedy=%s",
+      static_cast<int>(cause_token.size()),
+      cause_token.data(),
+      static_cast<int>(std::min(row.name.size(), limit / 4U)),
+      row.name.data(),
+      static_cast<int>(std::min(resource_name.size(), limit / 4U)),
+      resource_name.empty() ? "" : resource_name.data(),
+      supply_name,
+      condition ? "native resource factory" : "Arm callback or matching grouped FD factory",
+      condition ? "factory absent" : "Arm absent; matching factory absent or incomplete",
+      condition ? "register a native factory or select ExternalRequired and bind_resource"
+                : "register Arm or a grouped FD factory, or select ExternalRequired and bind_fd");
+  detail::DiagnosticCapture capture;
+  capture.append(ErrorCode::kNotFound, message.data());
+  capture.truncated |= size < 0 || static_cast<std::size_t>(size) >= message.size() ||
+                       row.name.size() > limit / 4U || resource_name.size() > limit / 4U;
+  auto evidence = capture.detail(DiagnosticOperation::kSetup);
+  const auto* vertex = detail::find_vertex(snapshot, row.owner);
+  if (vertex != nullptr) {
+    detail::copy_diagnostic_context(
+        evidence.operator_path,
+        detail::canonical_operator_path(snapshot, *vertex).value_or(vertex->name),
+        evidence,
+        limit / 2U);
+  }
+  append_compiler_diagnostic(
+      state,
+      "TEMPORAL_CONTRACT_SETUP_FAILED",
+      DiagnosticSource{.graph_generation = snapshot.generation,
+                       .graph = vertex != nullptr ? vertex->graph : GraphId{},
+                       .vertex = row.owner},
+      std::nullopt,
+      "/readiness/" + std::to_string(index) + "/binding",
+      {},
+      {},
+      &evidence);
+}
+
+// Reject only active declarations whose frozen authoring cannot provide a native binding.
+// This cold check must not acquire a provider pin, create a resource, or inspect a device.
+void validate_readiness_providers(const detail::GraphSnapshotData& snapshot,
+                                  detail::ExecutionPlanState& state) {
+  for (std::size_t index = 0; index < state.readiness.size(); ++index) {
+    const auto& row = state.readiness[index];
+    if (!row.referenced || !row.materialized)
+      continue;
+    const auto factory = std::ranges::find(state.executable_factories.operators,
+                                           row.owner,
+                                           &detail::ExecutableOperatorFactoryRecord::vertex);
+    if (factory == state.executable_factories.operators.end())
+      continue;  // Factory/replay admission reports this independently.
+    std::string_view cause_token;
+    std::string_view resource_name;
+    BindingSupply supply = row.binding.supply;
+    if (row.condition && !row.condition->resource.empty()) {
+      const auto resource = std::ranges::find_if(
+          factory->resource_bindings,
+          [&](const auto& entry) { return entry && entry->facts.name == row.condition->resource; });
+      // Native Conditions have operator-supplied evaluators even when their resource is external.
+      if (resource != factory->resource_bindings.end() &&
+          (*resource)->facts.supply != BindingSupply::kExternalRequired && !(*resource)->factory) {
+        cause_token = "CONDITION_RESOURCE_PROVIDER_REQUIRED";
+        resource_name = row.condition->resource;
+        supply = (*resource)->facts.supply;
+      }
+    } else if (row.binding.supply != BindingSupply::kExternalRequired &&
+               (row.binding.family == ReadinessBindingFamily::kFD ||
+                row.binding.family == ReadinessBindingFamily::kRDMA ||
+                row.binding.family == ReadinessBindingFamily::kCallback)) {
+      const bool authored_arm = std::ranges::any_of(
+          factory->lifecycle_callbacks,
+          [](const auto& callback) { return callback.stage == LifecycleStage::kArm; });
+      const bool grouped_default =
+          row.binding.family == ReadinessBindingFamily::kFD &&
+          std::ranges::any_of(factory->resource_bindings, [&](const auto& resource) {
+            return resource && resource->facts.name == row.binding.resource &&
+                   resource->facts.source == row.name && resource->valid_factory() &&
+                   resource->factory && resource->source_recipe;
+          });
+      if (!authored_arm && !grouped_default) {
+        cause_token = "BINDING_OPERATOR_PROVIDER_REQUIRED";
+        resource_name = row.binding.resource;
+      }
+    }
+    if (cause_token.empty())
+      continue;
+    append_readiness_provider_error(snapshot, state, index, cause_token, resource_name, supply);
+  }
+}
+
 void append_error(detail::ExecutionPlanState& state, const Error& error,
                   DiagnosticSource source = {}) {
   const DiagnosticDetail evidence{.operation = DiagnosticOperation::kCompile, .error = error};
@@ -130,8 +374,71 @@ void append_error(detail::ExecutionPlanState& state, const Error& error,
                              &evidence);
 }
 
+bool append_readiness_clock_error(detail::ExecutionPlanState& state,
+                                  const detail::GraphSnapshotData& snapshot, const Error& error,
+                                  const CompileOptions& options,
+                                  std::span<const std::optional<Profile>> profiles,
+                                  const detail::ReadinessClockFailure& failure) {
+  if (failure.owner.value != 0U) {
+    const auto source = std::ranges::find_if(snapshot.readiness_sources, [&](const auto& row) {
+      return row.owner == failure.owner && row.declaration_ordinal == failure.declaration_ordinal;
+    });
+    const auto* vertex = detail::find_vertex(snapshot, failure.owner);
+    if (source != snapshot.readiness_sources.end() && vertex != nullptr) {
+      const bool is_default = source->requested_clock.is_default();
+      const std::string_view requested = is_default ? "default" : source->requested_clock.name();
+      const char* remedy =
+          is_default ? "call set_default_clock with a declared clock"
+                     : "declare or bind the requested clock, or select an available clock";
+      constexpr auto limit = detail::DiagnosticCapture::kTextCapacity;
+      std::array<char, limit> message{};
+      const int size = std::snprintf(message.data(),
+                                     message.size(),
+                                     "%s source=%.*s requested_clock=%.*s required=resolved clock "
+                                     "provided=undeclared clock remedy=%s",
+                                     error.message.c_str(),
+                                     static_cast<int>(std::min(source->name.size(), limit / 4U)),
+                                     source->name.data(),
+                                     static_cast<int>(std::min(requested.size(), limit / 4U)),
+                                     requested.data(),
+                                     remedy);
+      detail::DiagnosticCapture capture;
+      capture.append(error.code, message.data());
+      capture.truncated |= size < 0 || static_cast<std::size_t>(size) >= message.size() ||
+                           source->name.size() > limit / 4U || requested.size() > limit / 4U;
+      auto evidence = capture.detail(DiagnosticOperation::kCompile);
+      detail::copy_diagnostic_context(
+          evidence.operator_path,
+          detail::canonical_operator_path(snapshot, *vertex).value_or(vertex->name),
+          evidence,
+          limit / 2U);
+      append_compiler_diagnostic(
+          state,
+          error.message,
+          DiagnosticSource{.graph_generation = snapshot.generation,
+                           .graph = vertex->graph,
+                           .vertex = failure.owner},
+          std::nullopt,
+          "/readiness/" + std::to_string(failure.canonical_index) + "/requested_clock",
+          is_default ? "declared default clock" : "declared or bound named clock",
+          "requested clock is unresolved" +
+              (error.message == "READINESS_DEFAULT_CLOCK_UNDECLARED"
+                   ? root_clock_synthesis_explanation(snapshot, vertex->graph, options, profiles)
+                   : std::string{}),
+          &evidence);
+      return true;
+    }
+  }
+  return false;
+}
+
 void append_clock_error(detail::ExecutionPlanState& state,
-                        const detail::GraphSnapshotData& snapshot, const Error& error) {
+                        const detail::GraphSnapshotData& snapshot, const Error& error,
+                        const CompileOptions& options,
+                        std::span<const std::optional<Profile>> profiles,
+                        const detail::ReadinessClockFailure& failure) {
+  if (append_readiness_clock_error(state, snapshot, error, options, profiles, failure))
+    return;
   if (error.message != "CLOCK_IMPORT_UNBOUND") {
     append_error(state, error);
     return;
@@ -231,6 +538,19 @@ void apply_opaque_object_payload_policy(const detail::GraphSnapshotData& snapsho
   }
   append_compiler_diagnostic(state, "SERIALIZATION_DOMAIN_SPLIT_POLICY_INVALID");
   return SerializationDomainSplitPolicy::kWarn;
+}
+
+// Return the missing-evidence policy that physical lowering applies. A value outside the closed
+// enumeration rejects the plan, and lowering continues with the default.
+[[nodiscard]] MissingEvidencePolicy admitted_missing_evidence_policy(
+    const MissingEvidencePolicy policy, detail::ExecutionPlanState& state) {
+  switch (policy) {
+    case MissingEvidencePolicy::kReject:
+    case MissingEvidencePolicy::kWarn:
+      return policy;
+  }
+  append_compiler_diagnostic(state, "MISSING_EVIDENCE_POLICY_INVALID");
+  return MissingEvidencePolicy::kReject;
 }
 
 // A bound pinned-host Tensor only receives its planned device through a staging pool, which a
@@ -690,6 +1010,7 @@ void publish_temporal(detail::TemporalPlanLoweringResult&& temporal,
                                diagnostic.detail ? &*diagnostic.detail : nullptr);
   }
   state.operator_completion_rules = std::move(temporal.operator_completion_rules);
+  state.operator_continuations = std::move(temporal.operator_continuations);
   state.temporal_triggers = std::move(temporal.triggers);
   state.window_triggers = std::move(temporal.window_triggers);
   state.bracketed_windows = std::move(temporal.bracketed_windows);
@@ -728,6 +1049,31 @@ void publish_cuda_graph_regions(detail::CUDAGraphRegionLoweringResult&& lowered,
 void publish_cuda_graph_execution_regions(detail::CUDAGraphExecutionLoweringResult&& lowered,
                                           detail::ExecutionPlanState& state) {
   publish_cuda_graph_region_errors(lowered.errors, state);
+  for (const auto& region : lowered.regions) {
+    if (region.gpu_resident_selection_reason != "poll_period_requires_host") {
+      continue;
+    }
+    const auto source = std::ranges::find_if(state.readiness, [&](const auto& row) {
+      return row.owner == region.fused_operator && row.referenced && row.condition;
+    });
+    const auto partition = std::ranges::find(
+        state.execution_partitions, region.partition, &ExecutionPartitionRecord::id);
+    if (source == state.readiness.end() || partition == state.execution_partitions.end()) {
+      continue;
+    }
+    // A valid host polling policy selects host replay. Preserve its declaration and placement;
+    // in particular, busy CPU placement continues to ignore a declared period.
+    append_compiler_diagnostic(
+        state,
+        "CUDA_GRAPH_GPU_RESIDENT_FALLBACK",
+        DiagnosticSource{.graph = region.graph, .vertex = region.fused_operator},
+        DiagnosticSeverity::kWarning,
+        "/graphs/" + std::to_string(region.graph.value - 1U) + "/regions/" +
+            std::to_string(region.region.value - 1U),
+        "GPU-resident CUDA conditions omit poll_period",
+        "partition=" + partition->authored_name.value_or(std::to_string(region.partition.value)) +
+            ",condition=" + source->name + ",option=poll_period,backend=cpu_driven_cuda_graph");
+  }
   state.cuda_graph_execution_regions = std::move(lowered.regions);
 }
 
@@ -738,6 +1084,16 @@ void publish_physical(detail::PhysicalPlanLoweringResult&& physical,
                                diagnostic.token,
                                diagnostic.source,
                                DiagnosticSeverity::kError,
+                               diagnostic.json_pointer,
+                               diagnostic.required,
+                               diagnostic.provided,
+                               diagnostic.detail ? &*diagnostic.detail : nullptr);
+  }
+  for (const auto& diagnostic : physical.advisories) {
+    append_compiler_diagnostic(state,
+                               diagnostic.token,
+                               diagnostic.source,
+                               DiagnosticSeverity::kWarning,
                                diagnostic.json_pointer,
                                diagnostic.required,
                                diagnostic.provided,
@@ -847,6 +1203,39 @@ resolve_clock_health_qualifications(const detail::RuntimeCompileEvidenceView& ev
   return result;
 }
 
+// Report each derived Tensor contract that its output's admitted allocation contradicts: the
+// descriptor field's allocation when the derivation names a field and one exists, otherwise the
+// output's singular allocation. An output with no allocation has nothing to contradict.
+template <typename Derivation, typename Matches>
+void report_tensor_contract_conflicts(detail::ExecutionPlanState& state,
+                                      const std::span<const Derivation> derivations,
+                                      const Matches& matches, const std::string_view token) {
+  for (const auto& derivation : derivations) {
+    bool allocation_found{};
+    bool allocation_matches{};
+    if (derivation.field_id) {
+      const auto field =
+          std::ranges::find_if(state.tensor_field_allocations, [&](const auto& item) {
+            return item.output == derivation.output && item.field_id == derivation.field_id &&
+                   item.tensor_index == derivation.tensor_index;
+          });
+      if (field != state.tensor_field_allocations.end()) {
+        allocation_found = true;
+        allocation_matches = matches(*field, derivation);
+      }
+    }
+    if (!allocation_found) {
+      const auto singular = std::ranges::find(
+          state.tensor_allocations, derivation.output, &TensorAllocationPlanRecord::output);
+      allocation_found = singular != state.tensor_allocations.end();
+      allocation_matches = allocation_found && matches(*singular, derivation);
+    }
+    if (allocation_found && !allocation_matches) {
+      append_compiler_diagnostic(state, token, DiagnosticSource{.port = derivation.output});
+    }
+  }
+}
+
 }  // namespace
 
 void detail::publish_physical_plan_records(detail::PhysicalPlanLoweringResult&& physical,
@@ -866,6 +1255,11 @@ void detail::publish_physical_plan_records(detail::PhysicalPlanLoweringResult&& 
   state.cross_process_channel_subscribers = std::move(physical.cross_process_channel_subscribers);
   state.generic_output_loans = std::move(physical.generic_output_loans);
   state.tensor_allocations = std::move(physical.tensor_allocations);
+  state.port_contract_obligations = std::move(physical.port_contract_obligations);
+  std::ranges::sort(state.port_contract_obligations, [](const auto& left, const auto& right) {
+    return std::pair{left.source.value(), left.target.value()} <
+           std::pair{right.source.value(), right.target.value()};
+  });
   state.tensor_field_allocations = std::move(physical.tensor_field_allocations);
   state.tensor_interface_pools = std::move(physical.tensor_interface_pools);
   state.tensor_device_resources = std::move(physical.tensor_device_resources);
@@ -886,13 +1280,15 @@ void detail::publish_physical_plan_records(detail::PhysicalPlanLoweringResult&& 
 ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
     Graph& graph, CompileOptions options, detail::RuntimeCompileEvidenceView evidence,
     detail::ProcessPlacementBinding placement) {
-  // REQ: COMPILE-001, COMPILE-002, COMPILE-009
   const bool removed_partition_environment_selector_present =
       partition_environment_selector_present();
   // All target-package decisions in one compile share this single validated
   // immutable view; no later pass re-reads packaging state or searches paths.
   const detail::RuntimePackageCapabilityView package_capabilities = evidence.package_capabilities;
-  const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
+  // Keep the original owner alive for borrowed views in earlier lowering results if clock
+  // synthesis replaces the snapshot. Synthesis changes only clock declarations/capabilities.
+  const auto authored_snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
+  auto snapshot = authored_snapshot;
 
   auto state = std::make_shared<detail::ExecutionPlanState>();
   state->cuda_compute_stream_policy = options.cuda_execution.compute_stream_policy;
@@ -923,6 +1319,10 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
   apply_opaque_object_payload_policy(*snapshot, options.opaque_object_payloads, *state);
   const SerializationDomainSplitPolicy serialization_domain_splits =
       admitted_serialization_domain_split_policy(options.serialization_domain_splits, *state);
+  const MissingEvidencePolicy missing_tensor_evidence =
+      admitted_missing_evidence_policy(options.missing_tensor_evidence, *state);
+  const MissingEvidencePolicy missing_field_evidence =
+      admitted_missing_evidence_policy(options.missing_field_evidence, *state);
 
   auto profile = detail::resolve_profile_admission(*snapshot, options.profile);
   const bool profile_accepted = profile.accepted();
@@ -959,10 +1359,34 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
   auto cuda_graph_regions = detail::analyze_cuda_graph_regions(*snapshot);
   publish_cuda_graph_region_errors(cuda_graph_regions.errors, *state);
 
-  auto clocks_and_readiness =
-      detail::lower_clocks_and_readiness(*snapshot, plan_generation, profile.effective_profiles());
+  // Temporal replay consumes readiness records, so readiness defaults must resolve first.
+  // Ordinary temporal clock requirements are known only after that replay.
+  const auto* root_graph = detail::find_root_graph(*snapshot);
+  const bool root_readiness_default_required =
+      root_graph != nullptr &&
+      std::any_of(snapshot->readiness_sources.begin(),
+                  snapshot->readiness_sources.end(),
+                  [&](const auto& source) {
+                    const auto* owner = detail::find_vertex(*snapshot, source.owner);
+                    return owner != nullptr && owner->graph == root_graph->id &&
+                           source.requested_clock.is_default();
+                  });
+  if (!options.require_explicit_clock && root_readiness_default_required &&
+      synthesize_default_root_clock(
+          snapshot, state->executable_factories, options, profile.effective_profiles())) {
+    state->graph = detail::GraphCompilerAccess::canonical_view(snapshot);
+  }
+
+  detail::ReadinessClockFailure clock_failure;
+  auto clocks_and_readiness = detail::lower_clocks_and_readiness(
+      *snapshot, plan_generation, profile.effective_profiles(), &clock_failure);
   if (!clocks_and_readiness) {
-    append_clock_error(*state, *snapshot, clocks_and_readiness.error());
+    append_clock_error(*state,
+                       *snapshot,
+                       clocks_and_readiness.error(),
+                       options,
+                       profile.effective_profiles(),
+                       clock_failure);
   } else {
     publish_clocks_and_readiness(std::move(clocks_and_readiness).value(), *state);
   }
@@ -1006,6 +1430,35 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
           state->executable_factories.schema_codecs.push_back({port.id, port.runtime_type_ops});
         }
       }
+      if (replay.contract.trigger.kind != detail::TemporalTriggerKind::kCondition)
+        continue;
+      const auto factory = std::ranges::find(state->executable_factories.operators,
+                                             replay.owner,
+                                             &detail::ExecutableOperatorFactoryRecord::vertex);
+      if (factory != state->executable_factories.operators.end())
+        factory->condition_binding =
+            detail::ConditionBindingAccess::state(replay.contract.trigger.condition);
+    }
+    if (!options.require_explicit_clock &&
+        root_temporal_default_required(*snapshot, *normalized_contracts) &&
+        synthesize_default_root_clock(
+            snapshot, state->executable_factories, options, profile.effective_profiles())) {
+      state->graph = detail::GraphCompilerAccess::canonical_view(snapshot);
+      // Replay is complete and owns clock-independent declarations. Replace (never append)
+      // the clock/readiness catalog so all references use the resolved snapshot.
+      detail::ReadinessClockFailure resolved_failure;
+      auto resolved = detail::lower_clocks_and_readiness(
+          *snapshot, plan_generation, profile.effective_profiles(), &resolved_failure);
+      if (!resolved) {
+        append_clock_error(*state,
+                           *snapshot,
+                           resolved.error(),
+                           options,
+                           profile.effective_profiles(),
+                           resolved_failure);
+      } else {
+        publish_clocks_and_readiness(std::move(resolved).value(), *state);
+      }
     }
     auto temporal = detail::lower_temporal_plan(*normalized_contracts,
                                                 *snapshot,
@@ -1016,11 +1469,20 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
                                                 profile.effective_profiles(),
                                                 options.parameters,
                                                 package_capabilities);
+    for (auto& error : temporal.errors) {
+      if (error.token == "TEMPORAL_CLOCK_UNDECLARED") {
+        error.provided += root_clock_synthesis_explanation(
+            *snapshot, error.source.graph, options, profile.effective_profiles());
+      }
+    }
     publish_cuda_graph_regions(
         detail::lower_cuda_graph_regions(
             cuda_graph_regions.regions, plan_generation, *normalized_contracts),
         *state);
+    const bool temporal_accepted = temporal.accepted();
     publish_temporal(std::move(temporal), *state);
+    if (temporal_accepted)
+      validate_readiness_providers(*snapshot, *state);
   }
   for (const auto& source : state->readiness) {
     if (!source.referenced) {
@@ -1099,27 +1561,71 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
   state->parameter_runtime_capacity = parameters.capacity;
 
   publish_lifecycle(std::move(lifecycle), *state);
+  std::unique_ptr<detail::GraphSnapshotData> resolved_physical_snapshot;
+  const detail::GraphSnapshotData* physical_snapshot = snapshot.get();
+  const auto mutable_physical_snapshot = [&]() -> detail::GraphSnapshotData& {
+    if (!resolved_physical_snapshot) {
+      resolved_physical_snapshot = std::make_unique<detail::GraphSnapshotData>(*snapshot);
+      physical_snapshot = resolved_physical_snapshot.get();
+    }
+    return *resolved_physical_snapshot;
+  };
+  detail::TensorFactDerivationLowering tensor_facts;
+  if (detail::has_tensor_fact_derivations(*snapshot)) {
+    tensor_facts = detail::lower_tensor_fact_derivations(state->executable_factories,
+                                                         mutable_physical_snapshot(),
+                                                         plan_generation,
+                                                         state->parameter_fields);
+  }
+  for (const auto& diagnostic : tensor_facts.diagnostics) {
+    detail::publish_derivation_diagnostic(*state, diagnostic);
+  }
+  state->tensor_memory_kind_derivations = std::move(tensor_facts.memory_kinds);
+  state->tensor_dtype_derivations = std::move(tensor_facts.dtypes);
+  // Capacity expressions can need a dtype/rank inherited through several inputs. Resolve that
+  // evidence on a copy: final preservation below must still check the original declarations
+  // against the newly resolved byte bounds, rather than treating propagated facts as assertions.
+  std::unique_ptr<detail::GraphSnapshotData> byte_span_snapshot;
+  const detail::GraphSnapshotData* byte_span_evidence = physical_snapshot;
+  if (detail::has_tensor_fact_preservations(*snapshot) &&
+      detail::has_tensor_byte_span_derivations(*snapshot)) {
+    byte_span_snapshot = std::make_unique<detail::GraphSnapshotData>(*physical_snapshot);
+    // Only final propagation publishes preservation diagnostics, once capacities are known.
+    (void)detail::lower_tensor_fact_preservations(*byte_span_snapshot,
+                                                  state->vertex_process_placements);
+    byte_span_evidence = byte_span_snapshot.get();
+  }
   auto tensor_byte_spans = detail::lower_tensor_byte_span_derivations(
-      state->executable_factories, *snapshot, plan_generation, state->parameter_fields);
+      state->executable_factories, *byte_span_evidence, plan_generation, state->parameter_fields);
+  byte_span_snapshot.reset();
   for (const auto& diagnostic : tensor_byte_spans.diagnostics) {
     detail::publish_derivation_diagnostic(*state, diagnostic);
   }
   state->tensor_byte_span_derivations = std::move(tensor_byte_spans.records);
-  std::unique_ptr<detail::GraphSnapshotData> resolved_physical_snapshot;
-  const detail::GraphSnapshotData* physical_snapshot = snapshot.get();
-  detail::TensorMemoryKindDerivationLowering tensor_memory_kinds;
-  if (detail::has_tensor_memory_kind_derivations(*snapshot)) {
-    resolved_physical_snapshot = std::make_unique<detail::GraphSnapshotData>(*snapshot);
-    physical_snapshot = resolved_physical_snapshot.get();
-    tensor_memory_kinds = detail::lower_tensor_memory_kind_derivations(state->executable_factories,
-                                                                       *resolved_physical_snapshot,
-                                                                       plan_generation,
-                                                                       state->parameter_fields);
+  if (!state->tensor_byte_span_derivations.empty()) {
+    detail::apply_resolved_tensor_byte_spans(mutable_physical_snapshot(),
+                                             state->tensor_byte_span_derivations);
   }
-  for (const auto& diagnostic : tensor_memory_kinds.diagnostics) {
-    detail::publish_derivation_diagnostic(*state, diagnostic);
+  // Preserved facts flow from producers after derived facts are known, so a preserved fact sees
+  // its producer's resolved value.
+  if (detail::has_tensor_fact_preservations(*snapshot)) {
+    for (const auto& diagnostic : detail::lower_tensor_fact_preservations(
+             mutable_physical_snapshot(), state->vertex_process_placements)) {
+      detail::publish_derivation_diagnostic(*state, diagnostic);
+    }
+    state->port_contract_derivations = detail::lifecycle_tensor_derivations(
+        *resolved_physical_snapshot, state->vertex_process_placements);
   }
-  state->tensor_memory_kind_derivations = std::move(tensor_memory_kinds.records);
+  if (detail::has_field_preservations(*snapshot)) {
+    for (const auto& diagnostic : detail::lower_field_preservations(mutable_physical_snapshot())) {
+      detail::publish_derivation_diagnostic(*state, diagnostic);
+    }
+  }
+  for (const auto& port : physical_snapshot->ports) {
+    for (const auto& field : port.setup.tensor_fields) {
+      state->resolved_tensor_field_contracts.push_back({PortId{port.id.value}, field});
+    }
+  }
   auto tensor_device_bindings =
       resolve_tensor_device_placements(*physical_snapshot, options.deployment, *state);
   tensor_device_bindings.insert(tensor_device_bindings.end(),
@@ -1191,19 +1697,82 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
   state->scheduler_plan.intra_path_parallelism = partition_owner_count == 0U ? 0U : 1U;
 
   for (const auto& source : state->readiness) {
-    if (!source.referenced || source.kind != ReadinessSourceKind::kSpin || !source.owner ||
-        source.owner.value > deployment.lane_by_vertex.size()) {
+    if (!source.referenced ||
+        (source.kind != ReadinessSourceKind::kSpin &&
+         source.kind != ReadinessSourceKind::kCondition) ||
+        !source.owner) {
       continue;
     }
-    const std::uint32_t lane =
-        deployment.lane_by_vertex[static_cast<std::size_t>(source.owner.value - 1U)];
+    const std::uint32_t lane = source.owner.value <= deployment.lane_by_vertex.size()
+                                   ? deployment.lane_by_vertex[source.owner.value - 1U]
+                                   : std::numeric_limits<std::uint32_t>::max();
     const auto accepted_lane = std::find_if(
         state->execution_lanes.begin(), state->execution_lanes.end(), [lane](const auto& item) {
           return item.execution_lane == lane;
         });
-    if (accepted_lane == state->execution_lanes.end() ||
-        accepted_lane->accepted_placement.wake_mode != WakeMode::kBusyPoll) {
-      append_compiler_diagnostic(*state, "SPIN_UNPLACED", DiagnosticSource{.vertex = source.owner});
+    const bool rejected_placement =
+        accepted_lane != state->execution_lanes.end() &&
+        std::ranges::any_of(state->partition_placements, [&](const auto& placement) {
+          return placement.partition == accepted_lane->partition &&
+                 placement.disposition == PlanDisposition::kRejected;
+        });
+    const bool lane_accepted = accepted_lane != state->execution_lanes.end() && !rejected_placement;
+    const bool busy =
+        lane_accepted && accepted_lane->accepted_placement.wake_mode == WakeMode::kBusyPoll;
+    if (source.kind == ReadinessSourceKind::kSpin) {
+      if (!busy) {
+        append_compiler_diagnostic(
+            *state, "SPIN_UNPLACED", DiagnosticSource{.vertex = source.owner});
+      }
+    } else if (!lane_accepted || !source.condition ||
+               (!busy && !source.condition->options.poll_period.has_value())) {
+      const bool missing_record = !source.condition;
+      const char* cause = missing_record   ? "CONDITION_PLAN_RECORD_INVALID"
+                          : !lane_accepted ? "CONDITION_EXECUTION_LANE_REQUIRED"
+                                           : "CONDITION_POLL_PERIOD_REQUIRED";
+      const auto code =
+          !missing_record && !lane_accepted ? ErrorCode::kNotFound : ErrorCode::kInvalidArgument;
+      const char* required = missing_record   ? "compiled Condition metadata"
+                             : !lane_accepted ? "accepted owner execution lane"
+                                              : "positive poll_period for sleeping wake mode";
+      const char* provided = missing_record   ? "metadata absent"
+                             : !lane_accepted ? "lane absent or placement rejected"
+                                              : "sleeping wake mode; poll_period absent";
+      const char* remedy = missing_record ? "recompile the authored Condition"
+                           : !lane_accepted
+                               ? "select a valid accepted owner placement"
+                               : "supply poll_period or explicitly select busy polling";
+      std::array<char, detail::DiagnosticCapture::kTextCapacity> message{};
+      static_cast<void>(
+          std::snprintf(message.data(),
+                        message.size(),
+                        "%s condition=%.*s lane=%u required=%s provided=%s remedy=%s",
+                        cause,
+                        static_cast<int>(std::min(source.name.size(), std::size_t{1024U})),
+                        source.name.data(),
+                        lane,
+                        required,
+                        provided,
+                        remedy));
+      detail::DiagnosticCapture capture;
+      capture.append(code, message.data());
+      auto evidence = capture.detail(DiagnosticOperation::kCompile);
+      const auto* vertex = detail::find_vertex(*physical_snapshot, source.owner);
+      detail::copy_diagnostic_context(evidence.operator_path,
+                                      source.owner_path,
+                                      evidence,
+                                      detail::DiagnosticCapture::kTextCapacity / 2U);
+      append_compiler_diagnostic(
+          *state,
+          "CONDITION_POLL_PLACEMENT_INVALID",
+          DiagnosticSource{.graph_generation = physical_snapshot->generation,
+                           .graph = vertex != nullptr ? vertex->graph : GraphId{},
+                           .vertex = source.owner},
+          std::nullopt,
+          "/readiness/" + std::to_string(&source - state->readiness.data()) + "/condition",
+          required,
+          provided,
+          &evidence);
     }
   }
 
@@ -1221,110 +1790,43 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
       endpoint_catalog_state != nullptr
           ? std::span<const detail::ChannelEndpointRecord>{endpoint_catalog_state->endpoints}
           : std::span<const detail::ChannelEndpointRecord>{};
-  state->force_process_local_holomq_event_wake = evidence.force_holomq_process_local_event_wake;
-  state->force_process_local_pump_delivery = evidence.force_process_local_pump_delivery;
-  state->fanout_experiment = evidence.fanout_experiment;
-  publish_physical(
-      detail::lower_physical_plan(
-          *physical_snapshot,
-          plan_generation,
-          profile.effective_profiles(),
-          package_capabilities,
-          state->input_selections,
-          state->bracketed_windows,
-          catalog_endpoints,
-          state->vertex_process_placements,
-          state->lifecycle_restart_targets,
-          state->execution_partitions,
-          tensor_device_bindings,
-          evidence.force_holomq_process_local_inline,
-          evidence.force_holomq_process_local_event_wake,
-          state->tensor_byte_span_derivations,
-          rate.queue_sizings,
-          state->queue_sizing_recipes,
-          lowering_cuda_compute_stream_policy,
-          evidence.fanout_experiment == detail::ProcessLocalFanoutExperiment::kPostComputeCut,
-          detail::process_local_emit_admission_scope(*state),
-          evidence.force_holomq_process_local_fanout,
-          state->lifecycle_restart_closures,
-          tensor_device_inheritance),
-      *state);
-  for (const auto& derivation : state->tensor_byte_span_derivations) {
-    bool allocation_found{};
-    bool allocation_matches{};
-    if (derivation.field_id) {
-      const auto allocation = std::find_if(state->tensor_field_allocations.begin(),
-                                           state->tensor_field_allocations.end(),
-                                           [&](const auto& item) {
-                                             return item.output == derivation.output &&
-                                                    item.field_id == derivation.field_id &&
-                                                    item.tensor_index == derivation.tensor_index;
-                                           });
-      if (allocation != state->tensor_field_allocations.end()) {
-        allocation_found = true;
-        allocation_matches = allocation->bounds.max_byte_span == derivation.resolved_max_byte_span;
-      } else {
-        const auto singular =
-            std::find_if(state->tensor_allocations.begin(),
-                         state->tensor_allocations.end(),
-                         [&](const auto& item) { return item.output == derivation.output; });
-        allocation_found = singular != state->tensor_allocations.end();
-        allocation_matches =
-            allocation_found && singular->bounds.max_byte_span == derivation.resolved_max_byte_span;
-      }
-    } else {
-      const auto allocation =
-          std::find_if(state->tensor_allocations.begin(),
-                       state->tensor_allocations.end(),
-                       [&](const auto& item) { return item.output == derivation.output; });
-      allocation_found = allocation != state->tensor_allocations.end();
-      allocation_matches =
-          allocation_found && allocation->bounds.max_byte_span == derivation.resolved_max_byte_span;
-    }
-    if (allocation_found && !allocation_matches) {
-      append_compiler_diagnostic(*state,
-                                 "PHYSICAL_TENSOR_BYTE_SPAN_CONTRACT_CONFLICT",
-                                 DiagnosticSource{.port = derivation.output});
-    }
-  }
-  for (const auto& derivation : state->tensor_memory_kind_derivations) {
-    bool allocation_found{};
-    bool allocation_matches{};
-    if (derivation.field_id) {
-      const auto allocation = std::find_if(state->tensor_field_allocations.begin(),
-                                           state->tensor_field_allocations.end(),
-                                           [&](const auto& item) {
-                                             return item.output == derivation.output &&
-                                                    item.field_id == derivation.field_id &&
-                                                    item.tensor_index == derivation.tensor_index;
-                                           });
-      if (allocation != state->tensor_field_allocations.end()) {
-        allocation_found = true;
-        allocation_matches = allocation->memory_kind == derivation.resolved_memory_kind;
-      } else {
-        const auto singular =
-            std::find_if(state->tensor_allocations.begin(),
-                         state->tensor_allocations.end(),
-                         [&](const auto& item) { return item.output == derivation.output; });
-        allocation_found = singular != state->tensor_allocations.end();
-        allocation_matches =
-            allocation_found && singular->memory_kind == derivation.resolved_memory_kind;
-      }
-    } else {
-      const auto allocation =
-          std::find_if(state->tensor_allocations.begin(),
-                       state->tensor_allocations.end(),
-                       [&](const auto& item) { return item.output == derivation.output; });
-      allocation_found = allocation != state->tensor_allocations.end();
-      allocation_matches =
-          allocation_found && allocation->memory_kind == derivation.resolved_memory_kind;
-    }
-    if (allocation_found && !allocation_matches) {
-      append_compiler_diagnostic(*state,
-                                 "PHYSICAL_TENSOR_MEMORY_KIND_CONTRACT_CONFLICT",
-                                 DiagnosticSource{.port = derivation.output});
-    }
-  }
+  state->process_local_delivery = evidence.process_local_delivery;
+  publish_physical(detail::lower_physical_plan(*physical_snapshot,
+                                               plan_generation,
+                                               profile.effective_profiles(),
+                                               package_capabilities,
+                                               state->input_selections,
+                                               state->bracketed_windows,
+                                               catalog_endpoints,
+                                               state->vertex_process_placements,
+                                               state->lifecycle_restart_targets,
+                                               state->execution_partitions,
+                                               tensor_device_bindings,
+                                               state->process_local_delivery,
+                                               state->tensor_byte_span_derivations,
+                                               rate.queue_sizings,
+                                               state->queue_sizing_recipes,
+                                               lowering_cuda_compute_stream_policy,
+                                               state->lifecycle_restart_closures,
+                                               tensor_device_inheritance,
+                                               state->temporal_triggers,
+                                               missing_tensor_evidence,
+                                               missing_field_evidence),
+                   *state);
+  report_tensor_contract_conflicts(
+      *state,
+      std::span<const TensorByteSpanDerivationPlanRecord>{state->tensor_byte_span_derivations},
+      [](const auto& allocation, const auto& derivation) {
+        return allocation.bounds.max_byte_span == derivation.resolved_max_byte_span;
+      },
+      "PHYSICAL_TENSOR_BYTE_SPAN_CONTRACT_CONFLICT");
+  report_tensor_contract_conflicts(
+      *state,
+      std::span<const TensorMemoryKindDerivationPlanRecord>{state->tensor_memory_kind_derivations},
+      [](const auto& allocation, const auto& derivation) {
+        return allocation.memory_kind == derivation.resolved_memory_kind;
+      },
+      "PHYSICAL_TENSOR_MEMORY_KIND_CONTRACT_CONFLICT");
   const auto cuda_service_streams = detail::lower_cuda_service_stream_requirements(*state);
   publish_cuda_green_context_plan(
       detail::lower_cuda_green_context_plan(*physical_snapshot,
@@ -1335,6 +1837,21 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
                                             *state),
       *state);
   finalize_tensor_release_stream_capacities(*state);
+  for (const auto& source : state->readiness) {
+    if (source.condition && source.condition->cuda_kernel &&
+        std::ranges::none_of(state->operator_cuda_stream_bindings, [&](const auto& binding) {
+          return binding.operator_vertex == source.owner;
+        })) {
+      append_compiler_diagnostic(
+          *state,
+          "CUDA_STREAM_PARTITION_UNBOUND",
+          DiagnosticSource{.vertex = source.owner},
+          std::nullopt,
+          {},
+          "CUDA condition on an operator with an explicitly placed CUDA device and stream",
+          "bind the operator's CUDA Tensor output device or its partition's CUDA Green Context");
+    }
+  }
   // Partition, physical Tensor storage, and final CUDA stream/context identities are immutable at
   // this point. Convert each validated region into the fused-operator plan consumed by Runtime.
   publish_cuda_graph_execution_regions(
@@ -1360,14 +1877,6 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
     append_error(*state, manifest.error());
   }
 
-  if (!detail::valid_process_local_fanout_experiment(*state)) {
-    append_error(*state,
-                 Error{ErrorCode::kInvalidArgument,
-                       "Private fanout experiment requires a closed, single-process, blocking "
-                       "scalar/POD, generated-schema, raw Tensor, or descriptor-backed schema "
-                       "graph with separate partitions, no eventful services and no restart "
-                       "authority"});
-  }
   state->admitted = profile_accepted && !has_error_diagnostic(*state);
   if (auto runners = detail::derive_partition_runner_plan(*state); runners) {
     state->partition_runners = std::move(*runners);
@@ -1427,6 +1936,22 @@ ExecutionPlan detail::compile_with_runtime_evidence_and_process_placement(
                      state->admitted,
                      state->graph_identity.version,
                      state->diagnostics.size());
+  const auto relaxed = std::ranges::count_if(state->diagnostics, [](const auto& diagnostic) {
+    return diagnostic.token == "PORT_CONTRACT_RELAXED";
+  });
+  if (state->admitted && relaxed != 0 && automatic_diagnostic_logging_enabled()) {
+    try {
+      HOLOSCAN_LOG_WARN(
+          "PORT_CONTRACT_RELAXED: Graph compile reported {} missing-evidence warning(s); "
+          "delivered values are checked. Holoscan SDK 5.3 rejects these connections "
+          "by default. Call log_diagnostics(plan) for details, or set "
+          "CompileOptions::missing_tensor_evidence and CompileOptions::missing_field_evidence "
+          "to MissingEvidencePolicy::kReject now.",
+          relaxed);
+    } catch (...) {
+      // An optional logging sink must not change compilation's result.
+    }
+  }
   return detail::ExecutionPlanAccess::make(std::move(state));
 }
 // NOLINTEND(performance-unnecessary-value-param,readability-function-cognitive-complexity)
@@ -1451,48 +1976,45 @@ ExecutionPlan compile(Graph& graph,
       graph, std::move(options), detail::runtime_compile_evidence_view());
 }
 
+ExecutionPlan detail::compile_with_process_local_delivery(
+    Graph& graph, CompileOptions options,  // NOLINT(performance-unnecessary-value-param)
+    const ProcessLocalDeliveryControls& controls) {
+  auto evidence = detail::runtime_compile_evidence_view();
+  evidence.process_local_delivery = controls;
+  return detail::compile_with_runtime_evidence(graph, std::move(options), std::move(evidence));
+}
+
 ExecutionPlan detail::compile_with_process_local_holomq(
     Graph& graph, CompileOptions options) {  // NOLINT(performance-unnecessary-value-param)
-  auto evidence = detail::runtime_compile_evidence_view();
-  evidence.force_holomq_process_local_inline = true;
-  return detail::compile_with_runtime_evidence(graph, std::move(options), std::move(evidence));
+  return compile_with_process_local_delivery(
+      graph, std::move(options), ProcessLocalDeliveryControls::holomq());
 }
 
 ExecutionPlan detail::compile_with_process_local_holomq_fanout(
     Graph& graph, CompileOptions options) {  // NOLINT(performance-unnecessary-value-param)
-  auto evidence = detail::runtime_compile_evidence_view();
-  evidence.force_holomq_process_local_fanout = true;
-  return detail::compile_with_runtime_evidence(graph, std::move(options), std::move(evidence));
+  return compile_with_process_local_delivery(
+      graph, std::move(options), ProcessLocalDeliveryControls::holomq_fanout());
 }
 
 ExecutionPlan detail::compile_with_process_local_holomq_event_wake(
     Graph& graph, CompileOptions options) {  // NOLINT(performance-unnecessary-value-param)
-  auto evidence = detail::runtime_compile_evidence_view();
-  evidence.force_holomq_process_local_inline = true;
-  evidence.force_holomq_process_local_event_wake = true;
-  return detail::compile_with_runtime_evidence(graph, std::move(options), std::move(evidence));
+  return compile_with_process_local_delivery(
+      graph, std::move(options), ProcessLocalDeliveryControls::holomq_event_wake());
 }
 
 ExecutionPlan detail::compile_with_process_local_pump_delivery(
     Graph& graph, CompileOptions options,  // NOLINT(performance-unnecessary-value-param)
     const bool force_holomq_process_local_inline) {
-  auto evidence = detail::runtime_compile_evidence_view();
-  evidence.force_process_local_pump_delivery = true;
-  evidence.force_holomq_process_local_inline = force_holomq_process_local_inline;
-  // Pump delivery compares HoloMQ realizations, so fanout families stay on HoloMQ.
-  evidence.force_holomq_process_local_fanout = true;
-  return detail::compile_with_runtime_evidence(graph, std::move(options), std::move(evidence));
+  return compile_with_process_local_delivery(
+      graph,
+      std::move(options),
+      ProcessLocalDeliveryControls::pump_delivery(force_holomq_process_local_inline));
 }
 
 ExecutionPlan detail::compile_with_process_local_fanout_experiment(
-    Graph& graph, CompileOptions options, const ProcessLocalFanoutExperiment experiment,
-    const bool force_event_wake) {
-  auto evidence = detail::runtime_compile_evidence_view();
-  evidence.fanout_experiment = experiment;
-  evidence.force_holomq_process_local_event_wake = force_event_wake;
-  // The experiment measures HoloMQ fanout, so fanout families stay on HoloMQ.
-  evidence.force_holomq_process_local_fanout = true;
-  return detail::compile_with_runtime_evidence(graph, std::move(options), std::move(evidence));
+    Graph& graph, CompileOptions options, const ProcessLocalFanoutExperiment experiment) {
+  return compile_with_process_local_delivery(
+      graph, std::move(options), ProcessLocalDeliveryControls::fanout_experiment_arm(experiment));
 }
 
 }  // namespace holoscan

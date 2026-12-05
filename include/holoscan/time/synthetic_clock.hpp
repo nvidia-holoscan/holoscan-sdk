@@ -37,7 +37,7 @@ class SyntheticClockTestAccess;
  */
 class HOLOSCAN_CORE_EXPORT SyntheticClock final : public Clock {
  public:
-  HOLOSCAN_CORE_EXPORT explicit SyntheticClock(int64_t initial_timestamp_ns = 0);
+  explicit SyntheticClock(int64_t initial_timestamp_ns = 0);
   ~SyntheticClock() override;
 
   [[nodiscard]] double time() const override;
@@ -46,17 +46,17 @@ class HOLOSCAN_CORE_EXPORT SyntheticClock final : public Clock {
   [[nodiscard]] expected<void, Error> sleep_until(int64_t target_time_ns) override;
 
   /// @brief Advance the clock to an absolute timestamp (nanoseconds), waking any sleepers.
-  HOLOSCAN_CORE_EXPORT void advance_to(int64_t target_time_ns);
+  void advance_to(int64_t target_time_ns);
 
   /// @brief Advance the clock by a delta (nanoseconds), waking any sleepers.
-  HOLOSCAN_CORE_EXPORT void advance_by(int64_t delta_ns);
-  HOLOSCAN_CORE_EXPORT void advance_by(std::chrono::nanoseconds delta);
+  void advance_by(int64_t delta_ns);
+  void advance_by(std::chrono::nanoseconds delta);
 
   /// @brief Stop the clock and release every blocked sleeper. Sleepers that have not yet reached
   /// their target time return an `ErrorCode::kClosed` error. This blocks until all woken sleepers
   /// have left their wait, so the clock's synchronization primitives can be torn down safely. The
   /// destructor calls this. Idempotent.
-  HOLOSCAN_CORE_EXPORT void stop();
+  void stop();
 
  private:
   mutable std::mutex mutex_;

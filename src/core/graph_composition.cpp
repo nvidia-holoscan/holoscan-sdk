@@ -676,6 +676,7 @@ graph_register_embedded(  // NOLINT(readability-function-cognitive-complexity)
         .operator_host = source.operator_host,
         .serialization_domain = source.serialization_domain,
         .cuda_graph_capture_eligible = source.cuda_graph_capture_eligible,
+        .resources = source.resources,
     });
     parent->vertex_adjacency_.emplace_back();
     parent->cycle_visit_marks_.push_back(0U);
@@ -724,6 +725,8 @@ graph_register_embedded(  // NOLINT(readability-function-cognitive-complexity)
         .vertex = vertex_ids.at(child_state->operators_[index].vertex.value),
         .factory = child_state->operators_[index].factory->clone(),
         .parameter_input_evidence = child_state->operators_[index].parameter_input_evidence,
+        .authoring_registration = child_state->operators_[index].handle_identity,
+        .resource_bindings = child_state->operators_[index].resource_bindings,
     });
     GraphMutationRollback::checkpoint(*parent);
   }
@@ -734,6 +737,8 @@ graph_register_embedded(  // NOLINT(readability-function-cognitive-complexity)
         .vertex = vertex_ids.at(mapping.vertex.value),
         .factory = mapping.factory->clone(),
         .parameter_input_evidence = mapping.parameter_input_evidence,
+        .authoring_registration = mapping.authoring_registration,
+        .resource_bindings = mapping.resource_bindings,
     });
     GraphMutationRollback::checkpoint(*parent);
   }

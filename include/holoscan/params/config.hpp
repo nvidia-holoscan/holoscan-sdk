@@ -207,11 +207,12 @@ struct ParamConfigFieldBridge<ParamFieldBuilder<ParamsT, MemberPtr>> {
 template <typename ParamsT, bool Required, typename... Builders, std::size_t... Indices>
 [[nodiscard]] constexpr auto make_param_schema_codec_fields(
     std::type_identity<std::tuple<Builders...>>, std::index_sequence<Indices...>) noexcept {
-  constexpr const auto& schema = holoscan::detail::kParamSchema<ParamsT>;
-  static_assert((ParamConfigFieldBridge<Builders>::matches(schema.fields[Indices]) && ...),
+  static_assert((ParamConfigFieldBridge<Builders>::matches(
+                     ::holoscan::detail::kParamSchema<ParamsT>.fields[Indices]) &&
+                 ...),
                 "Schema-derived object codec internal schema field order mismatch");
   return std::tuple{ParamConfigFieldBridge<Builders>::template object_field<Required>(
-      schema.fields[Indices].canonical_name)...};
+      ::holoscan::detail::kParamSchema<ParamsT>.fields[Indices].canonical_name)...};
 }
 
 [[nodiscard]] inline config::ConfigError param_schema_codec_error(config::ConfigErrorCode code,
@@ -298,7 +299,7 @@ param_schema_config_routes(const SchemaT& schema, bool include_aliases,
                                                        const ParamPath& right) noexcept {
   const auto left_segments = left.segments();
   const auto right_segments = right.segments();
-  const std::size_t common_size = std::min(left_segments.size(), right_segments.size());
+  const std::size_t common_size = (std::min)(left_segments.size(), right_segments.size());
   return std::ranges::equal(left_segments.first(common_size), right_segments.first(common_size));
 }
 
@@ -439,9 +440,9 @@ template <typename SchemaT>
     config::ConfigValue& root, std::vector<std::vector<std::string>>& existing_paths,
     std::span<const std::string> path, config::ConfigValue value, std::string_view context_path) {
   for (const auto& existing : existing_paths) {
-    const std::size_t common = std::min(existing.size(), path.size());
+    const std::size_t common = (std::min)(existing.size(), path.size());
     if (std::ranges::equal(std::span{existing}.first(common), path.first(common)) &&
-        common == std::min(existing.size(), path.size())) {
+        common == (std::min)(existing.size(), path.size())) {
       return tl::make_unexpected(param_schema_codec_error(
           config::ConfigErrorCode::kCodecFailure, "parameter schema paths overlap", context_path));
     }

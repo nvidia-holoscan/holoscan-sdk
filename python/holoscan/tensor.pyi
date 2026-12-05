@@ -4,7 +4,7 @@
 
 """Tensor protocol and conversion support types."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import enum
 from typing import Self
 
@@ -25,6 +25,17 @@ class TensorProjection:
 
     def __repr__(self) -> str: ...
 
+
+class TensorAxisLayout(enum.Enum):
+    HW = 0
+
+    HWC = 1
+
+    CHW = 2
+
+    NHWC = 3
+
+    NCHW = 4
 
 class ByteSpanExpression:
     """Immutable compile-time Tensor byte-span expression."""
@@ -55,11 +66,28 @@ class DLDataType:
     """
     A DLPack data type: a scalar type ``code``, a ``bits`` width, and a ``lanes`` count.
 
+    Most code spells an element type by name instead. Tensor declarations accept a name such as
+    ``"uint8"``, a constant such as ``holoscan.tensor.uint8``, a NumPy dtype, or a ``DLDataType``;
+    ``DLDataType.from_name("uint8")`` and ``dtype.name`` convert between the two spellings.
+    Treat the module constants as constants: their fields are mutable like any ``DLDataType``.
+
     See the DLPack documentation:
     https://dmlc.github.io/dlpack/latest/c_api.html#_CPPv410DLDataType
     """
 
-    def __init__(self, code: int, bits: int, lanes: int) -> None: ...
+    def __init__(self, code: int, bits: int, lanes: int = 1) -> None: ...
+
+    @staticmethod
+    def from_name(name: str) -> DLDataType:
+        """
+        Return the element type a NumPy-style name spells, such as ``"uint8"`` or ``"float32"``.
+
+        Raises
+        ------
+        ValueError
+            For a name that is not ``bool``, a signed or unsigned 8- to 64-bit integer, ``float16``,
+            ``float32``, ``float64``, ``bfloat16``, ``complex64``, or ``complex128``.
+        """
 
     @property
     def code(self) -> int:
@@ -81,6 +109,12 @@ class DLDataType:
 
     @lanes.setter
     def lanes(self, arg: int, /) -> None: ...
+
+    @property
+    def name(self) -> str | None:
+        """
+        NumPy-style name of this element type, such as ``"uint8"``, or ``None`` when it has none.
+        """
 
     def __repr__(self) -> str: ...
 
@@ -125,6 +159,20 @@ class DLDataTypeCode(enum.IntEnum):
     DLFLOAT6_E3M2FN = 16
 
     DLFLOAT4_E2M1FN = 17
+
+    INT = 0
+
+    UINT = 1
+
+    FLOAT = 2
+
+    OPAQUE_HANDLE = 3
+
+    BFLOAT = 4
+
+    COMPLEX = 5
+
+    BOOL = 6
 
 class DLDevice:
     """
@@ -229,10 +277,40 @@ class MemoryKindExpressionInvalidReason(enum.Enum):
     MAPPING_TARGET_INVALID = 5
     UNEXPECTED_MAPPING = 6
 
+class TensorFact(enum.Flag):
+    MEMORY_KIND = 1
+
+    DTYPE = 2
+
+    RANK = 4
+
+    STRIDES = 8
+
+    BOUNDS = 16
+
+    AXIS_LAYOUT = 32
+
+class TensorAlternative:
+    """One complete Tensor form a port accepts or may emit; a spec's alternatives form a union."""
+
+    def __init__(self, *, memory_kind: MemoryKind | None = None, dtype: DLDataType | object | None = None, rank: int | None = None, strides: TensorStridePolicy | None = None, ranks: Sequence[int] | None = None, dtypes: Sequence[DLDataType | object] | None = None, bounds: TensorBounds | None = None, axis_layout: TensorAxisLayout | None = None) -> None: ...
+
+    @property
+    def representation(self) -> TensorRepresentation: ...
+
+    @property
+    def ranks(self) -> tuple[int, ...]: ...
+
+    @property
+    def dtypes(self) -> tuple[DLDataType, ...]: ...
+
+    @property
+    def bounds(self) -> TensorBounds | None: ...
+
 class InputSpec:
     """Tensor input representation, bounds, and conversion requirements."""
 
-    def __init__(self, *, memory_kind: MemoryKind | None = None, dtype: DLDataType | object | None = None, rank: int | None = None, strides: TensorStridePolicy | None = None, bounds: TensorBounds | None = None, memory_conversion: MemoryConversionPolicy | None = None) -> None: ...
+    def __init__(self, *, memory_kind: MemoryKind | None = None, dtype: DLDataType | object | None = None, rank: int | None = None, strides: TensorStridePolicy | None = None, bounds: TensorBounds | None = None, memory_conversion: MemoryConversionPolicy | None = None, alternatives: Sequence[TensorAlternative] | None = None, ranks: Sequence[int] | None = None, dtypes: Sequence[DLDataType | object] | None = None, axis_layout: TensorAxisLayout | None = None) -> None: ...
 
     @property
     def representation(self) -> TensorRepresentation: ...
@@ -243,6 +321,15 @@ class InputSpec:
     @property
     def memory_conversion(self) -> MemoryConversionPolicy | None: ...
 
+    @property
+    def alternatives(self) -> list[TensorAlternative]: ...
+    @property
+    def ranks(self) -> tuple[int, ...]: ...
+
+    @property
+    def dtypes(self) -> tuple[DLDataType, ...]: ...
+
+
 class OutputStorage(enum.Enum):
     PASS_THROUGH = 0
 
@@ -251,7 +338,18 @@ class OutputStorage(enum.Enum):
 class OutputSpec:
     """Tensor output representation, bounds, storage, and transfer policy."""
 
-    def __init__(self, *, storage: OutputStorage | str = 'pass_through', memory_kind: MemoryKind | None = None, dtype: DLDataType | object | None = None, rank: int | None = None, strides: TensorStridePolicy | None = None, bounds: TensorBounds | None = None, transfer: TensorTransferPolicy | None = None) -> None: ...
+    @staticmethod
+    def bounded_shape(shape: Iterable[int], *, dtype: DLDataType | object, memory_kind: MemoryKind) -> OutputSpec:
+        """Own a contiguous maximum shape; smaller extents of the same rank are accepted.
+
+        Consumers are proved against the shape. Explicit memory_kind selects storage,
+        independently of graph device placement. Shapes are validated at port registration.
+        """
+
+    @property
+    def max_shape(self) -> tuple[int, ...] | None: ...
+
+    def __init__(self, *, storage: OutputStorage | str = 'pass_through', memory_kind: MemoryKind | None = None, dtype: DLDataType | object | None = None, rank: int | None = None, strides: TensorStridePolicy | None = None, bounds: TensorBounds | None = None, transfer: TensorTransferPolicy | None = None, alternatives: Sequence[TensorAlternative] | None = None, ranks: Sequence[int] | None = None, dtypes: Sequence[DLDataType | object] | None = None, axis_layout: TensorAxisLayout | None = None) -> None: ...
 
     @property
     def storage(self) -> OutputStorage: ...
@@ -264,6 +362,15 @@ class OutputSpec:
 
     @property
     def transfer(self) -> TensorTransferPolicy | None: ...
+
+    @property
+    def alternatives(self) -> list[TensorAlternative]: ...
+    @property
+    def ranks(self) -> tuple[int, ...]: ...
+
+    @property
+    def dtypes(self) -> tuple[DLDataType, ...]: ...
+
 
 class TensorLoan:
     """Single-use context manager for one provider-backed writable Tensor output."""
@@ -368,7 +475,7 @@ class TensorRepresentation:
     Required memory, data-type, rank, and stride facts for a Tensor boundary.
     """
 
-    def __init__(self, *, memory_kind: MemoryKind | None = None, dtype: DLDataType | None = None, rank: int | None = None, strides: TensorStridePolicy | None = None) -> None: ...
+    def __init__(self, *, memory_kind: MemoryKind | None = None, dtype: DLDataType | object | None = None, rank: int | None = None, strides: TensorStridePolicy | None = None, axis_layout: TensorAxisLayout | None = None) -> None: ...
 
     @property
     def memory_kind(self) -> MemoryKind | None: ...
@@ -380,7 +487,7 @@ class TensorRepresentation:
     def dtype(self) -> DLDataType | None: ...
 
     @dtype.setter
-    def dtype(self, arg: DLDataType | None, /) -> None: ...
+    def dtype(self, arg: DLDataType | object | None, /) -> None: ...
 
     @property
     def rank(self) -> int | None: ...
@@ -393,6 +500,12 @@ class TensorRepresentation:
 
     @strides.setter
     def strides(self, arg: TensorStridePolicy | None, /) -> None: ...
+
+    @property
+    def axis_layout(self) -> TensorAxisLayout | None: ...
+
+    @axis_layout.setter
+    def axis_layout(self, arg: TensorAxisLayout | None, /) -> None: ...
 
 class TensorStridePolicy(enum.Enum):
     CONTIGUOUS_ONLY = 0
@@ -442,4 +555,34 @@ def parameter_memory_kind(parameter: holoscan.Param[bool], mapping: Mapping[bool
 
 def input_max_byte_span(input: holoscan.OperatorPort) -> ByteSpanExpression: ...
 
-__all__: list[str] = ['ByteSpanExpression', 'ByteSpanExpressionInvalidReason', 'DLDataType', 'DLDataTypeCode', 'DLDevice', 'DLDeviceType', 'InputSpec', 'InterfaceTensorEmitPolicy', 'LoanRequest', 'MemoryConversionPolicy', 'MemoryKind', 'MemoryKindExpression', 'MemoryKindExpressionInvalidReason', 'OutputSpec', 'OutputStorage', 'TensorBoundaryContract', 'TensorBounds', 'TensorLoan', 'TensorProjection', 'TensorRepresentation', 'TensorSchemaLoan', 'TensorStridePolicy', 'TensorTransferPolicy', 'byte_span', 'input_max_byte_span', 'is_tensor_like', 'parameter_byte_span', 'parameter_contiguous_byte_span', 'parameter_memory_kind']
+bool_: DLDataType = ...
+
+uint8: DLDataType = ...
+
+int8: DLDataType = ...
+
+uint16: DLDataType = ...
+
+int16: DLDataType = ...
+
+uint32: DLDataType = ...
+
+int32: DLDataType = ...
+
+uint64: DLDataType = ...
+
+int64: DLDataType = ...
+
+float16: DLDataType = ...
+
+float32: DLDataType = ...
+
+float64: DLDataType = ...
+
+bfloat16: DLDataType = ...
+
+complex64: DLDataType = ...
+
+complex128: DLDataType = ...
+
+__all__: list[str] = ['ByteSpanExpression', 'ByteSpanExpressionInvalidReason', 'DLDataType', 'DLDataTypeCode', 'DLDevice', 'DLDeviceType', 'InputSpec', 'InterfaceTensorEmitPolicy', 'LoanRequest', 'MemoryConversionPolicy', 'MemoryKind', 'MemoryKindExpression', 'MemoryKindExpressionInvalidReason', 'OutputSpec', 'OutputStorage', 'TensorAlternative', 'TensorAxisLayout', 'TensorBoundaryContract', 'TensorBounds', 'TensorFact', 'TensorLoan', 'TensorProjection', 'TensorRepresentation', 'TensorSchemaLoan', 'TensorStridePolicy', 'TensorTransferPolicy', 'bfloat16', 'bool_', 'byte_span', 'complex128', 'complex64', 'float16', 'float32', 'float64', 'input_max_byte_span', 'int16', 'int32', 'int64', 'int8', 'is_tensor_like', 'parameter_byte_span', 'parameter_contiguous_byte_span', 'parameter_memory_kind', 'uint16', 'uint32', 'uint64', 'uint8']

@@ -69,9 +69,22 @@ if("holoscan-testing" IN_LIST CPACK_COMPONENTS_ALL
     message(FATAL_ERROR "holoscan-testing must belong to the core package group")
 endif()
 
+# Target-derived expectations keep optional/non-Linux configurations honest while checking that
+# every configured readiness example has an opt-in component.
+if(HOLOSCAN_EXPECT_ESSENTIAL_EXAMPLES
+        AND NOT "holoscan-essential-examples" IN_LIST CPACK_HOLOSCAN_EXAMPLE_COMPONENTS)
+    message(FATAL_ERROR "Configured Essential examples require holoscan-essential-examples")
+endif()
+if(HOLOSCAN_EXPECT_RDMA_READINESS_EXAMPLES
+        AND NOT "holoscan-rdma-readiness-examples" IN_LIST CPACK_HOLOSCAN_EXAMPLE_COMPONENTS)
+    message(FATAL_ERROR "Configured RDMA readiness examples require holoscan-rdma-readiness-examples")
+endif()
+
 # Opt-in example components must split into the same package groups as their modules.
 foreach(component IN LISTS CPACK_HOLOSCAN_EXAMPLE_COMPONENTS)
-    if(component MATCHES "^holoscan-(vision|inference|visualization)-examples$")
+    if(component STREQUAL "holoscan-rdma-readiness-examples")
+        set(expected_group rdma_readiness)
+    elseif(component MATCHES "^holoscan-(essential|vision|inference|visualization)-examples$")
         set(expected_group "${CMAKE_MATCH_1}")
     else()
         set(expected_group core)
@@ -81,6 +94,62 @@ foreach(component IN LISTS CPACK_HOLOSCAN_EXAMPLE_COMPONENTS)
         message(FATAL_ERROR "${component} must belong to the ${expected_group} package group")
     endif()
 endforeach()
+
+# A grouped archive needs one owner for the schema root stub. The selected component set, after
+# generator filtering, must control that install-time choice on every CPack invocation.
+function(assert_schema_root_selection expected)
+    set(expected_variables
+        "UNRELATED_OPTION=keep"
+        "_HOLOSCAN_CPACK_SCHEMA_ROOT_SENSOR_EXTRA=preserve"
+        "_HOLOSCAN_CPACK_SCHEMA_ROOT_SENSOR=${expected}")
+    if(NOT "${CPACK_CUSTOM_INSTALL_VARIABLES}" STREQUAL "${expected_variables}")
+        message(FATAL_ERROR
+            "Schema root composition must select ${expected} and preserve unrelated variables: "
+            "${CPACK_CUSTOM_INSTALL_VARIABLES}")
+    endif()
+endfunction()
+
+function(check_schema_root_selection generator expected)
+    set(CPACK_COMPONENTS_ALL ${ARGN})
+    set(CPACK_GENERATOR "${generator}")
+    set(HOLOSCAN_CPACK_INCLUDE_EXAMPLES OFF)
+    set(CPACK_CUSTOM_INSTALL_VARIABLES
+        "UNRELATED_OPTION=keep"
+        "_HOLOSCAN_CPACK_SCHEMA_ROOT_SENSOR=ON"
+        "_HOLOSCAN_CPACK_SCHEMA_ROOT_SENSOR_EXTRA=preserve"
+        "_HOLOSCAN_CPACK_SCHEMA_ROOT_SENSOR=OFF")
+    include("${CPACK_PROJECT_CONFIG_FILE}")
+    assert_schema_root_selection("${expected}")
+    # Reusing the script in the same process must replace its own value, not accumulate it.
+    include("${CPACK_PROJECT_CONFIG_FILE}")
+    assert_schema_root_selection("${expected}")
+endfunction()
+
+check_schema_root_selection(TGZ ON holoscan-python_libs holoscan-sensor-io-python_libs)
+check_schema_root_selection(TGZ OFF holoscan-python_libs)
+check_schema_root_selection(TGZ OFF holoscan-sensor-io-python_libs)
+check_schema_root_selection(TGZ OFF holoscan-core)
+check_schema_root_selection(DEB OFF holoscan-python_libs holoscan-sensor-io-python_libs)
+
+function(check_schema_root_generator_switch)
+    set(HOLOSCAN_CPACK_INCLUDE_EXAMPLES OFF)
+    set(CPACK_CUSTOM_INSTALL_VARIABLES
+        "UNRELATED_OPTION=keep" "_HOLOSCAN_CPACK_SCHEMA_ROOT_SENSOR_EXTRA=preserve")
+    set(CPACK_COMPONENTS_ALL holoscan-python_libs holoscan-sensor-io-python_libs)
+    set(CPACK_GENERATOR TGZ)
+    include("${CPACK_PROJECT_CONFIG_FILE}")
+    assert_schema_root_selection(ON)
+    set(CPACK_GENERATOR DEB)
+    include("${CPACK_PROJECT_CONFIG_FILE}")
+    assert_schema_root_selection(OFF)
+    set(CPACK_GENERATOR TGZ)
+    include("${CPACK_PROJECT_CONFIG_FILE}")
+    assert_schema_root_selection(OFF)
+    set(CPACK_COMPONENTS_ALL holoscan-python_libs holoscan-sensor-io-python_libs)
+    include("${CPACK_PROJECT_CONFIG_FILE}")
+    assert_schema_root_selection(ON)
+endfunction()
+check_schema_root_generator_switch()
 
 set(CPACK_GENERATOR DEB)
 include("${CPACK_PROJECT_CONFIG_FILE}")
@@ -93,7 +162,7 @@ endif()
 if(NOT CPACK_ARCHIVE_COMPONENT_INSTALL)
     message(FATAL_ERROR "Granular archive component packaging must be enabled")
 endif()
-foreach(group IN ITEMS CORE VISION INFERENCE VISUALIZATION)
+foreach(group IN ITEMS CORE ESSENTIAL RDMA_READINESS VISION INFERENCE VISUALIZATION)
     if(NOT DEFINED CPACK_ARCHIVE_${group}_FILE_NAME
             OR "${CPACK_ARCHIVE_${group}_FILE_NAME}" STREQUAL "")
         message(FATAL_ERROR "Granular archive name is missing for ${group}")

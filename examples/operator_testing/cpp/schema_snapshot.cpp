@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <holoscan/core/tensor_dtype.hpp>
 #include <holoscan/memory/tensor_storage.hpp>
 #include <holoscan/memory/unbounded_allocator.hpp>
 #include <holoscan/testing/operator_test_harness.hpp>
@@ -26,7 +27,7 @@ class PairedFrameOp final : public holoscan::Operator<> {
         .tensor_fields(std::array{Fields::first, Fields::second},
                        holoscan::TensorOutputSpec{
                            .representation = {.memory_kind = holoscan::MemoryKind::kHost,
-                                              .dtype = DLDataType{kDLUInt, 8, 1},
+                                              .dtype = holoscan::dtype::kUInt8,
                                               .rank = 1U},
                            .bounds = holoscan::tensor_bounds(4U),
                            .storage = holoscan::TensorOutputStorage::kRuntimePool});
@@ -43,7 +44,7 @@ class PairedFrameOp final : public holoscan::Operator<> {
 std::shared_ptr<holoscan::Tensor> content(std::uint8_t first) {
   const std::array<std::int64_t, 1> shape{4};
   auto tensor = holoscan::make_tensor(shape,
-                                      DLDataType{kDLUInt, 8, 1},
+                                      holoscan::dtype::kUInt8,
                                       std::nullopt,
                                       holoscan::MemoryStorageType::kSystem,
                                       std::make_shared<holoscan::UnboundedAllocator>());

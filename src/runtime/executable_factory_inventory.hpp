@@ -36,20 +36,27 @@ class RuntimeChannelSessionBindTestControl;
 class RuntimeCudaExecutionTestControl;
 class RuntimeOperatorCompletionFinalEntryTestControl;
 class RuntimeLateReadinessDrainTestControl;
+class RuntimeCallbackFailureTestControl;
 class RuntimePreDispatchTestControl;
+class RuntimeContinuationScanTestControl;
+class RuntimeContinuationCapacityTestControl;
 class RuntimePhaseCounters;
 struct RuntimeFanoutTestControl;
 class RuntimeOperatorCompletionProgressSeedTestControl;
 class RuntimeStartupProgressFailureTestControl;
+class RuntimeResourceLifecycleTestControl;
 class RuntimeSupportThreadControl;
 class RuntimeTerminalSummarySink;
 class RuntimeTensorOutputTestControl;
 class RuntimeTerminationAdmissionTestControl;
 class RuntimeWaitTestControl;
+class RuntimeExternalWaitObserver;
 class RuntimeWindowTimeoutTestControl;
 class ExecutionLanePlacementAdapter;
 struct ParameterInputEvidenceState;
 struct ParameterTransactionState;
+struct ConditionDescriptor;
+struct ResourceDeclarationDescriptor;
 struct RuntimePortTypeOps;
 
 /// @brief Identify how one frozen lifecycle callback must be reconstructed.
@@ -88,6 +95,12 @@ struct ExecutableOperatorFactoryRecord {
   std::optional<std::size_t> root_operator_index;
   /// Authored enum identity is not portable payload identity and never enters the artifact.
   std::vector<ExecutableLocalEnumPortRecord> local_enum_ports;
+  /// Exact retained registration for cold attachment selection; never a prototype address.
+  std::shared_ptr<const void> authoring_registration;
+  /// Exact cold native member identity, without a prototype or a run-owned receiver.
+  std::shared_ptr<const ConditionDescriptor> condition_binding;
+  /// Authored native declaration identity; copied unchanged through embedded Graphs.
+  std::vector<std::shared_ptr<const ResourceDeclarationDescriptor>> resource_bindings;
 };
 
 /// @brief Retain one executable clock source outside serialized plan state.
@@ -135,13 +148,20 @@ struct ExecutableFactoryInventory {
   std::shared_ptr<RuntimePhaseCounters> phase_counters;
   /// Optional source-tree terminal-summary sink excluded from production plan identity.
   std::shared_ptr<RuntimeTerminalSummarySink> terminal_summary_sink;
+  std::shared_ptr<RuntimeExternalWaitObserver>
+      test_external_wait_observer;                            ///< Native wait evidence.
   std::shared_ptr<RuntimeWaitTestControl> test_wait_control;  ///< Source-tree wait interleaving.
   /// Source-tree-only deterministic managed-signal transaction fault control.
   std::shared_ptr<RuntimeManagedSignalTestControl> test_managed_signal_control;
   /// Source-tree-only one-shot barrier after candidate freeze and before Dispatcher selection.
   std::shared_ptr<RuntimePreDispatchTestControl> test_pre_dispatch_control;
+  /// Source-tree-only barrier before polling an opted-in continuation owner.
+  std::shared_ptr<RuntimeContinuationScanTestControl> test_continuation_scan_control;
+  std::shared_ptr<RuntimeContinuationCapacityTestControl> test_continuation_capacity_control;
   /// Source-tree-only one-shot barrier before the late readiness fallback drain.
   std::shared_ptr<RuntimeLateReadinessDrainTestControl> test_late_readiness_drain_control;
+  /// Source-tree-only accepted callback failure publication and observation control.
+  std::shared_ptr<RuntimeCallbackFailureTestControl> test_callback_failure_control;
   /// Source-tree-only direct Tensor fault and claim observer; absent in production plans.
   std::shared_ptr<RuntimeTensorOutputTestControl> test_tensor_output_control;
   /// Source-tree-only CUDA execution materialization fault control; absent in production plans.
@@ -168,6 +188,8 @@ struct ExecutableFactoryInventory {
       test_operator_completion_progress_seed;
   /// Source-tree-only startup fault injected after completion progress materializes.
   std::shared_ptr<RuntimeStartupProgressFailureTestControl> test_startup_progress_failure_control;
+  /// Source-tree-only cold resource-cleanup observer and post-lifecycle startup fault.
+  std::shared_ptr<RuntimeResourceLifecycleTestControl> test_resource_lifecycle_control;
   /// Source-tree-only one-shot Channel activation-retirement fault.
   bool test_fail_next_channel_activation_retirement{};
   /// Restrict that fault to the next retirement of an activation whose callback failed.

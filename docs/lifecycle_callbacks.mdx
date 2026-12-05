@@ -453,8 +453,13 @@ nothing that could submit or await lifecycle work itself:
   state view (startup, pre-restart teardown, restart forward, rollback,
   restore, or shutdown).
 - `ctx.resolve_clock(key)` → `expected<ClockRef, Error>` — resolve a declared
-  clock for this generation. Resolution is cold-only; no compute-time lookup is
-  installed.
+  clock for this generation. Call it from a forward stage (`kConfigure`
+  through `kStart`), for example to bind a sensor's capture clock in `kArm`,
+  and keep the returned `ClockRef` for the generation. The key is resolved in
+  the Graph that owns the operator. A call from `kStop` or `kRelease` returns
+  `kLifecycleInvalidCallingContext`, and a key the Graph does not declare
+  returns `kNotFound` with the clock and operator names in the message.
+  Resolution is cold-only; no compute-time lookup is installed.
 - `ctx.restart_target(ref)` → `expected<OperatorRef, Error>` — bind an
   already-authorized plan target to the current run generation. This resolves
   *identity* only; it does not submit a restart.
@@ -594,6 +599,18 @@ those byte or transport properties. During pre-restart teardown, use
 newly discovered candidate with that retained geometry only after the new
 Discover barrier; do not release a compatible larger pool merely because the
 new mode is smaller.
+
+## Bind Tensor facts at Discover
+
+An operator that learns its Tensor element type, rank, bounds, or axis layout
+only when it loads a model declares them with `lifecycle_tensor_facts()` on the
+output (or `lifecycle_tensor_requirement()` on an input) and binds them from its
+Discover callback with `ctx.bind_tensor_facts()` or
+`ctx.bind_tensor_requirement()`. The same Discover barrier that closes rate
+bindings checks every bound fact and every connection that waited for one, and
+fails startup before allocation when one does not hold. A restart that reruns
+Discover must bind the same facts. See
+[Tensors in depth](/holoscan/sdk-user-guide/data-and-payloads/tensors-in-depth#bind-facts-when-a-model-loads).
 
 ## Ordering across operators
 

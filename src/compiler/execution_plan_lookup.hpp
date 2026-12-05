@@ -239,6 +239,12 @@ find_process_local_channel_publisher_by_service_id(const ExecutionPlanState& pla
 [[nodiscard]] const ReadinessPlanRecord* find_readiness_by_owner(const ExecutionPlanState& plan,
                                                                  VertexId owner) noexcept;
 
+/// Find the unique referenced readiness source for one Operator, ignoring cold unused declarations.
+/// Return nullptr when absent or ambiguous; execution must not choose a source by declaration
+/// order.
+[[nodiscard]] const ReadinessPlanRecord* find_referenced_readiness_by_owner(
+    const ExecutionPlanState& plan, VertexId owner) noexcept;
+
 /// Find a temporal trigger by the exact \c TemporalTriggerPlanRecord::owner.id key.
 ///
 /// The accepted final plan must already have been validated to contain at most one temporal

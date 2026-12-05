@@ -5,27 +5,18 @@ navigation:
       - page: Overview
         path: ../overview.mdx
         slug: overview
-      - page: Holoscan 5.0 Highlights
+      - link: ✨ For agents
+        href: /holoscan/sdk-user-guide/resources/ai-coding-agents
+        target: _self
+      - page: Holoscan 5 Highlights
         path: ../holoscan_5_highlights.mdx
         slug: highlights
-      - page: Relevant Technologies
+      - page: Architecture and Technologies
         path: ../relevant_technologies.mdx
         slug: relevant-technologies
-      - page: API Stability
-        path: ../api_stability.mdx
-        slug: api-stability
-      - page: HoloMQ ABI and Exports
-        path: ../holomq_abi_and_exports.mdx
-        slug: holomq-abi-and-exports
-      - page: Schema and Artifact Versions
-        path: ../schema_versioning.mdx
-        slug: schema-and-artifact-versions
-      - page: Migrating from Holoscan SDK 4.x
-        path: ../migrating_from_4x.mdx
-        slug: migrating-from-4x
-      - page: Migrating Python from Holoscan SDK 4.x
-        path: ../migrating_python_from_4x.mdx
-        slug: migrating-python-from-4x
+      - page: Moving from 5.0 to 5.1
+        path: ../migrating_from_50.mdx
+        slug: migrating-from-50
 
   - section: Setup
     slug: setup
@@ -33,14 +24,11 @@ navigation:
       - page: SDK Installation
         path: ../sdk_installation.mdx
         slug: sdk-installation
-      - section: Additional Setup
+      - section: Platform Setup Tips
         path: ../additional_setup.mdx
         slug: additional-setup
         collapsed: true
         contents:
-          - page: Enabling GPUDirect RDMA
-            path: ../set_up_gpudirect_rdma.mdx
-            slug: gpudirect-rdma
           - page: Enable G-SYNC
             path: ../enable_gsync.mdx
             slug: gsync
@@ -50,9 +38,6 @@ navigation:
           - page: Enable exclusive display
             path: ../enable_exclusive_display.mdx
             slug: exclusive-display
-          - page: Use iGPU with dGPU
-            path: ../use_igpu_with_dgpu.mdx
-            slug: igpu-dgpu
           - page: Optimizing JetPack
             path: ../optimize_jetpack.mdx
             slug: jetpack
@@ -103,6 +88,22 @@ navigation:
         path: ../tensors_101.mdx
         slug: tensors-101
 
+  # Group the sidebar while preserving the established Introduction page URLs.
+  - section: Migrating from 4.x
+    slug: migrating-from-4x
+    skip-slug: true
+    collapsed: true
+    contents:
+      - page: Shared Concepts and C++ Examples
+        path: ../migrating_from_4x.mdx
+        slug: introduction/migrating-from-4x
+      - page: Python Migration
+        path: ../migrating_python_from_4x.mdx
+        slug: introduction/migrating-python-from-4x
+      - page: Holoviz Migration
+        path: ../migrating_holoviz_from_4x.mdx
+        slug: introduction/migrating-holoviz-from-4x
+
   - section: Python
     slug: python
     path: ../python_overview.mdx
@@ -141,6 +142,9 @@ navigation:
       - page: Temporal Contracts
         path: ../temporal_contracts.mdx
         slug: temporal-contracts
+      - page: External Readiness
+        path: ../external_readiness.mdx
+        slug: external-readiness
       - page: Parameter Schemas in Depth
         path: ../parameter_schemas.mdx
         slug: parameter-schemas
@@ -171,9 +175,13 @@ navigation:
       - page: Inference
         path: ../holoscan_inference.mdx
         slug: inference
-      - page: Vision
+      - section: Vision
         path: ../holoscan_vision.mdx
         slug: vision
+        contents:
+          - page: Pixel and Color Conversion
+            path: ../pixel_color_conversion.mdx
+            slug: pixel-color-conversion
       - page: Visualization
         path: ../holoscan_visualization.mdx
         slug: visualization
@@ -262,6 +270,22 @@ navigation:
         path: ../examples/external_clients.mdx
         slug: external-clients
 
+  # Group the sidebar while preserving the established Introduction page URLs.
+  - section: Compatibility and Versioning
+    slug: compatibility-and-versioning
+    skip-slug: true
+    collapsed: true
+    contents:
+      - page: API Stability
+        path: ../api_stability.mdx
+        slug: introduction/api-stability
+      - page: Schema and Artifact Versions
+        path: ../schema_versioning.mdx
+        slug: introduction/schema-and-artifact-versions
+      - page: HoloMQ ABI and Exports
+        path: ../holomq_abi_and_exports.mdx
+        slug: introduction/holomq-abi-and-exports
+
 # holoscan-tokenless-api-navigation:begin
   - section: API reference
     slug: api-reference
@@ -283,6 +307,9 @@ navigation:
       - page: Plan Tooling & CI
         path: ../plan_tooling.mdx
         slug: plan-tooling
+      - page: Cooperative Continuation
+        path: ../cooperative_continuation.mdx
+        slug: cooperative-continuation
       - page: Lifecycle and Restart in Depth
         path: ../lifecycle_in_depth.mdx
         slug: lifecycle-in-depth
@@ -320,6 +347,9 @@ navigation:
       - page: FAQ
         path: ../hsdk_faq.mdx
         slug: faq
+      - page: Support and Contributing
+        path: ../support_and_contributing.mdx
+        slug: support-and-contributing
       - page: Glossary
         path: ../glossary.mdx
         slug: glossary

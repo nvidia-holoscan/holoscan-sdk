@@ -248,9 +248,17 @@ void emit_lifecycle_log_noexcept(LifecycleLogSink sink, void* state,
     const LifecycleStageGraph& graph, const std::vector<LifecycleCallbackBinding>& bindings,
     LifecycleKernelState& state) noexcept;
 
+// Runtime-owned attempts can precede the kernel's first completed Allocate. Finish their
+// rollback in the caller context before any old-generation factory or callback is restored.
+struct LifecycleRestartCleanup {
+  void* state{};
+  LifecycleExecutionFailure (*before_restore)(void*, const LifecycleExecutionFailure&) noexcept {};
+};
+
 [[nodiscard]] LifecycleExecutionResult execute_lifecycle_restart(
     const LifecycleStageGraph& graph, const std::vector<LifecycleCallbackBinding>& bindings,
-    LifecycleStage requested_stage, LifecycleKernelState& state) noexcept;
+    LifecycleStage requested_stage, LifecycleKernelState& state,
+    LifecycleRestartCleanup cleanup = {}) noexcept;
 
 [[nodiscard]] LifecycleExecutionResult execute_lifecycle_shutdown(
     const LifecycleStageGraph& graph, const std::vector<LifecycleCallbackBinding>& bindings,

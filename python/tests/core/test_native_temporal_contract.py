@@ -18,6 +18,9 @@ COUNTER = "holoscan.test.CounterSource"
 
 
 # REQ: PY-OP-011
+
+
+# REQ: PY-OP-019
 def test_max_start_delay_removes_legacy_names_and_preserves_reason_value():
     contract = hs.Contract()
     assert contract.max_start_delay(timedelta(milliseconds=2)) is contract
@@ -350,6 +353,7 @@ def test_contract_callback_exception_reaches_runtime_diagnostic():
 # REQ: PY-OP-005
 # REQ: PY-OP-010
 # REQ: PY-OP-011
+# REQ: PY-OP-019
 def test_temporal_vocabulary_uses_explicit_duration_values():
     # Key setup: Construct every fieldless value plus representative bounded temporal values.
     assert isinstance(hs.OnAnyInput(), hs.OnAnyInput)

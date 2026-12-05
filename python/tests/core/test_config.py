@@ -108,6 +108,10 @@ def test_yaml_and_json_load_to_the_same_semantic_document(tmp_path):
     assert json_document.semantic_digest.startswith("sha256:")
     assert json_document.source.digest.startswith("sha256:")
     assert json_document.source.byte_size == paths[0].stat().st_size
+    assert repr(json_document.source) == (
+        f"<config.RawSourceDigest digest='{json_document.source.digest}' "
+        f"byte_size={json_document.source.byte_size}>"
+    )
     assert json_document.base_source is None
     assert "semantic_digest='sha256:" in repr(json_document)
 
@@ -174,6 +178,15 @@ def test_sparse_config_patch_attaches_to_graph_with_provenance(tmp_path):
     assert all(field.target_operator_path == "detector" for field in fields)
     assert all(field.document.semantic_digest == document.semantic_digest for field in fields)
     assert all(field.document.source.digest == document.source.digest for field in fields)
+    for field in fields:
+        assert repr(field) == (
+            f"<params.ConfigFieldProvenance '{field.source_path}' "
+            f"-> '{field.target_operator_path}'>"
+        )
+        assert repr(field.document) == (
+            f"<params.ConfigDocumentProvenance semantic_digest='{document.semantic_digest}'>"
+        )
+        assert field.target_full_id.startswith("sha256:")
     with pytest.raises(TypeError):
         fields[0] = fields[0]
     assert "'detector' <- '/detector'" in repr(binding)

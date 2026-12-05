@@ -14,6 +14,7 @@ target_link_libraries(contract_on_clock PRIVATE holoscan::core)
 holoscan_configure_example_install(contract_on_clock)
 
 if(BUILD_TESTING)
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     add_test(NAME EXAMPLE_CPP_CONTRACT_ON_CLOCK_TEST COMMAND contract_on_clock)
     set_tests_properties(EXAMPLE_CPP_CONTRACT_ON_CLOCK_TEST

@@ -1,76 +1,81 @@
-AI coding assistants — whether an inline autocomplete model or a fully
-autonomous agent iterating in a terminal — work best against APIs that are
-declarative, statically typed, and honest about failure. The Holoscan SDK 5.x
-API was not designed *for* agents, but the same properties that make it
-predictable for human engineers make it unusually agent-friendly. This page
-explains why, and gives practical tips for pointing an assistant at a
-Holoscan codebase.
+Holoscan SDK 5.x gives coding assistants explicit graph declarations,
+typed interfaces, and structured plan diagnostics to inspect. An assistant
+can use these alongside the matching source and documentation when building
+or changing an application. This page shows how to establish that context,
+scope a task, and distinguish plan admission from runtime verification.
+Use it with an assistant in an SDK source checkout or a downstream application.
 
 <Note title="You will learn">
   - Which properties of the 5.x API make it work well with AI coding assistants
-  - Why compile-time validation gives an agent a truthful iteration signal
-  - How to ground an agent with this guide, the C++ API reference, and the examples tree
+  - How to use plan diagnostics as an early validation step
+  - How to ground an agent in the selected release's guide, language API, and examples
+  - How to request one bounded task and check the reported result
   - How to find and install skills for the Holoscan SDK and Platform
 </Note>
 
-## Why the 5.x API suits coding assistants
-
-**Declarative structure.** An application is built in three explicit phases —
-compose, compile, run. An operator is three declarations: `setup()` describes
-structure, `contract()` describes time, and `compute()` does the work. There
-is no hidden global state an agent has to discover by running the program;
-the graph, the ports, the parameters, and the temporal contracts are all
-spelled out in code the agent can read.
-
-**Statically typed, enumerable surfaces.** Ports are `Input<T>` and
-`Output<T>`; connections are made with `add_flow()`, which type-checks the
-endpoints. Parameters are declared through typed schemas. Payload kinds are a
-closed set. When the surface area of an API is enumerable — a finite set of
-headers, a finite set of error codes, a finite set of diagnostic identities —
-a model can hold an accurate picture of it and generate code that is right
-the first time far more often.
-
-**Errors as values.** Fallible operations return
-`holoscan::expected<T, Error>` rather than throwing from deep inside the
-runtime. Agents handle value-typed errors well: the failure path is visible
-in the function signature, so generated code that ignores it fails to compile
-under `[[nodiscard]]` rather than silently misbehaving. See
-[Errors as values](/holoscan/sdk-user-guide/getting-started/errors-as-values).
-
-**Compile-time validation is the feedback loop.** The single biggest win: a
-mis-wired graph, a type mismatch on a flow, or an unsatisfiable temporal
-contract is rejected by `compile()` — before anything runs. `compile()`
-returns an `ExecutionPlan` whose `diagnostics()` carry structured
-`Diagnostic` records with stable identities and severities, not free-form log
-prose. An agent iterating on a Holoscan application therefore gets a
-*truthful* signal: build the code, call `compile()`, read the diagnostics,
-fix, repeat. It never needs to launch hardware-attached pipelines to learn
-that its graph is wrong. See
-[Compile and check](/holoscan/sdk-user-guide/getting-started/compile-and-check)
-and [Understanding failures](/holoscan/sdk-user-guide/debugging-and-testing/understanding-failures).
-
-**Plans and diagnostics are machine-readable.** The compiled plan is an
-inspectable artifact — partitions, pools, capacities, and policy decisions
-are queryable data structures rather than opaque runtime behavior. Structured
-diagnostics with stable IDs mean an agent (or a script wrapped around one)
-can pattern-match on *which* rule fired instead of scraping message text that
-may change between releases. See
-[Plan tooling](/holoscan/sdk-user-guide/advanced/plan-tooling).
+For an application task, start with the
+[project and SDK context](#identify-the-checkout-and-installed-sdk).
+To set up your assistant, [install the relevant skills](#install-and-use-a-skill).
 
 ## Practical tips
 
+### Identify the checkout and installed SDK
+
+Start with the application's project instructions. Identify the installed
+SDK version. For downstream application work, use that application's
+instructions and build commands.
+
+When working from an SDK source checkout, follow that checkout's `AGENTS.md`
+and task-specific rules. For SDK source work, record the checkout's `VERSION`
+and source tag or commit. The
+[SDK instruction file](https://github.com/nvidia-holoscan/holoscan-sdk/blob/main/AGENTS.md)
+shows its location in the source tree; use the version in your selected checkout.
+
+Load the relevant instructions explicitly into the assistant's context.
+Select the matching documentation version. Inspect the installed headers or
+Python bindings for exact signatures. A development checkout and a published
+installation can expose different APIs; resolve a mismatch before adapting
+code. Use [API stability](/holoscan/sdk-user-guide/introduction/api-stability)
+to check the compatibility boundary for each capability.
+
+### Find documentation for the selected release
+
+When a matching SDK checkout is available, use its `docs/` directory first.
+The `docs/fern/index.yml` navigation maps topics to the authored `.mdx` pages.
+Read the relevant pages alongside their linked examples and source files.
+
+For hosted documentation, start with the
+[machine-readable index](https://docs.nvidia.com/holoscan/sdk-user-guide/llms.txt).
+It lists the available documentation versions. Select the version matching
+the installed SDK, then use that version's index to find Markdown pages.
+If the version is not listed,
+use the source at the selected SDK tag or commit. Development documentation
+can describe APIs or artifacts that a published release does not provide.
+
+Generated API pages under `docs/fern/generated/` are build output and can be
+absent from a source checkout. Verify signatures against that release's
+public headers and Python typing stubs when generated references are unavailable.
+
+If a task guide is incomplete, identify the missing instructions before
+proposing commands. Do not invent the missing procedure. If the assistant
+cannot inspect the project or run a
+check, request the relevant files or command output. Report that check as
+unrun until its result is available.
+
 ### Ground the agent in the right documents
 
-Point your assistant at two sources of truth before it writes any code:
+Point your assistant at the matching release's documentation before it writes
+code:
 
 - **This user guide**, especially
   [Core concepts](/holoscan/sdk-user-guide/getting-started/core-concepts) and
   the [Building operators](/holoscan/sdk-user-guide/building-operators/operator-anatomy)
   section, so it learns the compose → compile → run model and the
   setup/contract/compute split.
-- **The generated C++ API reference**
-  ([API reference](/holoscan/sdk-user-guide/api-reference/holoscan)) for exact
-  signatures. Models trained on earlier Holoscan releases will otherwise
+- **The generated language API reference**:
+  [C++](/holoscan/sdk-user-guide/api-reference/holoscan) or
+  [Python](/holoscan/sdk-user-guide/python/api-reference/holoscan) for exact
+  signatures. Models trained on earlier Holoscan releases may otherwise
   reproduce 4.x-era patterns that no longer exist in 5.x.
 
 <Warning>
@@ -83,21 +88,22 @@ Point your assistant at two sources of truth before it writes any code:
   correcting one symptom at a time.
 </Warning>
 
-### Use compile diagnostics as the iteration signal
+<Anchor id="use-compile-diagnostics-as-the-iteration-signal" />
 
-Structure the agent's loop around the compiler, not around runtime trial and
-error:
+### Use plan diagnostics as the iteration signal
+
+Use the project build followed by SDK plan admission for early feedback:
 
 ```text
-edit code → build → run compile() → read diagnostics → fix → repeat
+edit code → build → compose graph → call compile() → read diagnostics → fix → repeat
 ```
 
-Because `compile()` rejects invalid plans deterministically and cheaply, this
-loop is fast, requires no cameras or sensors attached, and never gives the
-agent a false "it works" signal from a run that happened to avoid the broken
-path. Only once the plan compiles cleanly should the agent move on to
-runtime testing (see
-[Testing](/holoscan/sdk-user-guide/debugging-and-testing/testing)).
+Plan admission checks the graph and supplied deployment choices without
+opening devices or acquiring runtime resources. Require an admitted plan,
+inspect its warnings, then move on to runtime testing. A successful admission
+check establishes that gate only; tests must still exercise the application's
+outputs, failure paths, and target hardware. See
+[Testing](/holoscan/sdk-user-guide/debugging-and-testing/testing).
 
 <Tip>
   Ask the agent to treat any `Diagnostic` with severity `kError` as a hard
@@ -105,6 +111,30 @@ runtime testing (see
   reporting what it fixed. Stable diagnostic identities make this reliable
   across iterations.
 </Tip>
+
+### Request one task with an observable result
+
+Let the assistant infer the language, SDK version, build directory, and target
+from the project and conversation, then ask for details it cannot determine.
+State the change you need and what result you expect. For example:
+
+```text
+Help me fix this graph's rejected plan. Read the project's instructions,
+identify the SDK version, and find the closest working example first.
+Use the matching language API and report the admission diagnostic
+identities and severities.
+
+Make the smallest change that addresses the rejection. Use this project's
+build and test commands, then report the commands, exit status, remaining
+diagnostics, and observed output. Separate plan-admission checks from runtime
+and hardware tests, and identify any checks you could not run. Ask only for
+task inputs that the project and conversation do not provide.
+```
+
+For installation or hardware setup, start with the
+[SDK installation prerequisites](/holoscan/sdk-user-guide/setup/sdk-installation#prerequisites)
+and the relevant skill below. Keep detailed procedures in their maintained
+guide or skill; link to them when adding task context.
 
 ### Keep the examples tree as grounding
 
@@ -125,6 +155,50 @@ for the guided tour.
   three-declaration operator shape makes such increments natural.
 - Have the agent state which layer a new primitive targets and verify the
   header it imports actually exists under `include/holoscan/` before using it.
+
+## Why the 5.x API suits coding assistants
+
+**Declarative structure.** An application is built in three explicit phases —
+compose, compile, run. An operator is three declarations: `setup()` describes
+structure, `contract()` describes time, and `compute()` does the work. The
+graph, ports, parameters, and temporal contracts are declarations an agent
+can inspect before attempting a run.
+
+**Statically typed, enumerable surfaces.** Ports are `Input<T>` and
+`Output<T>`; connections are made with `add_flow()`, which type-checks the
+endpoints. Parameters are declared through typed schemas. Payload kinds are a
+closed set. When the surface area of an API is enumerable — a finite set of
+headers, a finite set of error codes, a finite set of diagnostic identities —
+an assistant can check a proposed symbol or diagnostic against the selected
+release's headers, bindings, and reference documentation.
+
+**Errors as values.** C++ fallible operations return
+`holoscan::expected<T, Error>` rather than throwing from deep inside the
+runtime. In C++, the return type exposes the failure path and `[[nodiscard]]`
+lets the compiler flag ignored results. Whether that diagnostic fails the
+build depends on the compiler and warning settings. Check the returned value
+explicitly. See
+[Errors as values](/holoscan/sdk-user-guide/getting-started/errors-as-values).
+Python follows its own [error conventions](/holoscan/sdk-user-guide/python/errors-and-diagnostics).
+
+**Plan admission supplies early feedback.** Building C++ code checks its
+language-level types; composing a graph can also reject authoring mistakes.
+Then the SDK's `compile()` checks graph admission before the pipeline runs. It
+returns an `ExecutionPlan` whose `diagnostics()` carry structured
+`Diagnostic` records with identities and severities. An assistant can use
+those records to investigate a rejected plan without opening sensor devices.
+An admitted plan still needs runtime tests for resource availability,
+operator behavior, and hardware integration. See
+[Compile and check](/holoscan/sdk-user-guide/getting-started/compile-and-check)
+and [Understanding failures](/holoscan/sdk-user-guide/debugging-and-testing/understanding-failures).
+
+**Plans and diagnostics are machine-readable.** The compiled plan is an
+inspectable artifact — partitions, pools, capacities, and policy decisions
+are queryable data structures rather than opaque runtime behavior. Structured
+diagnostics with stable IDs mean an agent (or a script wrapped around one)
+can pattern-match on *which* rule fired instead of scraping message text that
+may change between releases. See
+[Plan tooling](/holoscan/sdk-user-guide/advanced/plan-tooling).
 
 ## Holoscan SDK and Platform skills
 
@@ -174,7 +248,7 @@ The six skills in this SDK tree target Holoscan SDK 5.x:
 | `holoscan-install-source` | Build and verify an explicit 5.x source checkout |
 | `holoscan-install-conda` | Check release-specific Conda availability and choose an alternative |
 
-Holoscan SDK 5.0 has no Conda package; the skills offer an alternative
+The skills check release-specific Conda availability and offer an alternative
 installation method when needed. See
 [SDK installation](/holoscan/sdk-user-guide/setup/sdk-installation) for the
 release's platform requirements and package choices.
@@ -215,12 +289,14 @@ support and contribution links in the NVIDIA catalog.
 
 ## Recap
 
-- The 5.x API is declarative, statically typed, and enumerable — properties
-  that let coding assistants build an accurate model of it.
-- `compile()` gives agents a truthful, hardware-free feedback loop; rejected
-  plans carry structured diagnostics with stable identities.
-- Ground your agent in this guide plus the C++ API reference; pretrained 4.x
-  knowledge is stale.
+- The 5.x API gives coding assistants explicit graph declarations, typed
+  interfaces, and inspectable plan diagnostics.
+- `compile()` checks plan admission without opening devices; runtime and
+  hardware behavior require their own tests.
+- Ground your agent in the matching SDK version, this guide, and the C++ or
+  Python reference; pretrained 4.x patterns can be stale.
+- Request a bounded change with an observable result, and distinguish checks
+  actually run from remaining validation.
 - Keep the examples tree readable by the agent and have it imitate the
   nearest working example.
 - Install skills for the Holoscan SDK and Platform with

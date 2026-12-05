@@ -7,14 +7,17 @@
 # REQ: SCHEMA-006
 # REQ: SCHEMA-007
 # REQ: SCHEMA-008
+# REQ: SCHEMA-021
 # This standalone CTest uses only the standard library, not a pytest installation.
 # ruff: noqa: PT027
 
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +27,7 @@ import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 FLATC_FLAGS = (
     "--require-explicit-ids",
@@ -244,6 +248,22 @@ file_identifier "REUS";
         assert repeated.optional_owners == ("first", "second")
         assert [field.limit for field in repeated.fields] == [0, 256]
 
+    def test_optional_enum_is_not_a_constrainable_field(self) -> None:
+        schema = self.write(
+            "optional_enum.fbs",
+            'include "tensor.fbs"; namespace example; '
+            "enum Mode:byte { Idle, Active } "
+            "table Root { data:holoscan.schema.Tensor (id:0); "
+            "optional_mode:Mode = null (id:1); mode:Mode = Idle (id:2); } "
+            'root_type Root; file_identifier "OPEN";',
+        )
+        model = self.native_model(schema)
+        constrained = self.generator_module.constrained_enum_fields(model)
+        assert [field.name for field, _ in constrained] == ["mode"]
+        reader = self.generator_module.enum_field_reader(model, "example::RootT")
+        assert "source.mode" in reader
+        assert "source.optional_mode" not in reader
+
     def test_native_policy_scalar_optional_and_zero_container_bounds(self) -> None:
         schema = self.write(
             "optional.fbs",
@@ -352,7 +372,7 @@ file_identifier "PLAI";
     def test_native_inventory_rejects_unsupported_shapes_with_field_paths(self) -> None:
         for fixture, path, message in (
             ("recursive_table.fbs", "node.child", "recursive objects"),
-            ("object_vector.fbs", "", "only scalar/string vectors"),
+            ("object_vector.fbs", "", "cannot use prepared storage"),
             ("union.fbs", "", "unions"),
             ("nested_tensor.fbs", "", "direct root members"),
             ("required_string.fbs", "", "deprecated/required"),
@@ -683,10 +703,395 @@ file_identifier "OORD";
         assert "tensor_field_ids{\n    2U,\n    3U," in generated
         assert 'tensor_field_names{\n    "calibration",\n    "pixels",' in generated
 
+    # REQ: SCHEMA-025
+    def test_struct_vectors_generate_an_owning_codec_on_root_and_nested_tables(self) -> None:
+        # Key setup: A struct vector beside a direct Tensor, and another inside a nested table.
+        schema = self.write(
+            "plane_layouts.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+struct PlaneLayout {
+  offset:uint64;
+  stride:uint32;
+}
+table Geometry {
+  planes:[PlaneLayout] (id: 0);
+}
+table Frame {
+  layouts:[PlaneLayout] (id: 0);
+  geometry:Geometry (id: 1);
+  pixels:holoscan.schema.Tensor (id: 2);
+}
+root_type Frame;
+file_identifier \"PLN1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: Both depths encode as a contiguous struct block and decode by element copy.
+        assert result.returncode == 0, result.stderr
+        generated = (self.directory / "plane_layouts_schema_traits.hpp").read_text(encoding="utf-8")
+        assert "builder.CreateVectorOfStructs(value.layouts)" in generated
+        assert "value.layouts.resize(field->size());" in generated
+        assert "value.layouts[index] = *field->Get(index);" in generated
+        # The nested table decodes through the same path under its own local name.
+        assert "nested_field->size()" in generated
+        assert "[index] = *nested_field->Get(index);" in generated
+        # The shared capacity guard still applies to the new shape.
+        assert "vector exceeds descriptor metadata capacity" in generated
+        # The direct Tensor keeps its canonical inventory alongside the struct vectors.
+        assert "tensor_field_names" in generated
+        assert '"pixels"' in generated
+
+    # REQ: SCHEMA-025
+    def test_struct_vector_elements_obey_the_metadata_envelope_alignment(self) -> None:
+        # Key setup: A struct vector whose element is aligned beyond the envelope's 8 bytes.
+        schema = self.write(
+            "over_aligned_vector.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+struct Wide (force_align: 16) {
+  value:uint64;
+}
+table Holder {
+  items:[Wide] (id: 0);
+  pixels:holoscan.schema.Tensor (id: 1);
+}
+root_type Holder;
+file_identifier \"OAV1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: Vector elements are held to the same alignment as a nested struct field.
+        assert result.returncode != 0
+        assert "struct alignment 16 exceeds" in result.stderr
+
+    # REQ: SCHEMA-025
+    def test_tensor_vectors_stay_rejected_before_the_vector_codec(self) -> None:
+        # Key setup: A vector of Tensors, which Runtime carriage cannot address by field id.
+        schema = self.write(
+            "tensor_vector.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+table Batch {
+  frames:[holoscan.schema.Tensor] (id: 0);
+}
+root_type Batch;
+file_identifier \"TVC1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: The root-level Tensor rule fires first, so the shape never reaches the
+        # vector codec and the operator sees the direct-field requirement rather than a vector
+        # diagnostic.
+        assert result.returncode != 0
+        assert "require Tensor to be a direct field of root" in result.stderr
+
+    # REQ: SCHEMA-025
+    def test_struct_vectors_are_rejected_for_prepared_storage_until_bounds_exist(self) -> None:
+        # Key setup: A struct vector reached by the native preparation policy.
+        schema = self.write(
+            "prepared_struct_vector.fbs",
+            """namespace example;
+struct Point {
+  x:float;
+  y:float;
+}
+table Path {
+  points:[Point] (id: 0);
+}
+root_type Path;
+file_identifier \"PSV1\";
+""",
+        )
+        model = self.native_model(schema)
+
+        # Key assertion: Prepared storage names the shape rather than the scalar/string rule.
+        with self.assertRaises(self.generator_module.GenerationError) as raised:
+            self.generator_module.native_preparation_inventory(model)
+        assert "cannot use prepared storage" in str(raised.exception)
+        assert "example.Path:points" in str(raised.exception)
+
+    # REQ: SCHEMA-026
+    def test_table_vectors_walk_every_element_through_the_nested_codec(self) -> None:
+        # Key setup: A table vector at the root and another inside a nested table, where the
+        # element itself carries a string and a scalar vector so the element walk is visible.
+        schema = self.write(
+            "bag.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+table Item {
+  label:string (id: 0);
+  tags:[int] (id: 1);
+}
+table Crate {
+  items:[Item] (id: 0);
+}
+table Bag {
+  items:[Item] (id: 0);
+  crate:Crate (id: 1);
+  pixels:holoscan.schema.Tensor (id: 2);
+}
+root_type Bag;
+file_identifier \"BAG1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: Elements are created on demand and their fields decoded in place.
+        assert result.returncode == 0, result.stderr
+        generated = (self.directory / "bag_schema_traits.hpp").read_text(encoding="utf-8")
+        assert "value.items[index] = std::make_shared<example::ItemT>();" in generated
+        assert "value.items[index]->label.assign(" in generated
+        # The nested table reaches its own vector through the same walk.
+        assert "value.crate->items[index] = std::make_shared<example::ItemT>();" in generated
+        # A missing element is a protocol error rather than a null dereference.
+        assert "table-vector element is missing" in generated
+        # Encode packs each element and refuses a null one up front.
+        assert "example::Item::Pack(builder, value.items[_items_index].get())" in generated
+        assert "table-vector element is null" in generated
+        # An absent vector clears rather than leaving stale elements.
+        assert "value.items.clear();" in generated
+
+    # REQ: SCHEMA-026
+    def test_encode_rejects_null_table_vector_elements_at_every_depth(self) -> None:
+        # Key setup: Table vectors at the root, inside a nested table, and inside a table-vector
+        # element, so a null can appear at three different depths.
+        schema = self.write(
+            "deep.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+table Leaf {
+  label:string (id: 0);
+}
+table Branch {
+  leaves:[Leaf] (id: 0);
+}
+table Trunk {
+  branches:[Branch] (id: 0);
+}
+table Deep {
+  branches:[Branch] (id: 0);
+  trunk:Trunk (id: 1);
+  pixels:holoscan.schema.Tensor (id: 2);
+}
+root_type Deep;
+file_identifier \"DEP1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: Every depth is checked, because the per-element Pack dereferences the
+        # element instead of checking it.
+        assert result.returncode == 0, result.stderr
+        generated = (self.directory / "deep_schema_traits.hpp").read_text(encoding="utf-8")
+        for path in (
+            "deep.fbs:branches",
+            "deep.fbs:branches.leaves",
+            "deep.fbs:trunk.branches",
+            "deep.fbs:trunk.branches.leaves",
+        ):
+            assert f'"{path}: table-vector element is null"' in generated
+        # The walk descends through a nested table only when it is present.
+        assert "if (value.trunk) {" in generated
+        # Nested element loops get their own cursor so the walk builds under -Wshadow.
+        assert "for (const auto& element : value.branches) {" in generated
+        assert "for (const auto& element_2 : element->leaves) {" in generated
+        # Key assertion: The whole walk precedes the first offset, so no partial buffer is built
+        # before a null is reported.
+        assert generated.index("table-vector element is null") < generated.index(
+            "using _branches_offset_type"
+        )
+
+    # REQ: SCHEMA-026
+    def test_schemas_without_table_vectors_emit_no_encode_preflight(self) -> None:
+        # Key setup: A schema whose only vectors are scalar, string, and struct, which cannot
+        # carry a null element.
+        schema = self.write(
+            "plain.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+struct PlaneLayout {
+  offset:uint64;
+  stride:uint32;
+}
+table Inner {
+  layouts:[PlaneLayout] (id: 0);
+}
+table Plain {
+  counts:[int] (id: 0);
+  names:[string] (id: 1);
+  layouts:[PlaneLayout] (id: 2);
+  inner:Inner (id: 3);
+  pixels:holoscan.schema.Tensor (id: 4);
+}
+root_type Plain;
+file_identifier \"PLN1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: Nothing is emitted, so these shapes keep generating exactly what they
+        # generated before table vectors were supported.
+        assert result.returncode == 0, result.stderr
+        generated = (self.directory / "plain_schema_traits.hpp").read_text(encoding="utf-8")
+        assert "table-vector element is null" not in generated
+        assert "for (const auto& element" not in generated
+
+    # REQ: SCHEMA-026
+    def test_table_vector_element_loops_do_not_shadow_their_inner_loops(self) -> None:
+        # Key setup: A scalar vector inside a table-vector element puts one indexed loop
+        # directly inside another.
+        schema = self.write(
+            "shadow.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+table Item {
+  tags:[int] (id: 0);
+}
+table Holder {
+  items:[Item] (id: 0);
+  pixels:holoscan.schema.Tensor (id: 1);
+}
+root_type Holder;
+file_identifier \"SHD1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: The inner loop gets its own cursor, so the generated code stays
+        # buildable under -Wshadow.
+        assert result.returncode == 0, result.stderr
+        generated = (self.directory / "shadow_schema_traits.hpp").read_text(encoding="utf-8")
+        element_loops = re.findall(r"uoffset_t (\w+) = 0U; \w+ < field->size\(\)", generated)
+        inner_loops = re.findall(
+            r"uoffset_t (\w+) = 0U; \w+ < nested_field\w*->size\(\)", generated
+        )
+        assert element_loops
+        assert inner_loops
+        assert set(element_loops).isdisjoint(inner_loops)
+
+    # REQ: SCHEMA-026
+    def test_recursive_tables_are_rejected_through_a_vector_element(self) -> None:
+        # Key setup: A table whose vector element reaches the table itself.
+        schema = self.write(
+            "recursive_vector.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+table Node {
+  children:[Node] (id: 0);
+}
+table Tree {
+  roots:[Node] (id: 0);
+  pixels:holoscan.schema.Tensor (id: 1);
+}
+root_type Tree;
+file_identifier \"RVC1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: The existing cycle guard still fires through the new vector path.
+        assert result.returncode != 0
+        assert "recursive tables are unsupported" in result.stderr
+
+    # REQ: SCHEMA-026
+    def test_tensor_inside_a_table_vector_element_is_rejected(self) -> None:
+        # Key setup: A Tensor reachable only through a vector element, which has no root
+        # field id for Runtime carriage to find it by.
+        schema = self.write(
+            "element_tensor.fbs",
+            """include \"tensor.fbs\";
+namespace example;
+table Item {
+  payload:holoscan.schema.Tensor (id: 0);
+}
+table Bundle {
+  items:[Item] (id: 0);
+  pixels:holoscan.schema.Tensor (id: 1);
+}
+root_type Bundle;
+file_identifier \"ETN1\";
+""",
+        )
+        result = self.generate(schema)
+
+        # Key assertion: The direct-member rule reaches into vector elements.
+        assert result.returncode != 0
+        assert "must be direct members of the descriptor root" in result.stderr
+
+    # REQ: SCHEMA-026
+    def test_table_vectors_are_rejected_for_prepared_storage_until_bounds_exist(self) -> None:
+        # Key setup: A table vector reached by the native preparation policy.
+        schema = self.write(
+            "prepared_table_vector.fbs",
+            """namespace example;
+table Item {
+  label:string (id: 0);
+}
+table Bag {
+  items:[Item] (id: 0);
+}
+root_type Bag;
+file_identifier \"PTV1\";
+""",
+        )
+        model = self.native_model(schema)
+
+        # Key assertion: Prepared storage still refuses the shape; elements have no bound kind.
+        with self.assertRaises(self.generator_module.GenerationError) as raised:
+            self.generator_module.native_preparation_inventory(model)
+        assert "cannot use prepared storage" in str(raised.exception)
+
+    # REQ: SCHEMA-026
+    def test_python_generation_rejects_table_vectors_as_cpp_only(self) -> None:
+        # Key setup: A table vector that the C++ descriptor codec accepts.
+        schema = self.write(
+            "python_table_vector.fbs",
+            """include "tensor.fbs";
+namespace example;
+table Item {
+  label:string (id: 0);
+}
+table Bag {
+  items:[Item] (id: 0);
+  pixels:holoscan.schema.Tensor (id: 1);
+}
+root_type Bag;
+file_identifier \"PYT1\";
+""",
+        )
+        assert self.generate(schema).returncode == 0
+        expected = (
+            "example.Bag.items: vectors of tables are unsupported by Python schema generation; "
+            "only the C++ descriptor codec supports them"
+        )
+
+        # Key assertion: Both Python entry points name the field and the C++-only scope.
+        full = self.generate(
+            schema,
+            "--python-output",
+            str(self.directory / "python_table_vector.py"),
+            "--python-registration-output",
+            str(self.directory / "python_table_vector_registration.cpp"),
+            "--python-module-name",
+            "_python_table_vector_holoscan",
+            "--traits-include",
+            "python_table_vector_schema_traits.hpp",
+        )
+        assert full.returncode != 0
+        assert expected in full.stderr, full.stderr
+        values_only = self.generate_values(schema)
+        assert values_only.returncode != 0
+        assert expected in values_only.stderr, values_only.stderr
+
+    # REQ: SCHEMA-025
+    # REQ: SCHEMA-026
     def test_descriptor_schema_diagnostics_are_reported_directly(self) -> None:
         # Key setup: Generate traits for each unsupported descriptor-schema shape.
         cases = {
-            "object_vector.fbs": "vectors of tables or structs are",
             "union.fbs": "FlatBuffers unions are unsupported",
             "recursive_table.fbs": "recursive tables are unsupported",
             "nested_tensor.fbs": "Tensor fields must be direct members",
@@ -1558,6 +1963,45 @@ file_identifier "PSH1";
                     module.ProductionShapes(modes=[invalid])._holoscan_schema_values()
         assert registered == [module.ProductionShapes]
 
+    # REQ: SCHEMA-PY-006
+    def test_python_stubs_match_the_consumers_dataclass_replace_protocol(self) -> None:
+        # Generate once, then consume the same stubs as each supported Python version.
+        schema = self.write(
+            "replace_protocol.fbs",
+            """namespace example;
+struct Value { x:int; }
+table Empty {}
+table Envelope { value:Value (id: 0); empty:Empty (id: 1); }
+root_type Envelope;
+file_identifier "RPL1";
+""",
+        )
+        result = self.generate_values(schema)
+        assert result.returncode == 0, result.stderr
+        stub = self.directory / "replace_protocol.pyi"
+        original = stub.read_bytes()
+        code = compile(
+            "from __future__ import annotations\n" + original.decode(), str(stub), "exec"
+        )
+        for version in ((3, 12), (3, 13), (3, 14)):
+            with self.subTest(version=version), patch.object(sys, "version_info", version):
+                namespace: dict[str, object] = {}
+                exec(code, namespace)  # noqa: S102
+                for name in ("Value", "Empty", "Envelope"):
+                    method = getattr(namespace[name], "__replace__", None)
+                    assert (method is not None) == (version >= (3, 13))
+                    if method is not None:
+                        signature = inspect.signature(method)
+                        assert (
+                            signature.parameters["self"].kind == inspect.Parameter.POSITIONAL_ONLY
+                        )
+                        assert signature.parameters["changes"].kind == inspect.Parameter.VAR_KEYWORD
+                        assert signature.return_annotation == "Self"
+        # Generation depends on the schema, not on which interpreter will consume the wheel.
+        result = self.generate_values(schema)
+        assert result.returncode == 0, result.stderr
+        assert stub.read_bytes() == original
+
     # REQ: SCHEMA-PY-004
     def test_python_generation_emits_valid_empty_table_stubs(self) -> None:
         # Key setup: Generate both an empty root table and an empty nested table.
@@ -1816,7 +2260,17 @@ file_identifier "COL2";
     # REQ: SCHEMA-PY-004
     def test_python_generation_rejects_stub_helper_name_collisions(self) -> None:
         # Key setup: Give local schema declarations every unaliased name imported by the stub.
-        for name in ("Any", "ClassVar", "Final", "IntEnum", "IntFlag", "Mapping", "_builtins"):
+        for name in (
+            "Any",
+            "ClassVar",
+            "Final",
+            "IntEnum",
+            "IntFlag",
+            "Mapping",
+            "Self",
+            "sys",
+            "_builtins",
+        ):
             with self.subTest(name=name):
                 schema = self.write(
                     f"reserved_{name.lower()}.fbs",

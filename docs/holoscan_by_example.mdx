@@ -1,12 +1,16 @@
-Holoscan SDK 5.0 ships a compact set of runnable C++ examples, each one built
+Holoscan SDK 5 ships a compact set of runnable C++ examples, each one built
 to exercise a specific slice of the runtime: from a one-line install check to a
 full multi-rate sensor-fusion application with external client processes. This
 page is the gallery. It tells you what each example demonstrates, which guide
 chapters it pairs with, and how to build and run everything.
 
-Every example lives under `public/examples/` in the SDK source tree. Its source is
+Every example lives under `examples/` in the SDK source tree. Its source is
 installed alongside the SDK when the corresponding component is enabled, so
 you can read it next to the guide pages that explain it.
+
+This gallery focuses on the C++ examples. For a runnable Python starting
+point, use the [minimal graph checkpoint](/holoscan/sdk-user-guide/getting-started#start-with-the-minimal-application)
+and select its Python tab.
 
 <Note title="You will learn">
   - What each shipped example demonstrates, at a glance
@@ -18,10 +22,10 @@ you can read it next to the guide pages that explain it.
 </Note>
 
 <Warning>
-  The examples are actively being improved for the 5.0 release. Names and
-  observable behavior described here are stable, but internal details of the
-  sources may shift between releases. When an excerpt in the guide differs
-  from the tree you have, trust the tree.
+  Use the source tag or commit matching your SDK installation. Example code
+  and behavior can differ between releases. If a guide excerpt differs from
+  that checkout, inspect its maintained example and requirements before
+  adapting the code.
 </Warning>
 
 ## The gallery at a glance
@@ -103,6 +107,7 @@ there while the capability it demonstrates is Beta.
 | E29 | [`runtime_params`](https://github.com/nvidia-holoscan/holoscan-sdk/tree/main/examples/experimental/runtime_params/cpp) | Core (Beta) | Programmatic parameter generations and snapshots. | [Runtime Parameter Updates](/holoscan/sdk-user-guide/advanced/runtime-parameter-updates) |
 | E30 | [`web_tuner`](https://github.com/nvidia-holoscan/holoscan-sdk/tree/main/examples/experimental/web_tuner/cpp) | Experimental | The loopback-only parameter tuner facade. | [Runtime Parameter Updates](/holoscan/sdk-user-guide/advanced/runtime-parameter-updates) |
 | E31 | [`determinism_replay`](https://github.com/nvidia-holoscan/holoscan-sdk/tree/main/examples/experimental/determinism_replay/cpp) | Core (Beta) | Replay-stable tags and manual-clock substitution. | [Determinism and Replay](/holoscan/sdk-user-guide/advanced/determinism-and-replay) |
+| E37 | [`cooperative_continuation`](https://github.com/nvidia-holoscan/holoscan-sdk/tree/main/examples/cooperative_continuation) | Core (Prototype) | C++ and Python bounded work turns, retained images under backpressure, and finite-source drain. | [Cooperative Continuation](/holoscan/sdk-user-guide/advanced/cooperative-continuation) |
 
 ### Complete reference applications
 
@@ -315,13 +320,15 @@ its deployment bundle without running anything:
 cmake --build build --target camera_imu_control_graph_artifacts
 ```
 
-Building `hello_cccl` and `hello_matx` requires the CUDA Toolkit and CCCL to
-be discoverable; the top-level `examples/CMakeLists.txt` shows the
-`find_package` incantations. `hello_matx` uses an installed MatX when CMake
-finds one (for example through `CMAKE_PREFIX_PATH`) and otherwise downloads it
-at configure time, which needs network access. If you only want the CPU-side
-examples, build them individually from each example's `cpp/` directory, whose
-`CMakeLists.min.txt` builds the example as a standalone project.
+Building `hello_cccl` and `hello_matx` requires the CUDA Toolkit and CCCL to be
+discoverable; the top-level `examples/CMakeLists.txt` shows the `find_package`
+incantations. `hello_matx` also needs MatX, which the SDK packages don't
+include. The top-level project builds `hello_matx`, and registers its test, only
+when CMake finds an installed MatX (for example through `CMAKE_PREFIX_PATH`).
+Built on its own from `hello_matx/cpp`, the example uses an installed MatX or
+downloads it at configure time, which needs network access. If you only want the
+CPU-side examples, build them individually from each example's `cpp/` directory,
+whose `CMakeLists.min.txt` builds the example as a standalone project.
 
 ## Recap
 

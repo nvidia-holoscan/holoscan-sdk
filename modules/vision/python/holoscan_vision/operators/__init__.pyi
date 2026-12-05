@@ -6,17 +6,17 @@
 
 """Registered Holoscan Vision Operator proxies."""
 
-import holoscan
 from holoscan.operators import OperatorHandle as _OperatorHandle
 from holoscan.registry import OperatorType as _OperatorType
 
-__all__: list[str] = ['BayerDemosaicOp', 'ConvertToOp', 'CopyMakeBorderOp', 'CustomCropOp', 'NonMaximumSuppressionOp', 'NormalizeOp', 'ReformatOp', 'RemapOp', 'ResizeOp']
+__all__: list[str] = ['BayerDemosaicOp', 'ColorSpaceConverterOp', 'ConvertToOp', 'CopyMakeBorderOp', 'CustomCropOp', 'NonMaximumSuppressionOp', 'NormalizeOp', 'PixelFormatConverterOp', 'ReformatOp', 'RemapOp', 'ResizeOp']
 
 
 # Registry-backed operator proxy types.
 import datetime
 from typing import Final, Literal, Never, Required, TypedDict, Unpack
 
+import holoscan
 from holoscan.registry import OperatorParameterInfo as _OperatorParameterInfo
 from holoscan.registry import OperatorPortInfo as _OperatorPortInfo
 from holoscan.time import Duration as _time_Duration
@@ -45,6 +45,52 @@ class _BayerDemosaicOpType(_OperatorType[_BayerDemosaicOpHandle]):
     def __call__(self, graph: holoscan.Graph, instance_name: str, **params: Unpack[_BayerDemosaicOpParams]) -> _BayerDemosaicOpHandle: ...  # type: ignore[override]
 
 BayerDemosaicOp: Final[_BayerDemosaicOpType]
+
+
+class _ColorSpaceConverterOpOutputFormatParams(TypedDict, total=False):
+    layout: Literal['gray', 0, 'rgb', 1, 'bgr', 2, 'rgba', 3, 'bgra', 4, 'yuv444', 5, 'yuyv', 6, 'uyvy', 7, 'nv12', 8, 'i420', 9, 'p010', 10, 'rgba1010102', 11]
+    element_type: Literal['uint8', 0, 'uint16', 1, 'float32', 2, 'packed32', 3]
+    significant_bits: int
+    color_range: Literal['unspecified', 0, 'full', 1, 'limited', 2]
+    chroma_location: Literal['unspecified', 0, 'center', 1, 'left', 2, 'top_left', 3]
+
+
+class _ColorSpaceConverterOpParams(TypedDict, total=False):
+    output_color_space: Required[Literal['srgb', 1, 'rec709', 3, 'rec2020', 4, 'rec2020_pq', 5, 'rec2020_hlg', 6]]
+    output_format: _ColorSpaceConverterOpOutputFormatParams | None
+    alpha: float
+    reference_white_nits: float
+    hlg_peak_nits: float
+    hlg_system_gamma: float
+    sdr_reference: Literal['scene', 0, 'display', 1]
+    input_color_space: Literal['unspecified', 0, 'srgb', 1, 'rec709', 3, 'rec2020', 4, 'rec2020_pq', 5, 'rec2020_hlg', 6]
+    input_significant_bits: int
+
+
+class _ColorSpaceConverterOpHandle(_OperatorHandle):
+    input: holoscan.Port
+    output: holoscan.Port
+    def __getattr__(self, name: Never) -> Never: ...  # type: ignore[misc, override]
+
+
+class _ColorSpaceConverterOpType(_OperatorType[_ColorSpaceConverterOpHandle]):
+    "Registered Operator holoscan.vision.ColorSpaceConverterOp.\n\nRegistry name: holoscan.vision.ColorSpaceConverterOp\n\nPorts:\n  input: Input[holoscan.schema.Image]\n  output: Output[holoscan.schema.Image]\n\nParameters:\n  output_color_space: Literal['srgb', 1, 'rec709', 3, 'rec2020', 4, 'rec2020_pq', 5, 'rec2020_hlg', 6], choices srgb, rec709, rec2020, rec2020_pq, rec2020_hlg — Destination color space: srgb, rec709, rec2020, rec2020_pq or rec2020_hlg.\n  output_format: dict[str, object] | None — Optional RGB(A) destination pixel format; omit to keep the input layout and precision.\n  alpha: float, range (0.0, 1.0) — Normalized alpha in [0, 1] inserted when the output adds an alpha channel; existing alpha is retained.\n  reference_white_nits: float, range (0.0, 10000.0) — SDR reference white in cd/m^2 when crossing between SDR and PQ/HLG; 0 means not provided.\n  hlg_peak_nits: float, range (0.0, 10000.0) — HLG nominal peak luminance in cd/m^2; required to or from HLG; 0 means not provided.\n  hlg_system_gamma: float — Finite, nonnegative HLG OOTF system gamma; positive to or from HLG; 0 means not provided.\n  sdr_reference: Literal['scene', 0, 'display', 1], choices scene, display — SDR luminance convention when crossing between SDR and PQ/HLG: scene decodes Rec.709/BT.2020 with the inverse OETF (BT.2087), display with the BT.1886 EOTF (BT.2408); SDR-to-SDR conversion ignores it.\n  input_color_space: Literal['unspecified', 0, 'srgb', 1, 'rec709', 3, 'rec2020', 4, 'rec2020_pq', 5, 'rec2020_hlg', 6], choices unspecified, srgb, rec709, rec2020, rec2020_pq, rec2020_hlg — Color space assumed for input frames tagged unspecified; a tagged frame must agree. unspecified declares nothing.\n  input_significant_bits: int — Valid bits per component assumed for input frames of unknown precision (255): 8, 10, 12, 16 or 32; a frame of known precision must agree. 0 declares nothing."
+    Handle: Final[type[_ColorSpaceConverterOpHandle]]
+    Params: Final[type[_ColorSpaceConverterOpParams]]
+    alpha: _OperatorParameterInfo
+    hlg_peak_nits: _OperatorParameterInfo
+    hlg_system_gamma: _OperatorParameterInfo
+    input: _OperatorPortInfo
+    input_color_space: _OperatorParameterInfo
+    input_significant_bits: _OperatorParameterInfo
+    output: _OperatorPortInfo
+    output_color_space: _OperatorParameterInfo
+    output_format: _OperatorParameterInfo
+    reference_white_nits: _OperatorParameterInfo
+    sdr_reference: _OperatorParameterInfo
+    def __call__(self, graph: holoscan.Graph, instance_name: str, **params: Unpack[_ColorSpaceConverterOpParams]) -> _ColorSpaceConverterOpHandle: ...  # type: ignore[override]
+
+ColorSpaceConverterOp: Final[_ColorSpaceConverterOpType]
 
 
 class _ConvertToOpParams(TypedDict, total=False):
@@ -203,6 +249,46 @@ class _NormalizeOpType(_OperatorType[_NormalizeOpHandle]):
     def __call__(self, graph: holoscan.Graph, instance_name: str, **params: Unpack[_NormalizeOpParams]) -> _NormalizeOpHandle: ...  # type: ignore[override]
 
 NormalizeOp: Final[_NormalizeOpType]
+
+
+class _PixelFormatConverterOpOutputFormatParams(TypedDict, total=False):
+    layout: Literal['gray', 0, 'rgb', 1, 'bgr', 2, 'rgba', 3, 'bgra', 4, 'yuv444', 5, 'yuyv', 6, 'uyvy', 7, 'nv12', 8, 'i420', 9, 'p010', 10, 'rgba1010102', 11]
+    element_type: Literal['uint8', 0, 'uint16', 1, 'float32', 2, 'packed32', 3]
+    significant_bits: int
+    color_range: Literal['unspecified', 0, 'full', 1, 'limited', 2]
+    chroma_location: Literal['unspecified', 0, 'center', 1, 'left', 2, 'top_left', 3]
+
+
+class _PixelFormatConverterOpParams(TypedDict, total=False):
+    output_format: _PixelFormatConverterOpOutputFormatParams
+    alpha: float
+    input_color_space: Literal['unspecified', 0, 'srgb', 1, 'rec601', 2, 'rec709', 3, 'rec2020', 4, 'rec2020_pq', 5, 'rec2020_hlg', 6]
+    input_color_range: Literal['unspecified', 0, 'full', 1, 'limited', 2]
+    input_chroma_location: Literal['unspecified', 0, 'center', 1, 'left', 2, 'top_left', 3]
+    input_significant_bits: int
+
+
+class _PixelFormatConverterOpHandle(_OperatorHandle):
+    input: holoscan.Port
+    output: holoscan.Port
+    def __getattr__(self, name: Never) -> Never: ...  # type: ignore[misc, override]
+
+
+class _PixelFormatConverterOpType(_OperatorType[_PixelFormatConverterOpHandle]):
+    "Registered Operator holoscan.vision.PixelFormatConverterOp.\n\nRegistry name: holoscan.vision.PixelFormatConverterOp\n\nPorts:\n  input: Input[holoscan.schema.Image]\n  output: Output[holoscan.schema.Image]\n\nParameters:\n  output_format: dict[str, object] — Destination layout, element type, significant bits and YUV range/siting.\n  alpha: float, range (0.0, 1.0) — Normalized alpha in [0, 1] inserted when the output adds an alpha channel; existing alpha is retained.\n  input_color_space: Literal['unspecified', 0, 'srgb', 1, 'rec601', 2, 'rec709', 3, 'rec2020', 4, 'rec2020_pq', 5, 'rec2020_hlg', 6], choices unspecified, srgb, rec601, rec709, rec2020, rec2020_pq, rec2020_hlg — Color space assumed for input frames tagged unspecified; a tagged frame must agree. unspecified declares nothing.\n  input_color_range: Literal['unspecified', 0, 'full', 1, 'limited', 2], choices unspecified, full, limited — YUV code range assumed for input frames tagged unspecified; a tagged frame must agree. unspecified declares nothing.\n  input_chroma_location: Literal['unspecified', 0, 'center', 1, 'left', 2, 'top_left', 3], choices unspecified, center, left, top_left — Chroma siting assumed for subsampled input frames tagged unspecified; a tagged frame must agree. unspecified declares nothing.\n  input_significant_bits: int — Valid bits per component assumed for input frames of unknown precision (255): 8, 10, 12, 16 or 32; a frame of known precision must agree. 0 declares nothing."
+    Handle: Final[type[_PixelFormatConverterOpHandle]]
+    Params: Final[type[_PixelFormatConverterOpParams]]
+    alpha: _OperatorParameterInfo
+    input: _OperatorPortInfo
+    input_chroma_location: _OperatorParameterInfo
+    input_color_range: _OperatorParameterInfo
+    input_color_space: _OperatorParameterInfo
+    input_significant_bits: _OperatorParameterInfo
+    output: _OperatorPortInfo
+    output_format: _OperatorParameterInfo
+    def __call__(self, graph: holoscan.Graph, instance_name: str, **params: Unpack[_PixelFormatConverterOpParams]) -> _PixelFormatConverterOpHandle: ...  # type: ignore[override]
+
+PixelFormatConverterOp: Final[_PixelFormatConverterOpType]
 
 
 class _ReformatOpParams(TypedDict, total=False):

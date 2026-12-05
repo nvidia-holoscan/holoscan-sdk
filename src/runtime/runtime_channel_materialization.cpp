@@ -34,8 +34,11 @@
 #include "../compiler/execution_plan_state.hpp"
 #include "../compiler/optional_input_plan_validation.hpp"
 #include "../compiler/process_local_channel_plan_validation.hpp"
+#include "../core/diagnostic_text.hpp"
 #include "../core/plan_record_contracts.hpp"
 #include "channel_runtime_binding_access.hpp"
+#include "core/clock_fenced_input.hpp"
+#include "core/diagnostic_context.hpp"
 #include "core/diagnostic_reporting.hpp"
 #include "operator_profile_labels.hpp"
 #include "runtime_channel_binding.hpp"
@@ -287,6 +290,45 @@ template <typename SubscriberState>
   return subscribers;
 }
 
+// The consumer's enum field requirements that the producer's promise does not prove. Compile
+// admits a producer without a promise with a warning, so these are checked on receipt.
+[[nodiscard]] std::vector<SchemaFieldConstraintRecord> unproven_field_requirements(
+    const ExecutionPlanState& plan, const PortId source, const PortPlanRecord& target) {
+  const auto* producer = find_port_by_id_and_direction(plan, source, PortDirection::kOutput);
+  std::vector<SchemaFieldConstraintRecord> result;
+  for (const auto& required : target.field_constraints) {
+    bool proven = false;
+    if (producer != nullptr) {
+      const auto promised = std::ranges::find(
+          producer->field_constraints, required.field_id, &SchemaFieldConstraintRecord::field_id);
+      proven = promised != producer->field_constraints.end() &&
+               (promised->values & ~required.values) == 0U;
+    }
+    if (!proven) {
+      result.push_back(required);
+    }
+  }
+  return result;
+}
+
+// Name both endpoints of a Tensor connection for cold ingress diagnostics.
+[[nodiscard]] std::string tensor_edge_label(const ExecutionPlanState& plan, const PortId source,
+                                            const PortId target) {
+  const auto endpoint = [&](const PortId id, const PortDirection direction) -> std::string {
+    const auto* port = find_port_by_id_and_direction(plan, id, direction);
+    if (port == nullptr) {
+      return {};
+    }
+    return diagnostic_operator_path(plan.graph, port->owner) + "." + port->local_name;
+  };
+  auto producer = endpoint(source, PortDirection::kOutput);
+  auto consumer = endpoint(target, PortDirection::kInput);
+  if (producer.empty() || consumer.empty()) {
+    return {};
+  }
+  return producer + " -> " + consumer;
+}
+
 }  // namespace
 
 std::string RuntimeChannelSession::Impl::process_local_transport_scope(
@@ -363,6 +405,7 @@ class RuntimeChannelSession::Impl::MaterializationTransaction {
   [[nodiscard]] expected<void, Error> materialize_publishers();
   [[nodiscard]] expected<void, Error> validate_external_exports();
   [[nodiscard]] expected<void, Error> prepare_output_storage();
+  [[nodiscard]] expected<void, Error> prepare_continuation_storage();
   [[nodiscard]] expected<void, Error> materialize_subscribers();
   void add_tensor_pool_obligation(const ProcessLocalChannelServicePlanRecord& service,
                                   const ProcessLocalChannelSubscriberPlanRecord& subscriber,
@@ -395,7 +438,8 @@ expected<std::unique_ptr<RuntimeChannelSession>, Error> RuntimeChannelSession::c
     const std::span<const RuntimeChannelPortReplayRecord> replay_ports,
     ProcessGroupId process_group, RuntimeChannelReadinessWake readiness_wake,
     const RuntimeCudaExecutionResources* cuda_resources,
-    RuntimeChannelSizingOverride sizing_override, RunGenerationId run_generation) {
+    RuntimeChannelSizingOverride sizing_override, RunGenerationId run_generation,
+    std::optional<CPUAffinity> unbound_maintenance_affinity) {
   if (!plan.admitted || plan.plan_generation == 0U ||
       ((readiness_wake.state == nullptr) != (readiness_wake.signal == nullptr)) ||
       (readiness_wake.signal_owner_progress != nullptr && readiness_wake.state == nullptr) ||
@@ -432,6 +476,7 @@ expected<std::unique_ptr<RuntimeChannelSession>, Error> RuntimeChannelSession::c
     if (!impl) {
       return make_unexpected(std::move(impl).error());
     }
+    (*impl)->unbound_maintenance_affinity_ = std::move(unbound_maintenance_affinity);
     return std::unique_ptr<RuntimeChannelSession>{new RuntimeChannelSession{std::move(*impl)}};
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   } catch (const std::bad_alloc&) {
@@ -504,8 +549,68 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize(ChannelRunt
     return make_unexpected(std::move(input_bindings_published).error());
   }
 
+  auto continuation_storage_prepared = prepare_continuation_storage();
+  if (!continuation_storage_prepared) {
+    return make_unexpected(std::move(continuation_storage_prepared).error());
+  }
+
   // Successful publication is the only operation that disarms transaction rollback.
   return std::move(impl_);
+}
+
+expected<void, Error>
+RuntimeChannelSession::Impl::MaterializationTransaction::prepare_continuation_storage() {
+  if (plan_.operator_continuations.empty())
+    return {};
+  for (const auto& output : impl_->outputs_) {
+    const auto factory =
+        std::find_if(plan_.executable_factories.operators.begin(),
+                     plan_.executable_factories.operators.end(),
+                     [&](const auto& candidate) { return candidate.vertex == output->owner; });
+    if (factory == plan_.executable_factories.operators.end())
+      continue;
+    const bool cooperative =
+        std::any_of(plan_.operator_continuations.begin(),
+                    plan_.operator_continuations.end(),
+                    [&](const auto& record) { return record.owner.id == factory->operator_id; });
+    if (!cooperative)
+      continue;
+    // Cold, bounded diagnostic identity only for cooperative outputs. Ordinary graphs skip
+    // this loop entirely; publication never copies or formats the name on success.
+    output->direct_attempt_operator_id = factory->operator_id;
+    const auto parameter = std::find_if(
+        plan_.operator_parameters.begin(), plan_.operator_parameters.end(), [&](const auto& item) {
+          return item.owner.id == factory->operator_id;
+        });
+    const auto port = std::find_if(plan_.ports.begin(), plan_.ports.end(), [&](const auto& item) {
+      return item.id == output->port;
+    });
+    const auto full_path = parameter != plan_.operator_parameters.end()
+                               ? std::string_view{parameter->operator_path}
+                               : std::string_view{};
+    const auto full_name =
+        port != plan_.ports.end() ? std::string_view{port->local_name} : std::string_view{};
+    const auto path = bounded_diagnostic_text(full_path, 128U);
+    const auto name = bounded_diagnostic_text(full_name, 96U);
+    try {
+      // One owned buffer keeps both identities alive without inflating every output by a string.
+      output->direct_attempt_location.assign(path);
+      output->direct_attempt_location.append(name);
+      output->direct_attempt_path_size = static_cast<std::uint8_t>(path.size());
+      output->direct_attempt_path_truncated = path.size() < full_path.size();
+      output->direct_attempt_name_truncated = name.size() < full_name.size();
+    } catch (...) {
+      output->direct_attempt_location.clear();
+      output->direct_attempt_path_size = 0U;
+      output->direct_attempt_path_truncated = false;
+      output->direct_attempt_name_truncated = false;
+    }
+    auto prepared = output->prepare_direct_attempt_storage();
+    if (!prepared && prepared.error().code != ErrorCode::kNotSupported)
+      return make_unexpected(std::move(prepared).error());
+    // An unsupported try_emit route remains usable through ordinary emit.
+  }
+  return {};
 }
 
 expected<void, Error>
@@ -525,7 +630,7 @@ RuntimeChannelSession::Impl::MaterializationTransaction::initialize_common_owner
     return make_unexpected(std::move(wait_set).error());
   }
   impl_ = std::make_unique<Impl>(std::move(runtime),
-                                 plan_.plan_generation,
+                                 plan_,
                                  run_generation_,
                                  plan_.clock_conversions,
                                  plan_.support_thread_affinities,
@@ -541,19 +646,12 @@ RuntimeChannelSession::Impl::MaterializationTransaction::initialize_common_owner
       std::ranges::any_of(plan_.process_local_channel_services,
                           [](const auto& service) { return service.emit_admitted; });
   impl_->fanout_test_control_ = plan_.executable_factories.test_fanout_control.get();
-  if (impl_->fanout_test_control_ != nullptr) {
-    const auto& control = *impl_->fanout_test_control_;
-    if (!impl_->emit_admission_ && control.concurrent_admission) {
-      return make_unexpected(Error{ErrorCode::kInvalidArgument});
-    }
-  }
   // Credits compare contiguous publication sequences, which a restart would reset, so a plan with
-  // restart authority keeps the bounded HoloMQ retry instead.
+  // restart authority keeps the bounded HoloMQ retry instead. Every admitted target counts,
+  // including one whose only authority is another operator's restart request, which sets none of
+  // the self, external or parameter flags.
   const bool restartable =
-      std::ranges::any_of(plan_.lifecycle_restart_targets, [](const auto& target) {
-        return target.self_allowed || target.external_control_allowed ||
-               target.parameter_origin_allowed;
-      });
+      std::ranges::any_of(plan_.lifecycle_restart_targets, restart_target_restartable);
   impl_->publication_credits_ =
       !restartable && (impl_->fanout_test_control_ == nullptr ||
                        !impl_->fanout_test_control_->disable_publication_credits);
@@ -784,6 +882,11 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_publishers(
               created.tensor_device = effective_tensor_device;
               created.tensor_layout = effective_tensor_layout;
               created.tensor_contract = port_plan->tensor_contract;
+              for (const auto& resolved : plan.resolved_tensor_field_contracts) {
+                if (resolved.port == port_plan->id) {
+                  created.tensor_field_contracts.push_back(resolved.field);
+                }
+              }
               created.tensor_fields = storage_service.tensor_fields;
               if (!*inline_descriptor_contract) {
                 auto field_device =
@@ -825,6 +928,7 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_publishers(
              (storage_service.tensor_fields.empty() &&
               output->tensor_device != effective_tensor_device) ||
              !tensor_port_layout_exactly_equal(output->tensor_layout, effective_tensor_layout) ||
+             output->field_constraints != port_plan->field_constraints ||
              output->tensor_contract.has_value() != port_plan->tensor_contract.has_value() ||
              (output->tensor_contract &&
               !tensor_contract_equal(*output->tensor_contract, *port_plan->tensor_contract)))))) {
@@ -1072,7 +1176,7 @@ RuntimeChannelSession::Impl::MaterializationTransaction::validate_external_expor
         ChannelEndpointCatalogAccess::backend_service_binding(*catalog_endpoint).empty()) {
       return make_unexpected(Error{ErrorCode::kProtocolError});
     }
-    if (tensor_service && runtime_external_tensor_uses_unsupported_strides(
+    if (tensor_service && runtime_external_tensor_requires_unsupported_strided_copy(
                               replay->type_ops, *port_plan, *service, *catalog_record)) {
       return make_unexpected(Error{ErrorCode::kNotSupported});
     }
@@ -1139,11 +1243,18 @@ RuntimeChannelSession::Impl::MaterializationTransaction::validate_external_expor
           if (!nvtx_initialized) {
             return make_unexpected(std::move(nvtx_initialized).error());
           }
+          created.tensor_contract = port_plan->tensor_contract;
+          created.tensor_layout = port_plan->tensor_layout;
           if (!descriptor_tensor_service) {
             return {};
           }
           created.tensor_schema_id = port_plan->payload_identity.schema->family_id;
           created.tensor_fields = descriptor_storage_fields;
+          for (const auto& resolved : plan.resolved_tensor_field_contracts) {
+            if (resolved.port == port_plan->id) {
+              created.tensor_field_contracts.push_back(resolved.field);
+            }
+          }
           created.tensor_logical_fields = service->tensor_fields;
           created.tensor_schema_scratch.resize(replay->type_ops->descriptor_tensor_static_count);
           return {};
@@ -1689,12 +1800,8 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_subscribers
       subscriber->pre_witness_replacement_allowed =
           publisher_plan->replacement_attribution_required;
       subscriber->direct_process_local = direct_retained;
-      subscriber->direct_cross_lane =
-          direct_retained && subscriber->queue_policy == QueuePolicy::kBlocking &&
-          execution_lanes_differ(plan, subscriber->source_owner, subscriber->owner);
-      subscriber->credit_cross_lane =
-          !direct_retained && !service->cross_process_transport &&
-          subscriber->queue_policy == QueuePolicy::kBlocking &&
+      subscriber->blocking_cross_lane =
+          !service->cross_process_transport && subscriber->queue_policy == QueuePolicy::kBlocking &&
           execution_lanes_differ(plan, subscriber->source_owner, subscriber->owner);
       subscriber->tensor_projection = subscriber_plan.tensor_projection;
       if (projected && !direct_retained) {
@@ -1725,9 +1832,21 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_subscribers
       subscriber->process_local_transport = !direct_retained && !service->cross_process_transport;
       subscriber->tensor_ingress_staging = tensor_service && !direct_retained;
       subscriber->input = input;
+      for (const auto& resolved : plan.resolved_tensor_field_contracts) {
+        if (resolved.port == port_plan->id) {
+          subscriber->tensor_field_contracts.push_back(resolved.field);
+        }
+      }
       input->batch_receive_nvtx_enabled |= subscriber->receive_nvtx_message != nullptr &&
                                            subscriber->source_identity_nvtx_string != nullptr;
+      if (replay->type_ops->codec_family == RuntimePayloadCodecFamily::kDescriptorTensorSchema ||
+          replay->type_ops->codec_family == RuntimePayloadCodecFamily::kGeneratedSchema) {
+        subscriber->field_requirements =
+            unproven_field_requirements(plan, subscriber_plan.source, *port_plan);
+      }
       if (tensor_service) {
+        subscriber->tensor_edge_label =
+            tensor_edge_label(plan, subscriber_plan.source, subscriber_plan.target);
         subscriber->tensor_max_byte_span = effective_tensor_max_byte_span;
         subscriber->tensor_memory_kind = effective_tensor_memory_kind;
         subscriber->tensor_device = effective_tensor_device;
@@ -1795,15 +1914,25 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_subscribers
           service->queue_policy == QueuePolicy::kDropOldest && input->private_depth_one_reuse_slot
               ? 1U
               : 0U;
-      // A tick-reconciled DrainAll input stages one survivor beyond its authored depth, so a
-      // publication racing the owner's tick displaces an older survivor rather than the newest
-      // one at or before the tick. Only direct promotion applies the tick fence. Tensor-backed
-      // survivors keep their backing leased, so their producer pools budget this slot too.
+      // Clock reconciliation can protect both an already frozen tick and the next coalesced
+      // firing while its owner is delayed. Provision two survivors beyond the authored depth.
+      // Only clock-driven side inputs need this storage. Local Tensor transport receives through
+      // staging too, so fixed and recipe pools budget both leased survivor backings.
       subscriber->tick_staging_reserve =
-          direct_retained && service->queue_policy == QueuePolicy::kDropOldest &&
-          input->drain_all && subscriber->direct_ingress_capacity != 0U;
-      const std::uint32_t tick_staging_headroom = subscriber->tick_staging_reserve ? 1U : 0U;
-      const std::uint32_t headroom = reservation_headroom + reuse_headroom + tick_staging_headroom;
+          !service->cross_process_transport && (direct_retained || tensor_service) &&
+          service->queue_policy == QueuePolicy::kDropOldest &&
+          clock_fences_drain_input(
+              input->port, input->owner.value, plan.input_selections, plan.temporal_triggers) &&
+          subscriber->direct_ingress_capacity != 0U;
+      const std::uint32_t tick_staging_headroom = subscriber->tick_staging_reserve ? 2U : 0U;
+      // Pump imports need a vacant destination before their coordinate is known. A live refill
+      // can occupy the reservation headroom while staging holds both clock survivors, so give
+      // local transported tick staging its own receive slot. Normalization still limits unread
+      // staging to the authored depth plus its two survivors.
+      const std::uint32_t receive_headroom =
+          subscriber->tick_staging_reserve && !direct_retained ? 1U : 0U;
+      const std::uint32_t headroom =
+          reservation_headroom + reuse_headroom + tick_staging_headroom + receive_headroom;
       const std::uint32_t retained_capacity =
           typed_slot_capacity + subscriber->direct_ingress_capacity;
       if (retained_capacity > std::numeric_limits<std::uint32_t>::max() - headroom) {
@@ -1998,16 +2127,15 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_subscribers
                  &Impl::OutputState::TensorEndpointState::process_local_transport))) {
           return make_unexpected(Error{ErrorCode::kProtocolError});
         }
-        // A blocking member of a direct fanout family carries an inline, generated-schema, or
-        // process-local object payload; a mixed-policy family has one direct service per queue
-        // policy.
-        const bool fanout_policy =
-            service->queue_policy == QueuePolicy::kDropOldest ||
-            (service->queue_policy == QueuePolicy::kBlocking && !tensor_service);
+        // A direct fanout family admits only members the compiler's own rule accepts; a
+        // mixed-policy family has one direct service per queue policy.
+        const auto member_edge = std::ranges::find(
+            plan.payload_edges, subscriber_plan.edge, &PayloadEdgePlanRecord::edge);
+        const bool fanout_member = member_edge != plan.payload_edges.end() &&
+                                   process_local_direct_fanout_member(*member_edge);
         if (output.direct_subscriber == nullptr) {
           output.direct_subscriber = subscriber.get();
-        } else if (direct_family_subscribers(plan, subscriber_plan.source) > 1U && fanout_policy &&
-                   !subscriber_plan.tensor_projection) {
+        } else if (direct_family_subscribers(plan, subscriber_plan.source) > 1U && fanout_member) {
           // A direct fanout family: one output stores into every recipient. Tensor recipients
           // share the publication's backing, and process-local object recipients retain the same
           // object.
@@ -2122,7 +2250,7 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_external_im
         ChannelEndpointCatalogAccess::backend_service_binding(*catalog_endpoint).empty()) {
       return make_unexpected(Error{ErrorCode::kProtocolError});
     }
-    if (tensor_service && runtime_external_tensor_uses_unsupported_strides(
+    if (tensor_service && runtime_external_tensor_requires_unsupported_strided_copy(
                               replay->type_ops, *port_plan, *service, *catalog_record)) {
       return make_unexpected(Error{ErrorCode::kNotSupported});
     }
@@ -2282,8 +2410,28 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_external_im
     subscriber->read_claim_capacity = subscriber_plan->max_borrowed_samples;
     subscriber->pre_witness_replacement_allowed = publisher->replacement_attribution_required;
     subscriber->externally_driven_import = true;
+    // Resolve placement before attaching lanes: a busy owner polls even when another
+    // partition needs the shared pump. Its handles must not make that pump spin.
+    for (const auto& partition : plan.execution_partitions) {
+      if (std::ranges::find(partition.members, subscriber->owner) == partition.members.end()) {
+        continue;
+      }
+      const auto lane = std::ranges::find(
+          plan.execution_lanes, partition.execution_lane, &ExecutionLanePlanRecord::execution_lane);
+      if (lane == plan.execution_lanes.end()) {
+        return make_unexpected(Error{ErrorCode::kProtocolError});
+      }
+      subscriber->catalog_owner_busy_poll =
+          lane->accepted_placement.wake_mode == WakeMode::kBusyPoll;
+      break;
+    }
     subscriber->catalog_tensor_import = tensor_service;
     subscriber->input = input;
+    for (const auto& resolved : plan.resolved_tensor_field_contracts) {
+      if (resolved.port == port_plan->id) {
+        subscriber->tensor_field_contracts.push_back(resolved.field);
+      }
+    }
     input->batch_receive_nvtx_enabled |= subscriber->receive_nvtx_message != nullptr &&
                                          subscriber->source_identity_nvtx_string != nullptr;
     subscriber->endpoint = std::move(endpoint);
@@ -2301,10 +2449,18 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_external_im
       }
       subscriber->tensor_fields = std::move(*fields);
       subscriber->tensor_logical_fields = service->tensor_fields;
+      // A single-Tensor schema states its consumer's requirement at port level, with no field
+      // record; check it on every import as an internal subscriber does.
+      if (replay->type_ops->descriptor_tensor_static_count == 1U) {
+        subscriber->pass_through_tensor_contract = port_plan->tensor_contract;
+        subscriber->pass_through_tensor_layout = port_plan->tensor_layout;
+      }
       subscriber->descriptor_tensor_scratch.resize(
           replay->type_ops->descriptor_tensor_static_count);
       subscriber->tensor_schema_scratch.resize(replay->type_ops->descriptor_tensor_static_count);
     } else if (tensor_service) {
+      subscriber->pass_through_tensor_contract = port_plan->tensor_contract;
+      subscriber->pass_through_tensor_layout = port_plan->tensor_layout;
       subscriber->tensor_max_byte_span = *catalog_record->service_static.tensor->max_byte_span;
       subscriber->tensor_memory_kind = *catalog_record->service_static.tensor->memory_kind;
       subscriber->tensor_device =
@@ -2352,7 +2508,7 @@ RuntimeChannelSession::Impl::MaterializationTransaction::materialize_external_im
                                                              typed_slot_capacity,
                                                              typed_slot_capacity + reuse_headroom,
                                                              tensor_fields_per_slot,
-                                                             true);
+                                                             !subscriber->catalog_owner_busy_poll);
     if (!prepared_storage) {
       return make_unexpected(std::move(prepared_storage).error());
     }

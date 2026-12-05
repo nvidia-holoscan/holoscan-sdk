@@ -25,6 +25,7 @@
 namespace holoscan::detail {
 
 struct ExecutionPlanState;
+struct ExecutionLaneDispatchTestControl;
 struct RuntimeOperatorInstance;
 struct RuntimeCudaExecutionDiagnostic;
 class RuntimeTensorOutputTestControl;
@@ -46,6 +47,24 @@ enum class RuntimeCudaExecutionFailurePoint : std::uint8_t {
   kCUDAGraphCaptureStreamDestroy = 12,
   kCUDAGraphQuiesce = 13,
   kCUDAGraphLaunch = 14,
+  kCUDAConditionEventRecord = 15,
+  kCUDAConditionRetirement = 16,
+  kGPUResidentExecDestroy = 17,
+  kGPUResidentGraphDestroy = 18,
+  kGPUResidentEventDestroy = 19,
+  kGPUResidentResultFree = 20,
+  kGPUResidentControlFree = 21,
+  kGPUResidentControllerKernelUnavailable = 22,
+  kGPUResidentLaunch = 23,
+  kGPUResidentLaunchDeviceSelect = 24,
+  kGPUResidentMappedHostProbe = 25,
+  kGPUResidentLaunchUnsupported = 26,
+  kCUDAGraphQuiesceDeviceSelect = 27,
+  kCUDAGraphShutdownDeviceSelect = 28,
+  kCUDAGraphCaptureDeviceSelect = 29,
+  kGPUResidentChildGraphCopyDefect = 30,
+  kGPUResidentCopyReplacement = 31,
+  kGPUResidentNVMLQuery = 32,
 };
 
 /// Source-tree observation points around CUDA Graph failure retention and reporting.
@@ -54,6 +73,8 @@ enum class RuntimeCudaExecutionObserverPoint : std::uint8_t {
   kQuiesceFailureRetention = 1,
   kQuiesceFailureRelease = 2,
   kQuiesceFailureReturn = 3,
+  kCUDAConditionSubmitted = 4,
+  kGPUResidentStopPublished = 5,
 };
 
 /// Inject one source-tree failure without changing immutable plan identity.
@@ -84,6 +105,14 @@ class RuntimeCudaExecutionTestControl final {
     }
     return visits_.fetch_add(1U, std::memory_order_relaxed) == occurrence_;
   }
+
+  std::shared_ptr<ExecutionLaneDispatchTestControl> lane_dispatch_test_control;
+  std::atomic_uint terminal_wait_dependencies{};  // Test-only hostile wait-state injection.
+  std::atomic<void*> expected_gpu_context{};
+  std::atomic<void*> observed_gpu_context{};
+  std::atomic_uint replaced_device_copies{};
+
+  [[nodiscard]] RuntimeCudaExecutionFailurePoint failure_point() const noexcept { return point_; }
 
   [[nodiscard]] std::size_t visits() const noexcept {
     return visits_.load(std::memory_order_relaxed);
@@ -120,6 +149,14 @@ class HOLOSCAN_CORE_EXPORT RuntimeCudaExecutionResources final {
 
   /// Synchronize every runtime-owned CUDA stream while dependent owners remain alive.
   [[nodiscard]] expected<void, Error> quiesce(RuntimeCudaExecutionDiagnostic* diagnostic = nullptr);
+
+  /// Synchronize already-submitted Runtime work freshly after controller-owned lifecycle fences.
+  /// This private pass does not close stream admission, drain pins, retire lifetimes, or certify
+  /// external Tensor/backing retirement. Later lifecycle callbacks may still submit work.
+  /// Excluded streams belong to GPU-resident graphs with independent cleanup fences.
+  [[nodiscard]] expected<void, Error> synchronize_submitted(
+      RuntimeCudaExecutionDiagnostic* output = nullptr,
+      std::span<const cudaStream_t> excluded_streams = {});
 
   /// Release native owners after successful dependency-safe stream quiescence.
   [[nodiscard]] expected<void, Error> shutdown(

@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -60,6 +61,26 @@ class CudaVmmBufferPoolMemory final : public DeviceBufferPoolMemory {
   std::size_t size_bytes_{0};
 };
 
+/// Rounds \p number_of_bytes up to the next multiple of \p granularity.
+///
+/// \c cuMemAddressReserve and \c cuMemCreate both require their size argument to already be a
+/// multiple of the allocation granularity (\c CU_MEM_ALLOC_GRANULARITY_RECOMMENDED); a caller
+/// that requests fewer bytes than one granularity unit -- e.g. a small pool region -- would
+/// otherwise fail with \c CUDA_ERROR_INVALID_VALUE before any HoloMQ-level error is even visible.
+/// \return \c std::nullopt on overflow (caller treats that as allocation failure).
+[[nodiscard]] std::optional<std::size_t> round_up_to_granularity(
+    const std::size_t number_of_bytes, const std::size_t granularity) noexcept {
+  const std::size_t remainder = number_of_bytes % granularity;
+  if (remainder == 0U) {
+    return number_of_bytes;
+  }
+  const std::size_t padding = granularity - remainder;
+  if (padding > std::numeric_limits<std::size_t>::max() - number_of_bytes) {
+    return std::nullopt;
+  }
+  return number_of_bytes + padding;
+}
+
 [[nodiscard]] std::unique_ptr<DeviceBufferPoolMemory> allocate_cuda_vmm_mapping(
     const std::size_t number_of_bytes) {
   if (number_of_bytes == 0U) {
@@ -77,18 +98,24 @@ class CudaVmmBufferPoolMemory final : public DeviceBufferPoolMemory {
     return nullptr;
   }
 
-  cuda::MemAddressReservation reservation(number_of_bytes, granularity);
+  const auto aligned_bytes_or = round_up_to_granularity(number_of_bytes, granularity);
+  if (!aligned_bytes_or.has_value()) {
+    return nullptr;
+  }
+  const std::size_t aligned_bytes = aligned_bytes_or.value();
+
+  cuda::MemAddressReservation reservation(aligned_bytes, granularity);
   if (!reservation) {
     return nullptr;
   }
 
-  cuda::Mem mem(number_of_bytes, &prop, 0ULL);
+  cuda::Mem mem(aligned_bytes, &prop, 0ULL);
   if (!mem) {
     return nullptr;
   }
 
   const CUdeviceptr region_base = reservation.get();
-  cuda::MemMapping mapping(region_base, number_of_bytes, mem.get());
+  cuda::MemMapping mapping(region_base, aligned_bytes, mem.get());
   if (!mapping) {
     return nullptr;
   }
@@ -97,12 +124,12 @@ class CudaVmmBufferPoolMemory final : public DeviceBufferPoolMemory {
   access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
   access.location.id = prop.location.id;
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  if (cuMemSetAccess(region_base, number_of_bytes, &access, 1U) != CUDA_SUCCESS) {
+  if (cuMemSetAccess(region_base, aligned_bytes, &access, 1U) != CUDA_SUCCESS) {
     return nullptr;
   }
 
   return std::make_unique<CudaVmmBufferPoolMemory>(
-      std::move(reservation), std::move(mem), std::move(mapping), number_of_bytes);
+      std::move(reservation), std::move(mem), std::move(mapping), aligned_bytes);
 }
 
 }  // namespace

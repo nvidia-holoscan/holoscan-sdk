@@ -11,10 +11,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <vector>
+
+#include <holoscan/holoscan_core_export.h>
 
 #if defined(__linux__)
 #include <linux/futex.h>
+#include <poll.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -30,6 +34,25 @@
 #include "busy_wait_pause.hpp"
 
 namespace holoscan::detail {
+
+// Coverage is valid only when the returning attempt actually completed a descriptor wait.
+struct ExternalWaitResult {
+  bool awakened{};
+  bool descriptors_observed{};
+};
+
+#if defined(__linux__)
+// Source-tree-only observer. Callbacks must be nonblocking and use preallocated storage; slot0
+// is the durable control descriptor, and all remaining slots are application-source interest.
+class RuntimeExternalWaitObserver {
+ public:
+  virtual ~RuntimeExternalWaitObserver() = default;
+  virtual void submitted(std::uint32_t owner, std::span<const pollfd> descriptors,
+                         std::chrono::steady_clock::time_point deadline) noexcept = 0;
+  virtual void returned(std::uint32_t owner, std::span<const pollfd> descriptors, int result,
+                        int error) noexcept = 0;
+};
+#endif
 
 // Durable wake tokens close the readiness-scan-to-controller-wait race without making the
 // notification producer acquire the controller's wait mutex.
@@ -48,6 +71,18 @@ namespace holoscan::detail {
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 class RuntimeWakeState final {
  public:
+  HOLOSCAN_CORE_EXPORT ~RuntimeWakeState();
+#if defined(__linux__)
+  // Cold-only before owner dispatch. Ordinary owners keep the existing private futex path.
+  [[nodiscard]] HOLOSCAN_CORE_EXPORT bool prepare_external_wait() noexcept;
+  [[nodiscard]] int external_control_descriptor() const noexcept {
+    return external_control_fd_.load(std::memory_order_relaxed);
+  }
+  // Caller owns a bounded preallocated poll inventory; slot zero is the control descriptor.
+  [[nodiscard]] HOLOSCAN_CORE_EXPORT ExternalWaitResult
+  wait_until_external(std::span<pollfd> descriptors, std::chrono::steady_clock::time_point deadline,
+                      RuntimeExternalWaitObserver* observer = nullptr) noexcept;
+#endif
   /// Index of the partition owner this state wakes, for diagnostic accounting only.
   static constexpr std::uint32_t kNoAccountingPartition = std::numeric_limits<std::uint32_t>::max();
   std::uint32_t accounting_partition{kNoAccountingPartition};
@@ -71,7 +106,14 @@ class RuntimeWakeState final {
 
   /// Consume one token, parking until `deadline` (steady_clock, CLOCK_MONOTONIC on Linux) when none
   /// is pending. Return false on the deadline, or on an unexpected wait failure (see failed()).
-  [[nodiscard]] bool wait_until(std::chrono::steady_clock::time_point deadline) noexcept;
+  [[nodiscard]] bool wait_until(std::chrono::steady_clock::time_point deadline) noexcept {
+    return wait_until_impl(deadline, true);
+  }
+
+  // Terminal-only GPU supervision goes directly to the kernel wait without adaptive spinning.
+  [[nodiscard]] bool wait_until_blocking(std::chrono::steady_clock::time_point deadline) noexcept {
+    return wait_until_impl(deadline, false);
+  }
 
   /// Consume one token, waiting at most `timeout`. A zero timeout only tries and never parks.
   [[nodiscard]] bool wait_for(std::chrono::nanoseconds timeout) noexcept {
@@ -95,6 +137,8 @@ class RuntimeWakeState final {
   [[nodiscard]] bool parked() const noexcept;
 
  private:
+  [[nodiscard]] bool wait_until_impl(std::chrono::steady_clock::time_point deadline,
+                                     bool spin_before_park) noexcept;
   [[nodiscard]] bool try_take() noexcept;
 
   std::atomic<bool> failed_{false};
@@ -117,9 +161,10 @@ class RuntimeWakeState final {
     return false;
   }
 
-  static void wake_parked(std::atomic<std::uint32_t>& word) noexcept;
+  void wake_parked() noexcept;
 
   alignas(64) std::atomic<std::uint32_t> word_{0U};
+  std::atomic<int> external_control_fd_{-1};
   static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) &&
                 std::atomic<std::uint32_t>::is_always_lock_free);
 #else
@@ -130,10 +175,22 @@ class RuntimeWakeState final {
 };
 
 #if defined(__linux__)
-inline void RuntimeWakeState::wake_parked(std::atomic<std::uint32_t>& word) noexcept {
+inline void RuntimeWakeState::wake_parked() noexcept {
+  const int control = external_control_fd_.load(std::memory_order_relaxed);
+  if (control >= 0) {
+    const std::uint64_t token = 1U;
+    ssize_t result{};
+    do {
+      result = write(control, &token, sizeof(token));
+    } while (result < 0 && errno == EINTR);
+    if (result < 0 && errno != EAGAIN) {
+      failed_.store(true, std::memory_order_relaxed);
+    }
+    return;
+  }
   // Wake every parked waiter; production parks at most one, and waking more is harmless.
   static_cast<void>(syscall(SYS_futex,
-                            reinterpret_cast<std::uint32_t*>(&word),
+                            reinterpret_cast<std::uint32_t*>(&word_),
                             FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
                             std::numeric_limits<int>::max(),
                             nullptr,
@@ -151,7 +208,7 @@ inline bool RuntimeWakeState::signal_observed() noexcept {
   if ((observed & kParked) == 0U) {
     return false;
   }
-  wake_parked(word_);
+  wake_parked();
   return true;
 }
 
@@ -165,7 +222,7 @@ inline bool RuntimeWakeState::signal_coalesced(bool* kernel_wake) noexcept {
       observed, 1U, std::memory_order_release, std::memory_order_relaxed));
   const bool parked = (observed & kParked) != 0U;
   if (parked) {
-    wake_parked(word_);
+    wake_parked();
   }
   if (kernel_wake != nullptr) {
     *kernel_wake = parked;
@@ -178,8 +235,8 @@ inline bool RuntimeWakeState::try_take() noexcept {
   return take_token(observed);
 }
 
-inline bool RuntimeWakeState::wait_until(
-    const std::chrono::steady_clock::time_point deadline) noexcept {
+inline bool RuntimeWakeState::wait_until_impl(const std::chrono::steady_clock::time_point deadline,
+                                              [[maybe_unused]] bool spin_before_park) noexcept {
   // libstdc++ steady_clock is CLOCK_MONOTONIC, the clock FUTEX_WAIT_BITSET uses by default.
   const auto since_epoch = deadline.time_since_epoch();
   const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(since_epoch);
@@ -188,7 +245,9 @@ inline bool RuntimeWakeState::wait_until(
       .tv_nsec = static_cast<long>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(since_epoch - seconds).count())};
   std::uint32_t observed = word_.load(std::memory_order_acquire);
-  const auto spin_end = std::min(std::chrono::steady_clock::now() + kSpinBeforePark, deadline);
+  const auto spin_end = spin_before_park
+                            ? std::min(std::chrono::steady_clock::now() + kSpinBeforePark, deadline)
+                            : std::chrono::steady_clock::time_point{};
   while (std::chrono::steady_clock::now() < spin_end) {
     if (take_token(observed)) {
       return true;
@@ -267,8 +326,8 @@ inline bool RuntimeWakeState::try_take() noexcept {
   return true;
 }
 
-inline bool RuntimeWakeState::wait_until(
-    const std::chrono::steady_clock::time_point deadline) noexcept {
+inline bool RuntimeWakeState::wait_until_impl(const std::chrono::steady_clock::time_point deadline,
+                                              [[maybe_unused]] bool spin_before_park) noexcept {
   if (!semaphore_.try_acquire_until(deadline)) {
     return false;
   }

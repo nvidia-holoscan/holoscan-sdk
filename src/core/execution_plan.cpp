@@ -6,7 +6,9 @@
 #include <holoscan/core/execution_plan.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -45,6 +47,49 @@ template <typename T>
     const std::shared_ptr<const detail::ExecutionPlanState>& state,
     const std::vector<T> detail::ExecutionPlanState::* field) noexcept {
   return state ? std::span<const T>{state.get()->*field} : std::span<const T>{};
+}
+
+// Resolves authored Operator and output names to one Parameter-derived fact record. An omitted
+// field selector matches only when the output has exactly one derived Tensor.
+template <typename Record>
+[[nodiscard]] const Record* find_tensor_fact_derivation(
+    const detail::ExecutionPlanState& state, const std::vector<Record>& records,
+    std::string_view operator_path, std::string_view output_name,
+    std::optional<std::uint16_t> field_id, std::optional<std::uint16_t> tensor_index) noexcept {
+  if (operator_path.empty() || output_name.empty() ||
+      field_id.has_value() != tensor_index.has_value()) {
+    return nullptr;
+  }
+  const auto owner = std::ranges::find(
+      state.operator_parameters, operator_path, &OperatorParameterPlanRecord::operator_path);
+  if (owner == state.operator_parameters.end()) {
+    return nullptr;
+  }
+  const auto factory = std::ranges::find(state.executable_factories.operators,
+                                         owner->owner.id,
+                                         &detail::ExecutableOperatorFactoryRecord::operator_id);
+  if (factory == state.executable_factories.operators.end()) {
+    return nullptr;
+  }
+  const auto output = std::ranges::find_if(state.ports, [&](const auto& candidate) {
+    return candidate.owner == factory->vertex && candidate.direction == PortDirection::kOutput &&
+           candidate.local_name == output_name;
+  });
+  if (output == state.ports.end()) {
+    return nullptr;
+  }
+  const Record* match{};
+  for (const auto& candidate : records) {
+    if (candidate.output != output->id ||
+        (field_id && (candidate.field_id != field_id || candidate.tensor_index != tensor_index))) {
+      continue;
+    }
+    if (match != nullptr) {
+      return nullptr;
+    }
+    match = &candidate;
+  }
+  return match;
 }
 
 }  // namespace
@@ -574,6 +619,16 @@ std::span<const GenericOutputLoanPlanRecord> ExecutionPlan::generic_output_loans
   return plan_span(state_, &detail::ExecutionPlanState::generic_output_loans);
 }
 
+std::span<const PortContractObligationPlanRecord> ExecutionPlan::port_contract_obligations()
+    const noexcept {
+  return plan_span(state_, &detail::ExecutionPlanState::port_contract_obligations);
+}
+
+std::span<const PortContractDerivationPlanRecord> ExecutionPlan::port_contract_derivations()
+    const noexcept {
+  return plan_span(state_, &detail::ExecutionPlanState::port_contract_derivations);
+}
+
 std::span<const TensorAllocationPlanRecord> ExecutionPlan::tensor_allocations() const noexcept {
   return plan_span(state_, &detail::ExecutionPlanState::tensor_allocations);
 }
@@ -632,40 +687,31 @@ const TensorMemoryKindDerivationPlanRecord* ExecutionPlan::find_tensor_memory_ki
     std::string_view operator_path, std::string_view output_name,
     std::optional<std::uint16_t> field_id,
     std::optional<std::uint16_t> tensor_index) const noexcept {
-  if (!state_ || operator_path.empty() || output_name.empty() ||
-      field_id.has_value() != tensor_index.has_value()) {
-    return nullptr;
-  }
-  const auto owner = std::ranges::find(
-      state_->operator_parameters, operator_path, &OperatorParameterPlanRecord::operator_path);
-  if (owner == state_->operator_parameters.end()) {
-    return nullptr;
-  }
-  const auto factory = std::ranges::find(state_->executable_factories.operators,
-                                         owner->owner.id,
-                                         &detail::ExecutableOperatorFactoryRecord::operator_id);
-  if (factory == state_->executable_factories.operators.end()) {
-    return nullptr;
-  }
-  const auto output = std::ranges::find_if(state_->ports, [&](const auto& candidate) {
-    return candidate.owner == factory->vertex && candidate.direction == PortDirection::kOutput &&
-           candidate.local_name == output_name;
-  });
-  if (output == state_->ports.end()) {
-    return nullptr;
-  }
-  const TensorMemoryKindDerivationPlanRecord* match{};
-  for (const auto& candidate : state_->tensor_memory_kind_derivations) {
-    if (candidate.output != output->id ||
-        (field_id && (candidate.field_id != field_id || candidate.tensor_index != tensor_index))) {
-      continue;
-    }
-    if (match != nullptr) {
-      return nullptr;
-    }
-    match = &candidate;
-  }
-  return match;
+  return state_ ? find_tensor_fact_derivation(*state_,
+                                              state_->tensor_memory_kind_derivations,
+                                              operator_path,
+                                              output_name,
+                                              field_id,
+                                              tensor_index)
+                : nullptr;
+}
+
+std::span<const TensorDtypeDerivationPlanRecord> ExecutionPlan::tensor_dtype_derivations()
+    const noexcept {
+  return plan_span(state_, &detail::ExecutionPlanState::tensor_dtype_derivations);
+}
+
+const TensorDtypeDerivationPlanRecord* ExecutionPlan::find_tensor_dtype_derivation(
+    std::string_view operator_path, std::string_view output_name,
+    std::optional<std::uint16_t> field_id,
+    std::optional<std::uint16_t> tensor_index) const noexcept {
+  return state_ ? find_tensor_fact_derivation(*state_,
+                                              state_->tensor_dtype_derivations,
+                                              operator_path,
+                                              output_name,
+                                              field_id,
+                                              tensor_index)
+                : nullptr;
 }
 
 std::span<const TensorFieldAllocationPlanRecord> ExecutionPlan::tensor_field_allocations()
@@ -774,6 +820,11 @@ std::span<const EndpointClockHealthPlanRecord> ExecutionPlan::endpoint_clock_hea
 std::span<const OperatorCompletionPlanRecord> ExecutionPlan::operator_completion_rules()
     const noexcept {
   return plan_span(state_, &detail::ExecutionPlanState::operator_completion_rules);
+}
+
+std::span<const OperatorContinuationPlanRecord> ExecutionPlan::operator_continuations()
+    const noexcept {
+  return plan_span(state_, &detail::ExecutionPlanState::operator_continuations);
 }
 
 std::span<const TemporalTriggerPlanRecord> ExecutionPlan::temporal_triggers() const noexcept {

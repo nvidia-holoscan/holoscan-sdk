@@ -9,9 +9,6 @@ namespace holoscan::detail {
 
 struct ExecutionPlanState;
 
-/// Check the narrow all-local blocking scalar/POD envelope of the private fanout experiment.
-[[nodiscard]] bool valid_process_local_fanout_experiment(const ExecutionPlanState& state);
-
 /// Validate the exact private process-local Channel construction facts derived by the compiler.
 ///
 /// This cold-path check rejects drift between the public physical plan and the

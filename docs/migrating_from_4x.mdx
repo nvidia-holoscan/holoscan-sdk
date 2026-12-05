@@ -1,7 +1,7 @@
 If you have built applications with Holoscan SDK 4.x, you already know the
 hard parts: wiring operators into a pipeline, keeping sensors at different
 rates in sync, and tuning schedulers and queue depths until the behavior you
-wanted emerged. Holoscan SDK 5.0 keeps the parts of that model that worked —
+wanted emerged. Holoscan 5 keeps the parts of that model that worked —
 operators, ports, `add_flow()` — and replaces the parts that made timing
 behavior emergent and unverifiable. The result is a smaller, more opinionated
 API: you declare *what* your pipeline needs (rates, alignment, freshness), and
@@ -15,7 +15,9 @@ depth.
 
 If you are porting a Python application, use the dedicated
 [Python migration guide](/holoscan/sdk-user-guide/introduction/migrating-python-from-4x)
-alongside this language-neutral runtime map.
+alongside this language-neutral runtime map. If your application uses
+`HolovizOp` or the `viz::` library, also read the
+[Holoviz migration guide](/holoscan/sdk-user-guide/introduction/migrating-holoviz-from-4x).
 
 <Note title="You will learn">
   - How each major 4.x concept (Application/Fragment, Condition, Scheduler,
@@ -35,6 +37,44 @@ alongside this language-neutral runtime map.
   worked porting examples across upcoming releases, and the 5.x APIs it
   references may still evolve.
 </Warning>
+
+## Root clocks and bounded-shape output declarations
+
+Standard-profile root graphs without clock declarations/imports can omit
+clock setup: compilation records a session-local real-time clock when required.
+Explicit clocks, declared-but-unselected errors, roots with operators in a
+[region with a non-Standard profile](/holoscan/sdk-user-guide/configuration/configuring-applications#profiles-naming-your-deployment-posture),
+other profiles, and reusable children require explicit clock configuration.
+Inspect clock origin in the resolved-defaults report; controlled-clock tests
+supply an explicit clock and can set `require_explicit_clock=True` to reject omission.
+
+`TensorOutputSpec` contains optional owned shape metadata. Declare reusable C++
+specifications with `const`, for example `const TensorOutputSpec spec{...};`,
+rather than requiring `constexpr`; this also applies to the output `tensor_field`
+helper and CUDA translation units. Copying a specification with a shape can
+allocate cold metadata. Rebuild C++ consumers against the SDK headers and
+libraries: both `TensorOutputSpec` and `CompileOptions` have changed layout.
+
+`TensorOutputSpec::bounded_shape(shape, dtype, memory_kind)` and Python
+`hs.tensor.OutputSpec.bounded_shape(shape, dtype=..., memory_kind=...)` own their
+maximum shape and derive contiguous finite bounds through the existing Tensor
+normalizer. They imply runtime-pool storage. Pass-through remains the global
+default, and dynamic or padded layouts retain explicit bounds/derivation.
+
+Clock provenance participates in plan identity. Set
+`CompileOptions::require_explicit_clock` (Python `require_explicit_clock=True`)
+to reject a missing clock instead of synthesizing one, such as in controlled-clock tests.
+
+## Single-input contract defaults in 5.1
+
+An otherwise empty contract with exactly one connected input resolves to
+`OnEach` for that port, retaining `core_synthesized` provenance. Omitted and
+explicit single-input `OnEach` share execution and resource eligibility,
+including rate-derived queue sizing when admitted rate evidence exists.
+Explicit depths remain exact. Multiple connected inputs resolve to `OnAnyInput`;
+zero connected inputs remain inert. A partial contract still requires an explicit
+trigger. Plans need not have identical artifacts or hashes because authored and
+synthesized provenance remains observable.
 
 ## The shape of the change
 
@@ -141,7 +181,8 @@ Rough correspondences for the common 4.x conditions:
 - Asynchronous, event-driven wakeups → the readiness-source triggers:
   `OnReadable` (file-descriptor readiness), `OnNotified` (counted external
   notifications), `OnDoorbell` (device-completion doorbell), `OnSpin`
-  (polling edge).
+  (polling edge), `OnCondition` (native Boolean sampling with explicit
+  rising-edge or level firing).
 - A finite-source `CountCondition` use case maps to
   `contract.trigger(OnClock{...}).complete_after(ComputeCalls{N})`.
   The completion rule supplies no trigger and supports eligible zero-input

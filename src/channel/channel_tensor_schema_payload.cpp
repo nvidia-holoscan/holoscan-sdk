@@ -17,11 +17,13 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#include <fmt/format.h>
 #include <holomq/buffer_pool.hpp>
 #include <holomq/byte_slice.hpp>
 #include <holomq/const_buffer.hpp>
@@ -33,6 +35,7 @@
 #include <holomq/wait_set.hpp>
 
 #include "../core/domain/tensor_access.hpp"
+#include "../core/domain/tensor_layout_validation.hpp"
 #include "../holomq/buffer_pool/stream_lifetime_access.hpp"
 #include "../holomq/buffer_pool/sync/stream_release.hpp"
 #include "catalog_attach_wait.hpp"
@@ -42,6 +45,7 @@
 #include "channel_payload_frame.hpp"
 #include "channel_payload_limits.hpp"
 #include "channel_readiness_handle.hpp"
+#include "channel_tensor_publisher_maintenance.hpp"
 #include "channel_tensor_schema_payload.hpp"
 #include "channel_tensor_sidecar_store.hpp"
 #include "channel_tensor_test_access.hpp"
@@ -199,17 +203,44 @@ using ReceiveProbeBarrier = channel_internal::TensorPublisherTestAccess::Receive
         static_cast<std::uint64_t>(shape[index]) > contract.axes[index].max_extent || !stride ||
         (contract.axes[index].max_abs_stride_bytes != 0U &&
          *stride > contract.axes[index].max_abs_stride_bytes)) {
-      return make_unexpected(
-          make_channel_error(ErrorCode::kInvalidArgument,
-                             "Tensor schema source exceeds its immutable field extent contract"));
+      return make_unexpected(make_channel_error(
+          ErrorCode::kInvalidArgument,
+          fmt::format("Tensor schema source axis {} violates its immutable field contract "
+                      "(extent {}, max_extent {}, byte stride {}, max_abs_stride_bytes {})",
+                      index,
+                      shape[index],
+                      contract.axes[index].max_extent,
+                      stride ? std::to_string(*stride) : "invalid",
+                      contract.axes[index].max_abs_stride_bytes)));
     }
+  }
+  // Individual axes can fit while padding makes the addressed span exceed the field limit.
+  const auto strides = tensor.dlpack_strides_span();
+  const auto layout =
+      detail::validate_tensor_layout(shape,
+                                     tensor.dtype(),
+                                     strides.empty() ? std::nullopt : std::optional{strides},
+                                     detail::TensorStrideUnit::kElements);
+  if (!layout) {
+    return make_unexpected(make_channel_error(ErrorCode::kInvalidArgument,
+                                              "Tensor schema source has an invalid layout"));
+  }
+  if (layout->byte_span > contract.max_byte_span) {
+    return make_unexpected(make_channel_error(
+        ErrorCode::kInvalidArgument,
+        fmt::format("Tensor schema source addresses {} bytes, exceeding its immutable field "
+                    "max_byte_span {}",
+                    layout->byte_span,
+                    contract.max_byte_span)));
   }
   return {};
 }
 
-[[nodiscard]] expected<void, Error> validate_tensor_schema_field_contract(
+}  // namespace
+
+expected<void, Error> channel_internal::validate_tensor_schema_field_descriptor(
     const TensorViewMetadata& metadata, const PayloadDescriptor& descriptor,
-    const channel_internal::TensorSchemaStagingOptions& contract) noexcept {
+    const TensorSchemaStagingOptions& contract) noexcept {
   if (metadata.rank > TensorViewMetadata::kMaxRank || metadata.byte_size == 0U ||
       descriptor.byte_size != metadata.byte_size || metadata.byte_size > contract.max_byte_span ||
       !tensor_memory_matches_contract(metadata, contract.memory_kind, contract.device) ||
@@ -254,8 +285,27 @@ using ReceiveProbeBarrier = channel_internal::TensorPublisherTestAccess::Receive
     }
     contiguous_stride *= extent;
   }
+  // The descriptor carries logical bytes; padding can still address more than the field limit.
+  const std::span<const std::int64_t> shape{metadata.shape.data(), metadata.rank};
+  std::optional<std::span<const std::int64_t>> byte_strides;
+  if (metadata.has_explicit_byte_strides) {
+    byte_strides.emplace(metadata.byte_strides.data(), metadata.rank);
+  }
+  const auto layout = detail::validate_tensor_layout(
+      shape, metadata.dtype, byte_strides, detail::TensorStrideUnit::kBytes);
+  if (!layout) {
+    return make_unexpected(make_channel_error(ErrorCode::kInvalidArgument,
+                                              "Tensor schema descriptor has an invalid layout"));
+  }
+  if (layout->byte_span > contract.max_byte_span) {
+    return make_unexpected(make_channel_error(
+        ErrorCode::kInvalidArgument,
+        "Tensor schema descriptor addressed span exceeds its immutable field max_byte_span"));
+  }
   return {};
 }
+
+namespace {
 
 [[nodiscard]] expected<const detail::ChannelEndpointRecord*, Error>
 validate_catalog_tensor_schema_endpoint(const ChannelEndpointCatalog::EndpointView endpoint,
@@ -307,9 +357,9 @@ validate_catalog_tensor_schema_endpoint(const ChannelEndpointCatalog::EndpointVi
         record->subscriber_request->max_borrowed_samples == 0U))) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument, "ENDPOINT_ATTACH_BOUND_INVALID"});
   }
-  // Descriptor mapping bounds use packed TensorViewMetadata::byte_size. Non-contiguous strides
-  // require the addressed byte span instead, so keep bounded-strided fields rejected until that
-  // span is validated through the mapping path.
+  // Exportable bounded-strided fields keep logical metadata byte counts; the importer validates
+  // their addressed span against the backing allocation. Copy-if-needed remains contiguous-only
+  // because the staging copy packs logical bytes rather than preserving a padded layout.
   for (std::size_t index = 0U; index < record->service_static.tensor_fields.size(); ++index) {
     const auto& field = record->service_static.tensor_fields[index];
     const auto& endpoint_field = record->tensor_fields[index];
@@ -321,7 +371,8 @@ validate_catalog_tensor_schema_endpoint(const ChannelEndpointCatalog::EndpointVi
         !supported_catalog_tensor_memory(*field.tensor.memory_kind) || !field.tensor.dtype ||
         !field.tensor.rank || !field.tensor.max_rank || !field.tensor.max_byte_span ||
         *field.tensor.max_rank == 0U || *field.tensor.max_byte_span == 0U ||
-        field.tensor.strides == TensorStridePolicy::kBoundedStrided ||
+        (field.tensor.strides == TensorStridePolicy::kBoundedStrided &&
+         field.tensor.foreign_emit_policy != InterfaceTensorEmitPolicy::kRequireExportable) ||
         (field.tensor.foreign_emit_policy != InterfaceTensorEmitPolicy::kRequireExportable &&
          field.tensor.foreign_emit_policy != InterfaceTensorEmitPolicy::kCopyIfNeeded)) {
       return make_unexpected(
@@ -464,18 +515,11 @@ struct TensorSchemaReceiveControlDeleter {
 using TensorSchemaReceiveControlPtr = std::unique_ptr<channel_internal::CatalogTensorReceiveControl,
                                                       TensorSchemaReceiveControlDeleter>;
 
+struct StagingRetirementProbe;
+
 class TensorSchemaStagingPool final : public std::enable_shared_from_this<TensorSchemaStagingPool> {
  public:
-  struct Slot {
-    TensorSchemaStagingPool* owner{};
-    std::size_t index{};
-    holomq::Buffer buffer;
-    cudaEvent_t producer_ready{};
-    cudaEvent_t copy_complete{};
-    bool in_use{};
-    bool awaiting_import_release{};
-    bool copy_pending{};
-  };
+  struct Slot;
 
   struct Pending {
     Tensor tensor;
@@ -484,6 +528,21 @@ class TensorSchemaStagingPool final : public std::enable_shared_from_this<Tensor
     std::shared_ptr<const holomq::cuda::StreamLifetime> copy_lifetime;
     bool device_copy_enqueued{};
     channel_internal::TensorSchemaPayloadRetainedState retained_state;
+  };
+  static_assert(std::is_nothrow_move_constructible_v<Pending>);
+
+  struct Slot {
+    TensorSchemaStagingPool* owner{};
+    std::size_t index{};
+    holomq::Buffer buffer;
+    cudaEvent_t producer_ready{};
+    cudaEvent_t staging_complete{};
+    bool in_use{};
+    bool awaiting_import_release{};
+    bool staging_pending{};
+    // An unproven completion retains the complete preallocated claim, including its source and
+    // pool owner. This bounded self-retention never makes the slot available for another write.
+    std::optional<Pending> quarantine;
   };
 
   // Pool construction keeps validation and rollback adjacent to each acquired CUDA resource.
@@ -569,7 +628,7 @@ class TensorSchemaStagingPool final : public std::enable_shared_from_this<Tensor
         if (result->stages_device_memory()) {
           if (cudaEventCreateWithFlags(&result->slots_[index].producer_ready,
                                        cudaEventDisableTiming) != cudaSuccess ||
-              cudaEventCreateWithFlags(&result->slots_[index].copy_complete,
+              cudaEventCreateWithFlags(&result->slots_[index].staging_complete,
                                        cudaEventDisableTiming) != cudaSuccess) {
             return make_unexpected(make_channel_error(
                 ErrorCode::kResourceExhausted, "Tensor schema staging event allocation failed"));
@@ -605,13 +664,13 @@ class TensorSchemaStagingPool final : public std::enable_shared_from_this<Tensor
       return;
     }
     for (const Slot& slot : slots_) {
-      if (slot.copy_complete != nullptr) {
+      if (slot.staging_complete != nullptr) {
         // A borrowed Runtime stream can outlive this publisher, but its staging buffers cannot.
-        // Wait for the slot-local copy before BufferPool releases the backing allocation.
-        if (slot.copy_pending) {
-          static_cast<void>(cudaEventSynchronize(slot.copy_complete));
+        // Wait for both the payload copy and export readiness before releasing the backing.
+        if (slot.staging_pending) {
+          static_cast<void>(cudaEventSynchronize(slot.staging_complete));
         }
-        static_cast<void>(cudaEventDestroy(slot.copy_complete));
+        static_cast<void>(cudaEventDestroy(slot.staging_complete));
       }
       if (slot.producer_ready != nullptr) {
         static_cast<void>(cudaEventDestroy(slot.producer_ready));
@@ -669,7 +728,16 @@ class TensorSchemaStagingPool final : public std::enable_shared_from_this<Tensor
       slot->in_use = true;
     }
 
-    bool device_copy_enqueued = false;
+    Pending pending{
+        .tensor = tensor,
+        .slot = slot,
+        .copy_stream = copy_stream,
+        .copy_lifetime = copy_lifetime,
+        .retained_state =
+            channel_internal::TensorSchemaPayloadRetainedState{
+                shared_from_this(), slot, &TensorSchemaStagingPool::release_slot},
+    };
+    const PendingCleanup cleanup{*this, pending};
     expected<void, Error> copied;
     if (stages_device_memory()) {
       const ScopedCUDADevice selected{options_.device};
@@ -700,13 +768,10 @@ class TensorSchemaStagingPool final : public std::enable_shared_from_this<Tensor
         copied = make_unexpected(
             make_channel_error(ErrorCode::kFailure, "Tensor schema device staging copy failed"));
       } else if (copied) {
-        if (cudaEventRecord(slot->copy_complete, copy_stream) != cudaSuccess) {
-          static_cast<void>(cudaStreamSynchronize(copy_stream));
-          copied = make_unexpected(make_channel_error(
-              ErrorCode::kFailure, "Tensor schema staging completion record failed"));
-        } else {
-          slot->copy_pending = true;
-          device_copy_enqueued = true;
+        pending.device_copy_enqueued = true;
+        slot->staging_pending = true;
+        if (cudaEventRecord(slot->staging_complete, copy_stream) != cudaSuccess) {
+          return make_unexpected(Error{ErrorCode::kFailure});
         }
       }
     } else {
@@ -716,58 +781,49 @@ class TensorSchemaStagingPool final : public std::enable_shared_from_this<Tensor
           slot->buffer.ptr(), static_cast<std::size_t>(tensor.nbytes()), nullptr);
     }
     if (!copied) {
-      release_slot(slot);
       return make_unexpected(std::move(copied).error());
     }
-    return Pending{
-        .tensor = tensor,
-        .slot = slot,
-        .copy_stream = copy_stream,
-        .copy_lifetime = copy_lifetime,
-        .device_copy_enqueued = device_copy_enqueued,
-        .retained_state =
-            channel_internal::TensorSchemaPayloadRetainedState{
-                shared_from_this(), slot, &TensorSchemaStagingPool::release_slot},
-    };
+    return pending;
   }
 
   [[nodiscard]] expected<channel_internal::TensorSchemaPayloadFieldReservation, Error> finalize(
       Pending pending) {
+    const PendingCleanup cleanup{*this, pending};
     // Every device-staged field exports its own readiness-bearing handle. When multiple fields
     // share a joined stream, the publisher attaches that stream's shared owner to each completed
     // reservation so neither Tensor deallocation nor transport retirement can outlive the stream.
     expected<holomq::BufferHandle, holomq::Error> handle =
         pending.slot->buffer.export_handle_unsynchronized();
     if (pending.device_copy_enqueued) {
+      const ScopedCUDADevice selected{options_.device};
+      if (!selected.active()) {
+        return make_unexpected(Error{ErrorCode::kFailure});
+      }
       handle = holomq::BufferStreamAccess::export_handle(
           pending.slot->buffer, pending.copy_stream, pending.copy_lifetime);
+      // Export queues a generation write after the copy. Replace the earlier copy-only proof
+      // even when export reports failure: no slot reuse may erase a still-needed stream claim.
+      if (cudaEventRecord(pending.slot->staging_complete, pending.copy_stream) != cudaSuccess) {
+        return make_unexpected(Error{ErrorCode::kFailure});
+      }
     }
     if (!handle) {
-      if (pending.device_copy_enqueued) {
-        static_cast<void>(cudaStreamSynchronize(pending.copy_stream));
-      }
       return make_unexpected(from_holomq_error(std::move(handle).error(),
                                                "Tensor schema staging buffer export failed"));
     }
     auto descriptor = make_staged_tensor_descriptor(pending.tensor, *handle);
     if (!descriptor) {
-      if (pending.device_copy_enqueued) {
-        static_cast<void>(cudaStreamSynchronize(pending.copy_stream));
-      }
       return make_unexpected(std::move(descriptor).error());
     }
     std::optional<Tensor> retained_source;
     if (pending.device_copy_enqueued) {
-      retained_source.emplace(std::move(pending.tensor));
       if (!detail::TensorAccess::register_consumer_stream(
-              *retained_source, pending.copy_stream, pending.copy_lifetime)) {
-        static_cast<void>(cudaStreamSynchronize(pending.copy_stream));
+              pending.tensor, pending.copy_stream, pending.copy_lifetime)) {
         return make_unexpected(make_channel_error(
             ErrorCode::kFailure, "Tensor schema staging failed to retain its device source"));
       }
-    }
-    if (retained_source) {
-      detail::TensorAccess::record_consumer_completion(*retained_source, pending.copy_stream);
+      detail::TensorAccess::record_consumer_completion(pending.tensor, pending.copy_stream);
+      retained_source.emplace(std::move(pending.tensor));
     }
     return channel_internal::TensorSchemaPayloadFieldReservation{
         .descriptor =
@@ -778,6 +834,34 @@ class TensorSchemaStagingPool final : public std::enable_shared_from_this<Tensor
   }
 
  private:
+  friend struct StagingRetirementProbe;
+
+  // Pending keeps its claim until successful return moves it to the next owner. Every other
+  // exit, including an allocating descriptor/error throwing, must finish or retain queued work.
+  struct PendingCleanup {
+    TensorSchemaStagingPool& pool;
+    Pending& pending;
+
+    ~PendingCleanup() noexcept {
+      if (pending.retained_state && pending.device_copy_enqueued) {
+        const ScopedCUDADevice selected{pool.options_.device};
+        const bool completed =
+            selected.active() && cudaStreamSynchronize(pending.copy_stream) == cudaSuccess;
+        retain_unless_completed(pending, completed);
+      }
+    }
+  };
+
+  static void retain_unless_completed(Pending& pending, const bool completed) noexcept {
+    if (completed) {
+      pending.slot->staging_pending = false;
+    } else {
+      // Moving the whole claim is allocation-free and prevents release_slot from running.
+      // In particular, preserve the source even if native export registration never succeeded.
+      pending.slot->quarantine.emplace(std::move(pending));
+    }
+  }
+
   TensorSchemaStagingPool(holomq::BufferPool pool,
                           channel_internal::TensorSchemaStagingOptions options) noexcept
       : pool_(std::move(pool)), options_(std::move(options)) {}
@@ -786,12 +870,12 @@ class TensorSchemaStagingPool final : public std::enable_shared_from_this<Tensor
     if (!slot.awaiting_import_release || slot.in_use) {
       return false;
     }
-    if (slot.copy_pending) {
+    if (slot.staging_pending) {
       const ScopedCUDADevice selected{options_.device};
-      if (!selected.active() || cudaEventQuery(slot.copy_complete) != cudaSuccess) {
+      if (!selected.active() || cudaEventQuery(slot.staging_complete) != cudaSuccess) {
         return false;
       }
-      slot.copy_pending = false;
+      slot.staging_pending = false;
     }
     if (!slot.buffer.prepare_for_reuse()) {
       return false;
@@ -1357,7 +1441,7 @@ class TensorSchemaPayloadPublisherImpl final
       return make_unexpected(make_channel_error(
           ErrorCode::kInvalidArgument, "Tensor schema field index exceeds endpoint contract"));
     }
-    return validate_tensor_schema_field_contract(
+    return channel_internal::validate_tensor_schema_field_descriptor(
         metadata, descriptor, field_contracts_[field_index]);
   }
 
@@ -1579,6 +1663,29 @@ class TensorSchemaPayloadPublisherImpl final
   }
 
  public:
+  [[nodiscard]] channel_internal::TensorPublisherMaintenance maintenance() noexcept {
+    if (options_.tensor_transfer_mode != ChannelTensorTransferMode::kBufferHandle) {
+      return {};
+    }
+    return {
+        .state = this,
+        .attempt = [](void* state) noexcept -> expected<void, Error> {
+          try {
+            auto& publisher = *static_cast<TensorSchemaPayloadPublisherImpl*>(state);
+            auto loan = publisher.publisher_.loan(
+                channel_internal::payload_frame_data_offset(publisher.profile_));
+            if (!loan) {
+              return make_unexpected(from_holomq_error(std::move(loan).error()));
+            }
+            return {};
+          } catch (...) {
+            return make_unexpected(Error{ErrorCode::kFailure});
+          }
+        },
+        .needs_cuda_context = true,
+    };
+  }
+
   void release_tensor(
       channel_internal::TensorSchemaPayloadReservation reservation) noexcept override {
     release_reservation(reservation);
@@ -1647,6 +1754,7 @@ class TensorSchemaPayloadPublisherImpl final
 class TensorSchemaPayloadSubscriberImpl final
     : public channel_internal::CatalogTensorSchemaPayloadSubscriber,
       public channel_internal::ProtectedTerminalWaitSetSubscriber,
+      public channel_internal::CatalogHealthWaitSetSubscriber,
       public channel_internal::StagedDataWaitSetSubscriber {
  public:
   TensorSchemaPayloadSubscriberImpl(
@@ -1773,13 +1881,6 @@ class TensorSchemaPayloadSubscriberImpl final
         std::move(holomq_handles), std::move(channel_handles), *ready);
   }
 
-  // Known asymmetry with has_samples(): the data and terminal lanes are attached here, but the
-  // clock-health lane is not, even though has_samples() ORs its readiness into the answer. A
-  // health record therefore cannot wake a thread blocked in WaitSetSubscriber::wait_for_readiness;
-  // it is discovered on that loop's bounded fallback pass instead (kMaxIterationWait in
-  // channel.cpp), so health-only readiness is reported with up to that much latency rather than
-  // promptly. Attaching a third lane here would also need this function's rollback story extended,
-  // which is why it is documented rather than done in passing.
   [[nodiscard]] expected<std::uint64_t, Error> attach_wait_set(void* wait_set) override {
     if (wait_set == nullptr || attachment_.has_value() || terminal_attachment_.has_value()) {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
@@ -1788,18 +1889,33 @@ class TensorSchemaPayloadSubscriberImpl final
     if (!attached) {
       return make_unexpected(from_holomq_error(std::move(attached).error()));
     }
+    std::optional<holomq::WaitSetAttachment> terminal_attachment;
     if (terminal_subscriber_) {
       auto terminal_attached =
           static_cast<holomq::WaitSet*>(wait_set)->attach(*terminal_subscriber_);
       if (!terminal_attached) {
         return make_unexpected(from_holomq_error(std::move(terminal_attached).error()));
       }
-      terminal_wait_handle_ = terminal_attached->handle().id();
-      terminal_attachment_.emplace(std::move(*terminal_attached));
+      terminal_attachment.emplace(std::move(*terminal_attached));
+    }
+    if (health_subscriber_) {
+      auto health = health_subscriber_->attach_wait_set(wait_set);
+      if (!health) {
+        return make_unexpected(std::move(health).error());
+      }
+      health_wait_handle_ = *health;
+    }
+    if (terminal_attachment) {
+      terminal_wait_handle_ = terminal_attachment->handle().id();
+      terminal_attachment_ = std::move(terminal_attachment);
     }
     const std::uint64_t handle = attached->handle().id();
     attachment_.emplace(std::move(*attached));
     return handle;
+  }
+
+  [[nodiscard]] std::optional<std::uint64_t> clock_health_wait_handle() const noexcept override {
+    return health_wait_handle_;
   }
 
   [[nodiscard]] expected<channel_internal::TensorSchemaPayloadReceiveGuard, Error> receive_payload(
@@ -1979,7 +2095,7 @@ class TensorSchemaPayloadSubscriberImpl final
       return make_unexpected(make_channel_error(
           ErrorCode::kInvalidArgument, "Tensor schema field index exceeds endpoint contract"));
     }
-    return validate_tensor_schema_field_contract(
+    return channel_internal::validate_tensor_schema_field_descriptor(
         metadata, descriptor, field_contracts_[field_index]);
   }
 
@@ -2008,6 +2124,13 @@ class TensorSchemaPayloadSubscriberImpl final
   }
 
   [[nodiscard]] expected<void, Error> detach_wait_set() noexcept override {
+    if (health_subscriber_) {
+      auto detached = health_subscriber_->detach_wait_set();
+      if (!detached) {
+        return detached;
+      }
+    }
+    health_wait_handle_.reset();
     terminal_attachment_.reset();
     terminal_wait_handle_ = 0U;
     attachment_.reset();
@@ -2549,6 +2672,7 @@ class TensorSchemaPayloadSubscriberImpl final
   std::vector<TensorSchemaReceiveControlPtr> receive_controls_;
   std::vector<channel_internal::TensorSchemaStagingOptions> field_contracts_;
   std::uint64_t terminal_wait_handle_{};
+  std::optional<std::uint64_t> health_wait_handle_;
   std::uint64_t latched_producer_generation_{};
   std::uint64_t superseded_producer_generation_{};
   std::uint64_t expected_operation_sequence_{1U};
@@ -2999,7 +3123,169 @@ ChannelRuntime::create_catalog_tensor_schema_payload_subscriber(
   return subscriber;
 }
 
+namespace {
+
+// Cold owner closure for the real-pool regression. It is never attached to a production publisher.
+struct StagingRetirementProbe {
+  using Control = channel_internal::TensorPublisherTestAccess::StagingRetirementControl;
+  using TestCase = channel_internal::TensorPublisherTestAccess::StagingCompletionTestCase;
+  using Observation = channel_internal::TensorPublisherTestAccess::StagingRetirementObservation;
+
+  std::shared_ptr<TensorSchemaStagingPool> pool;
+  Tensor source;
+  Control control;
+  std::optional<TensorSchemaStagingPool::Pending> pending;
+  std::optional<channel_internal::TensorSchemaPayloadFieldReservation> reservation;
+
+  struct Cleanup {
+    std::unique_ptr<StagingRetirementProbe>& owners;
+    Control control;
+    cudaStream_t stream;
+    DeviceId device;
+
+    [[nodiscard]] bool complete() const noexcept {
+      control.release(control.state.get());
+      if (owners == nullptr) {
+        return false;
+      }
+      const ScopedCUDADevice selected{device};
+      if (selected.active() && cudaStreamSynchronize(stream) == cudaSuccess) {
+        return true;
+      }
+      // This preallocated closure also retains a prematurely reused old-code slot. An unexpected
+      // CUDA cleanup failure must not turn the regression into an unsafe unmap.
+      [[maybe_unused]] StagingRetirementProbe* const retained_after_cuda_failure = owners.release();
+      return false;
+    }
+
+    ~Cleanup() { static_cast<void>(complete()); }
+  };
+
+  [[nodiscard]] expected<void, Error> inject_completion_result(const TestCase test_case,
+                                                               cudaStream_t stream,
+                                                               const DeviceId device,
+                                                               Observation& observation) {
+    if (!pending.has_value()) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+    auto& claim = *pending;
+    auto& slot = *claim.slot;
+    const ScopedCUDADevice selected{device};
+    if (!selected.active()) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+    if (test_case != TestCase::kUnprovenBeforeExport) {
+      auto handle = holomq::BufferStreamAccess::export_handle(
+          slot.buffer, claim.copy_stream, claim.copy_lifetime);
+      if (!handle) {
+        return make_unexpected(Error{ErrorCode::kFailure});
+      }
+    }
+    const bool completed = test_case == TestCase::kProvenCompletion;
+    if (completed) {
+      control.release(control.state.get());
+      if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        return make_unexpected(Error{ErrorCode::kFailure});
+      }
+    } else {
+      source = Tensor{};
+    }
+    const void* const source_data = claim.tensor.data();
+    // Only the cleanup state result is injected. This does not manufacture a driver failure.
+    TensorSchemaStagingPool::retain_unless_completed(claim, completed);
+    auto& quarantined = slot.quarantine;
+    observation.quarantined = quarantined.has_value();
+    if (quarantined.has_value()) {
+      observation.source_retained = quarantined->tensor.data() == source_data;
+      observation.claim_retained =
+          !claim.retained_state && slot.in_use && static_cast<bool>(quarantined->retained_state);
+    } else if (!completed) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+    return {};
+  }
+};
+
+}  // namespace
+
 namespace channel_internal {
+
+expected<TensorPublisherTestAccess::StagingRetirementObservation, Error>
+TensorPublisherTestAccess::probe_device_staging_retirement(
+    ChannelRuntime& runtime, Tensor source, const TensorSchemaStagingOptions& options,
+    cudaStream_t stream, const StagingRetirementControl& control,
+    const StagingCompletionTestCase test_case) {
+  auto* const context = transport_context(runtime);
+  if (context == nullptr || stream == nullptr || control.hold_after_copy == nullptr ||
+      control.release == nullptr || options.memory_kind != MemoryKind::kCudaDevice ||
+      options.slot_count != 1U) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  auto created = TensorSchemaStagingPool::create(*context, options);
+  if (!created) {
+    return make_unexpected(std::move(created).error());
+  }
+  auto owners = std::make_unique<StagingRetirementProbe>();
+  owners->pool = std::move(*created);
+  owners->source = std::move(source);
+  owners->control = control;
+  const StagingRetirementProbe::Cleanup cleanup{owners, control, stream, options.device};
+  auto staged = owners->pool->stage_copy(owners->source, stream, {});
+  if (!staged) {
+    return make_unexpected(std::move(staged).error());
+  }
+  auto& pending = owners->pending.emplace(std::move(*staged));
+  if (!control.hold_after_copy(control.state.get(), stream)) {
+    return make_unexpected(Error{ErrorCode::kFailure});
+  }
+  StagingRetirementObservation observation;
+  auto* const slot = pending.slot;
+  if (test_case == StagingCompletionTestCase::kExportReadiness) {
+    auto finalized = owners->pool->finalize(std::move(pending));
+    owners->pending.reset();
+    if (!finalized) {
+      return make_unexpected(std::move(finalized).error());
+    }
+    owners->reservation.emplace(std::move(*finalized));
+    owners->reservation.reset();
+  } else {
+    auto injected =
+        owners->inject_completion_result(test_case, stream, options.device, observation);
+    if (!injected) {
+      return make_unexpected(std::move(injected).error());
+    }
+    owners->pending.reset();
+  }
+
+  const auto& quarantined = slot->quarantine;
+  const Tensor& held_source = quarantined.has_value() ? quarantined->tensor : owners->source;
+  auto held = owners->pool->stage_copy(held_source, stream, {});
+  observation.reused_before_completion = held.has_value();
+  if (held) {
+    owners->pending.emplace(std::move(*held));
+  } else {
+    observation.held_error = held.error().code;
+  }
+  if (!cleanup.complete()) {
+    return make_unexpected(Error{ErrorCode::kFailure});
+  }
+  // Production never extracts a quarantined claim. This cold test can do so only after the real
+  // stream completion above, retaining the source until the final reuse check also completes.
+  auto& completed_quarantine = slot->quarantine;
+  if (completed_quarantine.has_value()) {
+    owners->source = completed_quarantine->tensor;
+    owners->pending.emplace(std::move(*completed_quarantine));
+    completed_quarantine.reset();
+  }
+  owners->pending.reset();
+  auto recycled = owners->pool->stage_copy(owners->source, stream, {});
+  if (!recycled) {
+    return make_unexpected(std::move(recycled).error());
+  }
+  owners->pending.emplace(std::move(*recycled));
+  observation.reused_after_completion = true;
+  return observation;
+}
 
 namespace {
 
@@ -3133,5 +3419,12 @@ create_tensor_schema_payload_subscriber(
 }
 
 }  // namespace channel_internal
+
+channel_internal::TensorPublisherMaintenance channel_internal::bind_tensor_publisher_maintenance(
+    TensorSchemaPayloadPublisher& publisher) noexcept {
+  // Bind once while cold. Scripted/alternate implementations have no native transport capability.
+  auto* native = dynamic_cast<TensorSchemaPayloadPublisherImpl*>(&publisher);
+  return native != nullptr ? native->maintenance() : TensorPublisherMaintenance{};
+}
 
 }  // namespace holoscan

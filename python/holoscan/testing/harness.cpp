@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +16,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -27,13 +32,28 @@
 #include <holoscan/core/errors.hpp>
 #include <holoscan/testing/operator_test_harness.hpp>
 
+#include <holoscan/python/binding_services_compatibility.hpp>
+#include "../../../src/runtime/runtime_profiling.hpp"
 #include "../core/module_name.hpp"
 #include "adapters.hpp"
-#include "binding_services_compatibility.hpp"
 #include "registered_adapters.hpp"
 
 namespace holoscan::testing::python {
 namespace {
+
+#ifdef _WIN32
+using ProcessId = int;
+
+ProcessId current_process_id() noexcept {
+  return ::_getpid();
+}
+#else
+using ProcessId = pid_t;
+
+ProcessId current_process_id() noexcept {
+  return ::getpid();
+}
+#endif
 
 template <typename T>
 void require_core_type(const nb::module_& core, const char* name) {
@@ -54,8 +74,26 @@ using Captures = std::map<std::string, Capture, std::less<>>;
 
 class Result {
  public:
-  Result(TestResult result, Captures captures, std::shared_ptr<const BindingOwner> owner)
-      : owner_(std::move(owner)), captures_(std::move(captures)), result_(std::move(result)) {}
+  Result(TestResult result, Captures captures, std::shared_ptr<const BindingOwner> owner,
+         nb::handle carrier)
+      : owner_(std::move(owner)),
+        carrier_(nb::borrow<nb::object>(carrier)),
+        captures_(std::move(captures)),
+        result_(std::move(result)) {}
+
+  int traverse(visitproc visit, void* arg) const {
+    Py_VISIT(carrier_.ptr());
+    return 0;
+  }
+  void clear() noexcept { auto released = std::exchange(carrier_, {}); }
+  nb::object plan() const {
+    if (!carrier_.is_valid())
+      throw nb::value_error("operator test result ownership was cleared");
+    // A distinct Plan front owns its roots; it does not keep this Result or its carrier alive.
+    nb::object result = nb::cast(ExecutionPlan{result_.plan()}, nb::rv_policy::move);
+    owner_->services->adopt_owner_carrier(result, carrier_);
+    return result;
+  }
 
   const TestResult& native() const { return result_; }
 
@@ -118,6 +156,7 @@ class Result {
 
   // Destroy native results/adapters before releasing the modules that implement them.
   std::shared_ptr<const BindingOwner> owner_;
+  nb::object carrier_;
   Captures captures_;
   TestResult result_;
 };
@@ -134,15 +173,31 @@ nb::object exactly_one(const std::string& name, const nb::list& values, std::str
 
 struct Construction {
   std::shared_ptr<const BindingOwner> owner;
-  GilSafeObject type;
-  GilSafeObject params;
+  // Fixed tuple roots belong to a GC-visible carrier, never to this native factory copy.
+  nb::handle type;
+  nb::handle params;
 
-  authoring::OpaqueOperatorRef operator()(Graph& graph) const {
-    const nb::gil_scoped_acquire gil;
+  authoring::OpaqueOperatorRef operator()(Graph& graph, nb::handle carrier) const {
     return owner->services->add_operator(
-        graph, type.borrow(), "operator", nb::cast<nb::dict>(params.borrow()));
+        graph, type, "operator", nb::borrow<nb::dict>(params), carrier);
   }
 };
+
+NativeOperatorTest::OperatorFactory attempt_factory(std::shared_ptr<const Construction> factory,
+                                                    nb::handle carrier) {
+  auto weak = nb::steal<nb::object>(PyWeakref_NewRef(carrier.ptr(), nullptr));
+  if (!weak.is_valid())
+    throw nb::python_error();
+  return [factory = std::move(factory), weak = GilSafeObject{weak}](Graph& graph) {
+    const nb::gil_scoped_acquire gil;
+    const nb::object carrier = weak.borrow()();
+    if (carrier.is_none())
+      throw RuntimeError{Error{ErrorCode::kNotReady, "PYTHON_TEST_OWNER_CARRIER_EXPIRED"}};
+    // Resolve a strong carrier before reading either borrowed Construction handle. This closure
+    // is used only to build a Graph; compiled Plan factories use independently adopted states.
+    return (*factory)(graph, carrier);
+  };
+}
 
 // One ticket owns the complete fixture (including watchdog, capture storage and builder lease).
 // Its preallocation precedes run admission, so callback finalization never extracts a bare session.
@@ -151,21 +206,31 @@ class Running {
   struct State {
     std::shared_ptr<const BindingOwner> owner;
     Captures captures;
+    std::shared_ptr<void> carrier_pin;
     std::optional<RunningFixture> fixture;
     std::optional<TestResult> result;
     std::mutex joining;
     void join() {
-      const std::lock_guard lock{joining};
-      if (fixture && !result)
-        result.emplace(fixture->finish());
+      std::shared_ptr<void> retired_pin;
+      {
+        const std::lock_guard lock{joining};
+        if (fixture && !result)
+          result.emplace(fixture->finish());
+        retired_pin = std::move(carrier_pin);
+      }
+      // Last pin queues its preallocated ticket outside the join lock.
     }
   };
 
-  Running(Captures captures, std::shared_ptr<const BindingOwner> owner)
-      : owner_(std::move(owner)), owner_pid_(::getpid()) {
+  Running(Captures captures, std::shared_ptr<const BindingOwner> owner, nb::handle carrier,
+          std::shared_ptr<void> pin)
+      : owner_(std::move(owner)),
+        carrier_(nb::borrow<nb::object>(carrier)),
+        owner_pid_(current_process_id()) {
     auto state = std::make_unique<State>();
     state->owner = owner_;
     state->captures = std::move(captures);
+    state->carrier_pin = std::move(pin);
     ticket_ = owner_->services->prepare_cleanup(
         {state.get(),
          [](void* value) noexcept {
@@ -182,7 +247,7 @@ class Running {
     if (ticket_ == nullptr)
       return;
     // A child has no Runtime worker; preserve the inherited process-private state as Core does.
-    if (owner_pid_ != ::getpid())
+    if (owner_pid_ != current_process_id())
       return;
     if (state_->fixture) {
       if (!state_->fixture->wait_admission()) {
@@ -204,7 +269,23 @@ class Running {
     const nb::gil_scoped_release release;
     state_->fixture.emplace(fixture.run_async(options));
   }
-  std::shared_ptr<Result> finish() {
+  int traverse(visitproc visit, void* arg) const {
+    Py_VISIT(carrier_.ptr());
+    Py_VISIT(result_.ptr());
+    return 0;
+  }
+  void clear() noexcept {
+    auto result = std::exchange(result_, {});
+    auto carrier = std::exchange(carrier_, {});
+    // GC never joins. The existing ticket owns the whole fixture and exact attempt pin.
+    if (ticket_ != nullptr && owner_pid_ == current_process_id()) {
+      if (state_->fixture)
+        state_->fixture->request_stop();
+      owner_->services->enqueue_cleanup(std::exchange(ticket_, nullptr));
+      state_ = nullptr;
+    }
+  }
+  nb::object finish() {
     require_join();  // Before taking the join mutex: a callback must not wait on its own joiner.
     {
       const nb::gil_scoped_release release;
@@ -214,8 +295,8 @@ class Running {
     if (!result.has_value()) {
       throw std::logic_error("joined operator test attempt has no result");
     }
-    if (!result_)
-      result_ = std::make_shared<Result>(*result, state_->captures, owner_);
+    if (!result_.is_valid())
+      result_ = nb::cast(std::make_shared<Result>(*result, state_->captures, owner_, carrier_));
     return result_;
   }
   void close() {
@@ -263,7 +344,9 @@ class Running {
 
  private:
   void require_owner() const {
-    if (owner_pid_ != ::getpid())
+    if (state_ == nullptr)
+      throw nb::value_error("operator test attempt ownership was cleared");
+    if (owner_pid_ != current_process_id())
       throw RuntimeError{Error{ErrorCode::kInvalidArgument,
                                "PYTHON_TEST_FIXTURE_FORKED_PROCESS: use and join the running "
                                "fixture in its parent process; create a new harness in the child"}};
@@ -292,10 +375,11 @@ class Running {
                              " use request_stop() here and join from an admitted owning thread"};
   }
   std::shared_ptr<const BindingOwner> owner_;
-  pid_t owner_pid_;
+  nb::object carrier_;
+  ProcessId owner_pid_;
   void* ticket_{};
   State* state_{};
-  std::shared_ptr<Result> result_;
+  nb::object result_;
 };
 
 class Harness {
@@ -303,11 +387,11 @@ class Harness {
   Harness(nb::handle type, const nb::dict& params, nb::handle outputs,
           std::shared_ptr<const BindingOwner> owner)
       : owner_(std::move(owner)), automatic_outputs_(outputs.is_none()) {
-    auto factory = construction(type, params);
+    auto factory = construction(type, params, carrier_);
+    const nb::object probe_carrier = owner_->services->make_owner_carrier(carrier_, nb::none());
     Graph probe{"operator-test-declarations"};
-    ports_ = (*factory)(probe).ports();
-    fixture_ =
-        std::make_unique<NativeOperatorTest>([factory](Graph& graph) { return (*factory)(graph); });
+    ports_ = (*factory)(probe, probe_carrier).ports();
+    fixture_ = std::make_unique<NativeOperatorTest>(attempt_factory(factory, probe_carrier));
     construction_ = std::move(factory);
     if (outputs.is_none()) {
       for (const auto& port : ports_) {
@@ -326,14 +410,20 @@ class Harness {
   }
 
   void stage(const std::string& name, const nb::sequence& values, const nb::sequence& times) {
-    auto lock = enter();
+    const auto expected = construction_;
+    const nb::object carrier = new_attempt_carrier();
+    auto lock = enter_for(expected);
+    fixture_->set_operator_factory(attempt_factory(expected, carrier));
     auto adapter = payload_adapter(port(name, PortDirection::kInput), owner_);
     auto staged = adapter->stage(values, times);
     fixture_->stage_input(name, std::move(staged));
   }
 
   void frame(const nb::sequence& entries, nb::handle timestamp) {
-    auto lock = enter();
+    const auto expected = construction_;
+    const nb::object carrier = new_attempt_carrier();
+    auto lock = enter_for(expected);
+    fixture_->set_operator_factory(attempt_factory(expected, carrier));
     TestFrame frame;
     for (const nb::handle item : entries) {
       const auto entry = nb::cast<nb::sequence>(item);
@@ -355,48 +445,101 @@ class Harness {
 
   void capture(const std::string& name, CapturePolicy policy, std::size_t capacity,
                std::size_t maximum_bytes) {
-    auto lock = enter();
+    const auto expected = construction_;
+    const nb::object carrier = new_attempt_carrier();
+    auto lock = enter_for(expected);
+    fixture_->set_operator_factory(attempt_factory(expected, carrier));
     declare_capture(name, policy, capacity, maximum_bytes, true);
   }
 
+  int traverse(visitproc visit, void* arg) const {
+    Py_VISIT(carrier_.ptr());
+    return 0;
+  }
+  void clear() noexcept {
+    // The native idle factory has only a weak carrier. Active attempts have independent pins.
+    // Leave native destruction to the normal destructor, without taking a Harness lock here.
+    auto released = std::exchange(carrier_, {});
+  }
+
   std::shared_ptr<Running> run_async(TestRunOptions options) {
-    auto lock = enter();
-    auto running = std::make_shared<Running>(captures_, owner_);
+    const auto expected = construction_;
+    const nb::object carrier = new_attempt_carrier();
+    // Initialize before the Harness mutex or native ownership pin can span tool callbacks.
+    if (auto prepared = holoscan::detail::prepare_python_runtime_start(); !prepared) {
+      throw RuntimeError{prepared.error()};
+    }
+    auto pin = owner_->services->pin_owner_carrier(carrier);
+    std::shared_ptr<Running> running;
+    auto lock = enter_for(expected);
+    fixture_->set_operator_factory(attempt_factory(expected, carrier));
+    running = std::make_shared<Running>(captures_, owner_, carrier, std::move(pin));
     running->start(*fixture_, options);
     return running;
   }
 
   std::shared_ptr<Result> run(TestRunOptions options) {
     require_blocking_admission();
-    auto lock = enter();
-    auto result = [&] {
+    const auto expected = construction_;
+    const nb::object carrier = new_attempt_carrier();
+    // Initialize before the Harness mutex or native ownership pin can span tool callbacks.
+    if (auto prepared = holoscan::detail::prepare_python_runtime_start(); !prepared) {
+      throw RuntimeError{prepared.error()};
+    }
+    auto pin = owner_->services->pin_owner_carrier(carrier);
+    std::optional<TestResult> result;
+    Captures captures;
+    auto lock = enter_for(expected);
+    fixture_->set_operator_factory(attempt_factory(expected, carrier));
+    captures = captures_;
+    {
       const nb::gil_scoped_release release;
-      return fixture_->run(options);
-    }();
-    return std::make_shared<Result>(std::move(result), captures_, owner_);
+      result.emplace(fixture_->run(options));
+    }
+    lock.unlock();
+    return std::make_shared<Result>(std::move(*result), std::move(captures), owner_, carrier);
   }
 
   std::shared_ptr<Result> run_controlled_clock(ControlledClockRun options) {
     require_blocking_admission();
-    auto lock = enter();
-    auto result = [&] {
+    const auto expected = construction_;
+    const nb::object carrier = new_attempt_carrier();
+    // Initialize before the Harness mutex or native ownership pin can span tool callbacks.
+    if (auto prepared = holoscan::detail::prepare_python_runtime_start(); !prepared) {
+      throw RuntimeError{prepared.error()};
+    }
+    auto pin = owner_->services->pin_owner_carrier(carrier);
+    std::optional<TestResult> result;
+    Captures captures;
+    auto lock = enter_for(expected);
+    fixture_->set_operator_factory(attempt_factory(expected, carrier));
+    captures = captures_;
+    {
       const nb::gil_scoped_release release;
-      return fixture_->run_controlled_clock(options);
-    }();
-    return std::make_shared<Result>(std::move(result), captures_, owner_);
+      result.emplace(fixture_->run_controlled_clock(options));
+    }
+    lock.unlock();
+    return std::make_shared<Result>(std::move(*result), std::move(captures), owner_, carrier);
   }
 
   void close() {
+    std::unique_ptr<NativeOperatorTest> fixture;
+    std::shared_ptr<Construction> construction;
+    nb::object carrier;
     const std::unique_lock lock{mutex_, std::try_to_lock};
-    if (!lock.owns_lock()) {
+    if (!lock.owns_lock())
       throw std::runtime_error("operator test harness has an active operation");
-    }
-    fixture_.reset();
-    construction_.reset();
+    fixture = std::move(fixture_);
+    construction = std::move(construction_);
+    carrier = std::exchange(carrier_, {});
+    // All moved owners are destroyed after lock destruction.
   }
 
   void input_queue_depth(const std::string& name, std::optional<std::uint32_t> depth) {
-    auto lock = enter();
+    const auto expected = construction_;
+    const nb::object carrier = new_attempt_carrier();
+    auto lock = enter_for(expected);
+    fixture_->set_operator_factory(attempt_factory(expected, carrier));
     fixture_->input_queue_depth(name, depth);
   }
 
@@ -421,12 +564,20 @@ class Harness {
   }
 
   void set_params(const nb::dict& params) {
-    auto lock = enter();
-    auto factory = construction(construction_->type.borrow(), params);
+    if (!carrier_.is_valid())
+      throw std::runtime_error("operator test harness is closed");
+    // deepcopy and prototype setup execute Python. Keep the old borrowed type rooted even if
+    // a callback closes/reconfigures this Harness, and reject a stale commit after callbacks.
+    const auto expected = construction_;
+    const nb::object previous = nb::borrow<nb::object>(carrier_);
+    nb::object carrier;
+    auto factory = construction(expected->type, params, carrier);
+    const nb::object probe_carrier = owner_->services->make_owner_carrier(carrier, nb::none());
     Graph probe{"operator-test-parameters"};
-    auto ports = (*factory)(probe).ports();
+    auto ports = (*factory)(probe, probe_carrier).ports();
     Captures captures;
     std::map<std::string, CaptureRequest, std::less<>> requests;
+    auto lock = enter_for(expected);
     for (const auto& port : ports) {
       if (port.direction != PortDirection::kOutput)
         continue;
@@ -454,15 +605,19 @@ class Harness {
         throw nb::value_error("selected output absent after parameter update");
       }
     }
-    fixture_->set_operator_configuration([factory](Graph& graph) { return (*factory)(graph); },
+    fixture_->set_operator_configuration(attempt_factory(factory, probe_carrier),
                                          std::move(requests));
     ports_.swap(ports);
     captures_.swap(captures);
-    construction_ = std::move(factory);
+    construction_.swap(factory);
+    std::swap(carrier_, carrier);
   }
 
   void set_override(const std::string& kind, const std::string& name, nb::handle value) {
-    auto lock = enter();
+    const auto expected = construction_;
+    const nb::object carrier = new_attempt_carrier();
+    auto lock = enter_for(expected);
+    fixture_->set_operator_factory(attempt_factory(expected, carrier));
     const auto* services = owner_->services;
     if (kind == "input_flow" || kind == "output_flow") {
       const auto options = value.is_none() ? std::optional<ConnectionOptions>{}
@@ -506,16 +661,31 @@ class Harness {
     if (!lock.owns_lock()) {
       throw std::runtime_error("operator test harness has an active operation");
     }
-    if (!fixture_) {
+    if (!fixture_ || !carrier_.is_valid()) {
       throw std::runtime_error("operator test harness is closed");
     }
     return lock;
   }
 
-  std::shared_ptr<Construction> construction(nb::handle type, const nb::dict& params) const {
+  std::unique_lock<std::mutex> enter_for(const std::shared_ptr<Construction>& expected) {
+    auto lock = enter();
+    if (construction_ != expected)
+      throw std::runtime_error("operator test configuration changed reentrantly");
+    return lock;
+  }
+
+  nb::object new_attempt_carrier() const {
+    if (!carrier_.is_valid())
+      throw std::runtime_error("operator test harness is closed");
+    const nb::object fixed = nb::borrow<nb::object>(carrier_);
+    return owner_->services->make_owner_carrier(fixed, nb::none());
+  }
+
+  std::shared_ptr<Construction> construction(nb::handle type, const nb::dict& params,
+                                             nb::object& carrier) const {
     const nb::object copied = nb::module_::import_("copy").attr("deepcopy")(params);
-    return std::make_shared<Construction>(
-        Construction{owner_, GilSafeObject{type}, GilSafeObject{copied}});
+    carrier = owner_->services->make_owner_carrier(nb::none(), nb::make_tuple(type, copied));
+    return std::make_shared<Construction>(Construction{owner_, type, copied});
   }
 
   const PortRecord& port(std::string_view name, PortDirection direction) const {
@@ -555,6 +725,7 @@ class Harness {
   }
 
   std::shared_ptr<const BindingOwner> owner_;
+  nb::object carrier_;
   std::shared_ptr<Construction> construction_;
   std::vector<PortRecord> ports_;
   Captures captures_;
@@ -562,6 +733,26 @@ class Harness {
   std::mutex mutex_;
   bool automatic_outputs_;
 };
+
+template <typename T>
+int owner_traverse(PyObject* self, visitproc visit, void* arg) {
+  Py_VISIT(Py_TYPE(self));
+  return nb::inst_ready(self) ? nb::inst_ptr<T>(self)->traverse(visit, arg) : 0;
+}
+
+template <typename T>
+int owner_clear(PyObject* self) {
+  if (nb::inst_ready(self))
+    nb::inst_ptr<T>(self)->clear();
+  return 0;
+}
+
+template <typename T>
+const std::array<PyType_Slot, 3> owner_slots{{
+    {Py_tp_traverse, reinterpret_cast<void*>(owner_traverse<T>)},
+    {Py_tp_clear, reinterpret_cast<void*>(owner_clear<T>)},
+    {0, nullptr},
+}};
 
 }  // namespace
 
@@ -588,7 +779,9 @@ NB_MODULE(_testing, module) {
       std::string_view(services->sdk_version) != HOLOSCAN_PYTHON_SERVICES_VERSION ||
       services->compatibility_id == nullptr ||
       std::string_view(services->compatibility_id) !=
-          holoscan::python::kBindingServicesCompatibility) {
+          holoscan::python::kBindingServicesCompatibility ||
+      services->add_operator == nullptr || services->make_owner_carrier == nullptr ||
+      services->pin_owner_carrier == nullptr || services->adopt_owner_carrier == nullptr) {
     throw incompatible_services();
   }
   require_core_type<CompileOptions>(core, "CompileOptions");
@@ -739,7 +932,8 @@ NB_MODULE(_testing, module) {
       "TestResult",
       "Own joined diagnostics and captures independently of the harness. Inspection never executes "
       "work. Python-object identity is retained; snapshots own host content. Retaining the plan "
-      "can retain staged Tensor leases.")
+      "can retain staged Tensor leases.",
+      nb::type_slots(owner_slots<Result>.data()))
       .def_prop_ro(
           "ok",
           [](const Result& r) { return r.native().ok(); },
@@ -759,7 +953,7 @@ NB_MODULE(_testing, module) {
           "Return a copied list of compile and runtime diagnostics retained after join.")
       .def_prop_ro(
           "plan",
-          [](const Result& r) { return r.native().plan(); },
+          [](const Result& r) { return r.plan(); },
           "Return the compiled plan, including rejected-admission diagnostics. Inspection does not "
           "execute it.")
       .def_prop_ro(
@@ -810,7 +1004,7 @@ NB_MODULE(_testing, module) {
           "Return the sole Tensor or schema snapshot. Raise ValueError unless exactly one record "
           "exists, or for unknown, unselected or value-capture outputs.")
       .def("_raise_for_status", &Result::raise_for_status);
-  nb::class_<Running>(module, "_RunningFixture")
+  nb::class_<Running>(module, "_RunningFixture", nb::type_slots(owner_slots<Running>.data()))
       .def("finish", &Running::finish)
       .def("close", &Running::close)
       .def("request_stop", &Running::request_stop)
@@ -824,7 +1018,7 @@ NB_MODULE(_testing, module) {
   for (const char* name : {"TestRunOptions", "TestResult"}) {
     module.attr(name).attr("__test__") = false;
   }
-  nb::class_<Harness>(module, "_Harness")
+  nb::class_<Harness>(module, "_Harness", nb::type_slots(owner_slots<Harness>.data()))
       .def(
           "__init__",
           [owner](Harness* self, nb::handle type, const nb::dict& params, nb::handle outputs) {

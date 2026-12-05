@@ -39,6 +39,8 @@ namespace {
       return "doorbell";
     case ReadinessSourceKind::kSpin:
       return "spin";
+    case ReadinessSourceKind::kCondition:
+      return "condition";
   }
   return "invalid";
 }
@@ -227,6 +229,9 @@ namespace {
         .capability_evidence_id = capability == snapshot.clock_capabilities.end()
                                       ? "holoscan.clock.capability.missing.v1"
                                       : capability->evidence_id,
+        .origin = capability != snapshot.clock_capabilities.end() && capability->core_synthesized
+                      ? ClockOrigin::kCoreSynthesized
+                      : ClockOrigin::kAuthored,
     });
   }
   return {};
@@ -401,7 +406,7 @@ canonical_readiness_declarations(const GraphSnapshotData& snapshot) {
 
 [[nodiscard]] expected<std::vector<ClockId>, Error> validate_and_resolve_readiness(
     const GraphSnapshotData& snapshot, std::span<const CanonicalReadinessDeclaration> declarations,
-    std::span<const ClockPlanRecord> clocks) {
+    std::span<const ClockPlanRecord> clocks, ReadinessClockFailure* failure) {
   std::vector<ClockId> resolved_clocks;
   resolved_clocks.reserve(declarations.size());
   for (const auto& candidate : declarations) {
@@ -412,6 +417,11 @@ canonical_readiness_declarations(const GraphSnapshotData& snapshot) {
     }
     auto resolved = resolve_readiness_clock(snapshot, clocks, candidate);
     if (!resolved) {
+      if (failure != nullptr) {
+        *failure = {.owner = source.owner,
+                    .declaration_ordinal = source.declaration_ordinal,
+                    .canonical_index = resolved_clocks.size()};
+      }
       return make_unexpected(std::move(resolved).error());
     }
     resolved_clocks.push_back(std::move(resolved).value());
@@ -449,6 +459,7 @@ void append_readiness_records(std::span<const CanonicalReadinessDeclaration> dec
         .initial_source_sequence = 0U,
         .disposition_reason =
             source.referenced ? DiagnosticId{} : diagnostic_id("READINESS_SOURCE_UNUSED"),
+        .binding = source.binding,
     });
     if (!source.referenced) {
       result.unused_source_warnings.push_back(DiagnosticSource{
@@ -474,8 +485,12 @@ ClockId resolve_plan_clock_id(const GraphSnapshotData& snapshot,
 
 expected<ClockAndReadinessLoweringResult, Error> lower_clocks_and_readiness(
     const GraphSnapshotData& snapshot, PlanGenerationId plan_generation,
-    std::span<const std::optional<Profile>> effective_vertex_profiles) {
-  // REQ: COMPILE-007 - validate the whole clock/conversion/source table before
+    std::span<const std::optional<Profile>> effective_vertex_profiles,
+    ReadinessClockFailure* failure) {
+  if (failure != nullptr) {
+    *failure = {};
+  }
+  // Validate the whole clock/conversion/source table before
   // publishing any row. Numeric ClockId values never escape without the same
   // nonzero plan-generation provenance.
   auto result = lower_clock_catalog(snapshot, plan_generation);
@@ -490,8 +505,8 @@ expected<ClockAndReadinessLoweringResult, Error> lower_clocks_and_readiness(
   if (!declarations) {
     return make_unexpected(std::move(declarations).error());
   }
-  auto resolved_clocks =
-      validate_and_resolve_readiness(snapshot, declarations.value(), result.value().clocks);
+  auto resolved_clocks = validate_and_resolve_readiness(
+      snapshot, declarations.value(), result.value().clocks, failure);
   if (!resolved_clocks) {
     return make_unexpected(std::move(resolved_clocks).error());
   }

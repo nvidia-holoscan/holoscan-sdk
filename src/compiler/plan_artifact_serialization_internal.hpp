@@ -40,6 +40,7 @@ void append_optional_profile(std::string& output, std::optional<Profile> profile
 void append_optional_string(std::string& output, const std::optional<std::string>& value);
 void append_optional_tensor_layout(std::string& output,
                                    const std::optional<TensorRepresentation>& layout);
+void append_dlpack_dtype(std::string& output, const DLDataType& dtype);
 void append_tensor_axes(std::string& output, std::span<const TensorAxisBounds> axes);
 void append_tensor_allocation_bounds(std::string& output, const TensorPoolBounds& bounds);
 void append_logical_tensor_requirements(std::string& output,

@@ -196,6 +196,56 @@ class FixGeneratedLibraryMdxTestCase(TestCase):
                 == fixed
             )
 
+    def test_links_underscored_api_pages_with_fern_routes(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "generated"
+            self._write_page(
+                root,
+                "api-reference/cpp/holoscan/functions/set_log_level.mdx",
+                "holoscan::set_log_level",
+            )
+            self._write_page(
+                root,
+                "api-reference/cpp/holoscan/functions/log_level.mdx",
+                "holoscan::log_level",
+            )
+            self._write_page(
+                root,
+                "api-reference/cpp/std/structs/hash_holoscanTag.mdx",
+                "std::hash<holoscan::Tag>",
+            )
+            self._write_page(
+                root,
+                "api-reference/cpp/holoscan/structs/Tag.mdx",
+                "holoscan::Tag",
+            )
+            body = (
+                '<CodeBlock links={{"set_log_level": "set_log_level", "Tag": "tag"}}>\n'
+                "```cpp showLineNumbers={false}\n"
+                "void holoscan::configure(holoscan::Tag tag)\n"
+                "{\n"
+                "    holoscan::set_log_level(holoscan::LogLevel::INFO);\n"
+                "}\n"
+                "```\n"
+                "</CodeBlock>\n"
+            )
+            page = self._write_page(
+                root,
+                "api-reference/cpp/holoscan/functions/configure.mdx",
+                "holoscan::configure",
+                body,
+            )
+            targets = collect_holoscan_api_targets(root)
+
+            fixed = reconcile_codeblock_holoscan_links(page.read_text(), path=page, targets=targets)
+
+            # The displayed token keeps its underscore; only the target route changes.
+            # Fern publishes set_log_level.mdx at .../functions/setloglevel.
+            assert '"set_log_level": "setloglevel"' in fixed
+            assert '"set_log_level": "set_log_level"' not in fixed
+            assert '"Tag": "../structs/tag"' in fixed
+            assert reconcile_codeblock_holoscan_links(fixed, path=page, targets=targets) == fixed
+
     def test_omits_keys_that_would_link_substrings_of_longer_identifiers(self) -> None:
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "generated"

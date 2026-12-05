@@ -61,3 +61,5 @@ install(TARGETS camera_imu_control
     RUNTIME DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/camera_imu_control/cpp"
     COMPONENT holoscan-core-examples
 )
+
+holoscan_require_example_contract_evidence()

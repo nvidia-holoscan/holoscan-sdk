@@ -22,6 +22,8 @@ def test_bridge_fingerprint_tracks_declarations_and_preserves_abi3(tmp_path):
     source = tmp_path / "source"
     for name, content in {
         "sdk/value.hpp": "struct Value { int value; };\n",
+        "private-core/run_bindings_internal.hpp": "struct A { virtual bool observe() = 0; };\n",
+        "private-core/resource_binding_internal.hpp": "struct Recipe { bool fail_on_hangup; };\n",
         "core/binding_services.hpp": "struct Bridge { int (*convert)(int); };\n",
         "nanobind/include/nanobind.h": "#define NB_VERSION_MAJOR 3\n",
         "nanobind/src/nb_internals.h": "#define NB_INTERNALS_VERSION 22\n",
@@ -35,6 +37,7 @@ def test_bridge_fingerprint_tracks_declarations_and_preserves_abi3(tmp_path):
         f'include("{helper.as_posix()}")\n'
         "holoscan_configure_binding_services_compatibility(\n"
         '  "${CMAKE_CURRENT_SOURCE_DIR}/sdk" "${CMAKE_CURRENT_SOURCE_DIR}/core"\n'
+        '  "${CMAKE_CURRENT_SOURCE_DIR}/private-core"\n'
         '  "${CMAKE_CURRENT_SOURCE_DIR}/nanobind" "${CMAKE_CURRENT_BINARY_DIR}/generated")\n'
     )
 
@@ -55,6 +58,21 @@ def test_bridge_fingerprint_tracks_declarations_and_preserves_abi3(tmp_path):
     relocated = tmp_path / "relocated"
     shutil.copytree(source, relocated)
     assert configure(relocated, "-DPython_VERSION=3.13.0") == baseline
+
+    for name, before, after in (
+        ("run_bindings_internal.hpp", "bool observe()", "int observe()"),
+        (
+            "resource_binding_internal.hpp",
+            "bool fail_on_hangup;",
+            "bool fail_on_hangup; bool nonblocking_operations;",
+        ),
+    ):
+        declaration = source / "private-core" / name
+        original = declaration.read_text()
+        declaration.write_text(original.replace(before, after))
+        assert configure(source) != baseline
+        declaration.write_text(original)
+        assert configure(source) == baseline
 
     bridge = source / "core/binding_services.hpp"
     original = bridge.read_text()

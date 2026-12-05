@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -312,8 +313,48 @@ ClockConversionRecord cross_clock_max_start_delay_conversion() {
   };
 }
 
+// REQ: RUNTIME-007
+// REQ: OPERATOR-081
+TEST(DispatcherBindingTest, IngestPreservesIndependentErrorWhenSameSourceIsAlsoTerminal) {
+  class FailedBinding final : public detail::PortBinding {
+   public:
+    unsigned mode{};
+    mutable unsigned status_queries{};
+    expected<std::size_t, Error> drain(std::span<detail::RuntimeEvent>,
+                                       detail::ReadinessErrorOrigin* origin) noexcept override {
+      if (mode == 2U)
+        return 2U;  // Independent coordinator count/protocol rejection.
+      if (mode == 1U && origin != nullptr)
+        *origin = detail::ReadinessErrorOrigin::kTerminalFailure;
+      return make_unexpected(Error{ErrorCode::kProtocolError, "binding result"});
+    }
+    std::size_t capacity() const noexcept override { return 1U; }
+    bool closed() const noexcept override { return true; }
+    expected<void, Error> terminal_status() const noexcept override {
+      ++status_queries;
+      return make_unexpected(Error{ErrorCode::kProtocolError});
+    }
+  } binding;
+  const auto source = source_binding(0U, detail::RuntimeEventKind::kNotification);
+  auto coordinator = detail::RuntimeCandidateCoordinator::create({&source, 1U}, 1U, 1U);
+  ASSERT_TRUE(coordinator);
+  for (const unsigned mode : {0U, 1U, 2U}) {
+    SCOPED_TRACE(mode);
+    binding.mode = mode;
+    auto origin = detail::ReadinessErrorOrigin::kOperation;
+    const auto result = coordinator->ingest(binding, source.source, 1U, &origin);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::kProtocolError);
+    EXPECT_EQ(origin,
+              mode == 1U ? detail::ReadinessErrorOrigin::kTerminalFailure
+                         : detail::ReadinessErrorOrigin::kOperation);
+    EXPECT_EQ(binding.status_queries, 0U);
+  }
+}
+
 // REQ: RUNTIME-002
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 TEST(DispatcherBindingTest, DirectBindingIsBoundedOrderedAndExplicitlyClosed) {
   // Key setup: capacity=2; third push must return kBackpressured; drain preserves arrival order.
   detail::BoundedEventPortBinding binding{2U};
@@ -338,7 +379,7 @@ TEST(DispatcherBindingTest, DirectBindingIsBoundedOrderedAndExplicitlyClosed) {
   EXPECT_EQ(binding.push(first).error().code, ErrorCode::kBackpressured);
 
   std::array<detail::RuntimeEvent, 2> drained;
-  auto count = binding.drain(drained);
+  auto count = binding.drain(drained, nullptr);
   ASSERT_TRUE(count);
   EXPECT_EQ(count.value(), 2U);
   EXPECT_EQ(drained[0].source, detail::make_source_id(1U));
@@ -352,9 +393,11 @@ TEST(DispatcherBindingTest, DirectBindingIsBoundedOrderedAndExplicitlyClosed) {
 
 // REQ: RUNTIME-002
 // REQ: RUNTIME-007
-// One kSpin source -> coordinator [publish_restart] -> stale event rejected -> new-epoch candidate.
+// REQ: RUNTIME-102
+// One kCondition source -> coordinator [publish_restart] -> stale event rejected -> new-epoch
+// candidate.
 TEST(DispatcherBindingTest, RestartFencesOldSourceEpochAndPublishesNewTagGeneration) {
-  const auto source = source_binding(0U, detail::RuntimeEventKind::kSpin);
+  const auto source = source_binding(0U, detail::RuntimeEventKind::kCondition);
   auto coordinator = detail::RuntimeCandidateCoordinator::create({&source, 1U}, 1U, 1U);
   ASSERT_TRUE(coordinator);
 
@@ -392,6 +435,7 @@ TEST(DispatcherBindingTest, RestartFencesOldSourceEpochAndPublishesNewTagGenerat
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-014
 TEST(DispatcherBindingTest, RejectsMixedReferenceClocksWithSpecificRuntimeEvidence) {
   // Key setup: two sources where the second uses a different reference_clock than the first.
@@ -410,11 +454,12 @@ TEST(DispatcherBindingTest, RejectsMixedReferenceClocksWithSpecificRuntimeEviden
 }
 
 // REQ: RUNTIME-007
-// kClockTick + kSpin sources -> coordinator; ingest one event -> that source loses credit.
+// REQ: RUNTIME-102
+// kClockTick + kCondition sources -> coordinator; ingest one event -> that source loses credit.
 TEST(DispatcherBindingTest, SourceCreditPreflightPreservesPendingSingleCreditIngress) {
   const std::array sources{
       source_binding(0U, detail::RuntimeEventKind::kClockTick),
-      source_binding(1U, detail::RuntimeEventKind::kSpin),
+      source_binding(1U, detail::RuntimeEventKind::kCondition),
   };
   auto coordinator = detail::RuntimeCandidateCoordinator::create(sources, 2U, sources.size());
   ASSERT_TRUE(coordinator);
@@ -452,7 +497,57 @@ TEST(DispatcherBindingTest, SourceCreditPreflightPreservesPendingSingleCreditIng
   EXPECT_EQ(unknown.error().code, ErrorCode::kNotFound);
 }
 
+// REQ: RUNTIME-113
+// REQ: RUNTIME-114
+TEST(DispatcherBindingTest, ReparkedWorkUsesFreshIdentityAfterAnotherReceiverAdvancesTime) {
+  auto work_source = source_binding(0U, detail::RuntimeEventKind::kNotification);
+  auto clock_source = source_binding(1U, detail::RuntimeEventKind::kClockTick);
+  clock_source.receiver_index = 1U;
+  const std::array sources{work_source, clock_source};
+  auto coordinator = detail::RuntimeCandidateCoordinator::create(sources, 2U, 2U);
+  ASSERT_TRUE(coordinator);
+  const auto scheduler = scheduler_plan();
+  auto dispatcher = detail::Dispatcher::create(scheduler, 1U);
+  ASSERT_TRUE(dispatcher);
+  const TimePoint first_runnable{5, kRuntimeClock};
+  const std::array work{detail::RuntimeWorkCandidate{0U, first_runnable, nullptr}};
+  auto first = coordinator->freeze_next_constrained({}, {}, work);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(first->work_turn);
+  const auto parked = *first;
+  ASSERT_TRUE(dispatcher->freeze(std::span{&first->candidate, 1U}));
+  auto selected = dispatcher->select();
+  ASSERT_TRUE(selected);
+  ASSERT_TRUE(dispatcher->complete(*selected));
+
+  // The suppressed private work candidate has retired. Another receiver moves the
+  // owner's TagTime forward before the same work becomes runnable again.
+  detail::BoundedEventPortBinding binding{1U, clock_source.source};
+  ASSERT_TRUE(binding.push(runtime_event(clock_source, 1U, 100)));
+  ASSERT_EQ(coordinator->ingest(binding), 1U);
+  auto intervening = coordinator->freeze_next();
+  ASSERT_TRUE(intervening);
+  ASSERT_EQ(intervening->candidate.receiver_index, 1U);
+  ASSERT_TRUE(dispatcher->freeze(std::span{&intervening->candidate, 1U}));
+  selected = dispatcher->select();
+  ASSERT_TRUE(selected);
+  ASSERT_TRUE(dispatcher->complete(*selected));
+  ASSERT_TRUE(coordinator->retire(*intervening));
+
+  const std::array resumed_work{detail::RuntimeWorkCandidate{0U, first_runnable, &parked}};
+  auto resumed = coordinator->freeze_next_constrained({}, {}, resumed_work);
+  ASSERT_TRUE(resumed);
+  EXPECT_NE(resumed->candidate.tag, parked.candidate.tag);
+  EXPECT_EQ(resumed->candidate.ready.tag_time.logical_ns,
+            intervening->candidate.ready.tag_time.logical_ns);
+  EXPECT_EQ(resumed->candidate.ready.tag_time.microstep,
+            intervening->candidate.ready.tag_time.microstep + 1U);
+  EXPECT_EQ(resumed->witness.reference_time, first_runnable);
+  EXPECT_EQ(resumed->witness.source_decision_time, first_runnable);
+}
+
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 TEST(DispatcherBindingTest, EndOfStreamWaitsForAcceptedPrefixWithFutureCaptureTimes) {
   for (const bool constrained : {false, true}) {
     auto input = source_binding(0U, detail::RuntimeEventKind::kInputArrival, 3U);
@@ -538,6 +633,7 @@ TEST(DispatcherBindingTest, EndOfStreamWaitsForAcceptedPrefixWithFutureCaptureTi
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-043
 // Two non-trigger freshness prefixes fence only their common owner. The globally earlier witness
 // from an unrelated owner must still run first, while each fenced input contributes only its
@@ -658,6 +754,7 @@ TEST(DispatcherBindingTest, TriggerWitnessReferenceExcludesTerminalButPreservesD
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // One ordinary root followed by one compiler-proven causal successor preserves
 // the root logical coordinate while advancing exactly one microstep. The
 // successor witness retains its independent physical reference time.
@@ -689,6 +786,7 @@ TEST(DispatcherBindingTest, CausalSuccessorUsesTheExactParentLogicalCoordinate) 
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // The causal path may omit a repeated prefix scan only after its sole-credit proof excludes a
 // held predecessor. The same EOS remains pending on rejection and becomes eligible after retire.
 TEST(DispatcherBindingTest, CausalEndOfStreamRequiresRetiredSolePredecessor) {
@@ -730,6 +828,7 @@ TEST(DispatcherBindingTest, CausalEndOfStreamRequiresRetiredSolePredecessor) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // Causal cursor and microstep validation fail before consuming the pending
 // successor, leaving ordinary terminal cleanup with exact source ownership.
 TEST(DispatcherBindingTest, CausalSuccessorRejectsStaleOrExhaustedParentWithoutMutation) {
@@ -769,6 +868,7 @@ TEST(DispatcherBindingTest, CausalSuccessorRejectsStaleOrExhaustedParentWithoutM
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // One source retains an older accepted witness while its binding queues two successors. The
 // source-local preflight permits exactly one successor even though the unrelated source leaves
 // additional global coordinator capacity.
@@ -813,6 +913,7 @@ TEST(DispatcherBindingTest, SourceCreditBoundStopsDestructiveDrainBeforeQueuedSu
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // A real no-wrap Tag sequence bound is distinct from late cross-source visibility. The first
 // candidate consumes the final valid sequence and the next freeze preserves kResourceExhausted,
 // which RunSession maps to the existing RUNTIME_TAG_CAPACITY_EXHAUSTED token.
@@ -846,6 +947,7 @@ TEST(DispatcherBindingTest, TrueTagSequenceExhaustionRetainsTheCapacityCause) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // Three sub-cases: wrong port -> kProtocolError; null port (multiplexed) -> port propagated;
 // kFiniteSourceComplete event -> credit=false (not kNotFound).
 TEST(DispatcherBindingTest, InputArrivalRequiresTheFrozenPortAndClosedSourcesExposeNoCredit) {
@@ -942,6 +1044,7 @@ TEST(DispatcherBindingTest, RestartCancelsOnlyTargetPendingWitnessesBeforeGenera
 // REQ: RUNTIME-002
 // REQ: RUNTIME-004
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-041
 // candidate[plan_order=0,receiver=0] + candidate[plan_order=1,receiver=1] -> dispatcher [serial];
 // lower plan_vertex_order wins selection; concurrent select() blocked until complete().
@@ -1012,8 +1115,10 @@ TEST(DispatcherBindingTest, ReceiverRestartFenceCancelsOnlyIdleTargetCandidates)
 // REQ: RUNTIME-002
 // REQ: RUNTIME-004
 // REQ: RUNTIME-007
-// 6 sources (InputArrival,ClockTick,Readable,Notification,Doorbell,Spin) -> coordinator
+// REQ: RUNTIME-102
+// 7 sources (InputArrival,ClockTick,Readable,Notification,Doorbell,Condition,Spin) -> coordinator
 //   -> dispatcher [serial]; events pushed in reverse order; freeze yields plan_vertex_order order.
+// REQ: RUNTIME-108
 TEST(DispatcherBindingTest, CoordinatorFreezesEverySourceKindInDeterministicOrder) {
   const std::array sources{
       source_binding(0U, detail::RuntimeEventKind::kInputArrival),
@@ -1021,13 +1126,14 @@ TEST(DispatcherBindingTest, CoordinatorFreezesEverySourceKindInDeterministicOrde
       source_binding(2U, detail::RuntimeEventKind::kReadable),
       source_binding(3U, detail::RuntimeEventKind::kNotification),
       source_binding(4U, detail::RuntimeEventKind::kDoorbell),
-      source_binding(5U, detail::RuntimeEventKind::kSpin),
+      source_binding(5U, detail::RuntimeEventKind::kCondition),
+      source_binding(6U, detail::RuntimeEventKind::kSpin),
   };
   detail::RuntimePhaseCounters counters;
   auto coordinator =
       detail::RuntimeCandidateCoordinator::create(sources, 1U, sources.size(), &counters);
   ASSERT_TRUE(coordinator);
-  // Key setup: all 6 events pushed in reverse index order to confirm freeze order is by plan
+  // Key setup: all 7 events pushed in reverse index order to confirm freeze order is by plan
   // ordinal, not arrival order.
   detail::BoundedEventPortBinding binding{sources.size()};
   for (std::size_t index = sources.size(); index-- > 0U;) {
@@ -1056,7 +1162,7 @@ TEST(DispatcherBindingTest, CoordinatorFreezesEverySourceKindInDeterministicOrde
   const auto phase = [&](detail::RuntimePhaseCounter counter) {
     return phase_counts[detail::RuntimePhaseCounters::index(counter)];
   };
-  EXPECT_EQ(phase(detail::RuntimePhaseCounter::kCandidateOrderComparisons), 15U);
+  EXPECT_EQ(phase(detail::RuntimePhaseCounter::kCandidateOrderComparisons), 21U);
   EXPECT_EQ(phase(detail::RuntimePhaseCounter::kCandidateOrderMoves), 0U);
   EXPECT_EQ(phase(detail::RuntimePhaseCounter::kCandidateTagTimeReservations), sources.size());
 
@@ -1081,7 +1187,7 @@ TEST(DispatcherBindingTest, CoordinatorFreezesEverySourceKindInDeterministicOrde
   ASSERT_TRUE(coordinator->ingest(second_binding));
   auto second_candidate = coordinator->freeze_next();
   ASSERT_TRUE(second_candidate);
-  EXPECT_EQ(second_candidate->candidate.tag, (Tag{7U, 1U, 0U}));
+  EXPECT_EQ(second_candidate->candidate.tag, (Tag{8U, 1U, 0U}));
   EXPECT_EQ(second_candidate->candidate.ready.tag_time, (TagTime{101, 0U, 0U}));
   const std::array second_ready{second_candidate->candidate};
   ASSERT_TRUE(dispatcher->freeze(second_ready));
@@ -1094,6 +1200,7 @@ TEST(DispatcherBindingTest, CoordinatorFreezesEverySourceKindInDeterministicOrde
 // Source lookup is repeated across readiness credit, acceptance, and lifecycle queries, so its
 // linear work must remain visible to opt-in performance attribution.
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 TEST(DispatcherBindingTest, CoordinatorPhaseCountersAttributeSourceLookupProbes) {
   constexpr std::size_t kSourceCount = 6U;
   std::array<detail::RuntimeSourceBindingRecord, kSourceCount> sources;
@@ -1128,6 +1235,7 @@ TEST(DispatcherBindingTest, CoordinatorPhaseCountersAttributeSourceLookupProbes)
 // freeze before an earlier notification is drained. The witness retains its semantic coordinate,
 // while TagTime advances monotonically at the current logical nanosecond.
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 TEST(DispatcherBindingTest, LateCrossSourceWitnessAdvancesTheTagTimeMicrostep) {
   const std::array sources{
       source_binding(0U, detail::RuntimeEventKind::kInputArrival),
@@ -1161,6 +1269,7 @@ TEST(DispatcherBindingTest, LateCrossSourceWitnessAdvancesTheTagTimeMicrostep) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-018
 // kInputArrival[t=100] + kWindowTimeout[t=100] -> coordinator; equal timestamps allowed;
 // freeze preserves ingestion order and propagates the timeout's reference_time unchanged.
@@ -1201,6 +1310,7 @@ TEST(DispatcherBindingTest, CoordinatorAcceptsWindowTimeoutAfterEqualTimeInputAr
 // REQ: RUNTIME-002
 // REQ: RUNTIME-004
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // GoogleTest fatal assertions terminate this transaction test before optional access, but
 // clang-tidy does not model the macro's control flow.
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
@@ -1307,6 +1417,7 @@ TEST(DispatcherBindingTest, ActivationSelectionCommitsOnlyAcceptedTransactionsAn
 // REQ: CONTRACT-004
 // REQ: CONTRACT-006
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // An independently accepted t=100 witness becomes visible after t=200 was frozen. The activation
 // preserves close=100 and semantic-reference=200 while TagTime 200.1 supplies scheduling order.
 TEST(DispatcherBindingTest, LateVisibilityPreservesDistinctWitnessAndSemanticReferenceTimes) {
@@ -1345,6 +1456,7 @@ TEST(DispatcherBindingTest, LateVisibilityPreservesDistinctWitnessAndSemanticRef
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: CONTRACT-017
 // NOLINTEND(bugprone-unchecked-optional-access)
 // Three selectors exercised sequentially: kExact[reuse_last], kLatestWithin[max_age], kDrainAll.
@@ -1524,6 +1636,7 @@ TEST(DispatcherBindingTest, RateCandidateDepthSeparatesSelectorBackingFromActive
 
 // REQ: LIFECYCLE-012
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // A published lifecycle restart may grow the logical depth inside preallocated backing. DrainAll
 // must consume that generation's complete active prefix instead of retaining the smaller bound
 // frozen into the original selection record.
@@ -1558,6 +1671,7 @@ TEST(DispatcherBindingTest, LifecycleDepthGrowthExpandsAutomaticDrainAllServiceB
 
 // REQ: LIFECYCLE-012
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // Selection scratch is sized from the largest batch that Runtime can materialize. Automatic
 // DrainAll follows the immutable lifecycle backing ceiling, while explicitly bounded and scalar
 // selectors retain their compiler-frozen limits.
@@ -1595,6 +1709,7 @@ TEST(DispatcherBindingTest, MaximumSelectedCapacityDistinguishesAutomaticAndExpl
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // An explicit selected-capacity bound remains an overflow boundary even when the retained queue is
 // larger. A failed snapshot must neither consume the prefix nor leave a stale transaction active.
 TEST(DispatcherBindingTest, SelectedCapacityBoundRejectsOverflowAndPreservesRetainedPrefix) {
@@ -1938,6 +2053,7 @@ TEST(DispatcherBindingTest, ScalarEndOfStreamReleasesUnobservableHistoryWithoutG
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // kLatestWithin[max_age=5ns]: sample at t=10, query at t=20 -> absent; after extending max_age
 // to 10ns at runtime, the same query returns kSelected without re-pushing the sample.
 TEST(DispatcherBindingTest, LatestWithinSelectorUsesConfiguredMaxAge) {
@@ -1966,6 +2082,7 @@ TEST(DispatcherBindingTest, LatestWithinSelectorUsesConfiguredMaxAge) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // kExact[reuse_last]: relocating the owner state while a transaction is in-flight orphans the
 // transaction's cache pointer; finish(true) must detect and report kFailure without UB.
 TEST(DispatcherBindingTest, FailedScalarCommitDoesNotPublishReuseLastRetention) {
@@ -1998,6 +2115,7 @@ TEST(DispatcherBindingTest, FailedScalarCommitDoesNotPublishReuseLastRetention) 
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // kDrainAll[capacity=3]: empty begin; single sample with abort then accept; maximum (3 samples).
 // selected() is a stable span -- data pointer unchanged across repeated calls on one transaction.
 TEST(DispatcherBindingTest, DirectDrainAllCoversEmptyOneAndMaximumTransactionalSnapshots) {
@@ -2058,6 +2176,7 @@ TEST(DispatcherBindingTest, DirectDrainAllCoversEmptyOneAndMaximumTransactionalS
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // port1[t=100] + port2[t=101] -> aligned join [inclusive_window=1ns] -> kNominal (both selected);
 // then port1[t=200] + port2[t=210] -> kRetireMisaligned for port1; port2 survives in queue.
 TEST(DispatcherBindingTest, PlanBackedAlignedJoinCommitsAcceptedHeadsAndRetiresEveryMinimumMiss) {
@@ -2157,6 +2276,7 @@ TEST(DispatcherBindingTest, RateCandidateDepthSeparatesAlignedBackingFromActiveA
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // Aligned join [window=0ns, port2=kSafeDefault]: begin() without closure proof -> kNotReady;
 // begin(EndOfStream) -> kDegraded; reset() clears both member queues and all generation state.
 TEST(DispatcherBindingTest, PlanBackedAlignedJoinRequiresProofAndResetsAllGenerationState) {
@@ -2247,7 +2367,227 @@ TEST(DispatcherBindingTest, AlignedReusePayloadClaimSurvivesUntilTerminalRelease
   EXPECT_EQ(*first_count, 0U);
 }
 
+// REQ: CONTRACT-003
+// REQ: CONTRACT-006
 // REQ: RUNTIME-007
+// port1[committed t=400, EOS] + port2[t=closure] -> inclusive finite reuse or no-fire;
+// rejected candidates retain both payload claims, and reset removes old-generation fallback.
+TEST(DispatcherBindingTest, AlignedReuseHonorsInclusiveAgeAndRollsBackBeforeRecovery) {
+  for (const std::int64_t age : {0, 100, 101}) {
+    SCOPED_TRACE(age);
+    // Key setup: A wider alignment window isolates the 100ns reuse-age boundary.
+    const auto plan = aligned_plan(1U, 200);
+    auto selections = aligned_selections(1U);
+    selections[0].missing = TemporalRecordMissingKind::kReuseLast;
+    selections[0].reuse_max_age_ns = 100;
+    auto state = detail::RuntimeAlignedSelectionState::create(plan, selections);
+    ASSERT_TRUE(state);
+    const auto retained = temporal_sample(400, 1U, 1U);
+    ASSERT_TRUE(state->push(PortId{1U}, retained));
+    ASSERT_TRUE(state->push(PortId{2U}, temporal_sample(400, 1U, 1U)));
+    auto first = state->begin();
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(first->finish(true));
+
+    const auto peer = temporal_sample(400 + age, 2U, 2U);
+    ASSERT_TRUE(state->push(PortId{2U}, peer));
+    auto unproven = state->begin();
+    ASSERT_FALSE(unproven);
+    EXPECT_EQ(unproven.error().code, ErrorCode::kNotReady);
+    ASSERT_TRUE(state->close_end_of_stream(PortId{1U}, peer.capture_time));
+    const auto expect_decision = [&](const auto& decision) {
+      ASSERT_EQ(decision.selections().size(), 2U);
+      EXPECT_EQ(decision.reference_time(), peer.capture_time);
+      EXPECT_EQ(decision.selections()[1].state, InputState::kSelected);
+      if (age <= 100) {
+        EXPECT_EQ(decision.disposition(), detail::AlignedCandidateDisposition::kNominal);
+        EXPECT_EQ(decision.selections()[0].state, InputState::kReused);
+        EXPECT_EQ(decision.selections()[0].reason, SelectionReason::kEndOfStream);
+        ASSERT_EQ(decision.selected().size(), 2U);
+        EXPECT_EQ(decision.selected()[0], retained);
+        EXPECT_EQ(decision.selected()[1], peer);
+      } else {
+        EXPECT_EQ(decision.disposition(), detail::AlignedCandidateDisposition::kNoFire);
+        EXPECT_EQ(decision.selections()[0].state, InputState::kAbsent);
+        EXPECT_EQ(decision.selections()[0].reason, SelectionReason::kTooStale);
+        EXPECT_TRUE(decision.selected().empty());
+      }
+    };
+    {
+      auto abandoned = state->begin();
+      ASSERT_TRUE(abandoned);
+      expect_decision(*abandoned);
+      auto reset = state->reset();
+      ASSERT_FALSE(reset);
+      EXPECT_EQ(reset.error().code, ErrorCode::kBackpressured);
+    }
+    auto rejected = state->begin();
+    ASSERT_TRUE(rejected);
+    expect_decision(*rejected);
+    ASSERT_TRUE(rejected->finish(false));
+    EXPECT_EQ(state->queued(PortId{2U}), 1U);
+    std::array<detail::TemporalSampleRecord, 2U> claims{};
+    auto count = state->copy_payload_claims(PortId{1U}, claims);
+    ASSERT_TRUE(count);
+    ASSERT_EQ(*count, 1U);
+    EXPECT_EQ(claims[0], retained);
+
+    // Key assertion: Cancellation preserves the exact decision; no-fire consumes no peer head.
+    auto retry = state->begin();
+    ASSERT_TRUE(retry);
+    expect_decision(*retry);
+    ASSERT_TRUE(retry->finish(age <= 100));
+    EXPECT_EQ(state->queued(PortId{2U}), age <= 100 ? 0U : 1U);
+    ASSERT_TRUE(state->reset());
+    count = state->copy_payload_claims(PortId{1U}, claims);
+    ASSERT_TRUE(count);
+    EXPECT_EQ(*count, 0U);
+    auto fresh = temporal_sample(600, 3U, 3U);
+    fresh.producer_epoch = 2U;
+    ASSERT_TRUE(state->push(PortId{2U}, fresh));
+    auto missing_new_epoch = state->begin();
+    ASSERT_FALSE(missing_new_epoch);
+    EXPECT_EQ(missing_new_epoch.error().code, ErrorCode::kNotReady);
+    ASSERT_TRUE(state->push(PortId{1U}, fresh));
+    auto recovered = state->begin();
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(recovered->selected().size(), 2U);
+    EXPECT_EQ(recovered->selections()[0].state, InputState::kSelected);
+    EXPECT_EQ(recovered->selected()[0], fresh);
+    EXPECT_EQ(recovered->selected()[1], fresh);
+    ASSERT_TRUE(recovered->finish(true));
+  }
+}
+
+// REQ: CONTRACT-003
+// REQ: CONTRACT-017
+// REQ: RUNTIME-017
+// A two-entry scalar cache and independent reuse claim undergo bounded admission, selection,
+// replacement, cancellation, and generation reset; a reference ledger checks every transition.
+TEST(DispatcherBindingTest, SeededScalarModelPreservesClaimsAcrossReplacementAndReset) {
+  // Key setup: Fixed seeds reproduce interleavings without relying on thread scheduling.
+  for (const std::uint64_t seed : {0x754e'921dULL, 0xc85a'3f27ULL, 0xe293'8b41ULL}) {
+    SCOPED_TRACE(seed);
+    auto plan = selection_plan(InputSelectorKind::kExact, PortId{1U}, 2U, 1U);
+    plan.missing = TemporalRecordMissingKind::kReuseLast;
+    plan.reuse_max_age_ns = 8;
+    auto state = detail::RuntimeInputSelectionState::create(plan);
+    ASSERT_TRUE(state);
+    std::vector<detail::TemporalSampleRecord> queued;
+    std::optional<detail::TemporalSampleRecord> retained;
+    std::uint64_t epoch = 1U;
+    std::uint64_t sequence = 1U;
+    auto random = seed;
+    const auto next_random = [&]() {
+      random = random * 6364136223846793005ULL + 1442695040888963407ULL;
+      return random >> 32U;
+    };
+    std::array<std::size_t, 14U> observed{};
+    for (std::size_t step = 0U; step < 1024U; ++step) {
+      SCOPED_TRACE(step);
+      const auto operation = next_random() % 16U;
+      if (operation < 6U) {
+        auto record = temporal_sample(static_cast<std::int64_t>(sequence), sequence, sequence);
+        record.producer_epoch = epoch;
+        ++sequence;
+        auto pushed = state->push(record);
+        if (queued.size() == 2U) {
+          ASSERT_FALSE(pushed);
+          EXPECT_EQ(pushed.error().code, ErrorCode::kResourceExhausted);
+          ++observed[1];
+        } else {
+          ASSERT_TRUE(pushed);
+          queued.push_back(record);
+          ++observed[0];
+        }
+      } else if (operation < 11U) {
+        const auto reference = !queued.empty() && next_random() % 2U == 0U
+                                   ? queued[next_random() % queued.size()].capture_time
+                               : retained
+                                   ? TimePoint{retained->capture_time.timestamp_ns +
+                                                   static_cast<std::int64_t>(next_random() % 10U),
+                                               kRuntimeClock}
+                                   : TimePoint{static_cast<std::int64_t>(sequence), kRuntimeClock};
+        const auto exact =
+            std::ranges::find(queued, reference, &detail::TemporalSampleRecord::capture_time);
+        const bool selected = exact != queued.end();
+        const bool reusable = !selected && retained &&
+                              retained->capture_time.timestamp_ns <= reference.timestamp_ns &&
+                              reference.timestamp_ns - retained->capture_time.timestamp_ns <= 8;
+        const auto expected = selected ? std::optional{*exact} : reusable ? retained : std::nullopt;
+        auto candidate = state->begin(reference, sequence, epoch);
+        ASSERT_TRUE(candidate);
+        EXPECT_EQ(candidate->selection().state,
+                  selected   ? InputState::kSelected
+                  : reusable ? InputState::kReused
+                             : InputState::kAbsent);
+        ++observed[selected ? 2U : reusable ? 3U : 4U];
+        ASSERT_EQ(candidate->selected().size(), expected ? 1U : 0U);
+        if (expected)
+          EXPECT_EQ(candidate->selected()[0], *expected);
+        auto fenced = state->reset();
+        ASSERT_FALSE(fenced);
+        EXPECT_EQ(fenced.error().code, ErrorCode::kBackpressured);
+        const auto finish = next_random() % 3U;
+        ++observed[5U + finish];
+        if (finish < 2U) {
+          ASSERT_TRUE(candidate->finish(finish == 0U));
+          if (finish == 0U && expected) {
+            if (selected)
+              queued.erase(exact);
+            retained = expected;
+          }
+        }
+      } else if (operation < 13U && !queued.empty()) {
+        const auto index = next_random() % queued.size();
+        auto replacement = state->reserve_cache_replacement(queued[index]);
+        ASSERT_TRUE(replacement);
+        const bool commit = next_random() % 2U == 0U;
+        ++observed[commit ? 8U : 9U];
+        if (commit) {
+          replacement->commit();
+          queued.erase(queued.begin() + static_cast<std::ptrdiff_t>(index));
+        }
+      } else if (operation == 13U && retained) {
+        auto replacement = state->reserve_reuse_replacement(*retained);
+        ASSERT_TRUE(replacement);
+        const bool commit = next_random() % 2U == 0U;
+        ++observed[commit ? 10U : 11U];
+        if (commit) {
+          replacement->commit();
+          retained.reset();
+        }
+      } else if (operation == 14U) {
+        ASSERT_TRUE(state->reset());
+        queued.clear();
+        retained.reset();
+        ++epoch;
+        ++observed[12];
+      } else if (operation == 15U && !queued.empty()) {
+        ASSERT_TRUE(state->evict_retained(queued.front().arrival_sequence));
+        queued.erase(queued.begin());
+        ++observed[13];
+      }
+      // Key assertion: The runtime's complete payload-claim ledger matches the independent model.
+      auto expected_claims = queued;
+      if (retained)
+        expected_claims.push_back(*retained);
+      std::array<detail::TemporalSampleRecord, 3U> claims{};
+      auto count = state->copy_payload_claims(claims);
+      ASSERT_TRUE(count);
+      ASSERT_EQ(*count, expected_claims.size());
+      EXPECT_TRUE(std::equal(expected_claims.begin(), expected_claims.end(), claims.begin()));
+      EXPECT_EQ(state->reuse_retained_record(), retained);
+    }
+    for (std::size_t operation = 0U; operation < observed.size(); ++operation) {
+      SCOPED_TRACE(operation);
+      EXPECT_GT(observed[operation], 0U);
+    }
+  }
+}
+
+// REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // anchor(10) -> pending; anchor(20) closes window; samples at t=5,10,15,25 in lookahead range.
 // finish(false) retires the close; second begin() -> kNotReady (close consumed exactly once).
 // Producer-epoch transition does not retract an already-closed window activation.
@@ -2329,6 +2669,7 @@ TEST(DispatcherBindingTest, PlanBackedBracketedWindowPreservesClosedSnapshotButR
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // anchor(10) + anchor(20) -> pending window, no samples; close_oldest(kWindowTimeout) -> kAbsent;
 // then anchor(30) + anchor(40), close_oldest(kEndOfStream) -> kAbsent with kEndOfStream reason.
 TEST(DispatcherBindingTest, BracketedWindowExposesBoundedTimeoutAndEndOfStreamClosure) {
@@ -2383,6 +2724,7 @@ TEST(DispatcherBindingTest, BracketedWindowExposesBoundedTimeoutAndEndOfStreamCl
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: CONTRACT-019
 // End of stream is unsolicited: a bracketed input can have no pending window when the producer's
 // close() lands, because whether the anchor already closed the last window is a race.
@@ -2580,6 +2922,7 @@ TEST(DispatcherBindingTest, BracketedWindowEndOfStreamPreservesReadyDecisionBehi
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // BracketedWindow[missing=kSafeDefault]: timeout close produces kSafeDefault with empty selected()
 // and a valid semantic_reference_time; no samples are invented to fill the missing batch.
 TEST(DispatcherBindingTest, BracketedWindowSafeDefaultMapsTimeoutWithoutInventingBatch) {
@@ -2617,6 +2960,7 @@ TEST(DispatcherBindingTest, BracketedWindowSafeDefaultMapsTimeoutWithoutInventin
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // Samples: t=5  t=10(anchor1)  t=10  t=15  t=20(anchor2)  t=20  t=25
 // Window [lookbehind=1, lookahead=1] around anchor2: reference_time=20, close_time=25.
 // Overlap window at anchor3=30 reuses t=15..t=35 non-destructively.
@@ -2708,6 +3052,7 @@ TEST(DispatcherBindingTest, BracketedWindowKeepsSemanticAnchorAndLaterCloseTag) 
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // BracketedWindow[max_samples=3]: 4 samples arrive between anchor(1) and anchor(2); overflow
 // terminates the window as kAbsent(kWindowSampleLimit); second begin() -> kNotReady (close gone).
 TEST(DispatcherBindingTest, BracketedWindowOverflowIsTerminalAndNeverPartial) {
@@ -2748,6 +3093,7 @@ TEST(DispatcherBindingTest, BracketedWindowOverflowIsTerminalAndNeverPartial) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 // Deadline[budget=10ns]: arrival at t=110 is exactly on time (110-100==budget);
@@ -2815,9 +3161,11 @@ TEST(DispatcherBindingTest, MaxStartDelayGateConsumesFrozenPlanRecordAfterSelect
 
 // REQ: RUNTIME-013
 // REQ: RUNTIME-080
+// REQ: RUNTIME-103
 // Exhaustive table: each TemporalRecordTriggerKind maps to exactly one coordinate kind.
 // A mismatched coordinate in the plan record returns kInvalidArgument from
 // bind_runtime_max_start_delay.
+// REQ: RUNTIME-107
 TEST(DispatcherBindingTest, MaxStartDelaySourceMappingIsExhaustiveAndClosed) {
   struct SourceCase {
     TemporalRecordTriggerKind trigger;
@@ -2851,6 +3199,10 @@ TEST(DispatcherBindingTest, MaxStartDelaySourceMappingIsExhaustiveAndClosed) {
                  false,
                  PredicateEvaluationSourceKind::kInputUpdate},
       SourceCase{TemporalRecordTriggerKind::kSpin,
+                 MaxStartDelaySourceCoordinateKind::kReadinessWitness,
+                 false,
+                 PredicateEvaluationSourceKind::kInputUpdate},
+      SourceCase{TemporalRecordTriggerKind::kCondition,
                  MaxStartDelaySourceCoordinateKind::kReadinessWitness,
                  false,
                  PredicateEvaluationSourceKind::kInputUpdate},
@@ -2921,10 +3273,12 @@ TEST(DispatcherBindingTest, MaxStartDelaySourceMappingIsExhaustiveAndClosed) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-028
 // REQ: RUNTIME-081
 // REQ: RUNTIME-013
 // REQ: RUNTIME-080
+// REQ: RUNTIME-103
 // GoogleTest fatal assertions establish optional engagement, and the negative test deliberately
 // injects invalid enum representations; clang-tidy does not model either test-only pattern.
 // NOLINTBEGIN(bugprone-unchecked-optional-access,clang-analyzer-optin.core.EnumCastOutOfRange)
@@ -3049,8 +3403,10 @@ TEST(DispatcherBindingTest, CrossClockMaxStartDelayAddsBudgetBeforeExactReferenc
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-013
 // REQ: RUNTIME-080
+// REQ: RUNTIME-103
 // Negative tests for bind_runtime_max_start_delay: each tampered ClockConversionRecord field
 // returns kInvalidArgument; arithmetic overflow during conversion returns kResourceExhausted.
 TEST(DispatcherBindingTest, CrossClockMaxStartDelayFailsClosedOnTamperedConversionEvidence) {
@@ -3262,6 +3618,7 @@ TEST(DispatcherBindingTest, CrossClockMaxStartDelayFailsClosedOnTamperedConversi
 // REQ: CONTRACT-011
 // REQ: RUNTIME-002
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // NOLINTEND(bugprone-unchecked-optional-access,clang-analyzer-optin.core.EnumCastOutOfRange)
 // kClockTick source -> coordinator -> frozen candidate; predicate lambda inspects reference_time
 // and tag_time from the frozen source; must match the event's reference timestamp exactly.
@@ -3282,7 +3639,7 @@ TEST(DispatcherBindingTest, PredicateConsumesTheExactFrozenSourceIdentity) {
       predicate("dispatcher-source", [](const PredicateEvaluationContext& context) noexcept {
         return context.reference_time().timestamp_ns == 77 && context.tag_time().logical_ns == 77;
       });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(predicate_binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(predicate_binding);
   ASSERT_TRUE(storage);
   detail::PredicateEvaluatorEngine<1U, 1U> engine{
       std::move(*storage), false, 0U, PredicateFiring::kOnEveryTrueEvaluation, 1U};
@@ -3300,6 +3657,7 @@ TEST(DispatcherBindingTest, PredicateConsumesTheExactFrozenSourceIdentity) {
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // Plan-backed PredicateEvaluatorEngine: happy-path bool predicate (sample.data==7) and error
 // predicate (returns unexpected<Error>); engine preserves frozen source identity in both decisions.
 TEST(DispatcherBindingTest, PredicateEvaluatorConsumesPlanRecordsAndPreservesFrozenContext) {
@@ -3308,7 +3666,7 @@ TEST(DispatcherBindingTest, PredicateEvaluatorConsumesPlanRecordsAndPreservesFro
                               const PredicateInputView<std::uint32_t>& input) noexcept {
                              return input.sample().data == 7U;
                            });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
 
   const PredicateTriggerPlanRecord trigger{
@@ -3378,7 +3736,7 @@ TEST(DispatcherBindingTest, PredicateEvaluatorConsumesPlanRecordsAndPreservesFro
                    const PredicateInputView<std::uint32_t>&) noexcept -> expected<bool, Error> {
                   return make_unexpected(Error{ErrorCode::kFailure, "preserved predicate detail"});
                 });
-  auto error_storage = detail::ContractTestAccess::clone_predicate_storage(error_binding);
+  auto error_storage = detail::TemporalContractAccess::clone_predicate_storage(error_binding);
   ASSERT_TRUE(error_storage);
   auto error_trigger = trigger;
   error_trigger.id = "operator/plan-error";
@@ -3409,7 +3767,7 @@ TEST(DispatcherBindingTest, PredicateEvaluatorConsumesPlanRecordsAndPreservesFro
 
   auto malformed_trigger = trigger;
   malformed_trigger.compute_adopts_evaluator_snapshot = false;
-  auto second_storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto second_storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(second_storage);
   const auto malformed_engine = detail::PredicateEvaluatorEngine<2U, 2U>::create(
       malformed_trigger, inputs, callable, std::move(*second_storage));
@@ -3418,13 +3776,14 @@ TEST(DispatcherBindingTest, PredicateEvaluatorConsumesPlanRecordsAndPreservesFro
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // PredicateEvaluatorEngine[kOnFalseToTrue]: reset() for each PredicateResetReason advances the
 // generation and fires on the first F->T evaluation; missing input / false return / evaluator error
 // never change the reset record.
 TEST(DispatcherBindingTest, PredicateResetRecordUsesOnlyApprovedGenerationBoundaries) {
   auto true_binding =
       predicate("reset-record", [](const PredicateEvaluationContext&) noexcept { return true; });
-  auto true_storage = detail::ContractTestAccess::clone_predicate_storage(true_binding);
+  auto true_storage = detail::TemporalContractAccess::clone_predicate_storage(true_binding);
   ASSERT_TRUE(true_storage);
   detail::PredicateEvaluatorEngine<1U, 1U> engine{
       std::move(*true_storage), false, 0U, PredicateFiring::kOnFalseToTrue, 1U};
@@ -3469,7 +3828,7 @@ TEST(DispatcherBindingTest, PredicateResetRecordUsesOnlyApprovedGenerationBounda
   // Missing-input suppression never invokes the evaluator and cannot create a
   // reset. This models pause/no-witness and callback failure as the same
   // absence of an accepted reset operation: only reset(...) changes the record.
-  auto missing_storage = detail::ContractTestAccess::clone_predicate_storage(true_binding);
+  auto missing_storage = detail::TemporalContractAccess::clone_predicate_storage(true_binding);
   ASSERT_TRUE(missing_storage);
   detail::PredicateEvaluatorEngine<1U, 1U> missing_engine{
       std::move(*missing_storage), false, 1U, PredicateFiring::kOnFalseToTrue, 11U};
@@ -3492,7 +3851,7 @@ TEST(DispatcherBindingTest, PredicateResetRecordUsesOnlyApprovedGenerationBounda
 
   auto false_binding =
       predicate("false-no-reset", [](const PredicateEvaluationContext&) noexcept { return false; });
-  auto false_storage = detail::ContractTestAccess::clone_predicate_storage(false_binding);
+  auto false_storage = detail::TemporalContractAccess::clone_predicate_storage(false_binding);
   ASSERT_TRUE(false_storage);
   detail::PredicateEvaluatorEngine<1U, 1U> false_engine{
       std::move(*false_storage), false, 0U, PredicateFiring::kOnFalseToTrue, 12U};
@@ -3510,7 +3869,7 @@ TEST(DispatcherBindingTest, PredicateResetRecordUsesOnlyApprovedGenerationBounda
       "error-no-reset", [](const PredicateEvaluationContext&) noexcept -> expected<bool, Error> {
         return make_unexpected(Error{ErrorCode::kFailure});
       });
-  auto error_storage = detail::ContractTestAccess::clone_predicate_storage(error_binding);
+  auto error_storage = detail::TemporalContractAccess::clone_predicate_storage(error_binding);
   ASSERT_TRUE(error_storage);
   detail::PredicateEvaluatorEngine<1U, 1U> error_engine{
       std::move(*error_storage), false, 0U, PredicateFiring::kOnFalseToTrue, 13U};
@@ -3527,6 +3886,7 @@ TEST(DispatcherBindingTest, PredicateResetRecordUsesOnlyApprovedGenerationBounda
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // Conformance vector: three engine scenarios (strict aligned, misaligned, partial-closed+predicate)
 // run twice. Both passes must yield identical observation arrays, verifying no hidden mutable state
 // causes non-determinism on re-run.
@@ -3572,7 +3932,8 @@ TEST(DispatcherBindingTest, SyntheticClockProducesCanonicalDirectTemporalConform
         predicate("synthetic-clock", [](const PredicateEvaluationContext& context) noexcept {
           return context.reference_time().timestamp_ns == 120;
         });
-    auto predicate_storage = detail::ContractTestAccess::clone_predicate_storage(predicate_binding);
+    auto predicate_storage =
+        detail::TemporalContractAccess::clone_predicate_storage(predicate_binding);
     ASSERT_TRUE(predicate_storage);
     detail::PredicateEvaluatorEngine<1U, 1U> predicate_engine{
         std::move(*predicate_storage), false, 0U, PredicateFiring::kOnFalseToTrue, 1U};
@@ -3757,12 +4118,13 @@ TEST(DispatcherBindingTest, AppliesFrozenClockHealthDispositionOnlyToOtherwiseRe
 
 // REQ: RUNTIME-002
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // NOLINTEND(bugprone-unchecked-optional-access)
-// kSpin source -> coordinator[max_outstanding=1] + activation[max_inputs=0, max_selected=0];
+// kCondition source -> coordinator[max_outstanding=1] + activation[max_inputs=0, max_selected=0];
 // full ingest->freeze->begin->retire->retire round-trip must perform zero heap allocations.
 TEST(DispatcherBindingTest, WarmedIngressFreezeAndActivationPathsDoNotAllocate) {
   const std::array sources{
-      source_binding(0U, detail::RuntimeEventKind::kSpin),
+      source_binding(0U, detail::RuntimeEventKind::kCondition),
   };
   auto coordinator = detail::RuntimeCandidateCoordinator::create(sources, 1U, 1U);
   auto activation = detail::ActivationSelectionState::create(0U, 0U);

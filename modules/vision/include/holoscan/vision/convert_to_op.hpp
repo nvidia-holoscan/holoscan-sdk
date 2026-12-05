@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 #include <holoscan/vision/holoscan_vision_export.h>
 #include <holoscan/core/errors.hpp>
@@ -78,6 +79,11 @@ HOLOSCAN_PARAM_SCHEMA(
 /// conversion preserves these fields.
 class HOLOSCAN_VISION_EXPORT ConvertToOp final : public Operator<ConvertToOpParams> {
  public:
+  /// @brief Return the provider-owned identity for this exact concrete Operator.
+  /// @return Process-lifetime token while the Vision provider remains loaded.
+  [[nodiscard]] static const void* graph_operator_type_token(
+      std::type_identity<ConvertToOp>) noexcept;
+
   /// @brief Construct an operator whose output capacity follows its input and output dtype.
   ConvertToOp();
 

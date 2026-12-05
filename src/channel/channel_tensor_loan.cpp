@@ -7,7 +7,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -35,12 +37,16 @@
 #include <holomq/context_builder.hpp>
 
 #include "../holomq/buffer_pool/stream_lifetime_access.hpp"
+#include "../holomq/buffer_pool/sync/stream_release.hpp"
+#include "../holomq/helper_thread_affinity.hpp"
 #include "catalog_tensor_clock_health.hpp"
 #include "channel_common.hpp"
 #include "channel_inline_payload.hpp"
 #include "channel_runtime_impl.hpp"
 #include "channel_tensor_loan_internal.hpp"
+#include "channel_tensor_peer_wait.hpp"
 #include "channel_tensor_test_access.hpp"
+#include "core/domain/dlpack_metadata_cache.hpp"
 #include "core/domain/tensor_access.hpp"
 #include "core/domain/tensor_layout_validation.hpp"
 #include "endpoint_catalog_state.hpp"
@@ -52,8 +58,18 @@ namespace holoscan {
 
 namespace {
 
-std::atomic<channel_internal::TensorPublisherTestAccess::RequiredPublisherWaitBarrier*>
-    g_required_publisher_wait_barrier{};
+// Retain eager initialization and the existing atomic test-hook protocol.
+struct TensorPublisherWaitTestState {
+  std::atomic<channel_internal::TensorPublisherTestAccess::RequiredPublisherWaitBarrier*>
+      required_wait_barrier{};
+
+  static TensorPublisherWaitTestState& instance() noexcept { return instance_; }
+
+ private:
+  static TensorPublisherWaitTestState instance_;
+};
+
+TensorPublisherWaitTestState TensorPublisherWaitTestState::instance_;
 
 [[nodiscard]] constexpr bool catalog_publication_consumes_authority(const ErrorCode code) noexcept {
   return publication_error_consumes_authority(code) || code == ErrorCode::kProtocolError ||
@@ -189,13 +205,18 @@ class CatalogTensorSlotMemoryReference final
   }
 
   bool set_readiness_stream(cudaStream_t stream) override {
+    return set_readiness_stream(stream, detail::TensorConsumerScope::lifetime(stream));
+  }
+
+  [[nodiscard]] bool set_readiness_stream(
+      cudaStream_t stream,
+      const std::shared_ptr<const holomq::cuda::StreamLifetime>& lifetime) noexcept {
     if (!buffer_) {
       return false;
     }
-    readiness_.set(stream, detail::TensorConsumerScope::lifetime(stream));
-    return stream == nullptr || holomq::BufferStreamAccess::export_handle(
-                                    *buffer_, stream, detail::TensorConsumerScope::lifetime(stream))
-                                    .has_value();
+    readiness_.set(stream, lifetime);
+    return stream == nullptr ||
+           holomq::BufferStreamAccess::export_handle(*buffer_, stream, lifetime).has_value();
   }
 
   [[nodiscard]] bool has_readiness_stream_contract() const noexcept override {
@@ -271,8 +292,39 @@ struct ValidatedTensorEndpoint {
   return lhs.code == rhs.code && lhs.bits == rhs.bits && lhs.lanes == rhs.lanes;
 }
 
+// Counters that source-tree tests read through TensorPublisherTestAccess.
+[[nodiscard]] std::atomic<std::size_t>& live_catalog_tensor_publishers() noexcept {
+  static std::atomic<std::size_t> count{0U};
+  return count;
+}
+
+[[nodiscard]] std::atomic<std::size_t>& completed_catalog_tensor_reclaimer_polls() noexcept {
+  static std::atomic<std::size_t> count{0U};
+  return count;
+}
+
+struct CatalogTensorPublisherLifetime {
+  CatalogTensorPublisherLifetime() {
+    live_catalog_tensor_publishers().fetch_add(1U, std::memory_order_relaxed);
+  }
+  ~CatalogTensorPublisherLifetime() {
+    live_catalog_tensor_publishers().fetch_sub(1U, std::memory_order_release);
+  }
+};
+
+class CatalogTensorPublisherControl;
+
+// Take over the owner reference of a destroyed publisher whose published slots are still held.
+// Returns false when it cannot, leaving the reference with the caller.
+[[nodiscard]] bool park_closed_catalog_tensor_publisher(
+    CatalogTensorPublisherControl* control) noexcept;
+
 class CatalogTensorPublisherControl {
  public:
+  [[nodiscard]] channel_internal::TensorPublisherMaintenance maintenance() noexcept {
+    return channel_internal::TensorPublishLoanAccess::maintenance(publisher_);
+  }
+
   CatalogTensorPublisherControl(ManualTensorPublisher publisher,
                                 std::unique_ptr<channel_internal::InlinePayloadPublisher> health,
                                 holomq::BufferPool pool, const ValidatedTensorEndpoint& endpoint,
@@ -342,6 +394,7 @@ class CatalogTensorPublisherControl {
           Error{ErrorCode::kProtocolError, "external host Tensor pool has a CUDA device"});
     }
     slots_.resize(slot_count_);
+    release_streams_.reserve(slot_count_);
     buffered_free_slots_.reserve(slot_count_);
     bufferless_free_slots_.reserve(slot_count_);
     const bool needs_copy_events =
@@ -389,6 +442,14 @@ class CatalogTensorPublisherControl {
         return make_unexpected(Error{ErrorCode::kResourceExhausted,
                                      "external Tensor copy-order event allocation failed"});
       }
+      if (needs_copy_events) {
+        auto stream = holomq::EndpointStream::create();
+        if (stream == nullptr) {
+          return make_unexpected(Error{ErrorCode::kResourceExhausted,
+                                       "external Tensor readiness stream allocation failed"});
+        }
+        release_streams_.push_back(std::move(stream));
+      }
       bufferless_free_slots_.push_back(slot_count_ - index - 1U);
     }
     return {};
@@ -406,9 +467,44 @@ class CatalogTensorPublisherControl {
     {
       const std::lock_guard<std::mutex> lock(mutex_);
       closed_ = true;
+      // Unpublished cached leases belong only to this control. Return them before checking
+      // physical claims; live loans and published samples release their own leases later.
+      for (auto& slot : slots_) {
+        if (slot.phase == TensorLoanSlotPhase::kFree) {
+          slot.memory_reference->release_buffer();
+          slot.storage = nullptr;
+        }
+      }
+    }
+    // Each published slot holds a reference until HoloMQ drops its sample, which happens only
+    // while the transport publisher polls. Nothing polls a destroyed publisher, so hand the owner
+    // reference to the reclaimer until consumers return every published sample.
+    if (has_published_slots() || holomq::BufferPoolAccess::has_outstanding_claims(pool_)) {
+      // Failure to start the worker cannot prove backing is safe to unlink. Retain this
+      // reference even when only remote/forwarded physical claims remain.
+      static_cast<void>(park_closed_catalog_tensor_publisher(this));
+      return;
     }
     release();
   }
+
+  // Poll a destroyed publisher once; keep export backing until all physical claims retire.
+  [[nodiscard]] bool reclaim_published_slots() noexcept {
+    {
+      std::optional<ScopedCUDADevice> selected;
+      if (device_id_.valid()) {
+        selected.emplace(device_id_);
+      }
+      static_cast<void>(publisher_.update_connections());
+    }
+    const bool retired =
+        !has_published_slots() && !holomq::BufferPoolAccess::has_outstanding_claims(pool_);
+    completed_catalog_tensor_reclaimer_polls().fetch_add(1U, std::memory_order_release);
+    return retired;
+  }
+
+  [[nodiscard]] CatalogTensorPublisherControl* next_parked() const noexcept { return next_parked_; }
+  void set_next_parked(CatalogTensorPublisherControl* next) noexcept { next_parked_ = next; }
 
   [[nodiscard]] expected<void, Error> close_stream() noexcept {
     std::uint64_t proposed_sequence{};
@@ -676,7 +772,8 @@ class CatalogTensorPublisherControl {
 
   [[nodiscard]] expected<channel_internal::ForeignTensorDisposition, Error> classify_foreign_tensor(
       const Tensor& source) const noexcept {
-    if (source.data() == nullptr || source.nbytes() < 0 || !source.is_contiguous()) {
+    if (source.data() == nullptr || source.nbytes() < 0 ||
+        (stride_policy_ == TensorStridePolicy::kContiguousOnly && !source.is_contiguous())) {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
     }
     const TensorLoanRequest request{
@@ -684,12 +781,44 @@ class CatalogTensorPublisherControl {
         .dtype = source.dtype(),
         .byte_strides = std::nullopt,
     };
-    NormalizedTensorLoanRequest normalized{};
-    if (auto valid = validate_request(request, normalized); !valid) {
-      return make_unexpected(std::move(valid).error());
-    }
-    if (normalized.byte_size != static_cast<std::size_t>(source.nbytes())) {
+    std::uint64_t item_size{};
+    if (!valid_request_header(request, item_size) || !valid_request_axes(request)) {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    }
+    const auto element_strides = source.dlpack_strides_span();
+    const auto layout = detail::validate_tensor_layout(
+        request.shape,
+        request.dtype,
+        element_strides.empty() ? std::nullopt
+                                : std::optional<std::span<const std::int64_t>>{element_strides},
+        detail::TensorStrideUnit::kElements);
+    if (!layout || layout->byte_span > max_byte_span_ ||
+        layout->byte_size != static_cast<std::uint64_t>(source.nbytes())) {
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+    }
+    std::uint64_t contiguous_stride = item_size;
+    for (std::size_t reverse = request.shape.size(); reverse > 0U; --reverse) {
+      const std::size_t axis = reverse - 1U;
+      std::uint64_t stride = contiguous_stride;
+      if (!element_strides.empty()) {
+        if (element_strides[axis] < 0 ||
+            static_cast<std::uint64_t>(element_strides[axis]) >
+                std::numeric_limits<std::uint64_t>::max() / item_size) {
+          return make_unexpected(Error{ErrorCode::kInvalidArgument});
+        }
+        stride = static_cast<std::uint64_t>(element_strides[axis]) * item_size;
+      }
+      if (axis < axis_bounds_.size() && axis_bounds_[axis].max_abs_stride_bytes != 0U &&
+          stride > axis_bounds_[axis].max_abs_stride_bytes) {
+        return make_unexpected(Error{ErrorCode::kInvalidArgument});
+      }
+      if (element_strides.empty()) {
+        const auto extent = std::max<std::uint64_t>(request.shape[axis], 1U);
+        if (contiguous_stride > std::numeric_limits<std::uint64_t>::max() / extent) {
+          return make_unexpected(Error{ErrorCode::kInvalidArgument});
+        }
+        contiguous_stride *= extent;
+      }
     }
 
     const DLDevice source_device = source.device();
@@ -708,7 +837,8 @@ class CatalogTensorPublisherControl {
     if (exportable) {
       return channel_internal::ForeignTensorDisposition::kExportable;
     }
-    if (foreign_emit_policy_ == InterfaceTensorEmitPolicy::kRequireExportable) {
+    if (foreign_emit_policy_ == InterfaceTensorEmitPolicy::kRequireExportable ||
+        !source.is_contiguous()) {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
     }
     return channel_internal::ForeignTensorDisposition::kCopyRequired;
@@ -1116,7 +1246,7 @@ class CatalogTensorPublisherControl {
         result = ErrorCode::kStaleEndpoint;
       } else if (slot.writer_stream != nullptr &&
                  (std::exchange(fail_next_readiness_registration_for_test_, false) ||
-                  !slot.memory_reference->set_readiness_stream(slot.writer_stream))) {
+                  !register_readiness_locked(slot))) {
         slot.phase = TensorLoanSlotPhase::kCancelPending;
         result = ErrorCode::kFailure;
       } else {
@@ -1180,6 +1310,47 @@ class CatalogTensorPublisherControl {
   }
 
  private:
+  [[nodiscard]] bool has_published_slots() const noexcept {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return std::any_of(slots_.begin(), slots_.end(), [](const CatalogTensorLoanSlot& slot) {
+      return slot.phase == TensorLoanSlotPhase::kPublished;
+    });
+  }
+
+  // Order consumers of a committed slot after its writer stream. A stream the SDK owns carries a
+  // lifetime record that lets the slot's later release outlive it. A caller only borrows its stream
+  // for the write and may destroy it once commit returns, while consumers and the transport release
+  // the slot later. Join such a stream into the slot's own stream instead, so that release
+  // never touches the caller's stream.
+  [[nodiscard]] bool register_readiness_locked(CatalogTensorLoanSlot& slot) noexcept {
+    if (detail::TensorConsumerScope::lifetime(slot.writer_stream) != nullptr) {
+      return slot.memory_reference->set_readiness_stream(slot.writer_stream);
+    }
+    // Waiting on an event recorded during capture would pull the publisher's stream into the
+    // caller's graph, and the event belongs to the publisher's device, so a writer stream on
+    // another device cannot record it. Such a writer stream stays registered directly and must
+    // outlive the slot.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusActive;
+    if (slot.producer_ready_event == nullptr ||
+        cudaStreamIsCapturing(slot.writer_stream, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone ||
+        cudaEventRecord(slot.producer_ready_event, slot.writer_stream) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return slot.memory_reference->set_readiness_stream(slot.writer_stream);
+    }
+    // Register the slot's stream without its lifetime record. The record would send every
+    // slot release through HoloMQ's release worker instead of an inline stream query, which
+    // delays slot reuse. It is not needed: the stream is destroyed after the slots and pool, and a
+    // slot holds this control until its release. The inline release never runs in a CUDA host
+    // function: the transport returns a published sample only on a thread operating this
+    // publisher or on the reclaimer, and loans expose no owning Tensor to drop anywhere else.
+    return cudaStreamWaitEvent(
+               release_streams_[slot.index]->get(), slot.producer_ready_event, 0U) == cudaSuccess &&
+           slot.memory_reference->set_readiness_stream(
+               release_streams_[slot.index]->get(),
+               std::shared_ptr<const holomq::cuda::StreamLifetime>{});
+  }
+
   [[nodiscard]] bool consume_loan_handle_locked(CatalogTensorLoanSlot& slot) noexcept {
     if (!slot.loan_handle_live || active_loan_count_ == 0U) {
       return false;
@@ -1293,6 +1464,7 @@ class CatalogTensorPublisherControl {
     tensor.shape = context.dl_shape.empty() ? nullptr : context.dl_shape.data();
     tensor.strides = context.dl_strides.empty() ? nullptr : context.dl_strides.data();
     tensor.byte_offset = 0U;
+    detail::cache_implicit_dlpack_strides(context);
   }
 
   [[nodiscard]] bool valid_metadata(const SampleMetadata& metadata) const noexcept {
@@ -1318,7 +1490,8 @@ class CatalogTensorPublisherControl {
   void recycle_slot_locked(CatalogTensorLoanSlot& slot,
                            const bool release_physical_buffer = false) noexcept {
     slot.memory_reference->disarm();
-    if (release_physical_buffer) {
+    const bool return_buffer = release_physical_buffer || closed_;
+    if (return_buffer) {
       slot.memory_reference->release_buffer();
       slot.storage = nullptr;
     } else {
@@ -1338,7 +1511,7 @@ class CatalogTensorPublisherControl {
     }
     ++slot.generation;
     slot.phase = TensorLoanSlotPhase::kFree;
-    if (release_physical_buffer) {
+    if (return_buffer) {
       bufferless_free_slots_.push_back(slot.index);
     } else {
       buffered_free_slots_.push_back(slot.index);
@@ -1448,6 +1621,10 @@ class CatalogTensorPublisherControl {
       .cancel = cancel_loan,
   };
 
+  // Signal completed teardown only after the transport, pool, and stream owners are gone.
+  CatalogTensorPublisherLifetime lifetime_;
+  // Declared before the pool and slots so their releases can still use these streams.
+  std::vector<std::unique_ptr<holomq::EndpointStream>> release_streams_;
   ManualTensorPublisher publisher_;
   std::unique_ptr<channel_internal::InlinePayloadPublisher> health_;
   holomq::BufferPool pool_;
@@ -1477,6 +1654,8 @@ class CatalogTensorPublisherControl {
   std::uint64_t operation_sequence_{};
   std::uint64_t report_sequence_{};
   bool closed_{};
+  // Link in the reclaimer's list, guarded by the reclaimer once this control is parked.
+  CatalogTensorPublisherControl* next_parked_{};
   bool fail_next_terminal_pre_submit_for_test_{};
   std::optional<ErrorCode> next_post_submit_result_for_test_;
   bool fail_next_readiness_registration_for_test_{};
@@ -1497,6 +1676,130 @@ void CatalogTensorSlotMemoryReference::release_tensor_handle() noexcept {
     }
   }
   overflowed_.store(true, std::memory_order_release);
+}
+
+// Owns destroyed catalog Tensor publishers until consumers return their published samples. A
+// parked control keeps its transport publisher, pool, and runtime alive, so one worker polls the
+// parked controls with a backoff until their transport samples and physical claims retire.
+class ClosedCatalogTensorPublisherReclaimer {
+ public:
+  static ClosedCatalogTensorPublisherReclaimer& instance() {
+    static auto* const reclaimer = [] {
+      // Retain the inert object for publisher owners destroyed after our exit callback.
+      auto result = std::make_unique<ClosedCatalogTensorPublisherReclaimer>();
+      if (!holomq::EndpointStream::try_start_retirement_worker() ||
+          std::atexit([] { instance().shutdown(); }) != 0) {
+        throw std::runtime_error("catalog Tensor reclaimer startup failed");
+      }
+      return result.release();
+    }();
+    return *reclaimer;
+  }
+
+  ClosedCatalogTensorPublisherReclaimer() = default;
+  ClosedCatalogTensorPublisherReclaimer(const ClosedCatalogTensorPublisherReclaimer&) = delete;
+  ClosedCatalogTensorPublisherReclaimer& operator=(const ClosedCatalogTensorPublisherReclaimer&) =
+      delete;
+
+  void shutdown() noexcept {
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    wake_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    // Controls still parked here outlived the process's last poll. Releasing them now would run
+    // transport and CUDA teardown during static destruction, so they stay allocated.
+  }
+
+  [[nodiscard]] bool park(CatalogTensorPublisherControl* control) noexcept {
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_) {
+        return false;
+      }
+      if (!worker_.joinable()) {
+        try {
+          worker_ = std::thread([this] { run(); });
+#if defined(__linux__)
+          holomq::restore_helper_affinity(worker_.native_handle(), true);
+#endif
+        } catch (...) {
+          return false;
+        }
+      }
+      control->set_next_parked(parked_);
+      parked_ = control;
+      parked_since_poll_ = true;
+    }
+    wake_.notify_one();
+    return true;
+  }
+
+ private:
+  static constexpr std::chrono::milliseconds kFirstPollInterval{1};
+  static constexpr std::chrono::milliseconds kLastPollInterval{100};
+
+  void run() noexcept {
+#if defined(__linux__)
+    holomq::restore_helper_affinity(pthread_self());
+    static_cast<void>(pthread_setname_np(pthread_self(), "tensor-reclaim"));
+#endif
+    std::chrono::milliseconds interval = kFirstPollInterval;
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_) {
+      if (parked_ == nullptr) {
+        wake_.wait(lock, [this] { return stopping_ || parked_ != nullptr; });
+        continue;
+      }
+      wake_.wait_for(lock, interval, [this] { return stopping_ || parked_since_poll_; });
+      if (stopping_) {
+        break;
+      }
+      interval = std::exchange(parked_since_poll_, false)
+                     ? kFirstPollInterval
+                     : std::min(interval * 2, kLastPollInterval);
+
+      // Poll without the lock, so that parking never waits for transport work.
+      CatalogTensorPublisherControl* polling = std::exchange(parked_, nullptr);
+      lock.unlock();
+      CatalogTensorPublisherControl* remaining = nullptr;
+      while (polling != nullptr) {
+        CatalogTensorPublisherControl* const control = polling;
+        polling = control->next_parked();
+        if (control->reclaim_published_slots()) {
+          control->release();
+        } else {
+          control->set_next_parked(remaining);
+          remaining = control;
+        }
+      }
+      lock.lock();
+      while (remaining != nullptr) {
+        CatalogTensorPublisherControl* const control = remaining;
+        remaining = control->next_parked();
+        control->set_next_parked(parked_);
+        parked_ = control;
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  CatalogTensorPublisherControl* parked_{};
+  bool parked_since_poll_{};
+  bool stopping_{};
+  std::thread worker_;
+};
+
+bool park_closed_catalog_tensor_publisher(CatalogTensorPublisherControl* control) noexcept {
+  try {
+    return ClosedCatalogTensorPublisherReclaimer::instance().park(control);
+  } catch (...) {
+    return false;
+  }
 }
 
 void destroy_catalog_tensor_publisher(void* state) noexcept {
@@ -1627,6 +1930,10 @@ constexpr channel_internal::TensorPublisherOps kCatalogTensorPublisherOps{
     .fail_next_readiness_registration_for_test = catalog_fail_next_readiness_registration_for_test,
     .corrupt_next_free_slot_for_test = catalog_corrupt_next_free_slot_for_test,
     .preallocated_copy_event_count_for_test = catalog_preallocated_copy_event_count_for_test,
+    .maintenance =
+        [](void* state) noexcept {
+          return static_cast<CatalogTensorPublisherControl*>(state)->maintenance();
+        },
 };
 
 [[nodiscard]] ChannelQueuePolicy channel_queue_policy(const QueuePolicy policy) noexcept {
@@ -1688,11 +1995,6 @@ constexpr channel_internal::TensorPublisherOps kCatalogTensorPublisherOps{
   return options;
 }
 
-[[nodiscard]] std::chrono::nanoseconds effective_attach_bound(
-    const ValidatedTensorEndpoint& endpoint, const ChannelAttachOptions& options) noexcept {
-  return std::min(options.timeout.value_or(endpoint.max_wait), endpoint.max_wait);
-}
-
 [[nodiscard]] expected<void, Error> wait_for_required_tensor_subscriber(
     const detail::ChannelEndpointRecord& endpoint, const ValidatedTensorEndpoint& validated,
     const ChannelAttachOptions& options, ManualTensorPublisher& data,
@@ -1700,32 +2002,13 @@ constexpr channel_internal::TensorPublisherOps kCatalogTensorPublisherOps{
   if (endpoint.attach.peer == PeerRequirement::kOptional) {
     return {};
   }
-
-  constexpr std::chrono::nanoseconds kPollInterval = std::chrono::milliseconds{1};
-  const std::chrono::nanoseconds bound = effective_attach_bound(validated, options);
-  const auto started = std::chrono::steady_clock::now();
-  while (true) {
-    if (health != nullptr) {
-      auto refreshed_health = health->update_connections();
-      if (!refreshed_health) {
-        return make_unexpected(std::move(refreshed_health).error());
-      }
-    }
-    auto refreshed_data = data.update_connections();
-    if (!refreshed_data) {
-      return make_unexpected(std::move(refreshed_data).error());
-    }
-    if (data.has_subscribers() && (health == nullptr || health->has_subscribers())) {
-      return {};
-    }
-
-    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - started);
-    if (elapsed >= bound) {
-      return make_unexpected(Error{ErrorCode::kTimeout, "required Tensor subscriber timed out"});
-    }
-    std::this_thread::sleep_for(std::min(kPollInterval, bound - elapsed));
-  }
+  return channel_internal::wait_for_required_tensor_peers(
+      validated.max_wait,
+      options.timeout,
+      data,
+      health,
+      [] { return std::chrono::steady_clock::now(); },
+      [](const std::chrono::nanoseconds delay) { std::this_thread::sleep_for(delay); });
 }
 
 [[nodiscard]] expected<ValidatedTensorEndpoint, Error> validate_tensor_endpoint_common(
@@ -1831,13 +2114,15 @@ constexpr channel_internal::TensorPublisherOps kCatalogTensorPublisherOps{
   if (endpoint.attach.peer == PeerRequirement::kOptional) {
     return {};
   }
-  auto* barrier = g_required_publisher_wait_barrier.exchange(nullptr, std::memory_order_acq_rel);
+  auto* barrier = TensorPublisherWaitTestState::instance().required_wait_barrier.exchange(
+      nullptr, std::memory_order_acq_rel);
   if (barrier != nullptr) {
     barrier->reached.release();
     barrier->resume.acquire();
   }
   constexpr std::chrono::nanoseconds kPollInterval = std::chrono::milliseconds{1};
-  const std::chrono::nanoseconds bound = effective_attach_bound(validated, options);
+  const std::chrono::nanoseconds bound =
+      channel_internal::effective_tensor_attach_bound(validated.max_wait, options.timeout);
   const auto started = std::chrono::steady_clock::now();
   while (true) {
     auto refreshed = subscriber.refresh_connections();
@@ -1862,7 +2147,7 @@ constexpr channel_internal::TensorPublisherOps kCatalogTensorPublisherOps{
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - started);
     if (elapsed >= bound) {
-      return make_unexpected(Error{ErrorCode::kTimeout, "required Tensor publisher timed out"});
+      return make_unexpected(Error{ErrorCode::kTimeout, "ENDPOINT_REQUIRED_PEER_TIMEOUT"});
     }
     std::this_thread::sleep_for(std::min(kPollInterval, bound - elapsed));
   }
@@ -1941,9 +2226,18 @@ channel_internal::TensorPublisherTestAccess::create_catalog_subscriber(
       tensor_channel_options(*record, *validated));
 }
 
+std::size_t channel_internal::TensorPublisherTestAccess::live_catalog_publisher_count() noexcept {
+  return live_catalog_tensor_publishers().load(std::memory_order_acquire);
+}
+
+std::size_t channel_internal::TensorPublisherTestAccess::completed_reclaimer_poll_count() noexcept {
+  return completed_catalog_tensor_reclaimer_polls().load(std::memory_order_acquire);
+}
+
 void channel_internal::TensorPublisherTestAccess::pause_next_required_publisher_wait_for_test(
     RequiredPublisherWaitBarrier& barrier) noexcept {
-  g_required_publisher_wait_barrier.store(&barrier, std::memory_order_release);
+  TensorPublisherWaitTestState::instance().required_wait_barrier.store(&barrier,
+                                                                       std::memory_order_release);
 }
 
 expected<std::unique_ptr<channel_internal::InlinePayloadSubscriber>, Error>
@@ -2034,6 +2328,7 @@ expected<ChannelPublisher<Tensor>, Error> ChannelRuntime::create_catalog_tensor_
     if (!data) {
       return make_unexpected(std::move(data).error());
     }
+    channel_internal::TensorPublishLoanAccess::use_catalog_span_metadata(*data);
     const std::uint64_t producer_generation = data->producer_generation();
     if (producer_generation == 0U) {
       return make_unexpected(Error{ErrorCode::kFailure});
@@ -2344,6 +2639,11 @@ expected<void, Error> ChannelPublisher<Tensor>::update_connections() noexcept {
 bool ChannelPublisher<Tensor>::has_subscribers() noexcept {
   return state_ != nullptr && ops_ != nullptr && ops_->has_subscribers != nullptr &&
          ops_->has_subscribers(state_);
+}
+
+channel_internal::TensorPublisherMaintenance channel_internal::bind_tensor_publisher_maintenance(
+    ChannelPublisher<Tensor>& publisher) noexcept {
+  return TensorPublishLoanAccess::maintenance(publisher);
 }
 
 }  // namespace holoscan

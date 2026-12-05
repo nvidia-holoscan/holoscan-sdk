@@ -16,7 +16,8 @@ rapids_cpm_find(volk ${HOLOSCAN_VOLK_VERSION}
     GITHUB_REPOSITORY zeux/volk
     GIT_TAG vulkan-sdk-${HOLOSCAN_VOLK_VERSION}.0
     GIT_SHALLOW TRUE
-    EXCLUDE_FROM_ALL
+    # HoloViz owns VOLK_IMPLEMENTATION and only consumes volk_headers.
+    EXCLUDE_FROM_ALL ON
   OPTIONS
     "VOLK_PULL_IN_VULKAN OFF"
     "VOLK_INSTALL OFF"

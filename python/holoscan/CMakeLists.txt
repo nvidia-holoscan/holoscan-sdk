@@ -62,6 +62,7 @@ foreach(package_file IN ITEMS
         _tools/check_stub_coverage.py
         _tools/check_type_completeness.py
         _tools/generate_operator_stubs.py
+        _session_async.py
         channel/__init__.py
         channel/aio.py
         clocks.py
@@ -120,6 +121,17 @@ endforeach()
 if(HOLOSCAN_BUILD_PYTHON_STUBS)
     configure_file("${holoscan_SOURCE_DIR}/src/sensor_io/python/schema_init.pyi"
         "${HOLOSCAN_PYTHON_MODULE_BINARY_DIR}/schema/__init__.pyi" COPYONLY)
+    # Native adapters have independent install components. Core owns this root file
+    # in every native prefix, so adapters never rewrite it or depend on install order.
+    # Explicit submodule imports discover an adapter's own stubs once it is installed.
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/__init__.pyi" _holoscan_native_root_stub_text)
+    foreach(module IN ITEMS readiness rdma_readiness)
+        string(REPLACE "from . import ${module} as ${module}\n" ""
+            _holoscan_native_root_stub_text "${_holoscan_native_root_stub_text}")
+    endforeach()
+    set(_holoscan_native_root_stub "${CMAKE_CURRENT_BINARY_DIR}/native-core-stubs/__init__.pyi")
+    file(WRITE "${_holoscan_native_root_stub}" "${_holoscan_native_root_stub_text}")
+    unset(_holoscan_native_root_stub_text)
 endif()
 
 get_property(HOLOSCAN_PYTHON_SCHEMA_IMPORT_DEPENDENCIES GLOBAL
@@ -148,8 +160,20 @@ set(HOLOSCAN_PYTHON_BINDING_SERVICES_INCLUDE_DIR
 holoscan_configure_binding_services_compatibility(
     "${holoscan_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_LIST_DIR}/core"
+    "${holoscan_SOURCE_DIR}/src/core"
     "${NB_DIR}"
     "${HOLOSCAN_PYTHON_BINDING_SERVICES_INCLUDE_DIR}")
+
+# Installed native providers validate the same matched-build envelope as optional bindings.
+file(MAKE_DIRECTORY "${holoscan_BINARY_DIR}/include/holoscan/python")
+configure_file(
+    "${HOLOSCAN_PYTHON_BINDING_SERVICES_INCLUDE_DIR}/binding_services_compatibility.hpp"
+    "${holoscan_BINARY_DIR}/include/holoscan/python/binding_services_compatibility.hpp" COPYONLY)
+install(FILES
+    "${holoscan_BINARY_DIR}/include/holoscan/python/binding_services_compatibility.hpp"
+    "${holoscan_SOURCE_DIR}/include/holoscan/python/bridge_capsule.hpp"
+    "${holoscan_SOURCE_DIR}/include/holoscan/python/resource_binding.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/holoscan/python" COMPONENT holoscan-python_libs)
 
 add_subdirectory(core)
 # Later sibling modules cannot inherit this directory's temporary dependency variables.
@@ -159,6 +183,8 @@ set_property(TARGET holoscan_core_python PROPERTY
 if(HOLOSCAN_BUILD_TESTING_LIBRARY)
     add_subdirectory(testing)
 endif()
+add_subdirectory("${holoscan_SOURCE_DIR}/src/essential/python"
+    "${holoscan_BINARY_DIR}/src/essential/python")
 
 # Vision's native target is configured earlier; its bindings need nanobind and Python first.
 if(TARGET holoscan::vision)
@@ -254,6 +280,8 @@ if(HOLOSCAN_BUILD_PYTHON_STUBS)
                 "${CMAKE_CURRENT_SOURCE_DIR}/_tools/check_stub_coverage.py"
         COMMENT "Checking committed Python stubs"
     )
+    add_dependencies(check-python-stubs check-holoscan-essential-python-stubs)
+    add_dependencies(check-python-stubs check-holoscan-rdma-python-stubs)
     if(TARGET check-holoscan-vision-python-stubs)
         add_dependencies(check-python-stubs check-holoscan-vision-python-stubs)
     endif()
@@ -298,10 +326,31 @@ foreach(path IN LISTS _holoscan_python_files)
         continue()
     endif()
     get_filename_component(directory "${path}" DIRECTORY)
-    if(path STREQUAL "schema/__init__.pyi")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${path}"
-            DESTINATION "${HOLOSCAN_PYTHON_INSTALL_DIR}/holoscan/${directory}"
+    if(path STREQUAL "__init__.pyi")
+        install(FILES "${_holoscan_native_root_stub}"
+            DESTINATION "${HOLOSCAN_PYTHON_INSTALL_DIR}/holoscan"
             COMPONENT holoscan-python_libs)
+    elseif(path STREQUAL "schema/__init__.pyi")
+        # CPack alone selects the complete stub when it includes both Python components. Ordinary
+        # native Core installs keep the optional Sensor I/O types out of their advertised surface.
+        set(_holoscan_schema_root_destination
+            "${HOLOSCAN_PYTHON_INSTALL_DIR}/holoscan/${directory}")
+        if(NOT IS_ABSOLUTE "${_holoscan_schema_root_destination}")
+            string(PREPEND _holoscan_schema_root_destination "\${CMAKE_INSTALL_PREFIX}/")
+        endif()
+        install(CODE "
+            if(_HOLOSCAN_CPACK_SCHEMA_ROOT_SENSOR)
+                set(_holoscan_schema_root_stub \"${HOLOSCAN_PYTHON_MODULE_BINARY_DIR}/${path}\")
+            else()
+                set(_holoscan_schema_root_stub \"${CMAKE_CURRENT_SOURCE_DIR}/${path}\")
+            endif()
+            file(INSTALL
+                DESTINATION \"${_holoscan_schema_root_destination}\"
+                TYPE FILE FILES \"\${_holoscan_schema_root_stub}\")
+            unset(_holoscan_schema_root_stub)
+            "
+            COMPONENT holoscan-python_libs)
+        unset(_holoscan_schema_root_destination)
     else()
         install(FILES "${HOLOSCAN_PYTHON_MODULE_BINARY_DIR}/${path}"
             DESTINATION "${HOLOSCAN_PYTHON_INSTALL_DIR}/holoscan/${directory}"

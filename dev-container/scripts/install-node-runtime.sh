@@ -6,16 +6,16 @@ set -euo pipefail
 
 # Pyright's Python wheel contains its JavaScript; only the Node runtime is needed.
 # Keep the release and architecture-specific checksums together when updating Node.
-readonly NODE_VERSION=24.21.0
-readonly NODE_SOURCE_SHA256=a6f54defb6fd7c84f41dba13d61e78e9b4e0961712cf61f29715c05f5ced94fc
+readonly NODE_VERSION=24.22.3
+readonly NODE_SOURCE_SHA256=48ca3aa8a9b02133356922ef4fc80200e00598c80a4ef446f7c39a459222593d
 case "${1:-}" in
     amd64)
         node_arch=x64
-        node_sha256=fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6
+        node_sha256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
         ;;
     arm64)
         node_arch=arm64
-        node_sha256=6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2
+        node_sha256=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
         ;;
     *)
         echo "Usage: ${0##*/} {amd64|arm64}" >&2

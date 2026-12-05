@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <holoscan/core/tensor_dtype.hpp>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -32,7 +33,7 @@ void declare_output(OperatorSpec& spec, Output<schema::ImageT>& output) {
   spec.output(output)
       .tensor_field(schema::ImageTensorFields::data)
       .produces_tensor(TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kHost,
-                                                           .dtype = DLDataType{kDLUInt, 64, 1},
+                                                           .dtype = holoscan::dtype::kUInt64,
                                                            .rank = 1},
                                         .bounds = tensor_bounds(sizeof(std::uint64_t)),
                                         .storage = TensorOutputStorage::kRuntimePool});
@@ -41,7 +42,7 @@ void declare_input(OperatorSpec& spec, Input<schema::ImageT>& input) {
   spec.input(input)
       .tensor_field(schema::ImageTensorFields::data)
       .expects_tensor(TensorInputSpec{.representation = {.memory_kind = MemoryKind::kHost,
-                                                         .dtype = DLDataType{kDLUInt, 64, 1},
+                                                         .dtype = holoscan::dtype::kUInt64,
                                                          .rank = 1}});
 }
 

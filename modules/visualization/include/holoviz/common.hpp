@@ -68,15 +68,15 @@ enum class ColorSpace : uint8_t {
 /// slots exist so call sites are written backend-agnostically today, and a new
 /// backend is only a factory case away.
 enum class Backend : uint8_t {
-  kAuto,    ///< 5.0: resolves to kVulkan.
-  kVulkan,  ///< The 5.0 backend.
+  kAuto,    ///< Resolves to kVulkan.
+  kVulkan,  ///< The only implemented backend.
   // kD3D12, kVulkanSC, kcorVK    ///< Reserved;
 };
 
 /// Object-creation policy for a Device. The intended lifecycle is
 /// create -> [setup: create/record everything] -> seal() -> [execute], with
 /// kSealed rejecting post-seal creation to keep the steady state
-/// allocation-free. 5.0 implements only kDynamic; requesting kSealed fails at
+/// allocation-free. Only kDynamic is implemented; requesting kSealed fails at
 /// device creation.
 enum class DevicePolicy : uint8_t {
   kDynamic,  ///< Post-seal creation succeeds with a diagnostic.

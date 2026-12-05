@@ -54,29 +54,35 @@ class HOLOSCAN_CORE_EXPORT CudaMemoryResourceAllocator : public CudaStreamAlloca
     bool initialized = false;
   };
 
-  HOLOSCAN_CORE_EXPORT CudaMemoryResourceAllocator();
-  HOLOSCAN_CORE_EXPORT explicit CudaMemoryResourceAllocator(Config config);
-  HOLOSCAN_CORE_EXPORT CudaMemoryResourceAllocator(std::string_view device_memory_initial_size,
-                                                   std::string_view device_memory_max_size,
-                                                   std::string_view host_memory_initial_size,
-                                                   std::string_view host_memory_max_size,
-                                                   int32_t device_id = 0);
-  HOLOSCAN_CORE_EXPORT ~CudaMemoryResourceAllocator() override;
+  CudaMemoryResourceAllocator();
+  explicit CudaMemoryResourceAllocator(Config config);
+  CudaMemoryResourceAllocator(std::string_view device_memory_initial_size,
+                              std::string_view device_memory_max_size,
+                              std::string_view host_memory_initial_size,
+                              std::string_view host_memory_max_size, int32_t device_id = 0);
+  ~CudaMemoryResourceAllocator() override;
 
-  HOLOSCAN_CORE_EXPORT void initialize();
+  void initialize();
 
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> initialize_pool();
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> deinitialize_pool();
+  [[nodiscard]] expected<void, Error> initialize_pool();
+  [[nodiscard]] expected<void, Error> deinitialize_pool();
 
+  /// @brief Check configured device or pinned-host capacity without reserving storage.
+  /// @return Success or \c kResourceExhausted for insufficient configured capacity. Invalid
+  /// storage requests remain \c kInvalidArgument; allocator-state failures remain \c kFailure.
+  /// Zero-byte requests require one byte, as in \ref allocate.
   [[nodiscard]] expected<void, Error> is_available(uint64_t size,
                                                    MemoryStorageType storage_type) override;
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> is_available(uint64_t size);
+  [[nodiscard]] expected<void, Error> is_available(uint64_t size);
+  /// @brief Allocate device or pinned-host memory, reserving at least one byte.
+  /// @return A pointer or \c kResourceExhausted when configured capacity is insufficient.
+  /// Invalid requests use \c kInvalidArgument; state and backend allocation failures use \c
+  /// kFailure.
   [[nodiscard]] expected<std::byte*, Error> allocate(uint64_t size,
                                                      MemoryStorageType storage_type) override;
   [[nodiscard]] expected<void, Error> free(std::byte* pointer) override;
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<size_t, Error> pool_size(
-      MemoryStorageType storage_type) const;
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<Stats, Error> stats() const;
+  [[nodiscard]] expected<size_t, Error> pool_size(MemoryStorageType storage_type) const;
+  [[nodiscard]] expected<Stats, Error> stats() const;
 
   [[nodiscard]] const Config& config() const noexcept { return config_; }
 
@@ -113,12 +119,11 @@ class HOLOSCAN_CORE_EXPORT CudaMemoryResourceAllocator : public CudaStreamAlloca
     MemoryStorageType storage_type = MemoryStorageType::kSystem;
   };
 
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<size_t, Error> parse_storage_size(
-      std::string_view text) const;
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<size_t, Error> device_available_bytes() const;
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<size_t, Error> host_available_bytes() const;
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> ensure_available(
-      uint64_t size, MemoryStorageType storage_type) const;
+  [[nodiscard]] expected<size_t, Error> parse_storage_size(std::string_view text) const;
+  [[nodiscard]] expected<size_t, Error> device_available_bytes() const;
+  [[nodiscard]] expected<size_t, Error> host_available_bytes() const;
+  [[nodiscard]] expected<void, Error> ensure_available(uint64_t size,
+                                                       MemoryStorageType storage_type) const;
   static const char* allocator_stage_str(AllocatorStage stage);
 
   Config config_;

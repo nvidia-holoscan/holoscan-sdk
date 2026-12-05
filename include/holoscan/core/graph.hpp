@@ -76,6 +76,8 @@ class GraphPayloadRegistrationAccess;
 class OperatorTestingAccess;
 class ParameterConfigBindingAccess;
 class ParameterInputAccess;
+struct SourceSelectionHandleAccess;
+struct ResourceSelectionHandleAccess;
 struct GraphSnapshotData;
 struct ParameterInputEvidenceState;
 }  // namespace detail
@@ -241,7 +243,7 @@ class OperatorFactoryBase {
   [[nodiscard]] virtual const void* initial_parameter_value() const noexcept = 0;
 
   /// @brief Return whether authoring supplied a whole typed generation-zero baseline.
-  /// @return \c true only when `OperatorHandle::set_params()` replaced `ParamsT{}`.
+  /// @return \c true for a sole constructor capture of ParamsT or an explicit set_params baseline.
   /// @note Compilation uses this fact to preserve default-versus-baseline provenance without
   /// comparing values or inferring intent from aggregate equality.
   [[nodiscard]] virtual bool has_explicit_parameter_baseline() const noexcept = 0;
@@ -420,6 +422,9 @@ class OperatorFactoryModel final : public OperatorFactoryBase {
     if (params_) {
       return &*params_;
     }
+    if constexpr (kCapturesParameterAggregate) {
+      return &std::get<0>(captures_);
+    }
     if constexpr (std::same_as<typename Op::Params, NoParams>) {
       return &kNoParams;
     } else {
@@ -432,7 +437,7 @@ class OperatorFactoryModel final : public OperatorFactoryBase {
     if constexpr (OperatorParameterCaptureTuple<std::tuple<Captures...>>::value) {
       return std::get<0>(captures_).has_explicit_parameter_baseline();
     }
-    return params_.has_value();
+    return params_.has_value() || kCapturesParameterAggregate;
   }
 
   [[nodiscard]] bool has_no_params() const noexcept override {
@@ -447,6 +452,15 @@ class OperatorFactoryModel final : public OperatorFactoryBase {
   }
 
  private:
+  // A native constructor taking its Params aggregate already supplies generation-zero values.
+  // Parameter-derived contracts must read that capture instead of a default-constructed Params.
+  static constexpr bool kCapturesParameterAggregate = [] {
+    if constexpr (sizeof...(Captures) == 1U) {
+      return std::same_as<std::tuple_element_t<0U, std::tuple<Captures...>>, typename Op::Params>;
+    } else {
+      return false;
+    }
+  }();
   std::tuple<Captures...> captures_;
   std::optional<typename Op::Params> params_;
 };
@@ -669,6 +683,9 @@ HOLOSCAN_CORE_EXPORT expected<void, Error> graph_configure_output_history(
 HOLOSCAN_CORE_EXPORT expected<void, Error> graph_configure_output_tensor_spec(
     const std::shared_ptr<GraphState>& state, GraphPortId port, const void* handle_identity,
     const TensorOutputSpec& spec);
+HOLOSCAN_CORE_EXPORT expected<void, Error> graph_configure_output_field(
+    const std::shared_ptr<GraphState>& state, GraphPortId port, const void* handle_identity,
+    const AuthoredSchemaFieldConstraint& field);
 HOLOSCAN_CORE_EXPORT expected<void, Error> graph_configure_output_payload(
     const std::shared_ptr<GraphState>& state, GraphPortId port, const void* handle_identity,
     PayloadOptions options);
@@ -876,7 +893,7 @@ class OperatorPortProxy {
     auto state = state_.lock();
     const auto* base =
         state ? detail::graph_operator_prototype(
-                    state, index_, &detail::kGraphOperatorTypeToken<Op>, handle_identity_.get())
+                    state, index_, detail::operator_type_token<Op>(), handle_identity_.get())
               : nullptr;
     if (base == nullptr) {
       detail::throw_graph_error(Error{ErrorCode::kInvalidArgument, "GRAPH_HANDLE_INVALID"});
@@ -1012,6 +1029,8 @@ class OperatorHandle {
   friend class GraphLifecycleBuilder;
   friend class ExecutionPartitionsView;
   friend class detail::ParameterConfigBindingAccess;
+  friend struct detail::SourceSelectionHandleAccess;
+  friend struct detail::ResourceSelectionHandleAccess;
   friend class authoring::OpaqueOperatorRef;
 };
 
@@ -1300,6 +1319,26 @@ class OutputPortConfigurator {
     return *this;
   }
 
+  /// @brief State the values an enum field of this schema output takes.
+  ///
+  /// Like a Tensor override, this is the application's claim about the producer: it may state a
+  /// field the operator leaves unstated or narrow the values it promises, never add values. Each
+  /// emitted message is checked against it.
+  /// @param selector Generated schema enum field, such as `schema::ImageFields::encoding`.
+  /// @param values Values this output emits; each must be a named value of the enum.
+  /// @return This configurator for fluent authoring.
+  template <typename SchemaT, typename EnumT>
+  OutputPortConfigurator& produces_field(
+      const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+      std::initializer_list<std::type_identity_t<EnumT>> values) {
+    apply(detail::graph_configure_output_field(
+        state(),
+        port_,
+        handle_identity_.get(),
+        detail::authored_schema_field_constraint(selector, values)));
+    return *this;
+  }
+
   /// @brief Override schema identity and payload options for this output.
   /// @param options Options copied before return.
   /// @return This configurator for fluent authoring.
@@ -1359,6 +1398,20 @@ class HOLOSCAN_CORE_EXPORT TensorOutputPortConfigurator {
   /// @param spec Representation, finite bounds, storage intent, and transfer policy.
   /// @return This stable Graph-owned configurator.
   TensorOutputPortConfigurator& produces_tensor(const TensorOutputSpec& spec);
+
+  /// @brief State the values an enum field of this schema output takes.
+  /// @see OutputPortConfigurator::produces_field
+  template <typename SchemaT, typename EnumT>
+  TensorOutputPortConfigurator& produces_field(
+      const SchemaEnumFieldSelector<SchemaT, EnumT>& selector,
+      std::initializer_list<std::type_identity_t<EnumT>> values) {
+    apply(detail::graph_configure_output_field(
+        state(),
+        port_,
+        handle_identity_.get(),
+        detail::authored_schema_field_constraint(selector, values)));
+    return *this;
+  }
 
   /// @brief Override schema identity and payload options for this output.
   /// @param options Options copied before return.
@@ -1906,14 +1959,11 @@ class HOLOSCAN_CORE_EXPORT Graph {
         prototype.error().message += "; operator=" + std::string{name};
         detail::throw_graph_error(std::move(prototype.error()));
       }
-      auto registered = detail::graph_register_operator(state_,
-                                                        name,
-                                                        factory,
-                                                        std::move(prototype.value()),
-                                                        &detail::kGraphOperatorTypeToken<Op>);
+      auto registered = detail::graph_register_operator(
+          state_, name, factory, std::move(prototype.value()), detail::operator_type_token<Op>());
       if (!registered)
         detail::throw_graph_error(std::move(registered.error()));
-      return OperatorHandle<Op>{&detail::kGraphOperatorTypeToken<Op>,
+      return OperatorHandle<Op>{detail::operator_type_token<Op>(),
                                 state_,
                                 registered.value().index,
                                 std::move(registered.value().handle_identity)};
@@ -1943,6 +1993,10 @@ class HOLOSCAN_CORE_EXPORT Graph {
   /// another concrete Operator type.
   /// @note This is a cold authoring-time lookup. It does not trigger lazy composition, inspect
   /// embedded Graph operators, or participate in per-activation execution.
+  /// @note Concrete Operators exported from another library must provide their own exported
+  /// `graph_operator_type_token(std::type_identity<Op>) noexcept` accessor, defined out of line in
+  /// that provider. See the concrete Operator identity contract in DEVELOP.md. Local Operators
+  /// retain their module-local identity; an inherited base accessor does not opt in a subclass.
   /// @note Whole-aggregate parameter reconstruction does not invalidate either the creation handle
   /// or a handle returned by this lookup.
   template <std::derived_from<OperatorBase> Op>
@@ -1953,14 +2007,12 @@ class HOLOSCAN_CORE_EXPORT Graph {
     }
     if (!detail::graph_operator_valid(state_,
                                       found->index,
-                                      &detail::kGraphOperatorTypeToken<Op>,
+                                      detail::operator_type_token<Op>(),
                                       found->handle_identity.get())) {
       detail::throw_graph_error(Error{ErrorCode::kIncompatible, "GRAPH_OPERATOR_TYPE_MISMATCH"});
     }
-    return OperatorHandle<Op>{&detail::kGraphOperatorTypeToken<Op>,
-                              state_,
-                              found->index,
-                              std::move(found->handle_identity)};
+    return OperatorHandle<Op>{
+        detail::operator_type_token<Op>(), state_, found->index, std::move(found->handle_identity)};
   }
 
   /// @brief Independently construct, compose, and own one reusable Graph instance.
@@ -2612,6 +2664,8 @@ class HOLOSCAN_CORE_EXPORT Graph {
 
   /// @brief Return the selected default clock key.
   /// @return Named key, or the distinct default/omitted key when none was selected.
+  /// @note Compilation may resolve a Standard root's default without mutating this authored
+  /// selection. Inspect the execution plan's clock catalog for the resolved key and origin.
   /// @throws RuntimeError if lazy composition failed or observation is reentrant.
   [[nodiscard]] ClockKey default_clock();
 
@@ -2678,11 +2732,11 @@ class HOLOSCAN_CORE_EXPORT Graph {
                                                         name,
                                                         factory,
                                                         std::move(prototype.value()),
-                                                        &detail::kGraphOperatorTypeToken<Op>,
+                                                        detail::operator_type_token<Op>(),
                                                         &initial_params);
       if (!registered)
         detail::throw_graph_error(std::move(registered.error()));
-      return OperatorHandle<Op>{&detail::kGraphOperatorTypeToken<Op>,
+      return OperatorHandle<Op>{detail::operator_type_token<Op>(),
                                 state_,
                                 registered.value().index,
                                 std::move(registered.value().handle_identity)};

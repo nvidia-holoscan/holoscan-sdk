@@ -248,7 +248,7 @@ TEST(DerivationDiagnostics, CapturesTheSelectedReplayAfterEarlierPassesSucceed) 
       const auto rendered = format_diagnostic(owned, {});
       EXPECT_NE(rendered.find("replay-owner"), std::string::npos);
       EXPECT_EQ(rendered.find('\x1b'), std::string::npos);
-      EXPECT_EQ(rendered.find('\n'), std::string::npos);
+      EXPECT_NE(rendered.find("\ncause=\n  "), std::string::npos);
       if (fault == ReplayFault::kConstructNested || fault == ReplayFault::kSetupNested) {
         ASSERT_EQ(detail.causes.size(), 1U);
         EXPECT_EQ(detail.causes[0].code, ErrorCode::kNotSupported);

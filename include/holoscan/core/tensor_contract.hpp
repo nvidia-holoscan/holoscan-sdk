@@ -324,11 +324,41 @@ struct TensorByteSpanParameterProjection {
   }
 };
 
-template <auto Projector, typename ParamsT>
-struct TensorByteSpanProjectorModel {
+template <auto Projector>
+struct ParameterProjectorIdentityModel {
   using ProjectorType = decltype(Projector);
-  static constexpr ProjectorType kProjector = Projector;
 
+  // Constant initialization can retain a Windows import thunk. Materialize the
+  // callable at runtime so both modules compare the loaded function address.
+  [[nodiscard]] static ProjectorType runtime_projector() noexcept { return Projector; }
+
+  [[nodiscard]] static const std::type_info* implementation_type() noexcept {
+    return &typeid(ProjectorType);
+  }
+
+  [[nodiscard]] static const void* implementation_value() noexcept {
+    static const ProjectorType projector = runtime_projector();
+    return &projector;
+  }
+
+  [[nodiscard]] static bool implementation_matches(const std::type_info& type,
+                                                   const void* value) noexcept {
+    return value != nullptr && type == typeid(ProjectorType) &&
+           *static_cast<const ProjectorType*>(value) == runtime_projector();
+  }
+
+  [[nodiscard]] static TensorByteSpanProjectorIdentity implementation_identity() noexcept {
+    return TensorByteSpanProjectorIdentity{
+        .type = &implementation_type,
+        .value = &implementation_value,
+        .matches = &implementation_matches,
+    };
+  }
+};
+
+// Parameter-derived facts share typed callable identity without retaining it in plan records.
+template <auto Projector, typename ParamsT>
+struct TensorByteSpanProjectorModel : ParameterProjectorIdentityModel<Projector> {
   [[nodiscard]] static const ParamSchemaDescriptor* root_schema() noexcept {
     return param_schema_descriptor<ParamsT>();
   }
@@ -339,26 +369,6 @@ struct TensorByteSpanProjectorModel {
           Error{ErrorCode::kInvalidArgument, "PHYSICAL_TENSOR_BYTE_SPAN_DEPENDENCY_INVALID"});
     }
     return Projector(*static_cast<const ParamsT*>(aggregate));
-  }
-
-  [[nodiscard]] static const std::type_info* implementation_type() noexcept {
-    return &typeid(ProjectorType);
-  }
-
-  [[nodiscard]] static const void* implementation_value() noexcept { return &kProjector; }
-
-  [[nodiscard]] static bool implementation_matches(const std::type_info& type,
-                                                   const void* value) noexcept {
-    return value != nullptr && type == typeid(ProjectorType) &&
-           *static_cast<const ProjectorType*>(value) == Projector;
-  }
-
-  [[nodiscard]] static TensorByteSpanProjectorIdentity implementation_identity() noexcept {
-    return TensorByteSpanProjectorIdentity{
-        .type = &implementation_type,
-        .value = &implementation_value,
-        .matches = &implementation_matches,
-    };
   }
 };
 
@@ -425,7 +435,7 @@ class HOLOSCAN_CORE_EXPORT TensorByteSpanExpression {
   friend class detail::OperatorSpecCompilerAccess;
   friend class TensorFieldOutputSpecBuilder;
   friend class TensorOutputSpecBuilder;
-  friend TensorByteSpanExpression tensor_byte_span(std::uint64_t);
+  friend HOLOSCAN_CORE_EXPORT TensorByteSpanExpression tensor_byte_span(std::uint64_t);
   template <auto... MemberPath>
   friend TensorByteSpanExpression parameter_byte_span(ParamRef<MemberPath...>);
   template <auto... MemberPath>
@@ -433,8 +443,8 @@ class HOLOSCAN_CORE_EXPORT TensorByteSpanExpression {
   template <auto Projector, typename... ParamReferences>
   friend TensorByteSpanExpression parameter_projected_byte_span(std::string_view,
                                                                 ParamReferences...);
-  friend TensorByteSpanExpression detail_make_input_max_byte_span(const void*);
-  friend TensorByteSpanExpression detail_make_hosted_parameter_byte_span(
+  friend HOLOSCAN_CORE_EXPORT TensorByteSpanExpression detail_make_input_max_byte_span(const void*);
+  friend HOLOSCAN_CORE_EXPORT TensorByteSpanExpression detail_make_hosted_parameter_byte_span(
       const void*, const ParamSchemaDescriptor*, const ParamFieldDescriptor*, bool);
 };
 
@@ -559,14 +569,16 @@ template <auto Projector, typename... ParamReferences>
 
 namespace detail {
 
-enum class TensorMemoryKindParameterSource : std::uint8_t {
-  kMemoryKind,
-  kBoolean,
-  kEnum,
+/// Type of the Parameter field a derived Tensor fact reads.
+enum class TensorFactParameterSource : std::uint8_t {
+  kExact,    ///< The field's type is the fact's own type.
+  kBoolean,  ///< A Boolean field mapped through a two-row table.
+  kEnum,     ///< A schema-declared enum field mapped through one row per admitted value.
 };
 
-/// Process-local Parameter dependency consumed only while replaying an Operator factory.
-struct TensorMemoryKindParameterDependency {
+/// Process-local Parameter dependency of one derived Tensor fact, consumed only while replaying an
+/// Operator factory.
+struct TensorFactParameterDependency {
   const void* root_type_token{};
   const ParamSchemaDescriptor* (*root_schema)() noexcept {};
   const ParamFieldDescriptor* (*root_field)() noexcept {};
@@ -578,7 +590,7 @@ struct TensorMemoryKindParameterDependency {
   const ParamSchemaDescriptor* hosted_schema{};
   const ParamFieldDescriptor* hosted_field{};
   std::string_view hosted_path;
-  TensorMemoryKindParameterSource source{TensorMemoryKindParameterSource::kMemoryKind};
+  TensorFactParameterSource source{TensorFactParameterSource::kExact};
 
   [[nodiscard]] constexpr explicit operator bool() const noexcept {
     const bool static_dependency = root_schema != nullptr && root_field != nullptr &&
@@ -628,8 +640,13 @@ struct TensorMemoryKindAuthoringCase {
   MemoryKind memory_kind{MemoryKind::kUnknown};
 };
 
+struct TensorDtypeAuthoringCase {
+  ParamScalarValue source;
+  DLDataType dtype{};
+};
+
 template <auto First, auto... Rest>
-struct TensorMemoryKindParameterDependencyModel {
+struct TensorFactParameterDependencyModel {
   using Root = std::remove_cv_t<typename MemberPointerTraits<decltype(First)>::Owner>;
   using Value = std::remove_cv_t<typename ParamPathValue<First, Rest...>::Type>;
 
@@ -649,9 +666,9 @@ struct TensorMemoryKindParameterDependencyModel {
     return result.kind != ParamScalarKind::kNone;
   }
 
-  template <TensorMemoryKindParameterSource Source>
-  [[nodiscard]] static TensorMemoryKindParameterDependency make() noexcept {
-    return TensorMemoryKindParameterDependency{
+  template <TensorFactParameterSource Source>
+  [[nodiscard]] static TensorFactParameterDependency make() noexcept {
+    return TensorFactParameterDependency{
         .root_type_token = &kParameterTypeToken<Root>,
         .root_schema = &root_schema,
         .root_field = &declared_member_descriptor<First>,
@@ -711,11 +728,11 @@ class HOLOSCAN_CORE_EXPORT TensorMemoryKindExpression {
 
  private:
   TensorMemoryKindExpression(TensorMemoryKindExpressionForm form,
-                             detail::TensorMemoryKindParameterDependency parameter,
+                             detail::TensorFactParameterDependency parameter,
                              std::vector<detail::TensorMemoryKindAuthoringCase> cases);
 
   TensorMemoryKindExpressionForm form_{TensorMemoryKindExpressionForm::kDirect};
-  detail::TensorMemoryKindParameterDependency parameter_;
+  detail::TensorFactParameterDependency parameter_;
   std::vector<detail::TensorMemoryKindAuthoringCase> cases_;
   TensorMemoryKindExpressionInvalidReason invalid_reason_{
       TensorMemoryKindExpressionInvalidReason::kEmpty};
@@ -728,7 +745,7 @@ class HOLOSCAN_CORE_EXPORT TensorMemoryKindExpression {
   template <auto... MemberPath, typename Source>
   friend TensorMemoryKindExpression parameter_memory_kind(
       ParamRef<MemberPath...>, std::initializer_list<TensorMemoryKindCase<Source>>);
-  friend TensorMemoryKindExpression detail_make_hosted_parameter_memory_kind(
+  friend HOLOSCAN_CORE_EXPORT TensorMemoryKindExpression detail_make_hosted_parameter_memory_kind(
       const void*, const ParamSchemaDescriptor*, const ParamFieldDescriptor*,
       std::span<const detail::TensorMemoryKindAuthoringCase>);
 };
@@ -749,12 +766,12 @@ detail_make_hosted_parameter_memory_kind(
 template <auto... MemberPath>
 [[nodiscard]] TensorMemoryKindExpression parameter_memory_kind(ParamRef<MemberPath...> reference) {
   (void)reference;
-  using Model = detail::TensorMemoryKindParameterDependencyModel<MemberPath...>;
+  using Model = detail::TensorFactParameterDependencyModel<MemberPath...>;
   static_assert(std::same_as<typename Model::Value, MemoryKind>,
                 "direct parameter_memory_kind requires an exact MemoryKind field");
   return TensorMemoryKindExpression{
       TensorMemoryKindExpressionForm::kDirect,
-      Model::template make<detail::TensorMemoryKindParameterSource::kMemoryKind>(),
+      Model::template make<detail::TensorFactParameterSource::kExact>(),
       {}};
 }
 
@@ -768,15 +785,15 @@ template <auto... MemberPath, typename Source>
 [[nodiscard]] TensorMemoryKindExpression parameter_memory_kind(
     ParamRef<MemberPath...> reference, std::initializer_list<TensorMemoryKindCase<Source>> cases) {
   (void)reference;
-  using Model = detail::TensorMemoryKindParameterDependencyModel<MemberPath...>;
+  using Model = detail::TensorFactParameterDependencyModel<MemberPath...>;
   using ExactSource = std::remove_cv_t<Source>;
   static_assert(std::same_as<typename Model::Value, ExactSource>,
                 "memory-kind mapping source must exactly match the Parameter field type");
   static_assert(std::same_as<ExactSource, bool> || std::is_enum_v<ExactSource>,
                 "memory-kind mapping requires a Boolean or enum Parameter field");
   constexpr auto kSource = std::same_as<ExactSource, bool>
-                               ? detail::TensorMemoryKindParameterSource::kBoolean
-                               : detail::TensorMemoryKindParameterSource::kEnum;
+                               ? detail::TensorFactParameterSource::kBoolean
+                               : detail::TensorFactParameterSource::kEnum;
   std::vector<detail::TensorMemoryKindAuthoringCase> copied;
   copied.reserve(cases.size());
   for (const auto& item : cases) {
@@ -789,6 +806,89 @@ template <auto... MemberPath, typename Source>
       TensorMemoryKindExpressionForm::kMapped, Model::template make<kSource>(), std::move(copied)};
 }
 
+/// @brief Carry one typed source-to-element-type mapping case into closed expression authoring.
+/// @tparam Source Exact Boolean or enum Parameter field type.
+template <typename Source>
+  requires(std::same_as<std::remove_cv_t<Source>, bool> || std::is_enum_v<std::remove_cv_t<Source>>)
+struct TensorDtypeCase {
+  Source source;     ///< Exact source value.
+  DLDataType dtype;  ///< Valid destination element type.
+};
+
+/// @brief Create one typed source-to-element-type mapping case.
+/// @tparam Source Exact Boolean or enum type inferred from \p source.
+/// @param source Parameter value selected by this case.
+/// @param dtype Destination element type.
+/// @return Typed case copied by `parameter_dtype`.
+template <typename Source>
+  requires(std::same_as<std::remove_cv_t<Source>, bool> || std::is_enum_v<std::remove_cv_t<Source>>)
+[[nodiscard]] constexpr TensorDtypeCase<std::remove_cv_t<Source>> dtype_case(
+    Source source, DLDataType dtype) noexcept {
+  return TensorDtypeCase<std::remove_cv_t<Source>>{.source = source, .dtype = dtype};
+}
+
+/// @brief Build one closed compile-time Tensor output element-type expression.
+///
+/// Compilation resolves the expression from finalized generation-zero Parameters and freezes the
+/// concrete element type into the execution plan, where it is checked against connected consumers
+/// and every emitted Tensor. Changing a recompile-required dependency requires a new plan.
+class HOLOSCAN_CORE_EXPORT TensorDtypeExpression {
+ public:
+  TensorDtypeExpression() = default;
+
+  /// @brief Return the first structural authoring failure retained by this expression.
+  /// @return `TensorFactExpressionInvalidReason::kNone` when locally inspectable structure is
+  /// valid.
+  /// @note Parameter schema type, field, domain, and mapping agreement are validated when the
+  /// declaration is normalized into a Graph.
+  [[nodiscard]] TensorFactExpressionInvalidReason invalid_reason() const noexcept {
+    return invalid_reason_;
+  }
+
+ private:
+  TensorDtypeExpression(detail::TensorFactParameterDependency parameter,
+                        std::vector<detail::TensorDtypeAuthoringCase> cases);
+
+  detail::TensorFactParameterDependency parameter_;
+  std::vector<detail::TensorDtypeAuthoringCase> cases_;
+  TensorFactExpressionInvalidReason invalid_reason_{TensorFactExpressionInvalidReason::kEmpty};
+
+  friend class detail::OperatorSpecCompilerAccess;
+  friend class TensorFieldOutputSpecBuilder;
+  friend class TensorOutputSpecBuilder;
+  template <auto... MemberPath, typename Source>
+  friend TensorDtypeExpression parameter_dtype(ParamRef<MemberPath...>,
+                                               std::initializer_list<TensorDtypeCase<Source>>);
+};
+
+/// @brief Derive a Tensor output element type through an explicit finite source-value mapping.
+/// @tparam MemberPath Declared owning-Operator Parameter field path.
+/// @tparam Source Exact Boolean or schema-declared enum field type.
+/// @param reference Empty compile-time dependency token.
+/// @param cases Complete mapping, one case per admitted source value, copied during this call.
+/// @return Process-local authoring expression resolved during compilation.
+template <auto... MemberPath, typename Source>
+[[nodiscard]] TensorDtypeExpression parameter_dtype(
+    ParamRef<MemberPath...> reference, std::initializer_list<TensorDtypeCase<Source>> cases) {
+  (void)reference;
+  using Model = detail::TensorFactParameterDependencyModel<MemberPath...>;
+  using ExactSource = std::remove_cv_t<Source>;
+  static_assert(std::same_as<typename Model::Value, ExactSource>,
+                "element-type mapping source must exactly match the Parameter field type");
+  constexpr auto kSource = std::same_as<ExactSource, bool>
+                               ? detail::TensorFactParameterSource::kBoolean
+                               : detail::TensorFactParameterSource::kEnum;
+  std::vector<detail::TensorDtypeAuthoringCase> copied;
+  copied.reserve(cases.size());
+  for (const auto& item : cases) {
+    copied.push_back(detail::TensorDtypeAuthoringCase{
+        .source = ParamScalarValue::from(item.source),
+        .dtype = item.dtype,
+    });
+  }
+  return TensorDtypeExpression{Model::template make<kSource>(), std::move(copied)};
+}
+
 /// @brief Carry output-specific facts resolved by the compiler before physical Tensor lowering.
 ///
 /// Each present member is the sole authoring source for that fact. The legacy byte-span overload
@@ -797,6 +897,7 @@ template <auto... MemberPath, typename Source>
 struct TensorOutputDerivations {
   std::optional<TensorByteSpanExpression> max_byte_span;  ///< Per-slot capacity expression.
   std::optional<TensorMemoryKindExpression> memory_kind;  ///< Physical storage expression.
+  std::optional<TensorDtypeExpression> dtype;             ///< Element-type expression.
 };
 
 namespace detail {
@@ -815,14 +916,26 @@ normalize_tensor_output_spec(const TensorOutputSpec& spec);
 [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<TensorContractRecord, Error>
 normalize_tensor_output_spec_with_derived_byte_span(const TensorOutputSpec& spec);
 
-/// @brief Normalize a runtime-pool output with selected compile-derived allocation facts.
-/// @param spec Producer facts omitting every derived literal source.
-/// @param derive_byte_span Whether slot byte capacity is supplied by a derivation.
-/// @param derive_memory_kind Whether physical memory kind is supplied by a derivation.
+/// @brief Select the output facts a compile-time derivation supplies.
+struct TensorOutputDerivedFacts {
+  bool byte_span{};    ///< Slot byte capacity.
+  bool memory_kind{};  ///< Physical memory kind.
+  bool dtype{};        ///< Element type.
+};
+
+/// @brief Normalize an output with selected compile-derived facts.
+/// @param spec Producer facts omitting every derived literal source. A derived byte span or memory
+/// kind requires runtime-pool storage; a derived element type alone also admits pass-through.
+/// @param derived Facts supplied by derivations; at least one is selected.
 /// @return Owned contract retaining unresolved selected facts for compiler resolution.
 [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<TensorContractRecord, Error>
-normalize_tensor_output_spec_with_derivations(const TensorOutputSpec& spec, bool derive_byte_span,
-                                              bool derive_memory_kind);
+normalize_tensor_output_spec_with_derivations(const TensorOutputSpec& spec,
+                                              TensorOutputDerivedFacts derived);
+
+/// @brief Return whether one DLPack element type can be a derived Tensor fact.
+/// @param dtype Candidate element type.
+/// @return `true` for an element type that a literal Tensor contract would also admit.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT bool valid_derived_tensor_dtype(DLDataType dtype) noexcept;
 
 /// @brief Normalize a partial pass-through refinement of a compile-derived output contract.
 /// @param spec Producer facts with pass-through storage and no literal maximum byte span.

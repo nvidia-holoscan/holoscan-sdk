@@ -517,16 +517,12 @@ void emit_result(std::ostream& output, const State& state, const bool valid,
     field("cut_miss_undelivered",
           detail::RuntimePhaseCounter::kChannelActivationCutMissUndelivered);
     field("publications", detail::RuntimePhaseCounter::kChannelEmitAccepted);
-    field("scan_lock_acquisitions_emit",
-          detail::RuntimePhaseCounter::kChannelScanLockAcquisitionsEmit);
     field("scan_lock_acquisitions_cut",
           detail::RuntimePhaseCounter::kChannelScanLockAcquisitionsCut);
     field("scan_lock_acquisitions_pump",
           detail::RuntimePhaseCounter::kChannelScanLockAcquisitionsPump);
-    field("scan_lock_contended_emit", detail::RuntimePhaseCounter::kChannelScanLockContendedEmit);
     field("scan_lock_contended_cut", detail::RuntimePhaseCounter::kChannelScanLockContendedCut);
     field("scan_lock_contended_pump", detail::RuntimePhaseCounter::kChannelScanLockContendedPump);
-    field("scan_lock_wait_ns_emit", detail::RuntimePhaseCounter::kChannelScanLockWaitNsEmit);
     field("scan_lock_wait_ns_cut", detail::RuntimePhaseCounter::kChannelScanLockWaitNsCut);
     field("scan_lock_wait_ns_pump", detail::RuntimePhaseCounter::kChannelScanLockWaitNsPump);
     field("inventory_scans", detail::RuntimePhaseCounter::kChannelActivationCutInventoryScans);
@@ -554,14 +550,15 @@ void emit_result(std::ostream& output, const State& state, const bool valid,
   }
   // compile() delivers these inline payloads inside emit(), so only the pump control runs a pump.
   const bool pump = state.options.delivery == "pump";
-  auto threads = std::make_shared<BenchmarkSupportThreadControl>(
-      std::vector<SupportThreadBinding>{{.role = SupportThreadRole::kController,
-                                         .requested_cpu = state.options.controller_cpu,
-                                         .required = true},
-                                        {.role = SupportThreadRole::kChannelPump,
-                                         .requested_cpu = state.options.pump_cpu,
-                                         .required = pump,
-                                         .forbidden = !pump}});
+  auto threads = std::make_shared<BenchmarkSupportThreadControl>(std::vector<SupportThreadBinding>{
+      {.role = SupportThreadRole::kController,
+       .requested_cpu = state.options.controller_cpu,
+       .required = true},
+      {.role = SupportThreadRole::kChannelPump,
+       .requested_cpu = state.options.pump_cpu,
+       .required = pump,
+       .forbidden = !pump},
+      {.role = SupportThreadRole::kPublisherMaintenance, .requested_cpu = -1, .forbidden = true}});
   plan = detail::RuntimeTestPlanAccess::with_support_thread_control(plan, threads);
   plan = detail::RuntimeTestPlanAccess::with_diagnostic_sink(plan, threads);
   if (!state.options.publication_credits) {

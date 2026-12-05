@@ -22,6 +22,50 @@ in the native JSON for actual affinity, policy and priority. Pump isolation is a
 interim mitigation for that co-location problem, not a tail-latency guarantee:
 ordinary load on the pump's CPU can still delay progress.
 
+## Imported-topic event wakeups
+
+On Linux, `runtime_import_topic_benchmark` measures the interval from an external publisher's
+pre-emit timestamp to entry into an `OnEach` consumer's callback. A separate publisher process
+sends scalar timestamps at configured periods of 1000 or 250 µs, with 32 warmup messages and
+512 measured messages, so the consumer can sleep between arrivals. The first argument selects
+sleeping transport-event wakeups (`0`) or a busy-poll consumer partition (`1`); the second
+argument is the publication period in microseconds. Google Benchmark's manual time is mean message
+latency; `p50_us` and `p99_us` report per-run latency percentiles. `cpu_cores` measures
+all consumer-process threads through `getrusage(RUSAGE_SELF)` divided by elapsed wall time,
+excluding the publisher child; `received_per_s` records the achieved rate. These whole-run
+counters include startup and shutdown. `steady_cpu_cores`, `steady_received_per_s` and
+`steady_cpu_us_per_message` cover only the 512 measured deliveries after warmup and before
+shutdown. The sink signals the harness only at completion, avoiding per-message harness wakes.
+Each publisher starts through `posix_spawn` and execs a fresh instance of the benchmark; later
+cases therefore inherit no Channel state or support threads from earlier consumer sessions.
+Advisory subscriber registration can precede receiver attachment. Publications retry only
+`kNotReady` and `kBackpressured`, preserving the original timestamp and logical message through
+each attempt. Pacing occurs once per message, and retry delay remains part of its measured latency.
+One five-second absolute deadline is shared by subscriber discovery and publication retries.
+Each paced message gets its first publication attempt even after that deadline; only retry
+scheduling and retry entry are deadline-gated. That check cannot interrupt a blocking transport call:
+the parent retains its
+five-second completion wait and publisher-process stop escalation. Partial, indeterminate and
+other terminal publication errors remain fatal, and every run still requires all 544 messages.
+Publisher exit has a two-second deadline; failure triggers `SIGKILL` and a bounded reap attempt.
+Failure cleanup allows 250 ms after `SIGTERM` before escalation. The harness logs immediately
+before waiting for consumer-session shutdown so a stalled wait remains visible in CTest output.
+`BM_ImportTopicIdleCPU` separately measures CPU over a 250 ms idle interval after startup.
+One CPU core is `cpu_cores=1`, independent of the host's logical CPU count.
+
+From the SDK source root, use `./run launch <build-directory>` to enter the configured
+SDK development-container build tree, then run:
+
+```bash
+cmake --build . --target runtime_import_topic_benchmark
+./benchmark/runtime/runtime_import_topic_benchmark --benchmark_repetitions=3
+```
+
+The CTest `BENCHMARK_RUNTIME_IMPORT_TOPIC` is a functional smoke check with no latency threshold.
+Record the revision, build profile, machine, CPU placement, load, and run date with performance
+results. The benchmark leaves CPU affinity and scheduling unchanged; its numbers are not
+latency guarantees.
+
 ## Owning versus borrowed Image input
 
 Run `runtime_graph_benchmark --scenario image --operator-lanes shared --samples 10000 --warmup 100`
@@ -1245,7 +1289,11 @@ Use `--runtime-phase-counters` only for diagnostic runs. It installs a private, 
 block and a capped, preallocated phase-trace buffer. The counters record controller readiness scans, waits and
 wakes, candidate freeze/select transactions, input-poll dispatches, compute dispatches, completed activations,
 and Runtime Channel prepare, emit, receive, readiness, read, witness-retirement, activation-retirement,
-activation-cut, and backpressure boundaries. The trace timestamps readiness-poll return; candidate freeze and
+activation-cut, and backpressure boundaries. For tick-fenced drains,
+`temporal_retention_declined_above_floor` also counts attempts deferred because
+the clock witness has not been drained yet. Those attempts have no floor
+comparison and do not indicate transport loss.
+The trace timestamps readiness-poll return; candidate freeze and
 selection; the preceding activation cut; input-selection and activation preparation; compute dispatch,
 callback entry, callback return, and
 dispatch return; activation retirement; and activation-cut completion. Per-receiver distributions expose the
@@ -1463,24 +1511,22 @@ has at least 100,000 samples; otherwise it is null. At that sample count, only
 about ten observations populate the upper 0.01%. Use repeated runs and retain
 sample counts, maxima, placement and instrumentation metadata when comparing tails.
 
-`--experimental-fanout cut|emit` is a source-private prototype for blocking POD,
+`--experimental-fanout emit` is a source-private control for blocking POD,
 generated-schema (`--scenario schema` or `third_party_schema`), raw Tensor
 (`--scenario tensor`), or descriptor-backed schema (`image`, `multi_tensor_loan`,
-`multi_tensor_staging`) fanout with `per_sink` partitions. Multi-Tensor sinks share
-one per-sample validation buffer, so their separate-lane rows use final-sample
-validation. `cut` removes HoloMQ event attachment and the
-pump, relying on existing activation cuts. `emit` additionally drains the
-publication's immutable recipient list inside `emit()`, admitting it under the
-recipients' transport mutexes instead of the channel scan lock (see below), and
-retains the post-compute safety cut. Both retain existing owner notifications.
-The private compiler seam also admits blocking scalar/POD, generated-schema, and
-raw Tensor direct 1:1 services and complete same-partition eventless families alongside split
-fanout. The inventory must remain pump-free: eventful services, external
-channels, nonblocking policies and restart authority remain rejected. Raw Tensor,
-Image, and multi-Tensor fanout may also run with `per_sink` or `separate` lanes
-without the experiment, which gives the pump-path baseline for the same rows. A source that emits and
-keeps computing can delay consumers in `cut`; compare `--emit-then-work` and
-bursts explicitly. Neither mode changes ordinary graph compilation defaults.
+`multi_tensor_staging`) fanout with `per_sink` partitions. It delivers each
+publication to its immutable recipient list inside `emit()`, as `compile()` already
+does for inline and serialized-schema payloads, and extends that to blocking raw
+Tensor and descriptor-backed payloads, which ordinary compilation leaves on the pump.
+Admission runs under the recipients' transport mutexes instead of the channel scan
+lock (see below), and the post-compute safety cut and existing owner notifications
+remain. Multi-Tensor sinks share one per-sample validation buffer, so their
+separate-lane rows use final-sample validation. Raw Tensor, Image, and multi-Tensor
+fanout may also run with `per_sink` or `separate` lanes without the experiment, which
+gives the pump-path baseline for the same rows. The control does not change ordinary
+graph compilation defaults. An earlier `cut` arm, which relied on post-compute
+activation cuts without a pump, was retired after delivery inside `emit()` became the
+default.
 
 `--fanout-attribution` records lightweight per-recipient checkpoints for blocking
 POD fanout: admission completed, ready-hint call started, and that call returned.
@@ -1784,3 +1830,129 @@ From the SDK source root:
 
 This source-tree benchmark requires private Core types. Its CTest smoke case is
 `BENCHMARK_TENSOR_STREAM_REGISTRATION`.
+
+### Clock-retention contention and pool size
+
+The control-loop executable accepts `--second-target-input` in split mode to
+add an independent producer lane feeding a second side input of the same target.
+`--second-source-cpu N` places that producer separately from `--control-cpu` and
+`--target-cpu`. With the default `DrainAll` selection, both target inputs share
+one clock witness. Use a host or pinned-host Tensor payload and compare default
+direct delivery with `--force-pump-delivery --force-holomq`. Both flags ensure
+the additional producer's single-subscriber edge also uses the pump. The additional-producer option is
+restricted to those two payloads. The two-input smoke tests require nonempty selections
+from the additional producer and validate both payload checksums.
+
+Both producers run on the control clock, so by default their stores reach the target
+in the same tick. `--second-source-delay-ns N` busy-waits N nanoseconds, less than one
+control period, before each additional emission. Comparing a delayed run with the
+default separates contention between the two producers' stores from per-store cost.
+
+JSON `plan.fixed_tensor_pool_bytes` reports the sum of the compiled byte capacities
+of distinct Tensor allocation pools, including descriptor-field pools. It is a
+storage budget, not an allocator-residency measurement. Record it alongside paired
+latency and CPU measurements when comparing core libraries. `plan.second_target_input`
+identifies the additional-input arm. The `same-partition-port` topology with a host
+Tensor and `--force-pump-delivery` supplies a non-clock `DrainAll` comparison;
+its eventless transport is reported as `drop_oldest:cut`.
+
+Use `--mode split --topology single` with the default POD payload for a control
+without a clock-fenced side input. Its MotionPlanner uses `OnEach` for joint state
+and `DrainAll` for target poses; the target producer has no joint-state input.
+In contrast, `rcb-no-target-input` removes MotionPlanner's target-pose input but
+retains the target producer's `OnClock`/`DrainAll` joint-state input. That case
+exercises clock retention even with POD payloads and must not be labeled unaffected.
+
+## Native external-readiness observation
+
+`runtime_external_readiness_benchmark` exercises the production `RunSession` path on Linux:
+
+- `FD_Nonblocking` uses a real `O_NONBLOCK | O_CLOEXEC` pipe, an Essential FD declaration and
+  `RunBindings`. Runtime observes its duplicate; compute reads the application-owned original.
+- `NativeCondition_Period1ms` uses an exact native Operator member through `OnCondition`, explicit
+  1 ms sampling and level firing. The evaluator reads one atomic application mailbox.
+- `ClockPollingNoBinding_Period1ms` is an ordinary `OnClock` polling reference with the same 1 ms
+  period and mailbox, without a concrete readiness adapter or run attachment. It still invokes
+  compute on empty clock ticks. It is not an equivalent wake mechanism or a target-versus-candidate
+  regression baseline; an existing-client no-binding A/B campaign remains separate.
+- `NativeCondition_IdleOnly_Period1h` waits for its first native evaluation, then observes roughly
+  200 ms with no published work. It never waits an hour for an activation. This separate idle case
+  exposes maintenance/fallback wait behavior that a 1 ms Condition period would hide.
+
+These four cases have one sleeping owner partition, no payload graph edges, no helper producer thread,
+and no affinity or host-policy changes. The benchmark thread is the application producer. Shared
+state and sample storage are allocated before measurement, with four warmup deliveries and 64
+measured deliveries. There is at most one outstanding request. Each benchmark uses one fixed
+iteration; use Google Benchmark repetitions to collect independent runs:
+
+```sh
+benchmark/runtime/runtime_external_readiness_benchmark \
+  --benchmark_repetitions=5 \
+  --benchmark_out=native-readiness.json --benchmark_out_format=json
+```
+
+`BM_HeldFDCredit_MixedClockSources` separately runs 32 clock sources and one FD source on
+one owner, with no payload edges or helper producer. A byte is published before startup; each
+clock's default phase is captured at successful Start, before the FD observation. The one-hour
+period exceeds the 30-second run bound, so each clock contributes only its initial tick. After
+checking that all 32 clocks computed, the FD callback reads its byte and requests completion.
+The row rejects a run unless
+all 32 clocks dispatch before the FD consumes its byte, the FD holds credit across at least 32
+native-health visits, and no Condition-poll visit occurs. It therefore exercises repeated held-credit
+health work while independent sources keep the owner busy. The manual-time interval spans entry
+to the first clock compute through entry to the FD compute; startup, join and benchmark-thread
+acknowledgment polling are excluded. It includes other dispatch/retirement work and counter overhead,
+so it does not isolate syscall cost or establish a performance acceptance boundary.
+
+`held_credit_native_health_visits` counts attempted native-health adapter visits in the held-credit
+prepass, including adapters that may return without a syscall. `held_credit_condition_poll_visits`
+counts attempted Condition-poll visits, including polls that are not due and do not evaluate the
+Condition. Neither is an execution-lane handoff count or an actual Condition-evaluation count.
+Both fields are source-private instrumentation and incur no atomic increment when counters are
+not attached. The mixed-source row reports their whole-session totals. Explicit completion,
+the progress deadline and the CTest process bound guard liveness.
+
+The source-private `RuntimeTestPlanAccess::with_phase_counters` hook attaches only the existing
+phase counters. It does not inject readiness witnesses, set a direct activation count, change the
+execution path or override the owner park cap. The older direct-runtime dispatcher microbenchmarks
+remain useful for their own boundary and are not native FD/Condition measurements.
+
+### Measurement boundaries
+
+`publication_to_compute_p50_ns` and `publication_to_compute_p99_ns` use `steady_clock` timestamps
+immediately before application byte publication (FD) or the release-store (Condition/clock mailbox),
+and at entry to the callback that consumes that request. They include producer scheduling/syscall
+cost, observation/sampling and dispatch. They are **not** kernel-wake or scheduler-wake timestamps.
+A clock callback that entered before publication leaves that request for the next callback.
+Percentiles use nearest rank over the actual completed measured requests; with 64 requests, p99 is
+the largest observation. No tail qualification claim follows from that small sample count.
+
+`active_observed_seconds` spans the first measured publication through observation of the final
+completion acknowledgment. It includes the benchmark thread's bounded acknowledgment polling.
+Google Benchmark's main manual-time column reports this complete 64-request interval, including
+the harness's 50 µs acknowledgment polling. The idle-only case instead reports its idle interval.
+`active_wait_calls` is the global `kWaitCalls` delta over that interval, and
+`wait_calls_per_activation` divides by observed `active_compute_calls`, including empty clock
+callbacks. These are sole-owner sessions, so global owner-wait counters are used; no per-partition
+accounting slot is assumed. The idle-only case reports zero active deliveries and a zero ratio with
+a zero activation denominator, meaning not applicable.
+
+The idle interval starts after warmup/first evaluation and a subsequent owner wait entry. No request
+is published during it. `idle_observed_seconds` is measured elapsed time, not the nominal 200 ms
+sleep. `idle_wake_returns` and `idle_timeout_returns` disclose the separate `kWakeReturns` and
+`kTimeoutReturns` deltas; `idle_wait_returns_per_second` divides their sum by observed elapsed time.
+Timeouts include sampling deadlines and the current 100 ms owner maintenance cap; they are not
+all native device wakes. `idle_compute_calls` separately exposes the clock reference's empty
+callbacks, and `idle_native_evaluations` exposes actual Condition sampling. The configured period
+is in each timed case's name and in `reference_period_ms` (zero denotes no sampling period for FD).
+Counter and callback snapshots are independently sampled at the interval boundaries; small boundary
+skew and instrumentation overhead are part of this diagnostic measurement.
+
+Startup, graph compilation, warmup, idle observation and join are excluded from active manual time;
+the idle-only row uses its observed idle interval as manual time. Native evaluation has a generous
+explicit budget, and startup/progress waits have liveness guards; the CTest smoke also bounds the full process,
+including cooperative stop/join. The smoke target checks accepted plans, finite
+ordered one-at-a-time delivery, no application work consumed during idle, and clean stop/join. It
+uses no latency, wait-rate, percentage-regression or hardware-throughput threshold. Results are
+descriptive and require a separately controlled, owner-approved performance campaign for regression
+judgments. There is no RDMA hardware or callback performance qualification in these rows.

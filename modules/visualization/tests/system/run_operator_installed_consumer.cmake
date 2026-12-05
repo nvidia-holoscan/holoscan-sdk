@@ -17,6 +17,18 @@ endforeach()
 
 include("${HOLOSCAN_SDK_SOURCE_DIR}/tests/cmake/consumer_coverage.cmake")
 
+# Operators beyond HolovizOp (holoscan_visualization_add_operator_library()), comma-joined; each
+# <name> ships op_<name> as libholoscan_op_<name> with <name>_op.hpp and
+# holoscan_operator_<name>_export.h. Those in HOLOSCAN_VISUALIZATION_CATALOG_LIBRARIES (not
+# CXX_ONLY) also ship <name>_operator_catalog.hpp.
+string(REPLACE "," ";" visualization_operators "${HOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES}")
+string(REPLACE "," ";" visualization_catalog_operators
+    "${HOLOSCAN_VISUALIZATION_CATALOG_LIBRARIES}")
+set(visualization_operator_targets "")
+foreach(operator IN LISTS visualization_operators)
+    list(APPEND visualization_operator_targets op_${operator})
+endforeach()
+
 if(HOLOSCAN_EXPECT_SHARED)
     set(package_lane shared)
 else()
@@ -31,7 +43,8 @@ file(REMOVE_RECURSE "${package_work_dir}")
 # exported target makes find_package fail.
 set(sdk_build_command
     "${CMAKE_COMMAND}" --build "${HOLOSCAN_BUILD_DIR}" --parallel 4
-    --target core sensor_io config config_io params params_io holoviz op_holoviz)
+    --target core sensor_io config config_io params params_io holoviz op_holoviz
+        ${visualization_operator_targets})
 if(DEFINED CMAKE_BUILD_TYPE AND NOT CMAKE_BUILD_TYPE STREQUAL "")
     list(APPEND sdk_build_command --config "${CMAKE_BUILD_TYPE}")
 endif()
@@ -40,7 +53,7 @@ if(NOT sdk_build_result EQUAL 0)
     message(FATAL_ERROR "Failed to build SDK targets required by the operator installed consumer")
 endif()
 
-# Component isolation: the module payload (both libraries, both header trees and the module's
+# Component isolation: the module payload (its libraries, both header trees and the module's
 # package files) must arrive from the holoscan-visualization component alone. The full install
 # below also brings holoscan-dependencies, the SDK's default component, so an artifact that fell
 # back to that default would otherwise go unnoticed here and in the per-component packages.
@@ -63,12 +76,33 @@ if(WIN32)
         "${visualization_only_prefix}/lib/holoviz.lib"
         "${visualization_only_prefix}/bin/holoscan_op_holoviz.dll"
         "${visualization_only_prefix}/lib/holoscan_op_holoviz.lib")
+    foreach(operator IN LISTS visualization_operators)
+        list(APPEND visualization_only_libraries
+            "${visualization_only_prefix}/bin/holoscan_op_${operator}.dll"
+            "${visualization_only_prefix}/lib/holoscan_op_${operator}.lib")
+    endforeach()
 else()
     set(visualization_only_libraries
         "${visualization_only_prefix}/lib*/libholoviz.so"
         "${visualization_only_prefix}/lib*/libholoscan_op_holoviz.so")
+    foreach(operator IN LISTS visualization_operators)
+        list(APPEND visualization_only_libraries
+            "${visualization_only_prefix}/lib*/libholoscan_op_${operator}.so")
+    endforeach()
 endif()
-foreach(required_glob IN LISTS visualization_only_libraries ITEMS
+set(visualization_operator_headers "")
+foreach(operator IN LISTS visualization_operators)
+    set(operator_headers ${operator}_op.hpp holoscan_operator_${operator}_export.h)
+    if(operator IN_LIST visualization_catalog_operators)
+        list(APPEND operator_headers ${operator}_operator_catalog.hpp)
+    endif()
+    foreach(header IN LISTS operator_headers)
+        list(APPEND visualization_operator_headers
+            "${visualization_only_prefix}/include/holoscan/visualization/${header}")
+    endforeach()
+endforeach()
+foreach(required_glob IN LISTS visualization_only_libraries visualization_operator_headers
+        ITEMS
         "${visualization_only_prefix}/include/holoviz/holoviz.hpp"
         "${visualization_only_prefix}/include/holoviz/holoviz_export.h"
         "${visualization_only_prefix}/include/holoviz/imgui/vendor/imgui.h"
@@ -278,6 +312,7 @@ set(consumer_build_dir "${package_work_dir}/build")
         ${consumer_configure_options}
         "-DCMAKE_PREFIX_PATH:PATH=${install_prefix}"
         "-DHOLOSCAN_TEST_INSTALL_PREFIX:PATH=${install_prefix}"
+        "-DHOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES=${HOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES}"
     )
     if(DEFINED HOLOSCAN_CONSUMER_FIND_MODE AND NOT HOLOSCAN_CONSUMER_FIND_MODE STREQUAL "")
         list(APPEND configure_command

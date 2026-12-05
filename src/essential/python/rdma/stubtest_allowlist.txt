@@ -1,0 +1,5 @@
+# Native metaclass/disjoint-base flags; method signatures remain checked.
+holoscan.rdma_readiness.RDMACompletionBinding
+holoscan.rdma_readiness.RDMACompletionResource
+# Resources can only be created by a registered native provider.
+holoscan.rdma_readiness.RDMACompletionResource.__init__

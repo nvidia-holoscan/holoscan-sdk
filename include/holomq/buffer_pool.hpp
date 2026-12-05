@@ -65,6 +65,7 @@ class BufferPool {
   struct Impl;
 
  private:
+  friend class BufferPoolAccess;
   HOLOMQ_EXPORT explicit BufferPool(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;

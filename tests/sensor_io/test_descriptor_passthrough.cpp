@@ -121,6 +121,8 @@ constexpr std::uint64_t kTraceId = 0xC0FFEEU;
   value.plane_layouts = kPlaneLayouts;
   value.exposure_time_ns = kExposureTimeNs;
   value.gain = kGain;
+  value.color_range = schema::ColorRange_LIMITED;
+  value.chroma_location = schema::ChromaLocation_LEFT;
   return value;
 }
 
@@ -143,6 +145,8 @@ struct DescriptorFacts {
   std::vector<schema::ImagePlaneLayout> plane_layouts;
   std::int64_t exposure_time_ns{};
   float gain{};
+  schema::ColorRange color_range{};
+  schema::ChromaLocation chroma_location{};
 };
 
 /// @brief Copy the descriptor facts out of an observed sample.
@@ -164,6 +168,8 @@ struct DescriptorFacts {
   facts.plane_layouts = value.plane_layouts;
   facts.exposure_time_ns = value.exposure_time_ns;
   facts.gain = value.gain;
+  facts.color_range = value.color_range;
+  facts.chroma_location = value.chroma_location;
   return facts;
 }
 
@@ -203,6 +209,8 @@ void expect_descriptor_survived(const DescriptorFacts& facts, std::int32_t expec
   }
   EXPECT_EQ(facts.exposure_time_ns, kExposureTimeNs);
   EXPECT_EQ(facts.gain, kGain);
+  EXPECT_EQ(facts.color_range, schema::ColorRange_LIMITED);
+  EXPECT_EQ(facts.chroma_location, schema::ChromaLocation_LEFT);
 }
 
 /// @brief Cross-thread probe shared by the three operators of one scenario.

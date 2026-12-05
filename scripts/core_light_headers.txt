@@ -10,6 +10,7 @@
 
 [light]
 # Vocabulary leaves.
+core/condition_types.hpp
 core/execution_plan_ids.hpp
 core/external_topic_types.hpp
 core/graph_ids.hpp
@@ -48,6 +49,9 @@ channel/endpoint_catalog.hpp
 channel/endpoint_concepts.hpp
 channel/tensor_loan.hpp
 channel/types.hpp
+
+# Operator-side Essential declarations must not import Graph/application staging.
+essential/fd_readiness.hpp
 
 [heavy]
 # Graph and Operator authoring, and the Parameter Schema and Tensor Contract DSLs.

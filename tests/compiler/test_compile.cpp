@@ -139,6 +139,8 @@ TEST(CompilePurity, CapturesEachExecutableFactoryOnce) {
 // REQ: COMPILE-002
 // REQ: COMPILE-015
 // REQ: COMPILE-060
+// REQ: COMPILE-134
+// REQ: COMPILE-132
 // REQ: COMPILE-023
 // REQ: COMPILE-043
 TEST(CompileIngress, RetainsExecutableFactoriesAfterTheSourceGraphIsDestroyed) {

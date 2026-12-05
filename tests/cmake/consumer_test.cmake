@@ -63,6 +63,7 @@ function(_holoscan_add_consumer_phase test_name phase)
           "-DHOLOSCAN_THIRD_PARTY_INSTALL_BIN_DIR=${HOLOSCAN_THIRD_PARTY_INSTALL_BIN_DIR}"
           ${_consumer_CMAKE_ARGS}
           "-DHOLOSCAN_COMPILER_LAUNCHER_CACHE=${_consumer_launcher_cache}"
+          "-DHOLOSCAN_CONSUMER_CONFIGURE_FILE=${_consumer_configure_file}"
           "-DHOLOSCAN_CONSUMER_PHASE=${phase}"
           -P "${_consumer_RUNNER}")
 endfunction()
@@ -71,12 +72,13 @@ endfunction()
 # SOURCE_DIRECTORY and WORKING_DIRECTORY are required. WORKING_DIRECTORY contains the
 # isolated build and install trees. RUNNER defaults to the shared Core consumer runner.
 # CMAKE_ARGS carries runner-specific -D arguments (quote values containing lists); LABELS
-# augments installed-package. The default runner separates serialized SDK build/install
-# preparation from private consumer work. Custom runners remain serial. TIMEOUT is optional.
+# augments installed-package. CONFIGURE_ARGS carries consumer configure arguments for
+# the default runner. It separates serialized SDK build/install preparation from private
+# consumer work. Custom runners remain serial. TIMEOUT is optional.
 function(holoscan_add_installed_consumer_test test_name)
   set(options "")
   set(one_value_args SOURCE_DIRECTORY WORKING_DIRECTORY RUNNER TIMEOUT)
-  set(multi_value_args CMAKE_ARGS LABELS)
+  set(multi_value_args CMAKE_ARGS CONFIGURE_ARGS LABELS)
   cmake_parse_arguments(PARSE_ARGV 1 _consumer
       "${options}" "${one_value_args}" "${multi_value_args}")
   if(_consumer_UNPARSED_ARGUMENTS OR _consumer_KEYWORDS_MISSING_VALUES)
@@ -91,6 +93,22 @@ function(holoscan_add_installed_consumer_test test_name)
       message(FATAL_ERROR "Installed consumer ${test_name} requires ${_required}")
     endif()
   endforeach()
+  set(_consumer_configure_file "")
+  if(DEFINED _consumer_CONFIGURE_ARGS)
+    set(_consumer_configure_file "${_consumer_WORKING_DIRECTORY}/configure-args-$<CONFIG>.cmake")
+    set(_consumer_configure_content "set(holoscan_consumer_configure_args)\n")
+    foreach(_argument IN LISTS _consumer_CONFIGURE_ARGS)
+      # Choose a bracket delimiter that cannot occur in the argument.
+      set(_equals "==")
+      while(_argument MATCHES "\\]${_equals}\\]")
+        string(APPEND _equals "=")
+      endwhile()
+      string(REPLACE ";" "\\;" _argument "${_argument}")
+      string(APPEND _consumer_configure_content
+          "list(APPEND holoscan_consumer_configure_args [${_equals}[${_argument}]${_equals}])\n")
+    endforeach()
+    file(GENERATE OUTPUT "${_consumer_configure_file}" CONTENT "${_consumer_configure_content}")
+  endif()
   set(_consumer_split_preparation FALSE)
   if(NOT DEFINED _consumer_RUNNER)
     set(_consumer_split_preparation TRUE)

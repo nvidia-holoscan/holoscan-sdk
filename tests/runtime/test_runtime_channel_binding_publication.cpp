@@ -111,9 +111,9 @@ TEST(RuntimeChannelBinding, InlineTransportCloseRetainsDataThenPublishesOneEndOf
     EXPECT_EQ(observed->loan_release_count, path == InlineReceivePath::kBorrowed ? 1U : 0U);
     EXPECT_EQ(observed->staged_data_query_count, 0U);
 
-    ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+    ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
     std::array<RuntimeEvent, 3U> events{};
-    auto drained = (*binding)->drain(events);
+    auto drained = (*binding)->drain(events, nullptr);
     ASSERT_TRUE(drained) << runtime_error_message(drained.error());
     ASSERT_EQ(*drained, 2U);
     EXPECT_EQ(events[0].kind, RuntimeEventKind::kInputArrival);
@@ -141,8 +141,8 @@ TEST(RuntimeChannelBinding, InlineTransportCloseRetainsDataThenPublishesOneEndOf
     ASSERT_TRUE((*session)->retire_samples(PortId{2U},
                                            std::span<const TemporalSampleRecord>{&*record, 1U}));
 
-    EXPECT_FALSE((*binding)->poll(TimePoint{2, ClockId{1U}}));
-    auto repeated = (*binding)->drain(events);
+    EXPECT_FALSE((*binding)->poll(TimePoint{2, ClockId{1U}}, nullptr));
+    auto repeated = (*binding)->drain(events, nullptr);
     ASSERT_TRUE(repeated) << runtime_error_message(repeated.error());
     EXPECT_EQ(*repeated, 0U);
   }
@@ -297,6 +297,31 @@ TEST(RuntimeChannelBinding, PublicationOutcomeAccountingSurvivesRestart) {
   auto counter = RuntimeChannelSessionTestAccess::output_next_sequence(**session, PortId{1U});
   ASSERT_TRUE(counter);
   EXPECT_EQ(*counter, 3U);
+}
+
+// REQ: RUNTIME-116
+TEST(RuntimeChannelBinding, QueuedRestartRejectsCanonicalIncomingEosWithoutConsumingIt) {
+  SessionFixture fixture;
+  fixture.use_one_slot_direct_retained_delivery();
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session);
+  const std::array affected{VertexId{2U}};
+  ASSERT_TRUE((*session)->validate_restart_prefix(affected));
+  auto empty = (*session)->restart_prefix_drained(affected);
+  ASSERT_TRUE(empty);
+  EXPECT_TRUE(*empty);
+  // This is the ordinary Channel terminal publication, independent of a continuation action.
+  ASSERT_TRUE((*session)->close_owner_outputs(VertexId{1U}));
+  auto admission = (*session)->validate_restart_prefix(affected);
+  ASSERT_FALSE(admission);
+  EXPECT_EQ(admission.error().code, ErrorCode::kLifecycleRunState);
+  auto entry = (*session)->restart_prefix_drained(affected);
+  ASSERT_FALSE(entry);
+  EXPECT_EQ(entry.error().code, ErrorCode::kLifecycleRunState);
+  const auto retained = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
+  ASSERT_TRUE(retained);
+  EXPECT_TRUE(retained->end_of_stream_received);
+  EXPECT_EQ(retained->occupied_samples, 0U);
 }
 
 // A pre-submit refresh failure owns no close authority; retry publishes one terminal operation.
@@ -1240,6 +1265,47 @@ TEST(RuntimeChannelBinding, StopAttributesOnlyTheCancelledPublicationsOwnError) 
     (*session)->cancel();
     static_cast<void>((*session)->join());
   }
+}
+
+// Every output path shares one catalog capture-clock rule. The plan and catalog clocks are a
+// frozen pair, so a pair with one valid clock is an internal inconsistency (kProtocolError); a
+// caller's capture coordinate that does not match the plan clock is the caller's error.
+// REQ: RUNTIME-017
+TEST(RuntimeChannelBinding, CatalogCaptureProjectionSeparatesFrozenPairFromCallerErrors) {
+  const SampleMetadata captured{.capture_timestamp_ns = 5, .source_clock_id = ClockId{1U}};
+  EXPECT_TRUE(RuntimeChannelSessionTestAccess::validate_catalog_capture_projection(
+      ClockId{1U}, ClockId{7U}, captured));
+  EXPECT_TRUE(RuntimeChannelSessionTestAccess::validate_catalog_capture_projection(
+      ClockId{}, ClockId{}, SampleMetadata{}));
+
+  const auto expect_code = [](const expected<void, Error>& result, const ErrorCode code) {
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, code);
+  };
+  expect_code(RuntimeChannelSessionTestAccess::validate_catalog_capture_projection(
+                  ClockId{1U}, ClockId{}, captured),
+              ErrorCode::kProtocolError);
+  expect_code(RuntimeChannelSessionTestAccess::validate_catalog_capture_projection(
+                  ClockId{}, ClockId{7U}, SampleMetadata{}),
+              ErrorCode::kProtocolError);
+  expect_code(RuntimeChannelSessionTestAccess::validate_catalog_capture_projection(
+                  ClockId{2U}, ClockId{7U}, captured),
+              ErrorCode::kInvalidArgument);
+  expect_code(RuntimeChannelSessionTestAccess::validate_catalog_capture_projection(
+                  ClockId{}, ClockId{}, captured),
+              ErrorCode::kInvalidArgument);
+}
+
+// A recipient-count mismatch names both counts whichever way it differs.
+// REQ: CHAN-108
+// REQ: RUNTIME-037
+TEST(RuntimeChannelBinding, PublicationRecipientCountErrorNamesBothCounts) {
+  const Error partial = RuntimeChannelSessionTestAccess::publication_recipient_count_error(1U, 3U);
+  EXPECT_EQ(partial.code, ErrorCode::kPublicationPartial);
+  EXPECT_EQ(partial.message, "PUBLICATION_PARTIAL delivered=1 expected=3");
+  const Error excess = RuntimeChannelSessionTestAccess::publication_recipient_count_error(4U, 3U);
+  EXPECT_EQ(excess.code, ErrorCode::kProtocolError);
+  EXPECT_EQ(excess.message, "RUNTIME_PUBLICATION_RECIPIENT_COUNT_EXCESS delivered=4 expected=3");
 }
 
 }  // namespace

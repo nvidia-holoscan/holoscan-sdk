@@ -105,7 +105,9 @@ plan; it does not include a default-constructed/no-state plan wrapper.
 
 For C++ callers, keep the helper outside the failure branch: an admitted plan may contain
 warnings. Clean plans print nothing. `compile()` does not automatically dump
-its result diagnostics, even when automatic reporting is enabled (the default).
+its complete result diagnostics. With automatic reporting enabled (the default),
+an accepted plan with missing Tensor or field evidence emits one warning summary;
+use the helper to list the individual `PORT_CONTRACT_RELAXED` records.
 The helper uses ordinary logger filtering and works even after
 `set_automatic_diagnostic_logging_enabled(false)`. Inspect tokens directly when
 implementing validation, fallback, or custom presentation; no helper is required.

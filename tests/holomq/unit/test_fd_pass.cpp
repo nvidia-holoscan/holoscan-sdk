@@ -15,17 +15,24 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <functional>
 #include <future>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -96,7 +103,16 @@ void cleanup_socket_path(const std::string& socket_path) {
   }
 }
 
-void serve_ok_without_passed_fd(const std::string& socket_path, std::promise<bool> ready) {
+using ResponseWriter = std::function<void(int)>;
+
+void respond_ok_without_passed_fd(const int client_fd) {
+  holomq::fd_pass::Response response{};
+  response.status = static_cast<std::uint32_t>(holomq::fd_pass::Status::ok);
+  static_cast<void>(::send(client_fd, &response, sizeof(response), MSG_NOSIGNAL));
+}
+
+void serve_one_request(const std::string& socket_path, std::promise<bool> ready,
+                       const ResponseWriter& respond) {
   if (socket_path.empty()) {
     ready.set_value(false);
     return;
@@ -138,10 +154,89 @@ void serve_ok_without_passed_fd(const std::string& socket_path, std::promise<boo
     return;
   }
 
-  holomq::fd_pass::Response response{};
-  response.status = static_cast<std::uint32_t>(holomq::fd_pass::Status::ok);
-  static_cast<void>(::send(client_fd.get(), &response, sizeof(response), MSG_NOSIGNAL));
+  respond(client_fd.get());
 }
+
+#if defined(__linux__)
+// Send one response and record its descriptor identities for the leak checks in
+// ErrorResponseDoesNotLeakPassedFd, MultipleDescriptorsAreRejectedWithoutLeak, and
+// TruncatedAncillaryDataIsRejectedWithoutLeak.
+template <std::size_t FdCount>
+[[nodiscard]] bool send_response_with_fds(int client_fd, holomq::fd_pass::Status status,
+                                          std::array<ino_t, FdCount>& inodes) {
+  std::array<holomq::ScopedFileDescriptor, FdCount> passed;
+  std::array<int, FdCount> fds{};
+  for (std::size_t i = 0; i < passed.size(); ++i) {
+    passed[i] = make_pipe_read_end_with_marker();
+    struct ::stat st{};
+    if (!passed[i] || ::fstat(passed[i].get(), &st) != 0) {
+      return false;
+    }
+    fds[i] = passed[i].get();
+    inodes[i] = st.st_ino;
+  }
+
+  holomq::fd_pass::Response response{};
+  response.status = static_cast<std::uint32_t>(status);
+  ::iovec iov{&response, sizeof(response)};
+  alignas(::cmsghdr) std::array<char, CMSG_SPACE(sizeof(fds))> cmsg_buf{};
+  ::msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1U;
+  msg.msg_control = cmsg_buf.data();
+  msg.msg_controllen = cmsg_buf.size();
+  ::cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(fds));
+  std::memcpy(CMSG_DATA(cmsg), fds.data(), sizeof(fds));
+  return ::sendmsg(client_fd, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(response));
+}
+
+// Find a live copy of a pipe sent in a rejected response. Used by
+// TruncatedAncillaryDataIsRejectedWithoutLeak.
+[[nodiscard]] bool process_has_pipe_inode(const ino_t inode) {
+  const std::string want = "pipe:[" + std::to_string(inode) + "]";
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    std::error_code ec;
+    const std::filesystem::path target = std::filesystem::read_symlink(entry.path(), ec);
+    if (!ec && target.string() == want) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Exercise one rejection scenario and check every supplied descriptor for leaks. Used by
+// TruncatedAncillaryDataIsRejectedWithoutLeak and the other response-rejection cases.
+template <std::size_t FdCount>
+void expect_fd_response_rejected(const char* socket_suffix, holomq::fd_pass::Status status) {
+  const std::string socket_path = make_socket_path(socket_suffix);
+  ASSERT_FALSE(socket_path.empty());
+
+  std::array<ino_t, FdCount> inodes{};
+  bool delivered = false;
+  std::promise<bool> ready;
+  auto ready_future = ready.get_future();
+  std::jthread server_thread(serve_one_request, socket_path, std::move(ready), [&](int client_fd) {
+    delivered = send_response_with_fds(client_fd, status, inodes);
+  });
+  ASSERT_TRUE(ready_future.get());
+
+  auto client = holomq::fd_pass::Client::create(socket_path);
+  ASSERT_TRUE(client);
+  const auto response = client->send_request(holomq::fd_pass::Request{kPoolCookie});
+  server_thread.join();
+  cleanup_socket_path(socket_path);
+
+  // Key assertions: the response carried descriptors, the client rejected it, and none survived.
+  ASSERT_TRUE(delivered) << "server failed to send the response and descriptors";
+  EXPECT_FALSE(response);
+  for (const ino_t inode : inodes) {
+    EXPECT_FALSE(process_has_pipe_inode(inode)) << "rejected response leaked a passed descriptor";
+  }
+}
+#endif
 
 }  // namespace
 
@@ -354,7 +449,8 @@ TEST(FdPassTest, RejectsOkResponseWithoutPassedFd) {
 
   std::promise<bool> ready;
   auto ready_future = ready.get_future();
-  std::jthread server_thread(serve_ok_without_passed_fd, socket_path, std::move(ready));
+  std::jthread server_thread(
+      serve_one_request, socket_path, std::move(ready), respond_ok_without_passed_fd);
   ASSERT_TRUE(ready_future.get());
 
   auto client_or = Client::create(socket_path);
@@ -367,6 +463,25 @@ TEST(FdPassTest, RejectsOkResponseWithoutPassedFd) {
   server_thread.join();
   cleanup_socket_path(socket_path);
 }
+
+#if defined(__linux__)
+TEST(FdPassTest, ErrorResponseDoesNotLeakPassedFd) {
+  expect_fd_response_rejected<1>("_err_fd.sock", holomq::fd_pass::Status::internal_error);
+}
+
+TEST(FdPassTest, MultipleDescriptorsAreRejectedWithoutLeak) {
+  expect_fd_response_rejected<2>("_two_fds.sock", holomq::fd_pass::Status::ok);
+}
+
+TEST(FdPassTest, TruncatedAncillaryDataIsRejectedWithoutLeak) {
+  // Key setup: CMSG padding can accommodate two descriptors on 64-bit Linux. Send one more
+  // than the ancillary buffer can hold even when all its padding is available.
+  constexpr std::size_t kClientControlBytes = CMSG_SPACE(sizeof(int));
+  constexpr std::size_t kDescriptorCount = (kClientControlBytes - CMSG_LEN(0)) / sizeof(int) + 1;
+  static_assert(CMSG_LEN(kDescriptorCount * sizeof(int)) > kClientControlBytes);
+  expect_fd_response_rejected<kDescriptorCount>("_truncated_fds.sock", holomq::fd_pass::Status::ok);
+}
+#endif
 
 TEST(FdPassTest, AcceptCloexecSetsCloseOnExec) {
   const std::string socket_path = make_socket_path("_accept_cloexec.sock");

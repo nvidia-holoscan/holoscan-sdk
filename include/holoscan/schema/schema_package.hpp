@@ -80,7 +80,7 @@ struct SchemaTransportProfile {
   if (tensor_count == 0U || tensor_count > 64U) {
     return 0U;
   }
-  return tensor_count == 64U ? std::numeric_limits<std::uint64_t>::max()
+  return tensor_count == 64U ? (std::numeric_limits<std::uint64_t>::max)()
                              : (std::uint64_t{1U} << tensor_count) - 1U;
 }
 
@@ -92,7 +92,7 @@ struct SchemaTransportProfile {
     const std::span<const std::uint16_t> tensor_field_ids,
     const std::size_t metadata_capacity) noexcept {
   if (tensor_field_ids.empty() || tensor_field_ids.size() > 64U || metadata_capacity == 0U ||
-      metadata_capacity > std::numeric_limits<std::uint32_t>::max()) {
+      metadata_capacity > (std::numeric_limits<std::uint32_t>::max)()) {
     return 0U;
   }
   for (std::size_t index = 1U; index < tensor_field_ids.size(); ++index) {
@@ -122,7 +122,7 @@ struct SchemaTransportProfile {
   for (std::size_t index = 0U; index < sizeof(tag); ++index) {
     tag = (tag << 8U) | std::to_integer<std::uint8_t>(digest[index]);
   }
-  return tag == 0U ? std::numeric_limits<std::uint32_t>::max() : tag;
+  return tag == 0U ? (std::numeric_limits<std::uint32_t>::max)() : tag;
 }
 
 /// @brief Derive the complete all-fields mask for the current descriptor profile.
@@ -381,7 +381,7 @@ template <typename T, std::size_t Count>
           }
         }
         if (static_cast<std::uintmax_t>(field_ids[index]) >
-                std::numeric_limits<std::uint16_t>::max() ||
+                (std::numeric_limits<std::uint16_t>::max)() ||
             (index > 0U && field_ids[index - 1U] >= field_ids[index])) {
           return false;
         }
@@ -568,7 +568,7 @@ template <typename T>
                                   schema_transport_profile_tag(transport_profile) != 0U;
   const bool descriptor_native_profile = descriptor_profile && !has_borrowed_root_api;
   if (partial_owning_value_api != has_owning_value_api ||
-      package.max_serialized_size() > std::numeric_limits<std::uint32_t>::max() ||
+      package.max_serialized_size() > (std::numeric_limits<std::uint32_t>::max)() ||
       (!inline_profile && !descriptor_profile) || !package.has_verifier() ||
       (!has_borrowed_root_api && !has_owning_value_api && !descriptor_native_profile)) {
     return make_unexpected(

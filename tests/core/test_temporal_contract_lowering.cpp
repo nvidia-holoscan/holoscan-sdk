@@ -13,6 +13,7 @@
 
 #include <holoscan/core/operator.hpp>
 #include <holoscan/core/predicate.hpp>
+#include <holoscan/core/readiness_source.hpp>
 
 #include "core/readiness_source_internal.hpp"
 #include "core/source_id_internal.hpp"
@@ -97,21 +98,25 @@ class LoweringOperator final : public Operator<> {
 }
 
 // REQ: CONTRACT-015
+// REQ: CONTRACT-029
 TEST(TemporalContractLowering, MapsAndSerializesEveryClosedTriggerKind) {
   const LoweringOperator op;
   auto check = [](const Contract& contract,
                   std::size_t connected_inputs,
                   const detail::TemporalContractLoweringContext& context,
                   TemporalRecordTriggerKind expected_kind) {
-    auto snapshot = detail::ContractTestAccess::normalize(contract, connected_inputs);
+    auto snapshot = detail::TemporalContractAccess::normalize(contract, connected_inputs);
     ASSERT_TRUE(snapshot);
+    if (snapshot->trigger.kind == detail::TemporalTriggerKind::kCondition)
+      snapshot->trigger.source_id = detail::make_source_id(4U);
     auto lowered = detail::lower_temporal_contract_records(*snapshot, context);
     ASSERT_TRUE(lowered);
     EXPECT_EQ(lowered->contract.trigger, expected_kind);
     EXPECT_TRUE(serialize_temporal_records(lowered->contract, lowered->edges));
   };
 
-  const Contract any;
+  Contract any;
+  any.trigger(OnAnyInput{});
   auto any_context = lowering_context({}, 1U);
   any_context.trigger_pins = {pin_facts("first", 1U)};
   check(any, 1U, std::move(any_context), TemporalRecordTriggerKind::kAnyInput);
@@ -129,7 +134,7 @@ TEST(TemporalContractLowering, MapsAndSerializesEveryClosedTriggerKind) {
   ReadableSource readable;
   NotificationSource notified;
   DoorbellSource doorbell;
-  SpinSource spin;
+
   detail::ReadinessSourceAccess::bind(
       readable,
       detail::ReadinessSourceAccess::make_ref<ReadinessSourceKind::kReadable>(
@@ -142,10 +147,6 @@ TEST(TemporalContractLowering, MapsAndSerializesEveryClosedTriggerKind) {
       doorbell,
       detail::ReadinessSourceAccess::make_ref<ReadinessSourceKind::kDoorbell>(
           detail::make_source_id(3), 2));
-  detail::ReadinessSourceAccess::bind(
-      spin,
-      detail::ReadinessSourceAccess::make_ref<ReadinessSourceKind::kSpin>(detail::make_source_id(4),
-                                                                          1));
 
   Contract readable_contract;
   readable_contract.trigger(OnReadable{readable});
@@ -166,10 +167,23 @@ TEST(TemporalContractLowering, MapsAndSerializesEveryClosedTriggerKind) {
   check(doorbell_contract, 0U, std::move(doorbell_context), TemporalRecordTriggerKind::kDoorbell);
 
   Contract spin_contract;
-  spin_contract.trigger(OnSpin{spin});
+  spin_contract.trigger(
+      OnCondition{condition_flag("ready", ConditionOptions{.invocation_budget = 1ms}),
+                  ConditionFiring::kRisingEdge});
   auto spin_context = lowering_context();
   spin_context.source_provenance = "source/spin";
-  check(spin_contract, 0U, std::move(spin_context), TemporalRecordTriggerKind::kSpin);
+  check(spin_contract, 0U, std::move(spin_context), TemporalRecordTriggerKind::kCondition);
+
+  SpinSource legacy_spin;
+  detail::ReadinessSourceAccess::bind(
+      legacy_spin,
+      detail::ReadinessSourceAccess::make_ref<ReadinessSourceKind::kSpin>(
+          detail::make_source_id(5U), 2U));
+  Contract legacy_spin_contract;
+  legacy_spin_contract.trigger(OnSpin{legacy_spin});
+  auto legacy_spin_context = lowering_context();
+  legacy_spin_context.source_provenance = "source/legacy-spin";
+  check(legacy_spin_contract, 0U, std::move(legacy_spin_context), TemporalRecordTriggerKind::kSpin);
 
   Contract aligned;
   aligned.trigger(OnAligned{.ports = ports(op.first, op.second), .window = 1ms})
@@ -209,7 +223,7 @@ TEST(TemporalContractLowering, MapsAndSerializesEveryClosedTriggerKind) {
 // REQ: CONTRACT-015
 TEST(TemporalContractLowering, RejectsAnyInputCatalogCountThatDiffersFromNormalization) {
   const Contract contract;
-  auto snapshot = detail::ContractTestAccess::normalize(contract, 2U);
+  auto snapshot = detail::TemporalContractAccess::normalize(contract, 2U);
   ASSERT_TRUE(snapshot);
 
   auto context = lowering_context({}, 1U);
@@ -234,7 +248,7 @@ TEST(TemporalContractLowering, MapsEverySelectorCardinalityBatchAndMissingShape)
       .input(op.third, DrainAll{})
       .max_start_delay(4ms)
       .on_violation(OnViolation::kEmitWitness);
-  auto snapshot = detail::ContractTestAccess::normalize(scalar_and_fifo, 3U);
+  auto snapshot = detail::TemporalContractAccess::normalize(scalar_and_fifo, 3U);
   ASSERT_TRUE(snapshot);
   auto lowered = detail::lower_temporal_contract_records(
       *snapshot,
@@ -266,7 +280,7 @@ TEST(TemporalContractLowering, MapsEverySelectorCardinalityBatchAndMissingShape)
       .input(op.first, Exact{})
       .input(op.second, BracketedWindow{.lookbehind = 2, .lookahead = 3, .max_samples = 9})
       .on_missing(op.second, SafeDefault{});
-  auto bracketed_snapshot = detail::ContractTestAccess::normalize(bracketed, 2U);
+  auto bracketed_snapshot = detail::TemporalContractAccess::normalize(bracketed, 2U);
   ASSERT_TRUE(bracketed_snapshot);
   auto bracketed_lowered = detail::lower_temporal_contract_records(
       *bracketed_snapshot, lowering_context({edge_facts("first", 1U), edge_facts("second", 2U)}));
@@ -311,7 +325,7 @@ TEST(TemporalContractLowering, MapsCompletePredicateShapeAndCompilerEvidence) {
       .input(op.first, Exact{})
       .input(op.second, LatestWithin{.max_age = 1ms})
       .on_missing(op.second, Skip{});
-  auto snapshot = detail::ContractTestAccess::normalize(contract, 2U);
+  auto snapshot = detail::TemporalContractAccess::normalize(contract, 2U);
   ASSERT_TRUE(snapshot);
 
   auto context = lowering_context({edge_facts("first", 1U), edge_facts("second", 2U)});
@@ -359,7 +373,7 @@ TEST(TemporalContractLowering, RejectsMissingCompilerOwnedFactsWithoutInventingD
   const LoweringOperator op;
   Contract drain;
   drain.trigger(OnClock{.period = 1ms}).input(op.first, DrainAll{});
-  auto snapshot = detail::ContractTestAccess::normalize(drain, 1U);
+  auto snapshot = detail::TemporalContractAccess::normalize(drain, 1U);
   ASSERT_TRUE(snapshot);
   EXPECT_FALSE(detail::lower_temporal_contract_records(*snapshot, lowering_context()));
   EXPECT_FALSE(detail::lower_temporal_contract_records(
@@ -374,7 +388,7 @@ TEST(TemporalContractLowering, RejectsMissingCompilerOwnedFactsWithoutInventingD
   aligned.trigger(OnAligned{.ports = ports(op.first, op.second), .window = 1ms})
       .input(op.first, Exact{})
       .input(op.second, Exact{});
-  auto aligned_snapshot = detail::ContractTestAccess::normalize(aligned, 2U);
+  auto aligned_snapshot = detail::TemporalContractAccess::normalize(aligned, 2U);
   ASSERT_TRUE(aligned_snapshot);
   auto missing_reference = lowering_context({edge_facts("first", 1U), edge_facts("second", 2U)});
   missing_reference.trigger_reference.resolved = false;

@@ -1,4 +1,4 @@
-In Holoscan SDK 5.0, a function that can fail says so in its return type. Fallible
+In Holoscan SDK, a function that can fail says so in its return type. Fallible
 APIs return `holoscan::expected<T, Error>` — a value that holds *either* a `T` on
 success *or* a `holoscan::Error` on failure — and you handle the error explicitly
 at the call site. Exceptions are reserved for a small number of genuine boundaries.
@@ -229,10 +229,9 @@ covers that three-phase split.
 
 ## Relationship to `std::expected`
 
-C++ standardized this vocabulary type as `std::expected` in C++23, but
-Holoscan 5.0 compiles as C++20, which does not have it. The SDK therefore
-exposes `holoscan::expected` as an alias over a mature implementation of the
-same standard interface:
+C++ standardized this vocabulary type as `std::expected` in C++23. This SDK
+release compiles as C++20 and exposes `holoscan::expected` as an alias over
+an implementation of the same interface:
 
 ```cpp
 namespace holoscan {

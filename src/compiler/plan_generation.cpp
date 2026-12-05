@@ -173,6 +173,9 @@ void rebind_plan_generation(ExecutionPlanState& state, PlanGenerationId plan_gen
   for (auto& record : state.tensor_memory_kind_derivations) {
     record.plan_generation = plan_generation;
   }
+  for (auto& record : state.tensor_dtype_derivations) {
+    record.plan_generation = plan_generation;
+  }
   for (auto& record : state.tensor_field_allocations) {
     record.plan_generation = plan_generation;
     rebind_logical_id(record.pool_id,
@@ -406,6 +409,7 @@ void rebind_plan_generation(ExecutionPlanState& state, PlanGenerationId plan_gen
   }
 
   rebind_owner_records(state.operator_completion_rules);
+  rebind_owner_records(state.operator_continuations);
   rebind_owner_records(state.temporal_triggers);
   rebind_owner_records(state.aligned_triggers);
   rebind_owner_records(state.clock_triggers);

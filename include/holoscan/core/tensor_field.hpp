@@ -55,9 +55,9 @@ template <typename SchemaT>
 
 /// @brief Create one typed output field entry from the common Tensor output spec.
 template <typename SchemaT>
-[[nodiscard]] constexpr std::pair<TensorFieldSelector<SchemaT>, TensorOutputSpec> tensor_field(
+[[nodiscard]] std::pair<TensorFieldSelector<SchemaT>, TensorOutputSpec> tensor_field(
     TensorFieldSelector<SchemaT> field, TensorOutputSpec spec) noexcept {
-  return {field, spec};
+  return {field, std::move(spec)};
 }
 
 /// @brief Name the producer Tensor field delivered across a payload-narrowing edge.
@@ -86,6 +86,8 @@ struct TensorFieldConfigurationRecord {
   std::optional<TensorByteSpanExpressionRecord> tensor_byte_span_expression;
   /// Immutable compile-derived memory-kind expression for this field, when authored.
   std::optional<TensorMemoryKindExpressionRecord> tensor_memory_kind_expression;
+  /// Immutable compile-derived element-type expression for this field, when authored.
+  std::optional<TensorDtypeExpressionRecord> tensor_dtype_expression;
 };
 
 }  // namespace holoscan

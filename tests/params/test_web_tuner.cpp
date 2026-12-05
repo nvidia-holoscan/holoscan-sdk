@@ -3,13 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
+#include <holoscan/core/condition.hpp>
 #include <holoscan/experimental/params/web_tuner.hpp>
+#include <type_traits>
 
 #include <array>
 #include <atomic>
-#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <future>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -51,6 +55,37 @@ HOLOSCAN_PARAM_SCHEMA(
     TunerProbeParams, param_schema("holoscan.test.TunerProbeParams", 1),
     field<&TunerProbeParams::value>("value").runtime_mutable().external_tuning(),
     field<&TunerProbeParams::interval>("interval").runtime_mutable().external_tuning());
+
+// Observe each floating width through actual compute after an authenticated tuner edit.
+// Representative test: FloatEditsPreserveWidthsAndRecoverAfterInvalidRequests.
+struct FloatTunerParams {
+  float gain32{0.5F};
+  double gain64{0.75};
+};
+
+HOLOSCAN_PARAM_SCHEMA(
+    FloatTunerParams, param_schema("holoscan.test.FloatTunerParams", 1),
+    field<&FloatTunerParams::gain32>("gain32").runtime_mutable().external_tuning(),
+    field<&FloatTunerParams::gain64>("gain64").runtime_mutable().external_tuning());
+
+// Retain the values actually observed by compute independently from tuner desired-state JSON.
+// Representative test: FloatEditsPreserveWidthsAndRecoverAfterInvalidRequests.
+class FloatTunerOperator final : public Operator<FloatTunerParams> {
+ public:
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1ms});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext& context) override {
+    const auto& params = context.params<FloatTunerParams>();
+    last32.store(params.gain32, std::memory_order_release);
+    last64.store(params.gain64, std::memory_order_release);
+    return {};
+  }
+  static inline std::atomic<float> last32{0.5F};
+  static inline std::atomic<double> last64{0.75};
+};
 
 // TunerProbeOperator — clock-driven operator that records each observed `value` tick.
 // Supports cooperative blocking via static atomics (block/entered/release) so tests can
@@ -119,11 +154,17 @@ class EscapedPathOperator final : public Operator<EscapedPathParams> {
 // Representative test: WaitReturnsWhenRunCompletesNaturally
 class FiniteTunerProbeOperator final : public Operator<TunerProbeParams> {
  public:
-  void setup(OperatorSpec& spec) override { spec.spin_source(spin_, "activation").capacity(1); }
+  void setup(OperatorSpec& spec) override {
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
+  }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_});
+    result.trigger(
+        OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -140,7 +181,11 @@ class FiniteTunerProbeOperator final : public Operator<TunerProbeParams> {
     release.store(false, std::memory_order_release);
   }
 
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+
+  holoscan::ClockKey spin_condition_clock_;
+
+  bool condition_ready() const noexcept { return true; }
   static inline std::atomic_bool entered{};
   static inline std::atomic_bool release{};
 };
@@ -1012,6 +1057,155 @@ TEST(WebTuner, ConcurrentEditsKeepLastSummaryCoherent) {
   TunerProbeOperator::reset_blocking();
   ASSERT_TRUE(result.has_value()) << result.error().token();
   EXPECT_EQ(result->accepted_edits(), 2U);
+}
+
+// REQ: PARAM-031
+// REQ: PARAM-032
+TEST(WebTuner, RejectedSubmissionReturnsPendingCapacityBeforeValidRetry) {
+  // Key setup: A well-formed f64 edit targets an i32 field, after reserving the sole pending slot.
+  // Graph: RealtimeClock -> TunerProbeOperator "tunable".
+  TunerProbeOperator::reset_blocking();
+  TunerProbeOperator::last_value.store(7, std::memory_order_release);
+  const auto plan = tuner_probe_plan();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  WebTunerOptions options;
+  options.max_pending_edits = 1U;
+  auto tuner = WebTuner::start(plan, options);
+  ASSERT_TRUE(tuner) << tuner.error().token();
+  const auto endpoint = tuner->endpoint();
+  const auto cookie = bootstrap_cookie(request(endpoint, "GET", ""));
+  ASSERT_FALSE(cookie.empty());
+  const auto authorization = "Origin: " + endpoint.origin + "\r\nCookie: " + cookie + "\r\n";
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    const std::string invalid =
+        "{\"operator\":\"tunable\",\"field\":\"value\",\"kind\":\"f64\",\"value\":\"1.25\"}";
+    const auto rejected = request(endpoint, "POST", "edit", authorization, invalid);
+    ASSERT_TRUE(rejected.starts_with("HTTP/1.1 422")) << rejected;
+    const auto state = request(endpoint, "GET", "state", "Cookie: " + cookie + "\r\n");
+    EXPECT_EQ(json_number_member(state, "accepted_edits"), std::to_string(cycle));
+    const auto value = std::to_string(40 + cycle);
+    const auto valid =
+        "{\"operator\":\"tunable\",\"field\":\"value\",\"kind\":\"i32\",\"value\":\"" + value +
+        "\"}";
+    const auto accepted = request(endpoint, "POST", "edit", authorization, valid);
+    // Key assertion: Rejection cannot leak the one-slot reservation, even after repeated reuse.
+    ASSERT_TRUE(accepted.starts_with("HTTP/1.1 200 OK")) << accepted;
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (TunerProbeOperator::last_value.load(std::memory_order_acquire) != 40 + cycle &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    EXPECT_EQ(TunerProbeOperator::last_value.load(std::memory_order_acquire), 40 + cycle);
+  }
+  EXPECT_TRUE(request(endpoint, "POST", "stop", authorization, "{}").starts_with("HTTP/1.1 202"));
+  auto result = tuner->wait();
+  ASSERT_TRUE(result) << result.error().token();
+  EXPECT_EQ(result->accepted_edits(), 3U);
+  EXPECT_EQ(result->published_edits(), 3U);
+}
+
+// REQ: PARAM-031
+// REQ: PARAM-032
+TEST(WebTuner, FloatEditsPreserveWidthsAndRecoverAfterInvalidRequests) {
+  // Key setup: Exercise both widths through authenticated HTTP and the native Runtime controller.
+  // Graph: RealtimeClock -> FloatTunerOperator "tunable".
+  struct FloatCase {
+    std::string_view field;
+    std::string_view kind;
+    std::string_view text;
+    double expected;
+  };
+  const std::array cases{FloatCase{"gain32", "f32", "1.25", 1.25},
+                         FloatCase{"gain64", "f64", "1.0000000000000002", 1.0000000000000002}};
+  for (const auto& item : cases) {
+    SCOPED_TRACE(item.kind);
+    FloatTunerOperator::last32.store(0.5F, std::memory_order_release);
+    FloatTunerOperator::last64.store(0.75, std::memory_order_release);
+    Graph graph{"float-web-tuner"};
+    (void)graph.op<FloatTunerOperator>("tunable");
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    CompileOptions compile_options;
+    compile_options.profile = Profile::kStandard;
+    compile_options.parameters.runtime_updates = ParamRuntimeUpdatePolicy::kEnabledIfAdmitted;
+    const auto plan = compile(graph, compile_options);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    WebTunerOptions options;
+    options.max_pending_edits = 1U;
+    auto tuner = WebTuner::start(plan, options);
+    ASSERT_TRUE(tuner) << tuner.error().token();
+    const auto endpoint = tuner->endpoint();
+    const auto cookie = bootstrap_cookie(request(endpoint, "GET", ""));
+    ASSERT_FALSE(cookie.empty());
+    const auto authorization = "Origin: " + endpoint.origin + "\r\nCookie: " + cookie + "\r\n";
+    const auto edit_body = [&](std::string_view value) {
+      return "{\"operator\":\"tunable\",\"field\":\"" + std::string(item.field) + "\",\"kind\":\"" +
+             std::string(item.kind) + "\",\"value\":\"" + std::string(value) + "\"}";
+    };
+    const auto observed = [&] {
+      return item.kind == "f32"
+                 ? static_cast<double>(FloatTunerOperator::last32.load(std::memory_order_acquire))
+                 : FloatTunerOperator::last64.load(std::memory_order_acquire);
+    };
+    const auto await_value = [&](double expected) {
+      const auto deadline = std::chrono::steady_clock::now() + 1s;
+      const auto matches = [&] {
+        const double value = observed();
+        return value == expected &&
+               (expected != 0.0 || std::signbit(value) == std::signbit(expected));
+      };
+      while (!matches() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+      EXPECT_TRUE(matches()) << "expected value and zero sign: " << expected;
+    };
+    const auto accepted = request(endpoint, "POST", "edit", authorization, edit_body(item.text));
+    ASSERT_TRUE(accepted.starts_with("HTTP/1.1 200 OK")) << accepted;
+    await_value(item.expected);
+    const auto initial = request(endpoint, "GET", "state", "Cookie: " + cookie + "\r\n");
+    EXPECT_NE(initial.find("\"desired\":{\"kind\":\"" + std::string(item.kind) + "\",\"value\":\"" +
+                           std::string(item.text) + "\"}"),
+              std::string::npos);
+    EXPECT_NE(initial.find("\"effective_proven\":true"), std::string::npos);
+    for (const std::string_view invalid :
+         {"", "nan", "inf", "-inf", "1.25x", "1e999", "3.5e38", "1e-50", "-1e-50"}) {
+      if ((invalid == "3.5e38" || invalid == "1e-50" || invalid == "-1e-50") && item.kind == "f64")
+        continue;  // finite and in range for double
+      SCOPED_TRACE(invalid);
+      const auto rejected = request(endpoint, "POST", "edit", authorization, edit_body(invalid));
+      ASSERT_TRUE(rejected.starts_with("HTTP/1.1 400")) << rejected;
+      // Key assertion: Invalid floats neither publish nor alter the value observed by compute.
+      EXPECT_EQ(observed(), item.expected);
+      const auto state = request(endpoint, "GET", "state", "Cookie: " + cookie + "\r\n");
+      EXPECT_EQ(json_number_member(state, "accepted_edits"), "1");
+      EXPECT_EQ(json_number_member(state, "published_edits"), "1");
+    }
+    // Each zero starts from nonzero so publication cannot be suppressed as a no-change edit.
+    // Published Runtime values retain signed zero; archives normalize zero for canonical text.
+    for (const std::string_view zero : {"0", "-0"}) {
+      if (zero == "-0") {
+        const auto reset = request(endpoint, "POST", "edit", authorization, edit_body(item.text));
+        ASSERT_TRUE(reset.starts_with("HTTP/1.1 200 OK")) << reset;
+        await_value(item.expected);
+      }
+      const auto accepted_zero = request(endpoint, "POST", "edit", authorization, edit_body(zero));
+      ASSERT_TRUE(accepted_zero.starts_with("HTTP/1.1 200 OK")) << accepted_zero;
+      await_value(zero == "-0" ? -0.0 : 0.0);
+    }
+    std::uint32_t expected_edits = 5U;
+    if (item.kind == "f32") {
+      const auto subnormal =
+          request(endpoint, "POST", "edit", authorization, edit_body("1.401298464324817e-45"));
+      ASSERT_TRUE(subnormal.starts_with("HTTP/1.1 200 OK")) << subnormal;
+      await_value(static_cast<double>(std::numeric_limits<float>::denorm_min()));
+      expected_edits = 6U;
+    }
+    const auto retried = request(endpoint, "POST", "edit", authorization, edit_body("2.5"));
+    ASSERT_TRUE(retried.starts_with("HTTP/1.1 200 OK")) << retried;
+    await_value(2.5);
+    EXPECT_TRUE(request(endpoint, "POST", "stop", authorization, "{}").starts_with("HTTP/1.1 202"));
+    auto result = tuner->wait();
+    ASSERT_TRUE(result) << result.error().token();
+    EXPECT_EQ(result->accepted_edits(), expected_edits);
+    EXPECT_EQ(result->published_edits(), expected_edits);
+  }
 }
 
 // REQ: PARAM-031

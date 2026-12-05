@@ -62,7 +62,12 @@ struct ClockCapabilityAuthoringRecord {
   bool finite_deadline{};
   bool external_driver_admitted{};
   std::string evidence_id;
+  bool core_synthesized{};
 };
+
+/// Derive cold capability evidence from the concrete clock using the authoring policy.
+[[nodiscard]] ClockCapabilityAuthoringRecord clock_capabilities(const Clock& clock, GraphId graph,
+                                                                const ClockKey& key);
 
 /// Deep-owned immutable data behind one GraphView.
 struct GraphSnapshotData {

@@ -186,7 +186,8 @@ endfunction()
 # wheel backend. The distribution matches the module wheel, holoscan-<MODULE>-cu13:
 # importlib.metadata reads entry points from only the first distribution of a given
 # name on the path, so a co-installed wheel does not register a second provider.
-# The files join holoscan-<MODULE>-python_libs under HOLOSCAN_PYTHON_INSTALL_DIR.
+# The files join holoscan-<MODULE>-python_libs, or COMPONENT, under
+# HOLOSCAN_PYTHON_INSTALL_DIR.
 # The build tree gets the same metadata in HOLOSCAN_PYTHON_MODULE_ROOT, next to the
 # provider package, so build-tree imports and tests resolve holoscan.<MODULE> as an
 # install does. That copy omits the version from its directory name, so a version
@@ -196,9 +197,11 @@ endfunction()
 #   MODULE: public module name under holoscan (for example, vision).
 # Optional arguments:
 #   REQUIRES: Requires-Dist entries for METADATA.
+#   COMPONENT: install component of the provider package (default:
+#     holoscan-<MODULE>-python_libs).
 function(holoscan_install_python_module_metadata)
   set(options "")
-  set(one_value_keywords MODULE)
+  set(one_value_keywords MODULE COMPONENT)
   set(multi_value_keywords REQUIRES)
   cmake_parse_arguments(PARSE_ARGV 0 ARG "${options}" "${one_value_keywords}"
     "${multi_value_keywords}")
@@ -221,6 +224,9 @@ function(holoscan_install_python_module_metadata)
     message(FATAL_ERROR "Duplicate Python module metadata: holoscan.${ARG_MODULE}")
   endif()
   set_property(GLOBAL APPEND PROPERTY HOLOSCAN_PYTHON_MODULE_METADATA "${ARG_MODULE}")
+  if(NOT DEFINED ARG_COMPONENT)
+    set(ARG_COMPONENT "holoscan-${ARG_MODULE}-python_libs")
+  endif()
 
   string(REPLACE "_" "-" distribution "holoscan-${ARG_MODULE}-cu13")
   set(stem "holoscan_${ARG_MODULE}_cu13")
@@ -236,5 +242,5 @@ function(holoscan_install_python_module_metadata)
     "[holoscan.modules]\n${ARG_MODULE} = holoscan_${ARG_MODULE}\n")
   install(FILES "${output}/METADATA" "${output}/entry_points.txt"
     DESTINATION "${HOLOSCAN_PYTHON_INSTALL_DIR}/${dist_info}"
-    COMPONENT "holoscan-${ARG_MODULE}-python_libs")
+    COMPONENT "${ARG_COMPONENT}")
 endfunction()

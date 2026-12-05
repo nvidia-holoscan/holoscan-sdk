@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
 from pathlib import Path
 
 import external_frame
@@ -42,7 +41,7 @@ def frame(sequence: int) -> external_frame.ExternalFrame:
 
 
 def main() -> None:
-    """Publish, validate the relayed frame, acknowledge, and close explicitly."""
+    """Publish, validate the relayed frame, acknowledge, and drain end-of-stream."""
     args = parse_args()
     catalog = hs.topics.EndpointCatalog.load(args.catalog)
     import_endpoint = f"descriptor-tensor-import-{args.instance}"
@@ -71,10 +70,14 @@ def main() -> None:
 
         if publisher.emit(frame(ACK_SEQUENCE), timeout=10.0) != 1:
             raise RuntimeError("the graph did not accept exactly one acknowledgment")
-        # The graph stops after the acknowledgment, so end-of-stream may find its subscriber
-        # already gone; NotReady and Closed are benign here, as in the C++ client.
-        with suppress(hs.errors.NotReadyError, hs.errors.ClosedError):
-            publisher.close()
+        publisher.close()
+        # Keep the required output peer alive until the graph publishes its terminal record.
+        try:
+            subscriber.receive(10.0)
+        except hs.errors.ClosedError:
+            pass
+        else:
+            raise RuntimeError("unexpected output frame after acknowledgment")
         subscriber.close()
 
     print("Python descriptor Tensor external-topic client complete")

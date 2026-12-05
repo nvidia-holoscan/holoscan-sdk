@@ -10,15 +10,21 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
 #include <vector>
 
 #include <cuda.h>
 
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/expected.hpp>
+#include <holoscan/core/sample.hpp>
 #include <holoscan/core/tensor_output_loan.hpp>
+#include <holoscan/memory/allocator.hpp>
+#include <holoscan/memory/unbounded_allocator.hpp>
 #include <holoscan/sensor_io/image_metadata.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
 #include <holoscan/visualization/holoviz_op.hpp>
@@ -29,6 +35,7 @@
 #include "holoviz_op/backends/handles.hpp"
 #include "holoviz_op/backends/present_backend.hpp"
 #include "holoviz_op/backends/render_backend.hpp"
+#include "holoviz_op/lut_input.hpp"
 #include "holoviz_op/types.hpp"
 
 namespace holoscan::visualization {
@@ -157,6 +164,21 @@ struct HolovizOp::Impl {
         static_cast<const Impl*>(this)->tensor_layer_input(slot));
   }
 
+  /// Color table input port of the LUT layer at declared index \p layer
+  /// (< \ref kMaxLayerPorts); bound only when the layer sets LUTLayerDesc::color_lut_input.
+  [[nodiscard]] const holoscan::Input<holoscan::Tensor>& color_lut_input(
+      std::size_t layer) const noexcept {
+    if (layer >= color_lut_inputs_.size()) {
+      std::terminate();
+    }
+    return color_lut_inputs_[layer];
+  }
+  [[nodiscard]] holoscan::Input<holoscan::Tensor>& color_lut_input(std::size_t layer) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    return const_cast<holoscan::Input<holoscan::Tensor>&>(
+        static_cast<const Impl*>(this)->color_lut_input(layer));
+  }
+
   // ---- lifecycle (called from the HolovizOp overrides) --------------------------
 
   void start();
@@ -177,10 +199,12 @@ struct HolovizOp::Impl {
     std::vector<std::vector<backends::TextRun>> text_runs;
     std::vector<backends::TextFrameData> text_frames;
     std::vector<backends::ImageFrameData> image_frames;
+    std::vector<backends::LutFrameData> lut_frames;
     // Geometry spans and text bytes are borrowed through record(); direct CUDA image pointers
     // are borrowed until the render frame slot recycles. Fixed arrays avoid another
     // per-activation allocation.
     std::array<holoscan::Tensor, kMaxLayerPorts> record_tensors;
+    // Direct CUDA image and LUT index Tensors, read asynchronously after record().
     std::array<holoscan::Tensor, kMaxLayerPorts> asynchronous_image_tensors;
   };
   struct BuildResult {
@@ -189,9 +213,13 @@ struct HolovizOp::Impl {
   };
 
   /// Hand every direct CUDA image Tensor in @p storage whose backing supports it to stream-ordered
-  /// release on @p stream (record() has queued the final source read there); the rest stay behind
-  /// for the frame-slot retention fallback.
-  static void register_stream_ordered_image_release(FrameDataStorage& storage, CUstream stream);
+  /// release on @p activation_stream; the rest stay behind for the frame-slot retention fallback.
+  /// record() queued the final source reads on image_upload_stream_, which this operator destroys
+  /// in stop(). A backing can retire after stop() (another consumer may hold the last handle), so
+  /// the release must not name that stream. Instead the activation stream waits for the uploads
+  /// and is registered: inside compute() the runtime pairs it with the session's stream lifetime,
+  /// which retires the stream safely at shutdown.
+  void register_stream_ordered_image_release(FrameDataStorage& storage, CUstream activation_stream);
 
   /// Build the render list from the non-missing input ports for swapchain image @p image_index.
   /// Hard failures (copy/upload) propagate so compute() can recover the open frame; soft failures
@@ -253,6 +281,10 @@ struct HolovizOp::Impl {
   /// nullopt for a format the CUDA sink does not publish (planar/YUV, RGB8, kUnknown). Both
   /// tables admit exactly the same formats; setup() and start() gate on them.
   [[nodiscard]] static std::optional<CudaSinkWire> cuda_sink_wire(ImageFormat format) noexcept;
+  /// Encodings an image layer of this format renders: those whose format it is, and `CUSTOM`,
+  /// which build_render_list() reads as the layer's own format.
+  [[nodiscard]] static std::vector<schema::ImageEncoding> admitted_image_encodings(
+      ImageFormat format);
   [[nodiscard]] static std::optional<CudaSinkElement> cuda_sink_element(
       ImageFormat format) noexcept;
 
@@ -305,6 +337,106 @@ struct HolovizOp::Impl {
   // emitted once per layer.
   std::array<ImageRejectReason, kMaxLayerPorts> last_image_reject_reason_{};
   std::array<bool, kMaxLayerPorts> unspecified_color_space_noted_{};
+  // Last rejection reason per LUT layer, empty when the layer admits samples; like the image
+  // layers, the operator logs a rejection only when its reason changes.
+  std::array<std::optional<LutRejectReason>, kMaxLayerPorts> last_lut_reject_{};
+
+  // Color table ports of the LUT layers, indexed by declared layer index.
+  std::array<holoscan::Input<holoscan::Tensor>, kMaxLayerPorts> color_lut_inputs_;
+  // Color tables each LUT layer received and has not drawn with yet, in arrival order, with the
+  // capture time that pairs each with its mask (see take_color_table()). Bounded by
+  // kMaxPendingColorTables; the oldest arrival is dropped first, and the drop is logged.
+  struct PendingColorTable {
+    LutCaptureStamp stamp;
+    std::vector<float> values;  // 4 floats per entry
+  };
+  static constexpr std::size_t kMaxPendingColorTables = 4;
+  std::array<std::deque<PendingColorTable>, kMaxLayerPorts> pending_color_luts_;
+  // The table the layer's current frame draws with. The backend reads it during record(), so it
+  // stays here rather than in the frame's storage.
+  std::array<std::vector<float>, kMaxLayerPorts> applied_color_lut_;
+  // Capture time of applied_color_lut_, so a table captured before it is never applied later.
+  std::array<std::optional<LutCaptureStamp>, kMaxLayerPorts> applied_color_lut_stamp_{};
+  // Whether the layer dropped a pending table since it last applied one; logged once per run.
+  std::array<bool, kMaxLayerPorts> color_lut_dropped_{};
+  // Last rejection reason per color table port; logged only when it changes.
+  std::array<std::optional<LutRejectReason>, kMaxLayerPorts> last_color_lut_reject_{};
+
+  // Last sample each geometry, text, or LUT layer drew, indexed by declared layer. The runtime
+  // hands each sample to one activation only, so a producer slower than the trigger would leave
+  // its layer out of most frames. The operator redraws the held sample instead, while it is within
+  // max_input_age of the activation. The contract keeps SafeDefault rather than ReuseLast for
+  // these layers, because an exhausted ReuseLast suppresses the whole activation: one stopped
+  // overlay producer would stop the display. The cache holds an operator-owned, packed copy of the
+  // rows the layer admitted, with the sample's metadata. It never holds the producer's Tensor or
+  // its Channel read claim. A producer's pool slot therefore returns after the activation that
+  // received it, so a held overlay never blocks a producer restart or the end-of-stream drain that
+  // natural run completion waits for. Only an admitted sample is copied, and the trigger layer is
+  // never missing, so it is not held.
+  std::array<std::optional<holoscan::Sample<holoscan::Tensor>>, kMaxLayerPorts>
+      held_tensor_samples_;
+  // Whether copying layer's sample into held_tensor_samples_ failed since it last succeeded;
+  // logged once per failure streak.
+  std::array<bool, kMaxLayerPorts> held_copy_failed_{};
+  // Backs the held copies. They are operator-owned and outlive the producer's pool slot, so they
+  // cannot come from that pool. Tensor::copy() uses the same kind of allocator.
+  std::shared_ptr<holoscan::Allocator> held_copy_allocator_ =
+      std::make_shared<holoscan::UnboundedAllocator>();
+
+  /// The sample a tensor layer draws this activation.
+  struct TensorLayerSample {
+    holoscan::Sample<holoscan::Tensor> sample;
+    /// True for the newly selected sample, which is the producer's Tensor and valid for this
+    /// activation only. False for the held copy.
+    bool fresh = false;
+
+    /// Make the sample readable on the host. A fresh sample follows its producer's readiness
+    /// contract. A held host copy was filled by a synchronous memcpy, so it is already readable;
+    /// skipping the Tensor's wait avoids a default-stream synchronize on every redraw.
+    [[nodiscard]] holoscan::expected<void, holoscan::Error> synchronize_for_host() const {
+      if (fresh) {
+        return sample.data.synchronize_for_host();
+      }
+      return {};
+    }
+  };
+
+  /// Return the sample tensor layer \p layer draws this activation: the newly selected one, or,
+  /// when \p missing, the held copy if it is within max_input_age of \p reference_time. A newly
+  /// selected sample clears the held copy; the layer calls hold_tensor_layer_copy() once it has
+  /// admitted the sample. A held CUDA copy is made ready for \p cuda_stream. Return std::nullopt
+  /// when the layer has nothing to draw.
+  std::optional<TensorLayerSample> tensor_layer_sample(std::size_t layer, std::size_t slot,
+                                                       bool missing,
+                                                       holoscan::TimePoint reference_time,
+                                                       CUstream cuda_stream);
+
+  /// The rows of an admitted tensor-layer sample, for hold_tensor_layer_copy().
+  struct HeldCopySource {
+    const void* data = nullptr;  ///< First byte of the first row.
+    std::size_t rows = 0;        ///< Rows the layer reads.
+    std::size_t row_bytes = 0;   ///< Bytes the layer reads from each row.
+    std::size_t row_pitch = 0;   ///< Bytes between the starts of consecutive source rows.
+    /// When nonempty, the start of each of the \c rows rows to copy, in order; \c data and
+    /// \c row_pitch are then unused. Host sources only.
+    std::span<const void* const> row_starts{};
+    std::span<const std::int64_t> shape;  ///< Logical shape of the packed copy.
+    DLDataType dtype{};
+    DLDevice device{};  ///< Residency of the source rows; the copy stays on the same side.
+  };
+
+  /// Keep a packed, operator-owned copy of \p source as layer \p layer's redraw sample with
+  /// \p metadata. Call it only for a fresh sample of a non-trigger layer that the layer admitted.
+  /// A host copy completes before return. A CUDA copy is queued on \p cuda_stream without a host
+  /// wait, and the copy records \p cuda_stream as its readiness and deallocation stream. On
+  /// failure, the layer is drawn this activation but not redrawn, and the failure is logged once
+  /// per streak.
+  void hold_tensor_layer_copy(std::size_t layer, const HeldCopySource& source,
+                              const holoscan::SampleMetadata& metadata, CUstream cuda_stream);
+
+  /// Validate the color tables that arrived on LUT layer \p layer's table port, if any, and queue
+  /// them for the masks they were captured with.
+  void receive_color_lut(std::size_t layer, const LUTLayerDesc& desc);
 
   // Runtime backend handles — all valid only between start() and stop().
   // holoviz::Window and holoviz::Device expose operator bool() (impl_ != nullptr) so bare
@@ -313,6 +445,10 @@ struct HolovizOp::Impl {
   backends::SurfaceHandle surface_handle_;
   holoviz::Device device_;
   CUstream image_upload_stream_{nullptr};
+  // Recorded on image_upload_stream_ after record() queues the image uploads, then waited on by
+  // the activation stream; see register_stream_ordered_image_release(). Created and destroyed
+  // with image_upload_stream_.
+  CUevent image_upload_done_event_{nullptr};
   std::unique_ptr<backends::RenderBackend> render_;
   std::unique_ptr<backends::PresentBackend> present_;
   // Typed view of present_ for a CudaSinkDesc sink (nullptr for the display sinks). Never
@@ -337,7 +473,7 @@ struct HolovizOp::Impl {
   // ImageLayerDesc, or before start() runs. Sized to kMaxSwapchainImages in start().
   std::vector<std::array<CUdeviceptr, kMaxLayerPorts>> image_staging_devptrs_;
 
-  // Direct CUDA image inputs whose backing cannot register image_upload_stream_ for stream-ordered
+  // Direct CUDA image inputs whose backing cannot register the activation stream for stream-ordered
   // release remain here until the next successful begin_frame() proves the previous reads have
   // completed. Native Holoscan and HoloMQ-backed tensors normally take the stream-aware fast path;
   // producer-owned DLPack tensors use this bounded fallback.

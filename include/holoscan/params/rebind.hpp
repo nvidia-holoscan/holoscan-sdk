@@ -42,7 +42,7 @@ enum class ParamRebindErrorCode : std::uint8_t {
   kCoverageInsufficient = 10,   ///< Complete-object mode lacks required source coverage.
   kUnknownOperator = 11,        ///< A source Operator path has no exact target.
   kUnknownField = 12,           ///< A source field identity has no exact target.
-  kAliasConflict = 13,          ///< Alias and direct resolution produce ambiguous targets.
+  kAliasConflict = 13,          ///< Alias table is malformed or ambiguous.
   kMigrationChainInvalid = 14,  ///< Directed migration steps are malformed or exceed limits.
   kMigrationFailed = 15,        ///< An admitted migration implementation failed transactionally.
   kTypeMismatch = 16,           ///< Scalar logical or exact storage type is incompatible.

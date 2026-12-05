@@ -43,6 +43,7 @@ include(cmake/HoloscanDependencyPackageConfig.cmake)
 set(HOLOSCAN_MQ_BACKEND "iceoryx2" CACHE STRING "Default HoloMQ runtime backend for SDK integration")
 set_property(CACHE HOLOSCAN_MQ_BACKEND PROPERTY STRINGS iceoryx2)
 option(HOLOSCAN_BUILD_CAMERA "Build the in-development Holoscan Camera module" OFF)
+option(HOLOSCAN_BUILD_SENSOR_BRIDGE "Build Holoscan Sensor Bridge (Hololink) targets" OFF)
 
 # ##############################################################################
 # # Prerequisite statements
@@ -84,6 +85,12 @@ include(HoloscanCoverage)
 # Stable package identity used for exported target and package names.
 set(HOLOSCAN_PACKAGE_NAME holoscan)
 include(GNUInstallDirs)
+
+configure_file(cmake/templates/version.hpp.in include/holoscan/version.hpp @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/holoscan/version.hpp"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan
+    COMPONENT holoscan-core
+)
 include(SetupCUDA) # CUDA Language enabled there after additional setup
 
 # If enabling google sanitizer
@@ -170,25 +177,7 @@ set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "holoscan-dependencies")
 # configure the include paths for IntelliSense
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Create a symbolic link for compile_commands.json in the source tree when Holoscan is the
-# top-level project and is building out of source. CMake writes one compile database for the
-# complete build at CMAKE_BINARY_DIR, including when Holoscan is a subproject.
-if(holoscan_IS_TOP_LEVEL AND holoscan_SOURCE_DIR STREQUAL holoscan_BINARY_DIR)
-    message(STATUS "Skipping compile_commands.json symlink because this is an in-source build.")
-elseif(holoscan_IS_TOP_LEVEL)
-    # Clangd searches parent directories and 'build/' folders for compile_commands.json.
-    # To ensure Clangd can find it, we create a symlink in the source directory.
-    execute_process(
-        COMMAND ${CMAKE_COMMAND} -E create_symlink
-                ${CMAKE_BINARY_DIR}/compile_commands.json
-                ${holoscan_SOURCE_DIR}/compile_commands.json
-        RESULT_VARIABLE result
-        ERROR_VARIABLE error
-    )
-    if(result)
-        message(FATAL_ERROR "Failed to create symbolic link for compile_commands.json: ${error}")
-    endif()
-endif()
+holoscan_prepare_compile_commands()
 
 # Avoid 'Up-to-date' install messages
 set(CMAKE_INSTALL_MESSAGE LAZY)
@@ -197,6 +186,15 @@ set(CMAKE_INSTALL_MESSAGE LAZY)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
 set(CMAKE_CXX_EXTENSIONS NO)
+
+# The SDK uses headers, so avoid C++ language-module scans by default.
+# Preserve caller overrides; named CXX_MODULES file sets still require scanning.
+if(NOT DEFINED CMAKE_CXX_SCAN_FOR_MODULES)
+    set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+endif()
+
+# Apply Windows build-tree layout and compiler policy before creating dependency targets.
+holoscan_configure_windows_build()
 
 # Don't append suffix to shared libraries for debug build
 set(CMAKE_DEBUG_POSTFIX "")
@@ -218,6 +216,9 @@ rapids_cmake_write_version_file(include/holoscan/version_config.hpp PREFIX HOLOS
 set(HOLOSCAN_INSTALL_LIB_DIR "${CMAKE_INSTALL_LIBDIR}")
 set(HOLOSCAN_THIRD_PARTY_INCLUDE_DIR "${CMAKE_INSTALL_INCLUDEDIR}/holoscan/third_party")
 set(HOLOSCAN_THIRD_PARTY_INSTALL_LIB_DIR "${CMAKE_INSTALL_LIBDIR}/holoscan/third_party")
+# Private package configs live below the Holoscan package config directory so that package
+# generators relocate them with it, and holoscan-dependencies.cmake finds them relative to itself.
+set(HOLOSCAN_THIRD_PARTY_INSTALL_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/holoscan/third_party")
 set(HOLOSCAN_THIRD_PARTY_INSTALL_BIN_DIR "${CMAKE_INSTALL_BINDIR}/holoscan")
 
 # ##############################################################################
@@ -264,6 +265,12 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
             -B "${CMAKE_CURRENT_BINARY_DIR}/cmake-tests/cuda-architectures"
             -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
             -DHOLOSCAN_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    add_test(NAME CMAKE_PORTABILITY.windows_build_policy
+        COMMAND ${CMAKE_COMMAND}
+            "-DHOLOSCAN_MODULE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules"
+            "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/cmake-tests/windows-build-policy"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/tests/windows_build/run.cmake"
     )
     add_test(NAME CMAKE_PORTABILITY.clang_cl_rejects_linux_gnu_options
         COMMAND ${CMAKE_COMMAND}
@@ -637,7 +644,11 @@ target_include_directories(logger
 # logger.hpp exposes fmt in its public API; spdlog is a header-only implementation detail of the
 # backend (matching 4.x). Header-only spdlog is compiled directly into the PIC shared logger
 # object, so no separate static libspdlog.a is linked (which would otherwise require -fPIC).
-target_link_libraries(logger PUBLIC fmt::fmt-header-only PRIVATE spdlog::spdlog_header_only)
+target_link_libraries(logger PUBLIC fmt::fmt-header-only
+    PRIVATE spdlog::spdlog_header_only Threads::Threads)
+if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
+    target_compile_definitions(logger PRIVATE HOLOSCAN_LOGGER_TEST_ACCESS)
+endif()
 target_compile_definitions(logger
     PUBLIC $<$<NOT:$<BOOL:${BUILD_SHARED_LIBS}>>:HOLOSCAN_LOGGER_STATIC_DEFINE>
 )
@@ -710,15 +721,22 @@ add_library(core
     src/core/lifecycle.cpp
     src/core/operator.cpp
     src/core/operator_spec.cpp
+    src/core/run_bindings.cpp
+    src/core/condition.cpp
+    src/core/resource.cpp
+    src/core/resource_selector.cpp
+    src/core/source_selector.cpp
     src/core/parameter_catalog.cpp
     src/core/parameter_update.cpp
     src/core/parameter_validation.cpp
     src/core/rate.cpp
     src/core/rate_queue_inspection.cpp
+    src/core/resolved_defaults.cpp
     src/core/temporal_contract.cpp
     src/core/temporal_contract_lowering.cpp
     src/core/temporal_contract_records.cpp
     src/core/tensor_contract.cpp
+    src/core/tensor_contract_comparison.cpp
     src/core/tensor_output_loan.cpp
     src/core/tensor_port_type_ops.cpp
     src/core/domain/tensor.cpp
@@ -734,8 +752,10 @@ add_library(core
     src/memory/tensor_storage.cpp
     src/memory/unbounded_allocator.cpp
     src/runtime/managed_shutdown_signals.cpp
+    src/runtime/late_shutdown_signals.cpp
     src/runtime/runtime_callback_context.cpp
     src/runtime/runtime_cuda_execution_resources.cpp
+    src/runtime/external_owner_wait.cpp
     src/runtime/run_session.cpp
     src/runtime/run_session_activation.cpp
     src/runtime/run_session_managed_shutdown.cpp
@@ -782,6 +802,7 @@ target_link_libraries(core
         # holoscan::logger is a member of the Holoscan export set.
         holoscan::logger
     PRIVATE
+        ${CMAKE_DL_LIBS}
         magic_enum::magic_enum
         Threads::Threads
 )
@@ -811,7 +832,7 @@ list(APPEND HOLOSCAN_INSTALL_TARGETS core)
 
 # Optional operator-test facade. Its private Core bridge requires the matching SDK build.
 if(HOLOSCAN_BUILD_TESTING_LIBRARY)
-# Share the private controlled-clock implementation with its conformance test without exporting it.
+# Build the private controlled-clock implementation for the library; tests compile a consumer copy.
 add_library(holoscan_testing_private_objects OBJECT src/testing/controlled_clock_run.cpp)
 holoscan_configure_cxx20_target(holoscan_testing_private_objects PRIVATE)
 target_include_directories(holoscan_testing_private_objects PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -857,6 +878,20 @@ set_target_properties(testing PROPERTIES
     VERSION ${PROJECT_VERSION}
 )
 holoscan_configure_linux_shared_link(testing)
+
+# Compile the test's private bridge with normal library optimization.
+if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
+    # The conformance test needs the private bridge with consumer-side export definitions.
+    add_library(operator_test_harness_consumer_objects OBJECT
+        ${holoscan_SOURCE_DIR}/src/testing/controlled_clock_run.cpp)
+    holoscan_configure_cxx20_target(operator_test_harness_consumer_objects PRIVATE)
+    target_include_directories(operator_test_harness_consumer_objects PRIVATE
+        ${holoscan_SOURCE_DIR}/src)
+    target_link_libraries(operator_test_harness_consumer_objects PRIVATE holoscan::testing)
+    set_target_properties(operator_test_harness_consumer_objects PROPERTIES
+        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES POSITION_INDEPENDENT_CODE ON)
+
+endif()
 install(TARGETS testing
     DESTINATION ${HOLOSCAN_INSTALL_LIB_DIR}
     EXPORT ${HOLOSCAN_PACKAGE_NAME}-testing-exports
@@ -869,10 +904,84 @@ install(EXPORT ${HOLOSCAN_PACKAGE_NAME}-testing-exports
     COMPONENT holoscan-testing
 )
 install(DIRECTORY include/holoscan/testing DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan
-        COMPONENT holoscan-testing FILES_MATCHING PATTERN "*.hpp")
+        COMPONENT holoscan-testing FILES_MATCHING PATTERN "*.hpp"
+        PATTERN "compile_options.hpp" EXCLUDE)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/holoscan/holoscan_testing_export.h"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan COMPONENT holoscan-testing)
 endif()
+
+# Optional native readiness adapters retain their own library and package ownership.
+add_library(essential src/essential/fd_readiness.cpp src/essential/callback_readiness.cpp)
+add_library(${HOLOSCAN_PACKAGE_NAME}::essential ALIAS essential)
+holoscan_configure_cxx20_target(essential PUBLIC)
+target_include_directories(essential PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_link_libraries(essential PUBLIC ${HOLOSCAN_PACKAGE_NAME}::core)
+target_compile_definitions(essential
+    PUBLIC $<$<NOT:$<BOOL:${BUILD_SHARED_LIBS}>>:HOLOSCAN_ESSENTIAL_STATIC_DEFINE>)
+generate_export_header(essential BASE_NAME HOLOSCAN_ESSENTIAL
+    EXPORT_MACRO_NAME HOLOSCAN_ESSENTIAL_EXPORT
+    STATIC_DEFINE HOLOSCAN_ESSENTIAL_STATIC_DEFINE
+    EXPORT_FILE_NAME "${CMAKE_CURRENT_BINARY_DIR}/include/holoscan/holoscan_essential_export.h")
+set_target_properties(essential PROPERTIES CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN YES EXPORT_NAME essential OUTPUT_NAME holoscan_essential
+    POSITION_INDEPENDENT_CODE ON SOVERSION ${PROJECT_VERSION_MAJOR} VERSION ${PROJECT_VERSION})
+holoscan_configure_linux_shared_link(essential)
+install(TARGETS essential DESTINATION ${HOLOSCAN_INSTALL_LIB_DIR}
+    EXPORT ${HOLOSCAN_PACKAGE_NAME}-essential-exports COMPONENT holoscan-essential)
+install(EXPORT ${HOLOSCAN_PACKAGE_NAME}-essential-exports
+    FILE ${HOLOSCAN_PACKAGE_NAME}-essential-targets.cmake
+    NAMESPACE ${HOLOSCAN_PACKAGE_NAME}::
+    DESTINATION ${HOLOSCAN_INSTALL_LIB_DIR}/cmake/${HOLOSCAN_PACKAGE_NAME}
+    COMPONENT holoscan-essential)
+install(DIRECTORY include/holoscan/essential DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan
+    COMPONENT holoscan-essential FILES_MATCHING PATTERN "*.hpp" PATTERN "rdma_readiness.hpp" EXCLUDE)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/holoscan/holoscan_essential_export.h"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan COMPONENT holoscan-essential)
+
+# RDMA uses headers at build time and loads verbs only when a resource is bound. Normal CI and
+# wheel images include the headers; builds without them keep a typed unavailable backend.
+set(HOLOSCAN_RDMA_WITH_IBVERBS OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_path(HOLOSCAN_IBVERBS_INCLUDE_DIR NAMES infiniband/verbs.h)
+    if(HOLOSCAN_IBVERBS_INCLUDE_DIR)
+        set(HOLOSCAN_RDMA_WITH_IBVERBS ON)
+    endif()
+endif()
+add_library(rdma_readiness src/essential/rdma_readiness.cpp)
+if(HOLOSCAN_RDMA_WITH_IBVERBS)
+    target_sources(rdma_readiness PRIVATE src/essential/rdma_backend_verbs.cpp)
+    target_include_directories(rdma_readiness PRIVATE ${HOLOSCAN_IBVERBS_INCLUDE_DIR})
+    target_link_libraries(rdma_readiness PRIVATE ${CMAKE_DL_LIBS})
+else()
+    target_sources(rdma_readiness PRIVATE src/essential/rdma_backend_absent.cpp)
+endif()
+add_library(${HOLOSCAN_PACKAGE_NAME}::rdma_readiness ALIAS rdma_readiness)
+holoscan_configure_cxx20_target(rdma_readiness PUBLIC)
+target_include_directories(rdma_readiness PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_link_libraries(rdma_readiness PUBLIC ${HOLOSCAN_PACKAGE_NAME}::core)
+target_compile_definitions(rdma_readiness
+    PUBLIC $<$<NOT:$<BOOL:${BUILD_SHARED_LIBS}>>:HOLOSCAN_RDMA_READINESS_STATIC_DEFINE>)
+generate_export_header(rdma_readiness BASE_NAME HOLOSCAN_RDMA_READINESS
+    EXPORT_MACRO_NAME HOLOSCAN_RDMA_READINESS_EXPORT
+    STATIC_DEFINE HOLOSCAN_RDMA_READINESS_STATIC_DEFINE
+    EXPORT_FILE_NAME "${CMAKE_CURRENT_BINARY_DIR}/include/holoscan/holoscan_rdma_readiness_export.h")
+set_target_properties(rdma_readiness PROPERTIES CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN YES EXPORT_NAME rdma_readiness OUTPUT_NAME holoscan_rdma_readiness
+    POSITION_INDEPENDENT_CODE ON SOVERSION ${PROJECT_VERSION_MAJOR} VERSION ${PROJECT_VERSION})
+holoscan_configure_linux_shared_link(rdma_readiness)
+install(TARGETS rdma_readiness DESTINATION ${HOLOSCAN_INSTALL_LIB_DIR}
+    EXPORT ${HOLOSCAN_PACKAGE_NAME}-rdma-readiness-exports COMPONENT holoscan-rdma-readiness)
+install(EXPORT ${HOLOSCAN_PACKAGE_NAME}-rdma-readiness-exports
+    FILE ${HOLOSCAN_PACKAGE_NAME}-rdma-readiness-targets.cmake
+    NAMESPACE ${HOLOSCAN_PACKAGE_NAME}::
+    DESTINATION ${HOLOSCAN_INSTALL_LIB_DIR}/cmake/${HOLOSCAN_PACKAGE_NAME}
+    COMPONENT holoscan-rdma-readiness)
+install(FILES include/holoscan/essential/rdma_readiness.hpp
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan/essential COMPONENT holoscan-rdma-readiness)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/holoscan/holoscan_rdma_readiness_export.h"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan COMPONENT holoscan-rdma-readiness)
 
 add_subdirectory(schemas)
 list(APPEND HOLOSCAN_INSTALL_TARGETS holoscan_schema)
@@ -1041,7 +1150,8 @@ add_library(holoscan_compiler_private_objects OBJECT
     src/compiler/rate_plan_lowering.cpp
     src/compiler/tensor_byte_span_derivation.cpp
     src/compiler/tensor_byte_span_parameter_dependency.cpp
-    src/compiler/tensor_memory_kind_derivation.cpp
+    src/compiler/tensor_fact_preservation.cpp
+    src/compiler/tensor_fact_derivation.cpp
     src/compiler/physical_resource_lowering.cpp
     src/compiler/physical_topology_lowering.cpp
     src/compiler/process_local_channel_plan_validation.cpp
@@ -1145,6 +1255,7 @@ add_library(holoscan_runtime_private_objects OBJECT
     src/runtime/execution_lane.cpp
     src/runtime/executor.cpp
     src/runtime/lifecycle_control_state.cpp
+    src/runtime/lifecycle_restart_intents.cpp
     src/runtime/lifecycle_executor.cpp
     src/runtime/parameter_catalog_projection.cpp
     src/runtime/parameter_control_state.cpp
@@ -1155,11 +1266,14 @@ add_library(holoscan_runtime_private_objects OBJECT
     src/runtime/runtime_channel_ingress.cpp
     src/runtime/runtime_channel_materialization.cpp
     src/runtime/runtime_channel_output.cpp
+    src/runtime/runtime_channel_continuation.cpp
     src/runtime/runtime_channel_plan_binding.cpp
     src/runtime/runtime_channel_restart.cpp
     src/runtime/runtime_channel_storage.cpp
     src/runtime/runtime_clock_reconstruction.cpp
     src/runtime/runtime_cuda_graph_region_resources.cpp
+    src/runtime/runtime_cuda_condition.cpp
+    src/runtime/runtime_gpu_resident_graph.cu
     src/runtime/runtime_cuda_graph_tensor_resources.cpp
     src/runtime/runtime_materialization.cpp
     src/runtime/runtime_notification_source.cpp
@@ -1169,7 +1283,9 @@ add_library(holoscan_runtime_private_objects OBJECT
     src/runtime/runtime_partition_plan_validation.cpp
     src/runtime/runtime_rate_state.cpp
     src/runtime/runtime_cuda_context_placement.cpp
+    src/runtime/runtime_readiness_registry.cpp
     src/runtime/runtime_support_thread_placement.cpp
+    src/runtime/runtime_tensor_fact_state.cpp
     src/runtime/runtime_tensor_output_plan.cpp
     src/runtime/runtime_tensor_output_pool.cpp
     src/runtime/runtime_tensor_resource_materialization.cpp
@@ -1206,6 +1322,9 @@ target_compile_definitions(holoscan_runtime_private_objects
         $<$<NOT:$<BOOL:${BUILD_SHARED_LIBS}>>:HOLOSCAN_CORE_STATIC_DEFINE>
 )
 set_target_properties(holoscan_runtime_private_objects PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     POSITION_INDEPENDENT_CODE ON
     VISIBILITY_INLINES_HIDDEN YES
@@ -1227,6 +1346,7 @@ add_library(holoscan_core_private_archive STATIC EXCLUDE_FROM_ALL
 set_target_properties(holoscan_core_private_archive PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(holoscan_core_private_archive
     PRIVATE
+        ${CMAKE_DL_LIBS}
         holoscan::core
         holomq::holomq
         CUDA::cuda_driver
@@ -1545,18 +1665,17 @@ install(DIRECTORY "${holoscan_SOURCE_DIR}/include/holoscan/authoring"
     PATTERN "*.hpp"
 )
 
-# Python-dependent provider helpers, such as the constructor-handle capsule exchange. They require
-# <Python.h>, so they ship with the Python binding component rather than with Core: Core and C++-only
-# installations keep no Python dependency, and provider extensions must build against the same Core
-# as that binding anyway.
-if(HOLOSCAN_BUILD_PYTHON)
-    install(DIRECTORY "${holoscan_SOURCE_DIR}/include/holoscan/python"
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan
-        COMPONENT holoscan-python_libs
-        FILES_MATCHING
-        PATTERN "*.hpp"
-    )
-endif()
+# This capsule helper needs only Core and caller-supplied Python development headers.
+# Nanobind bridges belong to their Python components with the matched-build compatibility header.
+install(FILES "${holoscan_SOURCE_DIR}/include/holoscan/python/constructor_handle_capsule.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/holoscan/python"
+    COMPONENT holoscan-core)
+
+# Pure compile-test options do not depend on the optional native operator harness.
+install(FILES "${holoscan_SOURCE_DIR}/include/holoscan/testing/compile_options.hpp"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holoscan/testing
+    COMPONENT holoscan-core
+)
 
 # Public core headers (the expected<T, Error> error-handling API). Installed so consumers can use
 # holoscan::expected / Error / error_code_name against the installed SDK.
@@ -1644,6 +1763,9 @@ endif()
 if(HOLOSCAN_BUILD_CAMERA)
     include(cmake/external/HoloscanCameraDependency.cmake)
 endif()
+if(HOLOSCAN_BUILD_SENSOR_BRIDGE)
+    include(cmake/external/HoloscanSensorBridgeDependency.cmake)
+endif()
 
 # Install CMake scripts to download data from NGC so it can be reused by HoloHub
 install(FILES "${holoscan_SOURCE_DIR}/cmake/modules/HoloscanDownloadData.cmake"
@@ -1706,29 +1828,7 @@ libholoscan: Holoscan SDK C++ API
 # Defines the install export hook.
 set(holoscan_install_hook_code_string [=[
 include(CMakeFindDependencyMacro)
-find_dependency(CUDAToolkit)
 find_dependency(Threads)
-
-# CUDA ships the CCCL (and CUB/Thrust/libcudacxx) CMake package configs in a
-# layout-dependent location: the per-target directory (<target>/lib/cmake/cccl),
-# the toolkit root lib dir (<root>/lib64/cmake/cccl), or the detected library
-# dir. CMake does not auto-search lib64 when CMAKE_LIBRARY_ARCHITECTURE is set,
-# so prepend the cmake directory that actually contains cccl/ directly. This lets
-# installed consumers (and MatX's find_dependency(CCCL)) resolve CCCLConfig.cmake
-# regardless of the CUDA toolkit on-disk layout.
-foreach(_holoscan_cccl_cmake_dir
-    "${CUDAToolkit_TARGET_DIR}/lib/cmake"
-    "${CUDAToolkit_TARGET_DIR}/lib64/cmake"
-    "${CUDAToolkit_LIBRARY_DIR}/cmake"
-    "${CUDAToolkit_LIBRARY_ROOT}/lib64/cmake"
-    "${CUDAToolkit_LIBRARY_ROOT}/lib/cmake"
-    "/usr/local/cuda/lib64/cmake")
-  if(IS_DIRECTORY "${_holoscan_cccl_cmake_dir}/cccl"
-     AND NOT _holoscan_cccl_cmake_dir IN_LIST CMAKE_PREFIX_PATH)
-    list(PREPEND CMAKE_PREFIX_PATH "${_holoscan_cccl_cmake_dir}")
-  endif()
-endforeach()
-unset(_holoscan_cccl_cmake_dir)
 
 get_filename_component(_holoscan_install_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 if(NOT _holoscan_install_prefix IN_LIST CMAKE_PREFIX_PATH)
@@ -1772,7 +1872,7 @@ foreach(_holoscan_install_package IN LISTS _holoscan_install_packages)
     if(_holoscan_install_package IN_LIST _holoscan_private_install_packages)
         string(TOLOWER "${_holoscan_install_package}" _holoscan_private_package_dir)
         set(_holoscan_package_root
-            "\${PACKAGE_PREFIX_DIR}/${HOLOSCAN_THIRD_PARTY_INSTALL_LIB_DIR}/cmake/${_holoscan_private_package_dir}")
+            "\${CMAKE_CURRENT_LIST_DIR}/third_party/${_holoscan_private_package_dir}")
     else()
         set(_holoscan_package_root "\${CMAKE_CURRENT_LIST_DIR}/../../..")
     endif()

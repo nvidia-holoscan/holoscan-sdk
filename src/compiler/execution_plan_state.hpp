@@ -22,7 +22,7 @@
 #include "../core/plan_record_contracts.hpp"
 #include "../runtime/executable_factory_inventory.hpp"
 #include "parameter_generation_zero.hpp"
-#include "process_local_fanout_experiment.hpp"
+#include "process_local_delivery_controls.hpp"
 #include "process_plan_records.hpp"
 
 namespace holoscan::detail {
@@ -272,9 +272,10 @@ struct CUDAGraphCaptureEdgeRecord {
 /// Preserve the accepted trigger form for one CUDA Graph region member.
 ///
 /// This is a reduced scheduling-contract summary, not a copy of the member's complete Contract.
-/// A source without ingress may use OnClock, OnReadable, OnNotified, OnDoorbell, or OnSpin. Other
-/// members may use OnEach or normalized OnAnyInput on their sole expected input. Future
-/// multi-input support can extend this private record without changing the public SDK API.
+/// A source without ingress may use OnClock, OnReadable, OnNotified, OnDoorbell, OnSpin, or
+/// OnCondition. Other members may use authored/synthesized OnEach or authored OnAnyInput on their
+/// sole expected input.
+/// Future multi-input support can extend this private record without changing the public SDK API.
 /// Operator completion remains authoritative in the separate OperatorCompletionPlanRecord and is
 /// joined to an inputless capture source through the shared OperatorRef owner.
 struct CUDAGraphCaptureMemberContractRecord {
@@ -371,44 +372,91 @@ struct CUDAGraphExecutionRegionPlanRecord {
   std::optional<CUDAGraphCaptureEdgeRecord> ingress;
   std::optional<CUDAGraphCaptureEdgeRecord> egress;
   std::vector<CUDAGraphCaptureBufferPlanRecord> buffers;
+  bool gpu_resident{};
+  std::string gpu_resident_selection_reason;
 
   friend bool operator==(const CUDAGraphExecutionRegionPlanRecord&,
                          const CUDAGraphExecutionRegionPlanRecord&) = default;
 };
 
-/// Derive the process-local edge families authorized to bypass HoloMQ transport.
+/// The payload families the process-local delivery rules distinguish. Each rule below lists the
+/// families it accepts; they differ on purpose (a Python object has no transported form, blocking
+/// Tensor-backed payloads are not fanout members, and a transported leg is drop-oldest).
+enum class ProcessLocalPayloadFamily : std::uint8_t {
+  kOther,               ///< Any other payload: HoloMQ only.
+  kInline,              ///< Inline scalar or custom POD value.
+  kGeneratedSchema,     ///< Owning serialized generated schema.
+  kProcessLocalObject,  ///< Process-local Python object.
+  kTensor,              ///< Raw Tensor, descriptor-backed.
+  kDescriptorSchema,    ///< Descriptor-backed schema with Tensor fields.
+};
+
+/// Classify one payload identity by the family the process-local rules see.
+[[nodiscard]] inline ProcessLocalPayloadFamily process_local_payload_family(
+    const PayloadIdentityRecord& identity) noexcept {
+  switch (identity.payload_kind) {
+    case PayloadKind::kInlineTyped:
+      if (identity.kind == PayloadIdentityKind::kScalar ||
+          identity.kind == PayloadIdentityKind::kPod) {
+        return ProcessLocalPayloadFamily::kInline;
+      }
+      return is_py_object_payload_identity(identity)
+                 ? ProcessLocalPayloadFamily::kProcessLocalObject
+                 : ProcessLocalPayloadFamily::kOther;
+    case PayloadKind::kSerializedBytes:
+      return identity.kind == PayloadIdentityKind::kSchema
+                 ? ProcessLocalPayloadFamily::kGeneratedSchema
+                 : ProcessLocalPayloadFamily::kOther;
+    case PayloadKind::kDescriptorBacked:
+      if (identity.kind == PayloadIdentityKind::kTensor) {
+        return ProcessLocalPayloadFamily::kTensor;
+      }
+      return identity.kind == PayloadIdentityKind::kSchema
+                 ? ProcessLocalPayloadFamily::kDescriptorSchema
+                 : ProcessLocalPayloadFamily::kOther;
+    default:
+      return ProcessLocalPayloadFamily::kOther;
+  }
+}
+
+/// Whether an identity of `family` carries the description its family needs: the scalar, POD or
+/// schema record. A raw Tensor needs none. Rules that build a codec from the identity require it.
+[[nodiscard]] inline bool process_local_payload_described(
+    const PayloadIdentityRecord& identity, const ProcessLocalPayloadFamily family) noexcept {
+  switch (family) {
+    case ProcessLocalPayloadFamily::kInline:
+      return identity.kind == PayloadIdentityKind::kScalar ? identity.scalar.has_value()
+                                                           : identity.pod.has_value();
+    case ProcessLocalPayloadFamily::kGeneratedSchema:
+    case ProcessLocalPayloadFamily::kDescriptorSchema:
+    case ProcessLocalPayloadFamily::kProcessLocalObject:
+      return identity.schema.has_value();
+    case ProcessLocalPayloadFamily::kTensor:
+      return true;
+    case ProcessLocalPayloadFamily::kOther:
+      break;
+  }
+  return false;
+}
+
+/// Whether `family` is one of `families`.
+template <typename... Families>
+[[nodiscard]] constexpr bool process_local_payload_family_in(const ProcessLocalPayloadFamily family,
+                                                             const Families... families) noexcept {
+  return ((family == families) || ...);
+}
+
+/// Derive the process-local edge families authorized to bypass HoloMQ transport. A fanout-one
+/// edge delivers every family directly, including a process-local Python object.
 [[nodiscard]] inline ProcessLocalChannelDeliveryKind process_local_channel_delivery_kind(
     const PayloadEdgePlanRecord& edge) noexcept {
-  // REQ: CHAN-096
-  // REQ: CHAN-097
-  // REQ: CHAN-098
-  // REQ: CHAN-099
-  // REQ: CHAN-116
-  // REQ: CHAN-117
-  // REQ: CHAN-118
-  // REQ: CHAN-119
-  const bool direct_inline_payload =
-      edge.payload_identity.payload_kind == PayloadKind::kInlineTyped &&
-      (edge.payload_identity.kind == PayloadIdentityKind::kScalar ||
-       edge.payload_identity.kind == PayloadIdentityKind::kPod);
-  const bool direct_generated_schema =
-      edge.payload_identity.payload_kind == PayloadKind::kSerializedBytes &&
-      edge.payload_identity.kind == PayloadIdentityKind::kSchema;
-  const bool direct_process_local_object =
-      edge.payload_identity.payload_kind == PayloadKind::kInlineTyped &&
-      is_py_object_payload_identity(edge.payload_identity);
-  const bool direct_tensor = edge.payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
-                             edge.payload_identity.kind == PayloadIdentityKind::kTensor;
-  const bool direct_descriptor_tensor_schema =
-      edge.payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
-      edge.payload_identity.kind == PayloadIdentityKind::kSchema;
   const bool supported_direct_queue_policy =
       edge.queue_policy == QueuePolicy::kBlocking || edge.queue_policy == QueuePolicy::kDropOldest;
   return edge.disposition == PlanDisposition::kAccepted &&
                  edge.locality == ChannelLocalityKind::kProcessLocal && edge.fanout == 1U &&
                  supported_direct_queue_policy &&
-                 (direct_inline_payload || direct_generated_schema || direct_tensor ||
-                  direct_descriptor_tensor_schema || direct_process_local_object)
+                 process_local_payload_family(edge.payload_identity) !=
+                     ProcessLocalPayloadFamily::kOther
              ? ProcessLocalChannelDeliveryKind::kDirectRetained
              : ProcessLocalChannelDeliveryKind::kHoloMQ;
 }
@@ -424,23 +472,15 @@ struct CUDAGraphExecutionRegionPlanRecord {
 /// publication. Every recipient of a process-local object retains the same object.
 [[nodiscard]] inline bool process_local_direct_fanout_member(
     const PayloadEdgePlanRecord& edge) noexcept {
-  const bool inline_payload = edge.payload_identity.payload_kind == PayloadKind::kInlineTyped &&
-                              (edge.payload_identity.kind == PayloadIdentityKind::kScalar ||
-                               edge.payload_identity.kind == PayloadIdentityKind::kPod);
-  const bool generated_schema =
-      edge.payload_identity.payload_kind == PayloadKind::kSerializedBytes &&
-      edge.payload_identity.kind == PayloadIdentityKind::kSchema;
-  const bool process_local_object =
-      edge.payload_identity.payload_kind == PayloadKind::kInlineTyped &&
-      is_py_object_payload_identity(edge.payload_identity);
-  const bool tensor_backed = edge.payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
-                             (edge.payload_identity.kind == PayloadIdentityKind::kTensor ||
-                              edge.payload_identity.kind == PayloadIdentityKind::kSchema);
+  using enum ProcessLocalPayloadFamily;
+  const ProcessLocalPayloadFamily family = process_local_payload_family(edge.payload_identity);
   const bool drop_oldest_member =
       edge.queue_policy == QueuePolicy::kDropOldest &&
-      (inline_payload || generated_schema || process_local_object || tensor_backed);
-  const bool blocking_member = edge.queue_policy == QueuePolicy::kBlocking &&
-                               (inline_payload || generated_schema || process_local_object);
+      process_local_payload_family_in(
+          family, kInline, kGeneratedSchema, kProcessLocalObject, kTensor, kDescriptorSchema);
+  const bool blocking_member =
+      edge.queue_policy == QueuePolicy::kBlocking &&
+      process_local_payload_family_in(family, kInline, kGeneratedSchema, kProcessLocalObject);
   return edge.disposition == PlanDisposition::kAccepted &&
          edge.locality == ChannelLocalityKind::kProcessLocal && !edge.tensor_projection &&
          (drop_oldest_member || blocking_member);
@@ -455,18 +495,14 @@ struct CUDAGraphExecutionRegionPlanRecord {
 /// Tensor-backed leg shares the publication's backing with the direct recipients, or a copy for an
 /// export or a foreign descriptor field.
 [[nodiscard]] inline bool mixed_locality_fanout_leg(const PayloadEdgePlanRecord& edge) noexcept {
-  const bool inline_payload = edge.payload_identity.payload_kind == PayloadKind::kInlineTyped &&
-                              (edge.payload_identity.kind == PayloadIdentityKind::kScalar ||
-                               edge.payload_identity.kind == PayloadIdentityKind::kPod);
-  const bool generated_schema =
-      edge.payload_identity.payload_kind == PayloadKind::kSerializedBytes &&
-      edge.payload_identity.kind == PayloadIdentityKind::kSchema;
-  const bool tensor_backed = edge.payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
-                             (edge.payload_identity.kind == PayloadIdentityKind::kTensor ||
-                              edge.payload_identity.kind == PayloadIdentityKind::kSchema);
+  using enum ProcessLocalPayloadFamily;
   return edge.disposition == PlanDisposition::kAccepted && !edge.tensor_projection &&
          edge.queue_policy == QueuePolicy::kDropOldest &&
-         (inline_payload || generated_schema || tensor_backed);
+         process_local_payload_family_in(process_local_payload_family(edge.payload_identity),
+                                         kInline,
+                                         kGeneratedSchema,
+                                         kTensor,
+                                         kDescriptorSchema);
 }
 
 /// Return the source output ports whose fanout family may use direct retention.
@@ -554,6 +590,22 @@ template <typename Edges, typename EdgeOf, typename IsRemote>
          edge.queue_policy == QueuePolicy::kDropOldest;
 }
 
+/// Whether a restart target record grants restart authority of its own: self restart, external
+/// control or a parameter origin. Another operator's restart request is a separate permission
+/// record and sets none of these.
+[[nodiscard]] inline bool restart_target_self_authority(
+    const LifecycleRestartTargetPlanRecord& target) noexcept {
+  return target.self_allowed || target.external_control_allowed || target.parameter_origin_allowed;
+}
+
+/// Whether a restart target can be restarted: admitted, including by a cross-operator permission
+/// alone, or holding authority of its own.
+[[nodiscard]] inline bool restart_target_restartable(
+    const LifecycleRestartTargetPlanRecord& target) noexcept {
+  return target.disposition == LifecycleRestartTargetDisposition::kAdmitted ||
+         restart_target_self_authority(target);
+}
+
 /// Return whether `owner` can be restarted, and so reconstructed while its services run: it has an
 /// admitted restart target or restart authority of its own, or it belongs to the closure of an
 /// admitted target, which reconstructs its dependents with it. Delivery inside emit() does not yet
@@ -569,10 +621,7 @@ template <typename Edges, typename EdgeOf, typename IsRemote>
     });
   };
   const bool own_authority = std::any_of(targets.begin(), targets.end(), [&](const auto& target) {
-    return target.target.id == owner.value &&
-           (target.disposition == LifecycleRestartTargetDisposition::kAdmitted ||
-            target.self_allowed || target.external_control_allowed ||
-            target.parameter_origin_allowed);
+    return target.target.id == owner.value && restart_target_restartable(target);
   });
   return own_authority || std::any_of(closures.begin(), closures.end(), [&](const auto& closure) {
            return admitted(closure.target) &&
@@ -582,20 +631,19 @@ template <typename Edges, typename EdgeOf, typename IsRemote>
          });
 }
 
-/// Which process-local HoloMQ services a plan delivers inside the producer's emit().
-enum class ProcessLocalEmitAdmissionScope : std::uint8_t {
-  /// Every HoloMQ service keeps event wake or the post-compute cut.
-  kNone,
-  /// Inline and serialized-schema payloads, either queue policy, and drop-oldest host-memory Tensor
-  /// and descriptor payloads (default).
-  kInlinePayloads,
-  /// Also blocking and device Tensor and descriptor payloads (private experiment).
-  kAllSupported,
-};
+/// Return whether either endpoint owner of a process-local edge can be restarted. An invalid owner,
+/// for an unresolved port, never can.
+[[nodiscard]] inline bool process_local_edge_restartable(
+    const std::span<const LifecycleRestartTargetPlanRecord> targets,
+    const std::span<const LifecycleRestartClosurePlanRecord> closures, const VertexId source_owner,
+    const VertexId target_owner) noexcept {
+  return process_local_emit_admission_restart_owner(targets, closures, source_owner) ||
+         process_local_emit_admission_restart_owner(targets, closures, target_owner);
+}
 
 /// Facts about the members of one process-local HoloMQ service that decide whether delivery inside
 /// emit() serves it. Lowering and plan validation accumulate them the same way; the scope comes
-/// from process_local_emit_admission_scope() on the plan state.
+/// from the plan state's ProcessLocalDeliveryControls::emit_admission_scope().
 struct ProcessLocalEmitAdmissionFacts {
   bool members_classified{true};  ///< Every member is suppressed or split across partitions.
   bool split_member{};            ///< At least one member runs in another partition.
@@ -685,11 +733,6 @@ struct ProcessLocalEmitAdmissionFacts {
 /// eligible source cut materializes its contribution to a multi-input target before the next
 /// temporal candidate freeze. Temporal and lifecycle records are intentionally absent because
 /// selectors consume typed readiness only after that cut.
-/// The source-private split-cut experiment relaxes partition equality for the members that
-/// process_local_emit_admission_supports_member() accepts. Its plan validator admits families
-/// stage by stage, and admission and
-/// Runtime reconstruction separately validate its complete process inventory; production
-/// compilation never enables that override.
 // This ordered classifier preserves one stable reason precedence across every eligibility fact;
 // splitting the decisions would obscure that diagnostic contract.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -697,23 +740,15 @@ struct ProcessLocalEmitAdmissionFacts {
     const PayloadEdgePlanRecord& edge, const ProcessLocalChannelDeliveryKind delivery_kind,
     const std::uint32_t service_max_subscribers,
     const std::span<const ExecutionPartitionRecord> execution_partitions,
-    const VertexId source_owner, const VertexId target_owner,
-    const bool experimental_split_cut = false) noexcept {
-  const bool inline_value = edge.payload_identity.payload_kind == PayloadKind::kInlineTyped &&
-                            ((edge.payload_identity.kind == PayloadIdentityKind::kScalar &&
-                              edge.payload_identity.scalar.has_value()) ||
-                             (edge.payload_identity.kind == PayloadIdentityKind::kPod &&
-                              edge.payload_identity.pod.has_value()));
-  const bool generated_schema =
-      edge.payload_identity.payload_kind == PayloadKind::kSerializedBytes &&
-      edge.payload_identity.kind == PayloadIdentityKind::kSchema &&
-      edge.payload_identity.schema.has_value();
-  const bool raw_tensor = edge.payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
-                          edge.payload_identity.kind == PayloadIdentityKind::kTensor;
-  const bool descriptor_tensor_schema =
-      edge.payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
-      edge.payload_identity.kind == PayloadIdentityKind::kSchema &&
-      edge.payload_identity.schema.has_value();
+    const VertexId source_owner, const VertexId target_owner) noexcept {
+  using enum ProcessLocalPayloadFamily;
+  const ProcessLocalPayloadFamily family = process_local_payload_family(edge.payload_identity);
+  // HoloMQ carries every family but a process-local Python object; its codec needs the family's
+  // description.
+  const bool supported_payload =
+      process_local_payload_family_in(
+          family, kInline, kGeneratedSchema, kTensor, kDescriptorSchema) &&
+      process_local_payload_described(edge.payload_identity, family);
   if (delivery_kind != ProcessLocalChannelDeliveryKind::kHoloMQ) {
     return ProcessLocalHoloMQEventWakeReason::kNotHoloMQ;
   }
@@ -726,7 +761,7 @@ struct ProcessLocalEmitAdmissionFacts {
   if (service_max_subscribers == 0U) {
     return ProcessLocalHoloMQEventWakeReason::kEmptyService;
   }
-  if (!inline_value && !generated_schema && !raw_tensor && !descriptor_tensor_schema) {
+  if (!supported_payload) {
     return ProcessLocalHoloMQEventWakeReason::kUnsupportedPayloadContract;
   }
   if (!source_owner || !target_owner) {
@@ -762,8 +797,7 @@ struct ProcessLocalEmitAdmissionFacts {
   if (!source_partition || !target_partition) {
     return ProcessLocalHoloMQEventWakeReason::kPartitionAmbiguity;
   }
-  return source_partition == target_partition ||
-                 (experimental_split_cut && process_local_emit_admission_supports_member(edge))
+  return source_partition == target_partition
              ? ProcessLocalHoloMQEventWakeReason::kSuppressed
              : ProcessLocalHoloMQEventWakeReason::kSplitExecutionPartition;
 }
@@ -1121,10 +1155,9 @@ struct ExecutionPlanState {
   std::vector<ProcessLocalChannelPublisherPlanRecord>
       process_local_channel_publishers;  ///< Internal publisher-local requests.
   std::vector<ProcessLocalChannelSubscriberPlanRecord>
-      process_local_channel_subscribers;         ///< Internal edge-local subscriber requests.
-  bool force_process_local_holomq_event_wake{};  ///< Source-private exact A/B control.
-  bool force_process_local_pump_delivery{};      ///< Source-private A/B control: no emit admission.
-  ProcessLocalFanoutExperiment fanout_experiment{ProcessLocalFanoutExperiment::kDisabled};
+      process_local_channel_subscribers;  ///< Internal edge-local subscriber requests.
+  /// Source-private delivery controls this plan was lowered with; compile() uses the defaults.
+  ProcessLocalDeliveryControls process_local_delivery{};
   std::vector<CrossProcessChannelServicePlanRecord>
       cross_process_channel_services;  ///< Per-edge cross-process service contracts.
   std::vector<CrossProcessChannelPublisherPlanRecord>
@@ -1139,6 +1172,12 @@ struct ExecutionPlanState {
       tensor_byte_span_derivations;  ///< Compile-evaluated Tensor slot-capacity evidence.
   std::vector<TensorMemoryKindDerivationPlanRecord>
       tensor_memory_kind_derivations;  ///< Compile-evaluated Tensor memory-kind evidence.
+  std::vector<TensorDtypeDerivationPlanRecord>
+      tensor_dtype_derivations;  ///< Compile-evaluated Tensor element-type evidence.
+  std::vector<PortContractObligationPlanRecord>
+      port_contract_obligations;  ///< Connections proved at a lifecycle barrier.
+  std::vector<PortContractDerivationPlanRecord>
+      port_contract_derivations;  ///< Preserving outputs derived at a lifecycle barrier.
   std::vector<TensorFieldAllocationPlanRecord>
       tensor_field_allocations;  ///< Allocations ordered canonically by (output, field_id).
   std::vector<TensorInterfacePoolPlanRecord>
@@ -1188,7 +1227,8 @@ struct ExecutionPlanState {
   std::vector<ReadinessPlanRecord> readiness;  ///< Logical source admission records.
   std::vector<OperatorCompletionPlanRecord>
       operator_completion_rules;  ///< Operator-owned natural completion policies.
-  std::vector<TemporalTriggerPlanRecord> temporal_triggers;      ///< Total temporal triggers.
+  std::vector<OperatorContinuationPlanRecord> operator_continuations;  ///< Explicit opt-in only.
+  std::vector<TemporalTriggerPlanRecord> temporal_triggers;            ///< Total temporal triggers.
   std::vector<AlignedTriggerPlanRecord> aligned_triggers;        ///< Oldest-head aligned joins.
   std::vector<ClockTriggerPlanRecord> clock_triggers;            ///< Fixed-phase clock schedules.
   std::vector<MaxStartDelayPlanRecord> max_start_delays;         ///< Latest-start policies.
@@ -1231,6 +1271,14 @@ struct ExecutionPlanState {
   // serializer, digest, and diagnostic. Runtime replays these factories against
   // `graph` before user lifecycle after the source Graph has been destroyed.
   ExecutableFactoryInventory executable_factories;
+
+  struct ResolvedTensorFieldContract {
+    PortId port;
+    TensorFieldConfigurationRecord field;
+  };
+  // Executable copies of field contracts after immutable Parameter derivation. Their authoring
+  // declarations and resolved values are already part of the canonical graph and plan records.
+  std::vector<ResolvedTensorFieldContract> resolved_tensor_field_contracts;
 
   // A private plan-owned observability binding lets blocking and asynchronous
   // entry points publish the same terminal structural sequence. It is omitted
@@ -1324,20 +1372,5 @@ class ExecutionPlanAccess {
     return plan.state_;
   }
 };
-
-/// Return which process-local HoloMQ services this plan delivers inside the producer's emit().
-/// compile() admits inline and serialized-schema payloads by default; the emit-recipients
-/// experiment also admits blocking descriptor payloads. The source-private pump-delivery A/B
-/// control, a forced event wake, and the post-compute-cut experiment admit none.
-[[nodiscard]] inline ProcessLocalEmitAdmissionScope process_local_emit_admission_scope(
-    const ExecutionPlanState& state) noexcept {
-  if (state.force_process_local_pump_delivery || state.force_process_local_holomq_event_wake ||
-      state.fanout_experiment == ProcessLocalFanoutExperiment::kPostComputeCut) {
-    return ProcessLocalEmitAdmissionScope::kNone;
-  }
-  return state.fanout_experiment == ProcessLocalFanoutExperiment::kEmitRecipients
-             ? ProcessLocalEmitAdmissionScope::kAllSupported
-             : ProcessLocalEmitAdmissionScope::kInlinePayloads;
-}
 
 }  // namespace holoscan::detail

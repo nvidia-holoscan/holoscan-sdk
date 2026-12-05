@@ -392,9 +392,161 @@ TEST(DiagnosticFormat, OwnsAndRendersCallbackCauseWithoutGraph) {
   EXPECT_NE(report.find("kStart"), std::string::npos);
   EXPECT_NE(report.find("kStartupForward"), std::string::npos);
   EXPECT_NE(report.find("kInvalidArgument: RGB unsupported; requires RGBA"), std::string::npos);
-  EXPECT_EQ(report.find('\n'), std::string::npos);
+  EXPECT_NE(report.find("\ncause=\n  "), std::string::npos);
   EXPECT_EQ(report.find('\x1b'), std::string::npos);
   EXPECT_NE(report.find("backend detail"), std::string::npos);
+}
+
+// REQ: EXPECTED-030
+TEST(DiagnosticFormat, WrapsCauseValuesWithoutInterpretingEscapedFieldsOrBreakingTokens) {
+  const std::string token = std::string(120U, 'x') + "\xc3\xa9";
+  const Diagnostic diagnostic{
+      .token = "RUNTIME_OPERATOR_CALLBACK_FAILED",
+      .detail = DiagnosticDetail{.error = Error{ErrorCode::kFailure,
+                                                "backend " + token +
+                                                    " detail\nremedy=untrusted\033[31m"}},
+  };
+  const auto report = format_diagnostic(diagnostic, ExecutionGraphView{});
+  EXPECT_NE(report.find("\ncause=\n  kFailure: backend\n  "), std::string::npos);
+  EXPECT_NE(report.find(token), std::string::npos);
+  EXPECT_NE(report.find("detail\\x0aremedy=untrusted\\x1b[31m"), std::string::npos);
+  EXPECT_EQ(report.find("\nremedy="), std::string::npos);
+  EXPECT_EQ(report.find('\033'), std::string::npos);
+}
+
+// REQ: EXPECTED-034
+TEST(DiagnosticFormat, BackpressureRetainsNamedOutputAndGivesOwnershipSafeRemedies) {
+  Diagnostic diagnostic{
+      .token = "RUNTIME_OPERATOR_CALLBACK_FAILED",
+      .detail =
+          DiagnosticDetail{
+              .operation = DiagnosticOperation::kCompute,
+              .error = Error{ErrorCode::kBackpressured},
+              .operator_path = "pipeline/source",
+              .port_name = "out",
+          },
+  };
+  const auto report = format_diagnostic(diagnostic, ExecutionGraphView{});
+  EXPECT_NE(report.find("pipeline/source"), std::string::npos);
+  EXPECT_NE(report.find("port_name=out"), std::string::npos);
+  EXPECT_NE(report.find("\ncause=\n  kBackpressured"), std::string::npos);
+  EXPECT_NE(report.find("queue_depth"), std::string::npos);
+  EXPECT_NE(report.find("inspect_resolved_defaults(plan)"), std::string::npos);
+  EXPECT_NE(report.find("\nremedy=\n  if this error came from output publication:\n  - inspect"),
+            std::string::npos);
+  EXPECT_NE(report.find("\n    inspect_resolved_defaults(plan)"), std::string::npos);
+  EXPECT_NE(report.find("\ndo_not=\n  - spin inside compute()"), std::string::npos);
+  EXPECT_EQ(report.find("replay compute"), std::string::npos);
+  EXPECT_NE(report.find("reuse a consumed output loan"), std::string::npos);
+  diagnostic.detail->error = Error{ErrorCode::kFailure};
+  EXPECT_EQ(format_diagnostic(diagnostic, ExecutionGraphView{}).find("remedy="), std::string::npos);
+  diagnostic.detail->causes = {Error{ErrorCode::kBackpressured}};
+  EXPECT_NE(format_diagnostic(diagnostic, ExecutionGraphView{}).find("remedy="), std::string::npos);
+  // Hidden causes must not produce advice whose evidence is absent from the rendered report.
+  diagnostic.detail->causes = {Error{ErrorCode::kFailure},
+                               Error{ErrorCode::kFailure},
+                               Error{ErrorCode::kFailure},
+                               Error{ErrorCode::kBackpressured}};
+  EXPECT_EQ(format_diagnostic(diagnostic, ExecutionGraphView{}).find("remedy="), std::string::npos);
+}
+
+// REQ: EXPECTED-035
+TEST(DiagnosticFormat, RemoteContractAdviceAppearsOnceForWarnAndReject) {
+  // Key setup: remote evidence can use setup promises, but never process-local Discover facts.
+  for (const auto* token : {"PORT_CONTRACT_UNRESOLVED", "PORT_CONTRACT_RELAXED"}) {
+    const Diagnostic diagnostic{
+        .token = token,
+        .detail = DiagnosticDetail{.operation = DiagnosticOperation::kCompile,
+                                   .error = Error{ErrorCode::kIncompatible},
+                                   .setup_evidence_only = true},
+    };
+    const auto report = format_diagnostic(diagnostic, ExecutionGraphView{});
+    const std::string_view advice = "facts bound at Discover are not available to another process";
+    // Key assertion: this is one remedy, with no duplicate sentence in the cause.
+    const auto position = report.find(advice);
+    ASSERT_NE(position, std::string::npos) << report;
+    EXPECT_EQ(report.find(advice, position + advice.size()), std::string::npos) << report;
+    EXPECT_NE(report.find("remedy=\n  " + std::string{advice}), std::string::npos) << report;
+  }
+}
+
+// REQ: EXPECTED-035
+TEST(DiagnosticFormat, PortContractDiagnosticsNameTheDeclarationThatSettlesThem) {
+  Diagnostic diagnostic{
+      .token = "PORT_CONTRACT_UNRESOLVED",
+      .detail = DiagnosticDetail{.operation = DiagnosticOperation::kCompile,
+                                 .error = Error{ErrorCode::kIncompatible}},
+  };
+  const auto compile_time = format_diagnostic(diagnostic, ExecutionGraphView{});
+  EXPECT_NE(compile_time.find("remedy=\n  - state the missing facts on the producer"),
+            std::string::npos)
+      << compile_time;
+  EXPECT_NE(compile_time.find("graph.configure()"), std::string::npos) << compile_time;
+  EXPECT_NE(compile_time.find("do_not=\n  - relax a missing-evidence policy"), std::string::npos)
+      << compile_time;
+
+  // At a lifecycle barrier the operator itself failed to bind what it declared.
+  diagnostic.detail->operation = DiagnosticOperation::kLifecycle;
+  diagnostic.detail->stage = LifecycleStage::kDiscover;
+  const auto discover = format_diagnostic(diagnostic, ExecutionGraphView{});
+  EXPECT_NE(discover.find("remedy=\n  - bind every fact the port declares"), std::string::npos)
+      << discover;
+  EXPECT_EQ(discover.find("do_not="), std::string::npos) << discover;
+
+  diagnostic.token = "PORT_CONTRACT_RELAXED";
+  EXPECT_NE(format_diagnostic(diagnostic, ExecutionGraphView{})
+                .find("until then each delivery is checked"),
+            std::string::npos);
+  diagnostic.token = "PORT_CONTRACT_BINDING_MISMATCH";
+  EXPECT_NE(format_diagnostic(diagnostic, ExecutionGraphView{})
+                .find("remedy=\n  - bind facts the consumer accepts"),
+            std::string::npos);
+}
+
+// REQ: EXPECTED-034
+TEST(DiagnosticFormat, NonPublicationBackpressureOmitsPublicationAdvice) {
+  for (const auto operation : {DiagnosticOperation::kUnknown, DiagnosticOperation::kRuntime}) {
+    const Diagnostic diagnostic{
+        .token = "ENDPOINT_CLOCK_HEALTH_INGRESS_FULL",
+        .detail = DiagnosticDetail{.operation = operation,
+                                   .error = Error{ErrorCode::kBackpressured,
+                                                  "ENDPOINT_CLOCK_HEALTH_INGRESS_FULL"}},
+    };
+    const auto text = format_diagnostic(diagnostic, ExecutionGraphView{});
+    EXPECT_NE(text.find("ENDPOINT_CLOCK_HEALTH_INGRESS_FULL"), std::string::npos);
+    EXPECT_EQ(text.find("remedy="), std::string::npos);
+    EXPECT_EQ(text.find("do_not="), std::string::npos);
+  }
+  const Diagnostic custom{
+      .token = "RUNTIME_OPERATOR_CALLBACK_FAILED",
+      .detail = DiagnosticDetail{.operation = DiagnosticOperation::kCompute,
+                                 .error = Error{ErrorCode::kBackpressured, "custom capacity"}},
+  };
+  EXPECT_NE(format_diagnostic(custom, ExecutionGraphView{})
+                .find("if this error came from output publication"),
+            std::string::npos);
+}
+
+// REQ: EXPECTED-034
+TEST(DiagnosticFormat, BackpressureOffersOutputCandidatesWithoutInventingAttribution) {
+  Graph graph{"pressure-candidates"};
+  (void)graph.op<DiagnosticFormatSource>("producer", "frames");
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto port = plan.graph().ports().front();
+  Diagnostic diagnostic{
+      .token = "RUNTIME_OPERATOR_CALLBACK_FAILED",
+      .source = {.vertex = port.owner},
+      .detail = DiagnosticDetail{.operation = DiagnosticOperation::kCompute,
+                                 .error = Error{ErrorCode::kBackpressured}},
+  };
+  const auto candidate = format_diagnostic(diagnostic, plan.graph());
+  EXPECT_NE(candidate.find("candidate_output=producer.frames"), std::string::npos);
+  EXPECT_EQ(candidate.find("port_name="), std::string::npos);
+  diagnostic.source.port = PortId{port.id.value};
+  const auto attributed = format_diagnostic(diagnostic, plan.graph());
+  EXPECT_NE(attributed.find("port_name=frames"), std::string::npos);
+  EXPECT_EQ(attributed.find("candidate_output="), std::string::npos);
 }
 
 TEST(DiagnosticFormat, RendersTeardownContextWithoutInventingACause) {
@@ -430,13 +582,14 @@ TEST(DiagnosticFormat, KeepsOriginalIndicesVisibleWhenErrorsPrecedeWarnings) {
                                             .primary_diagnostic_index = 1U}},
   };
   const auto report = format_diagnostics(diagnostics, ExecutionGraphView{});
-  const auto first_end = report.find('\n');
-  ASSERT_NE(first_end, std::string::npos);
-  const auto second_end = report.find('\n', first_end + 1U);
-  ASSERT_NE(second_end, std::string::npos);
-  const auto primary = report.substr(0U, first_end);
-  const auto cleanup = report.substr(first_end + 1U, second_end - first_end - 1U);
-  const auto warning = report.substr(second_end + 1U);
+  const auto cleanup_begin = report.find("\nerror CLEANUP");
+  const auto warning_begin = report.find("\nwarning WARNING");
+  ASSERT_NE(cleanup_begin, std::string::npos);
+  ASSERT_NE(warning_begin, std::string::npos);
+  ASSERT_LT(cleanup_begin, warning_begin);
+  const auto primary = report.substr(0U, cleanup_begin);
+  const auto cleanup = report.substr(cleanup_begin + 1U, warning_begin - cleanup_begin - 1U);
+  const auto warning = report.substr(warning_begin + 1U);
   EXPECT_TRUE(primary.starts_with("error PRIMARY"));
   EXPECT_NE(primary.find("diagnostic_index=1"), std::string::npos);
   EXPECT_NE(cleanup.find("primary_diagnostic_index=1"), std::string::npos);

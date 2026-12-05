@@ -18,7 +18,11 @@
 
 #include <gtest/gtest.h>
 
+#include <holoscan/core/compile.hpp>
+#include <holoscan/core/condition.hpp>
 #include <holoscan/core/diagnostic.hpp>
+#include <holoscan/core/domain/tensor.hpp>
+#include <holoscan/time/realtime_clock.hpp>
 #include <holoscan/time/synthetic_clock.hpp>
 
 #include "compiler/compile_internal.hpp"
@@ -45,6 +49,94 @@ namespace {
 using namespace std::chrono_literals;
 
 using namespace test::run_session;
+
+class ContinuationReplaySource final : public Operator<> {
+ public:
+  static inline unsigned mode{};
+  NotificationSource notification;
+
+  void setup(OperatorSpec& spec) override {
+    spec.notification_source(notification, "notification").capacity(1U);
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnNotified{notification});
+    if (mode != 0U) {
+      result.allow_continuation();
+    }
+    if (mode == 2U) {
+      result.seed_on_run_start();
+    }
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+void replay_first_kernel(CUDAConditionResult* result) {
+  result->ready = 0U;
+}
+void replay_second_kernel(CUDAConditionResult* result) {
+  result->ready = 1U;
+}
+constexpr std::array<std::int64_t, 1U> kReplayShape{1};
+constexpr TensorRepresentation kReplayCUDA{.memory_kind = MemoryKind::kCudaDevice,
+                                           .dtype = DLDataType{kDLUInt, 32U, 1U},
+                                           .rank = 1U,
+                                           .strides = TensorStridePolicy::kContiguousOnly};
+class CUDAConditionReplaySource final : public Operator<> {
+ public:
+  static inline bool alternate{};
+  Output<Tensor> output;
+  void setup(OperatorSpec& spec) override {
+    spec.output(output, "output")
+        .max_emits_per_compute(1U)
+        .produces_tensor(TensorOutputSpec{.representation = kReplayCUDA,
+                                          .bounds = tensor_bounds(kReplayShape),
+                                          .storage = TensorOutputStorage::kRuntimePool});
+  }
+  Contract contract() const override {
+    return Contract{}.trigger(OnCondition{
+        condition("ready",
+                  bind_condition(alternate ? &replay_second_kernel : &replay_first_kernel),
+                  ConditionOptions{.poll_period = 1ms}),
+        ConditionFiring::kLevelTriggered});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+class CUDAConditionReplaySink final : public Operator<> {
+ public:
+  Input<Tensor> input;
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .queue_depth(1U)
+        .expects_tensor(TensorInputSpec{.representation = kReplayCUDA});
+  }
+  Contract contract() const override { return Contract{}.trigger(OnEach{input}); }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+// REQ: RUNTIME-110
+TEST(RunSessionTest, RejectsChangedCUDAKernelIdentityBeforeNativeReadinessPreparation) {
+  struct Reset {
+    ~Reset() { CUDAConditionReplaySource::alternate = false; }
+  } reset;
+  CUDAConditionReplaySource::alternate = false;
+  Graph graph{"cuda-kernel-identity-replay"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  auto source = graph.op<CUDAConditionReplaySource>("source");
+  auto sink = graph.op<CUDAConditionReplaySink>("sink");
+  graph.add_flow(source->output, sink->input, {.queue_depth = 1U});
+  CompileOptions options;
+  options.deployment.bind_tensor_output_device({"source", "output", DeviceId{0}});
+  auto plan = compile(graph, options);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto state = detail::ExecutionPlanAccess::retain(plan);
+  ASSERT_TRUE(detail::GraphExec::reconstruct(state, RunGenerationId{17U}));
+  CUDAConditionReplaySource::alternate = true;
+  const auto replayed = detail::GraphExec::reconstruct(state, RunGenerationId{18U});
+  ASSERT_FALSE(replayed);
+  EXPECT_EQ(replayed.error().message, "RUNTIME_OPERATOR_REPLAY_MISMATCH");
+}
 
 class OptionalLifecycleReplayProbe final : public Operator<> {
  public:
@@ -127,6 +219,8 @@ class GraphExecIndexRelayOperator final : public Operator<> {
 // REQ: RUNTIME-007
 // REQ: RUNTIME-013
 // REQ: RUNTIME-080
+// REQ: RUNTIME-102
+// REQ: RUNTIME-103
 TEST(RunSessionTest, RejectsStrayDeadlineInventoryInOperatorFreePlan) {
   Graph graph;
   const ExecutionPlan baseline = compile(graph);
@@ -715,6 +809,45 @@ TEST(RunSessionTest, ReconstructsClockDrivenOperatorsWithConnectedInputs) {
   }
 }
 
+// REQ: RUNTIME-027
+// REQ: RUNTIME-113
+TEST(RunSessionTest, ContinuationReplayMismatchFingerprintsDistinguishPolicyFlags) {
+  struct Reset {
+    ~Reset() { ContinuationReplaySource::mode = 0U; }
+  } reset;
+  for (const unsigned baseline_mode : {0U, 2U}) {
+    SCOPED_TRACE(baseline_mode);
+    ContinuationReplaySource::mode = baseline_mode;
+    Graph graph{"continuation-replay-fingerprints"};
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    graph.op<ContinuationReplaySource>("source");
+    const auto baseline = compile(graph);
+    ASSERT_TRUE(baseline.ok()) << baseline.json();
+
+    const auto mismatch_for = [&](unsigned mode) {
+      ContinuationReplaySource::mode = mode;
+      detail::RuntimeReplayMismatchDetail mismatch;
+      const auto reconstructed = detail::GraphExec::reconstruct(
+          detail::ExecutionPlanAccess::retain(baseline), RunGenerationId{19U}, {}, &mismatch);
+      EXPECT_FALSE(reconstructed);
+      if (!reconstructed) {
+        EXPECT_EQ(reconstructed.error().message, "RUNTIME_OPERATOR_REPLAY_MISMATCH");
+      }
+      EXPECT_TRUE(mismatch.present);
+      EXPECT_EQ(mismatch.category, detail::RuntimeReplayMismatchCategory::kTemporalContract);
+      return mismatch;
+    };
+    // With one frozen plan, vary just the seed flag or just the continuation opt-in flag.
+    const auto opted_in = mismatch_for(1U);
+    const auto alternate = mismatch_for(baseline_mode == 0U ? 2U : 0U);
+    const auto repeated = mismatch_for(1U);
+    EXPECT_EQ(opted_in.expected, alternate.expected);
+    EXPECT_EQ(opted_in.expected, repeated.expected);
+    EXPECT_NE(opted_in.observed, alternate.observed);
+    EXPECT_EQ(opted_in.observed, repeated.observed);
+  }
+}
+
 // REQ: RUNTIME-002
 // REQ: RUNTIME-004
 // REQ: RUNTIME-016
@@ -856,6 +989,54 @@ TEST(RunSessionTest, RejectsEveryPackageMismatchBeforeOperatorReconstruction) {
     EXPECT_EQ(test::RuntimeProbeState::constructed.load(std::memory_order_acquire), 0U);
     EXPECT_FALSE(test::RuntimeProbeState::setup_entered.load(std::memory_order_acquire));
     EXPECT_TRUE(test::RuntimeProbeState::snapshot().empty());
+  }
+}
+
+// REQ: RUNTIME-010
+// REQ: COMPILE-135
+TEST(RunSessionTest, RejectsHistoricalPlanSchemasBeforeOperatorReconstruction) {
+  struct PriorSchema {
+    std::string_view origin;
+    std::string_view schema;
+  };
+  constexpr std::array prior_schemas{
+      PriorSchema{"legacy main", "holoscan.execution_plan.private.v9"},
+      PriorSchema{"main Tensor and root-clock records", "holoscan.execution_plan.private.v10"},
+      PriorSchema{"external readiness and Condition records",
+                  "holoscan.execution_plan.private.v10"},
+      PriorSchema{"continuation records", "holoscan.execution_plan.private.v11"},
+      PriorSchema{"integrated parent records", "holoscan.execution_plan.private.v12"},
+      PriorSchema{"GPU selection and CUDA condition records",
+                  "holoscan.execution_plan.private.v12"},
+      PriorSchema{"parent and continuation records", "holoscan.execution_plan.private.v13"},
+  };
+  for (const auto& prior : prior_schemas) {
+    SCOPED_TRACE(prior.origin);
+    const ExecutionPlan baseline = test::enable_direct_runtime(test::make_runtime_test_plan());
+    ASSERT_TRUE(baseline.ok());
+    const auto retained = detail::ExecutionPlanAccess::retain(baseline);
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->profile_manifest.plan_schema_version,
+              "holoscan.execution_plan.private.v14");
+    auto state = std::make_shared<detail::ExecutionPlanState>(*retained);
+    state->profile_manifest.plan_schema_version = prior.schema;
+    const ExecutionPlan plan = detail::ExecutionPlanAccess::make(std::move(state));
+    ASSERT_TRUE(plan.ok());
+    test::RuntimeProbeState::reset();
+
+    RunSession session = run_async(plan);
+    const bool completed = session.wait_for(5s);
+    if (!completed) {
+      session.request_stop();
+    }
+    session.wait();
+    ASSERT_TRUE(completed);
+    EXPECT_EQ(session.termination(), RunTermination::kFailed);
+    EXPECT_TRUE(test::has_runtime_diagnostic(session, "PROFILE_PLAN_SCHEMA_UNSUPPORTED"));
+    EXPECT_EQ(test::RuntimeProbeState::constructed.load(std::memory_order_acquire), 0U);
+    EXPECT_FALSE(test::RuntimeProbeState::setup_entered.load(std::memory_order_acquire));
+    EXPECT_TRUE(test::RuntimeProbeState::snapshot().empty());
+    EXPECT_FALSE(test::RuntimeProbeState::compute_entered.load(std::memory_order_acquire));
   }
 }
 

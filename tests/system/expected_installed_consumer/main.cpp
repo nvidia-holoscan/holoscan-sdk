@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
   const auto report = holoscan::format_diagnostic(diagnostic, holoscan::ExecutionGraphView{});
   const auto full_report = holoscan::format_diagnostics(
       std::span<const holoscan::Diagnostic>{&diagnostic, 1U}, holoscan::ExecutionGraphView{});
-  if (full_report != report + " [diagnostic_index=0]" ||
+  if (full_report != report + "\ndiagnostic_index=0" ||
       report.find("installed diagnostic cause") == std::string::npos ||
       report.find("installed/consumer") == std::string::npos ||
       report.find("related_vertex_id=7") == std::string::npos ||

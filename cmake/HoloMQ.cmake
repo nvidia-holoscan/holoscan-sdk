@@ -91,12 +91,22 @@ set(HOLOMQ_LIBRARY_SOURCES
     "${HOLOMQ_SRC}/cuda/context.cpp"
     "${HOLOMQ_SRC}/cuda/current_device.cpp"
     "${HOLOMQ_SRC}/cuda/stream.cpp"
-    "${HOLOMQ_SRC}/fd_pass/client.cpp"
-    "${HOLOMQ_SRC}/fd_pass/server.cpp"
     "${HOLOMQ_SRC}/fd_pass/sockaddr.cpp"
     "${HOLOMQ_SRC}/wait_set.cpp"
     "${HOLOMQ_SRC}/wait_trigger.cpp"
 )
+
+if(NOT WIN32)
+    list(APPEND HOLOMQ_LIBRARY_SOURCES
+        "${HOLOMQ_SRC}/fd_pass/client.cpp"
+        "${HOLOMQ_SRC}/fd_pass/server.cpp")
+endif()
+
+if(WIN32)
+    list(APPEND HOLOMQ_LIBRARY_SOURCES "${HOLOMQ_SRC}/wait_trigger_windows.cpp")
+else()
+    list(APPEND HOLOMQ_LIBRARY_SOURCES "${HOLOMQ_SRC}/wait_trigger_linux.cpp")
+endif()
 
 holoscan_select_native_descriptor_readiness_source(
     _holomq_readiness_handle_source
@@ -112,7 +122,7 @@ list(APPEND HOLOMQ_LIBRARY_SOURCES "${HOLOMQ_SRC}/transport/iox2/log_bridge.cpp"
 function(holomq_apply_public_interface target_name)
     holoscan_platform_has_native_descriptor_readiness(
         _holomq_has_native_descriptor_readiness)
-    target_compile_features(${target_name} PUBLIC cxx_std_20)
+    holoscan_configure_cxx20_target(${target_name} PUBLIC)
     target_include_directories(${target_name}
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -131,6 +141,9 @@ function(holomq_apply_public_interface target_name)
     target_link_libraries(${target_name} PUBLIC CUDA::cuda_driver ${CMAKE_DL_LIBS})
     target_link_libraries(${target_name} PUBLIC tl::expected)
     target_link_libraries(${target_name} PRIVATE magic_enum::magic_enum)
+    if(WIN32)
+        target_link_libraries(${target_name} PRIVATE bcrypt)
+    endif()
     # Typed HoloMQ methods are instantiated in consumers. A shared HoloMQ build must use the
     # shared iceoryx2 binding so the DSO and those consumer instantiations share one process-wide
     # Rust FFI instance. Embedding a hidden static FFI copy in each binary breaks endpoint state.
@@ -138,6 +151,9 @@ function(holomq_apply_public_interface target_name)
         target_link_libraries(${target_name} PUBLIC iceoryx2-cxx::shared-lib-cxx)
     else()
         target_link_libraries(${target_name} PUBLIC iceoryx2-cxx::static-lib-cxx)
+    endif()
+    if(WIN32)
+        target_link_libraries(${target_name} PRIVATE advapi32)
     endif()
     unset(_holomq_has_native_descriptor_readiness)
 endfunction()

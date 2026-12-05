@@ -6,6 +6,7 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 #include <span>
 
 #include <holoscan/holoscan_core_export.h>
@@ -43,6 +44,14 @@ struct LifecycleRestartReceiptView {
   LifecycleFenceId fence_id{};                      ///< Acceptance-time activation-fence identity.
   LifecycleStage effective_stage{LifecycleStage::kConfigure};  ///< Compiler-resolved stage.
   ParamGeneration candidate_generation{};                      ///< Parameter candidate, or zero.
+};
+
+/// @brief Inspect an admission without changing the existing receipt-view ABI.
+struct LifecycleRestartAdmissionView {
+  LifecycleRestartReceiptView receipt_view{};  ///< Existing state and transaction identity.
+  /// Fixed first drain deadline on this process's steady_clock, absent for ordinary requests.
+  /// This is a monotonic coordinate, not a wall-clock timestamp or a portable epoch.
+  std::optional<std::chrono::steady_clock::time_point> effective_deadline{};
 };
 
 /// @brief Submit and observe bounded lifecycle restart transactions.
@@ -130,6 +139,57 @@ class HOLOSCAN_CORE_EXPORT LifecycleControlHandle {
   /// an idle target restarts at the control safe point before its next compute callback.
   [[nodiscard]] expected<LifecycleRestartReceipt, Error> request_restart(
       OperatorRef target, LifecycleRestartOptions options = {}) const noexcept;
+
+  /// @brief Submit with explicit continuation admission and a finite drain deadline.
+  /// @param target Current-run target admitted by plan and handle policy.
+  /// @param options Restart stage, admission policy, and positive finite timeout when draining.
+  /// @return Observational receipt after acceptance, or a typed error before state changes.
+  /// @retval ErrorCode::kLifecycleInvalidCallingContext Called from a Runtime callback.
+  /// @retval ErrorCode::kClosed This handle is empty or lifecycle ingress has begun stopping.
+  /// @retval ErrorCode::kInvalidArgument The admission policy or timeout is invalid.
+  /// @retval ErrorCode::kNotSupported The affected route cannot prove bounded drain support.
+  /// @see request_restart for target, stage, authority, capacity, and run-state errors.
+  /// @note Duplicate-drain identity includes the requested timeout. A duplicate retains the first
+  /// accepted cut and deadline; it does not extend the drain budget.
+  /// Unsupported route shapes reject before any fence, receipt or ownership change.
+  /// Queued admission excludes RuntimePool/TensorSchema allocations owned by affected operators
+  /// or their immediate upstream sources; owning pass-through host Tensors remain supported.
+  [[nodiscard]] expected<LifecycleRestartReceipt, Error> request_restart_with_admission(
+      OperatorRef target, LifecycleRestartAdmissionOptions options) const noexcept;
+
+  /// @brief Observe existing receipt state and its immutable drain deadline, if any.
+  /// @param receipt Exact receipt minted by this run session.
+  /// @return Current receipt state and optional deadline, or a typed identity/availability error.
+  /// @retval ErrorCode::kClosed This handle is empty.
+  /// @retval ErrorCode::kLifecycleTransactionsDisabled Receipt storage is unavailable.
+  /// @retval ErrorCode::kCrossSessionOperatorRef The receipt is unknown or belongs to another run.
+  /// @note Inspection briefly serializes on the control mutex but never drives expiry or restart.
+  /// A past deadline alone does not imply the returned state has already advanced to expired.
+  [[nodiscard]] expected<LifecycleRestartAdmissionView, Error> inspect_restart(
+      LifecycleRestartReceipt receipt) const noexcept;
+
+  /// @brief Withdraw only this handle authority's contribution before restart entry.
+  /// @param receipt Exact queued-drain receipt accepted from this handle authority.
+  /// @return Success after withdrawal or an already-terminal pre-entry contribution; otherwise
+  /// a typed error without withdrawing another authority's contribution.
+  /// Copies delegate the same authority; newly minted or restricted handles do not.
+  /// Destruction never withdraws. Expiry and withdrawal never undo committed source EOS.
+  /// @retval ErrorCode::kLifecycleInvalidCallingContext Called from a Runtime callback.
+  /// @retval ErrorCode::kClosed This handle is empty.
+  /// @retval ErrorCode::kNotSupported Queued-drain withdrawal storage is unavailable.
+  /// @retval ErrorCode::kInvalidArgument The exact receipt belongs to an ordinary restart,
+  /// rather than a queued drain contribution.
+  /// @retval ErrorCode::kNotFound The plan and run match, but no receipt matches all other
+  /// supplied identity fields.
+  /// @retval ErrorCode::kCrossSessionOperatorRef The receipt belongs to another plan or run.
+  /// @retval ErrorCode::kLifecycleRestartUnauthorized The submitting handle authority differs.
+  /// @retval ErrorCode::kLifecycleRunState Restart execution has already entered.
+  /// @note Existing handle and availability guards precede receipt checks. These withdrawal
+  /// classifications do not change the inspect/await contract.
+  /// Repeating withdrawal of an authorized contribution that terminated before entry succeeds
+  /// without changing its terminal disposition.
+  [[nodiscard]] expected<void, Error> withdraw_restart(
+      LifecycleRestartReceipt receipt) const noexcept;
 
   /// @brief Inspect the current bounded state of one accepted receipt.
   /// @param receipt Receipt minted by this run session.

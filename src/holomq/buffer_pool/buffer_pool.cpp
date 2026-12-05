@@ -8,12 +8,22 @@
 #include <holomq/errors.hpp>
 #include <holomq/expected.hpp>
 #include "buffer_pool/buffer_pool_impl.hpp"
+#include "buffer_pool/stream_lifetime_access.hpp"
 
 #include <cassert>
 #include <optional>
 #include <utility>
 
 namespace holomq {
+
+bool BufferPoolAccess::has_outstanding_claims(const BufferPool& pool) noexcept {
+  for (std::uint32_t index = 0U; index < pool.impl_->buffer_count(); ++index) {
+    if (pool.impl_->ref_count_table().ref_count(index) != 0U) {
+      return true;
+    }
+  }
+  return false;
+}
 
 BufferPool::BufferPool(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {
   assert(impl_ != nullptr);

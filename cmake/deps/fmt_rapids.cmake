@@ -28,16 +28,20 @@ rapids_cpm_find(fmt "${fmt_VERSION}"
 
     OPTIONS
     "FMT_INSTALL ON"
-    EXCLUDE_FROM_ALL
+    EXCLUDE_FROM_ALL ON
 )
 unset(_holoscan_fmt_patch_command)
 
-set(_holoscan_fmt_install_destination "${HOLOSCAN_THIRD_PARTY_INSTALL_LIB_DIR}/cmake/fmt")
+set(_holoscan_fmt_install_destination "${HOLOSCAN_THIRD_PARTY_INSTALL_CMAKE_DIR}/fmt")
 holoscan_configure_dependency_package_config(
     fmt "${_holoscan_fmt_install_destination}" _holoscan_fmt_install_config
     "${HOLOSCAN_THIRD_PARTY_INCLUDE_DIR}")
 
 if(fmt_ADDED)
+    install(FILES "${fmt_SOURCE_DIR}/LICENSE"
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}/third_party/fmt"
+        COMPONENT "holoscan-dependencies"
+        )
     # Install the headers needed for development with the SDK
     install(DIRECTORY ${fmt_SOURCE_DIR}/include/fmt
         DESTINATION "${HOLOSCAN_THIRD_PARTY_INCLUDE_DIR}"

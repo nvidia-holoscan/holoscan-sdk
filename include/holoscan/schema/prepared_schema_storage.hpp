@@ -49,7 +49,7 @@ class PreparedMemoryBudget {
       throw std::bad_alloc{};
   }
   static std::size_t product(std::size_t count, std::size_t size) {
-    if (size != 0 && count > std::numeric_limits<std::size_t>::max() / size)
+    if (size != 0 && count > (std::numeric_limits<std::size_t>::max)() / size)
       throw std::bad_alloc{};
     return count * size;
   }
@@ -122,14 +122,14 @@ inline std::size_t prepared_string_heap_bytes(const std::string& value) {
   const auto object = reinterpret_cast<std::uintptr_t>(&value);
   if (buffer >= object && buffer - object < sizeof(value))
     return 0;
-  if (value.capacity() == std::numeric_limits<std::size_t>::max())
+  if (value.capacity() == (std::numeric_limits<std::size_t>::max)())
     throw std::bad_alloc{};
   return value.capacity() + 1;
 }
 
 inline void prepare_string(std::string& value, std::size_t bound, PreparedMemoryBudget& budget) {
   if (bound > value.capacity()) {
-    if (bound == std::numeric_limits<std::size_t>::max())
+    if (bound == (std::numeric_limits<std::size_t>::max)())
       throw std::bad_alloc{};
     budget.require(bound + 1);
     value.reserve(bound);
@@ -269,7 +269,7 @@ class NativeSchemaScratch {
   [[nodiscard]] static expected<NativeSchemaScratch, Error> create(
       std::size_t max_bytes = Traits::max_prepared_bytes) noexcept {
     try {
-      const auto limit = std::min(max_bytes, Traits::max_prepared_bytes);
+      const auto limit = (std::min)(max_bytes, Traits::max_prepared_bytes);
       if (sizeof(State) > limit || sizeof(NativeSchemaScratch) > limit - sizeof(State))
         return make_unexpected(Error{ErrorCode::kResourceExhausted});
       auto state = std::make_unique<State>(limit);

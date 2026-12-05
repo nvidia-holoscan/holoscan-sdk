@@ -192,7 +192,7 @@ class HOLOSCAN_CORE_EXPORT MaterializedParameters {
   const ParamTypeDescriptor* type_{};
   void* value_{};
 
-  friend expected<MaterializedParameters, Error> materialize_parameters(
+  friend HOLOSCAN_CORE_EXPORT expected<MaterializedParameters, Error> materialize_parameters(
       const ParamTypeDescriptor&, const ParamSchemaDescriptor*,
       std::span<const ParameterAssignment>);
 };

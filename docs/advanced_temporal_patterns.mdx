@@ -47,6 +47,23 @@ explicit records in the compiled plan, so they stay inspectable with the same
 [plan tooling](/holoscan/sdk-user-guide/advanced/plan-tooling) as everything
 else, and both keep the runtime's bounded-by-construction guarantees.
 
+## Native status and backlog
+
+Use Core `OnCondition` when the source is native device/resource state independent of input
+arrivals. Its firing mode is mandatory, unlike the existing `OnPredicate` default. Rising mode
+handles state entry: initial true fires once, held true does not, and an observed false rearms the
+next true interval. Level mode handles backlog: after full retirement, another true observation
+can activate again. One item per activation drains a three-item backlog in three level activations;
+rising-only handling leaves two items until a false interval is observed.
+
+Both native modes can miss short pulses and coalesce finite pending readiness. They do not provide
+an application cadence guarantee. Sleeping samples need an explicit positive period and retain
+the first sample's phase while coalescing missed slots. Explicit busy placement accepts omission
+or ignores a valid declared period. The C++ and Python `examples/external_readiness/` demonstrations print evaluation and
+activation counts and coordinate phases with native checkpoints. See
+[External readiness](/holoscan/sdk-user-guide/building-operators/external-readiness#rising-and-level-conditions)
+for executable status/backlog comparisons.
+
 ## OnPredicate: data-dependent activation
 
 `OnPredicate` evaluates a typed callable — the *predicate* — and creates a

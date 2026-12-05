@@ -11,11 +11,13 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <holoscan/core/condition.hpp>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,7 +31,7 @@
 #include <holoscan/time/realtime_clock.hpp>
 #include <holoscan/time/synthetic_clock.hpp>
 
-#include "compiler/process_local_fanout_experiment.hpp"
+#include "compiler/process_local_delivery_controls.hpp"
 
 namespace holoscan {
 
@@ -241,7 +243,7 @@ class RuntimeProbeClock final : public Clock {
   [[nodiscard]] expected<void, Error> sleep_until(std::int64_t target_time_ns) override;
 };
 
-/// @brief Provide a portless Operator whose explicit SpinSource receives one injected test edge.
+/// @brief Provide an unbound readable source for explicit private readiness injection.
 class RuntimeProbeOperator final : public Operator<> {
  public:
   explicit RuntimeProbeOperator(std::int32_t identity, bool = false);
@@ -257,7 +259,7 @@ class RuntimeProbeOperator final : public Operator<> {
   void stop() override;
 
  private:
-  SpinSource spin_;
+  ReadableSource readiness_;
   std::int32_t identity_{};
 };
 
@@ -385,7 +387,11 @@ class LifecycleParamProbeOperator final : public Operator<LifecycleParamProbePar
  private:
   LifecycleStatus record(LifecycleContext& context, LifecycleStage stage) const noexcept;
 
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+
+  holoscan::ClockKey spin_condition_clock_;
+
+  bool condition_ready() const noexcept { return true; }
   std::int32_t identity_{1};
 };
 
@@ -523,7 +529,9 @@ class RuntimeParamProbeOperator final : public Operator<RuntimeProbeParams> {
   void stop() override;
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 /// @brief Record the generation and deadline admitted to one real Runtime callback.
@@ -549,7 +557,9 @@ class RuntimeDeadlineParamProbeOperator final : public Operator<RuntimeDeadlineP
   [[nodiscard]] expected<void, Error> compute(ExecutionContext& context) override;
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 /// @brief Exercise a production periodic source without introducing an undocumented count API.
@@ -782,6 +792,10 @@ enum class RuntimeWindowChannelScript : std::uint8_t {
   kEndOfStreamDrain,
 };
 
+/// Select external sink restart, optionally failing forward Start to exercise restoration.
+/// Used by RunSessionTest.RolledBackRestartPreservesFrozenWindowEndOfStreamDecisions.
+enum class RuntimeWindowRestartMode : std::uint8_t { kNone, kPublish, kRollback };
+
 /// @brief Retain one end-to-end window activation without borrowing callback-scoped views.
 struct RuntimeWindowChannelProbeState {
   static void reset(RuntimeWindowChannelScript requested);
@@ -842,12 +856,17 @@ class RuntimeWindowChannelRelayOperator final : public Operator<> {
   Output<std::uint32_t> windowed;
 };
 
-/// @brief Observe the window activation coordinate and optional compute-only side.
-/// Used by RunSessionTest.OptionalWindowSidePreservesSuccessfulAndDegradedWindowSelection.
+/// @brief Observe window selection and optionally fail forward Start during external restart.
+/// Used by RunSessionTest.OptionalWindowSidePreservesSuccessfulAndDegradedWindowSelection,
+/// RunSessionTest.RolledBackRestartPreservesFrozenWindowEndOfStreamDecisions, and
+/// RunSessionTest.PublishedRestartRetiresFrozenWindowEndOfStreamBeforeOwnerResumes.
+/// See make_runtime_window_channel_plan for the terminal-drain topology.
 class RuntimeWindowChannelSinkOperator final : public Operator<> {
  public:
-  explicit RuntimeWindowChannelSinkOperator(bool optional_side = false)
-      : optional_side_(optional_side) {}
+  explicit RuntimeWindowChannelSinkOperator(
+      bool optional_side = false,
+      RuntimeWindowRestartMode restart = RuntimeWindowRestartMode::kNone)
+      : optional_side_(optional_side), restart_(restart) {}
   static inline std::atomic_uint32_t optional_checks{};
   void setup(OperatorSpec& spec) override;
 
@@ -860,8 +879,11 @@ class RuntimeWindowChannelSinkOperator final : public Operator<> {
   Output<std::uint32_t> output;
   Input<std::uint32_t> side;
 
+  LifecycleStatus on_start(LifecycleContext& context) noexcept;
+
  private:
   bool optional_side_{};
+  RuntimeWindowRestartMode restart_{RuntimeWindowRestartMode::kNone};
 };
 
 /// @brief Drain every window result and its downstream EOS before natural completion.
@@ -1111,6 +1133,7 @@ enum class RuntimeComputeCallAction : std::uint8_t {
   kRestartAfterFirst,
   kRestartAfterComputeCalls,
   kRestartRollbackAfterFirst,
+  kRetryRejectedPublication,
 };
 
 /// @brief Retain compute-call progress, restart, and final-data evidence for completion tests.
@@ -1303,11 +1326,8 @@ template <typename ClockT, typename... Args>
 [[nodiscard]] ExecutionPlan make_runtime_compute_call_channel_plan(
     std::uint64_t limit = 1U, RuntimeComputeCallAction action = RuntimeComputeCallAction::kNone,
     std::uint64_t restart_after_successful_compute_calls = 1U, bool separate_partitions = true,
-    bool force_event_wake = false,
-    detail::ProcessLocalFanoutExperiment experiment =
-        detail::ProcessLocalFanoutExperiment::kDisabled,
-    bool busy_poll = false, QueuePolicy second_policy = QueuePolicy::kBlocking,
-    bool pump_delivery = false, bool force_holomq_fanout = false, std::uint32_t queue_depth = 1U);
+    const detail::ProcessLocalDeliveryControls& delivery = {}, bool busy_poll = false,
+    QueuePolicy second_policy = QueuePolicy::kBlocking, std::uint32_t queue_depth = 1U);
 
 /// @brief Build one compute-call source and one Channel recipient, each in its own partition and
 /// placed with `wake_mode`. With `split_processes`, each partition is also its own process group,
@@ -1357,9 +1377,14 @@ template <typename ClockT, typename... Args>
 [[nodiscard]] ExecutionPlan make_runtime_activation_cut_order_plan();
 
 /// @brief Compile window closure or terminal-drain graphs with an optional compute-only side.
-/// Used by RunSessionTest.OptionalWindowSidePreservesSuccessfulAndDegradedWindowSelection.
+/// Used by RunSessionTest.OptionalWindowSidePreservesSuccessfulAndDegradedWindowSelection,
+/// RunSessionTest.RolledBackRestartPreservesFrozenWindowEndOfStreamDecisions, and
+/// RunSessionTest.PublishedRestartRetiresFrozenWindowEndOfStreamBeforeOwnerResumes.
+/// @param restart Admit external sink restart; kRollback fails the forward Start callback.
+/// The definition documents partition ownership and bounded queue depths.
 [[nodiscard]] ExecutionPlan make_runtime_window_channel_plan(
-    bool separate_execution_partitions = false, bool optional_side = false);
+    bool separate_execution_partitions = false, bool optional_side = false,
+    RuntimeWindowRestartMode restart = RuntimeWindowRestartMode::kNone);
 
 [[nodiscard]] ExecutionPlan make_runtime_multi_lane_test_plan();
 

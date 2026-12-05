@@ -5,11 +5,17 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
+#include <type_traits>
+
+#include <holoscan/authoring/registry.hpp>
 
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/graph.hpp>
+#include <holoscan/sensor_io/sensor_schema_package.hpp>
 
 #if defined(_WIN32)
 #if defined(parameter_dso_test_plugin_EXPORTS)
@@ -78,11 +84,40 @@ class DSOContractParameterOperator final : public Operator<DSOContractParams> {
 
 class DSOParameterOperator final : public Operator<DSOParams> {
  public:
+  [[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT static const void* graph_operator_type_token(
+      std::type_identity<DSOParameterOperator>) noexcept;
   [[nodiscard]] expected<void, Error> compute(ExecutionContext& context) override;
   [[nodiscard]] const DSOParams* observed_params() const noexcept { return observed_params_; }
 
  private:
   const DSOParams* observed_params_{};
+};
+
+// Genuine provider-owned lifecycle identity, independent of the intentionally local Params tokens.
+class DSOLifecycleBase : public Operator<DSOParams> {
+ public:
+  [[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT static const void* graph_operator_type_token(
+      std::type_identity<DSOLifecycleBase>) noexcept;
+  LifecycleStatus base_callback(LifecycleContext&) noexcept { return LifecycleStatus::kOk; }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+class DSOLifecycleForeign {
+ public:
+  LifecycleStatus callback(LifecycleContext&) noexcept { return LifecycleStatus::kOk; }
+};
+
+class HOLOSCAN_PARAMETER_DSO_TEST_EXPORT DSOLifecycleOperator final : public DSOLifecycleBase {
+ public:
+  explicit DSOLifecycleOperator(DSOFieldValue initial = DSOFieldValue::kDefault)
+      : initial_(initial) {}
+  [[nodiscard]] static const void* graph_operator_type_token(
+      std::type_identity<DSOLifecycleOperator>) noexcept;
+  void setup(OperatorSpec& spec) override;
+  LifecycleStatus exact_callback(LifecycleContext&) noexcept { return LifecycleStatus::kOk; }
+
+ private:
+  DSOFieldValue initial_;
 };
 
 struct DSOProjectorParams {
@@ -94,6 +129,9 @@ HOLOSCAN_PARAM_SCHEMA(DSOProjectorParams, param_schema("holoscan.test.DSOProject
 
 [[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT expected<std::uint64_t, Error>
 dso_shared_byte_span_projector(const DSOProjectorParams& params) noexcept;
+
+[[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT detail::TensorByteSpanProjectorIdentity
+dso_shared_byte_span_projector_identity() noexcept;
 
 // Authors a projected Tensor output from the plugin side of a hidden-visibility boundary.
 // ProjectorIdentityAcceptsOneExportedFunctionAcrossModules compares it with a host-side author.
@@ -142,6 +180,18 @@ dso_parameter_operator_handle(DSOParameterGraph* graph);
 dso_opaque_parameter_operator_handle(DSOParameterGraph* graph);
 [[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT OperatorHandle<DSOContractParameterOperator>
 dso_contract_parameter_operator_handle(DSOParameterGraph* graph);
+
+[[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT authoring::OpaqueOperatorRef
+dso_parameter_operator_erased(DSOParameterGraph* graph);
+[[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT bool dso_parameter_erased_has_no_ports(
+    const authoring::OpaqueOperatorRef& reference);
+[[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT OperatorHandle<DSOLifecycleOperator>
+dso_add_lifecycle_operator(Graph& graph, std::string_view name);
+
+HOLOSCAN_PARAMETER_DSO_TEST_EXPORT void dso_assert_image_encoding(
+    Graph& graph, const Output<schema::ImageT>& output, schema::ImageEncoding encoding,
+    bool wrong_schema = false);
+[[nodiscard]] HOLOSCAN_PARAMETER_DSO_TEST_EXPORT const void* dso_image_type_token() noexcept;
 
 }  // namespace holoscan::test
 

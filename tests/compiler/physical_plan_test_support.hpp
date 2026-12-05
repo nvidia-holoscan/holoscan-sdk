@@ -153,34 +153,28 @@ namespace holoscan::detail::physical_plan_test {
     const GraphSnapshotData& snapshot);
 
 struct LowerForTestOptions {
-  bool force_holomq_process_local_inline{};
-  bool force_holomq_process_local_event_wake{};
-  /// Keep drop-oldest fanout families on HoloMQ, as compile_with_process_local_holomq_fanout()
-  /// does.
-  bool force_holomq_process_local_fanout{};
+  /// compile()'s defaults unless a test selects one of the source-private presets.
+  ProcessLocalDeliveryControls delivery{};
   std::span<const ResolvedQueueSizing> resolved_queue_sizings{};
   std::span<const QueueSizingRecipePlanRecord> queue_sizing_recipes{};
   CudaComputeStreamPolicy cuda_compute_stream_policy{CudaComputeStreamPolicy::kSharedProcessDevice};
-  /// compile()'s default; a forced event wake always lowers with none.
-  ProcessLocalEmitAdmissionScope emit_admission{ProcessLocalEmitAdmissionScope::kInlinePayloads};
   std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures{};
+  std::span<const TemporalTriggerPlanRecord> temporal_triggers{};
 };
 /// Lower as compile_with_process_local_pump_delivery() does: no delivery inside emit(). Validate
-/// the result with ExecutionPlanState::force_process_local_pump_delivery set.
+/// the result with ExecutionPlanState::process_local_delivery set to the same preset.
 inline constexpr LowerForTestOptions kPumpDelivery{
-    .force_holomq_process_local_fanout = true,
-    .emit_admission = ProcessLocalEmitAdmissionScope::kNone,
+    .delivery = ProcessLocalDeliveryControls::pump_delivery(),
 };
 /// Lower as compile_with_process_local_holomq_fanout() does.
 inline constexpr LowerForTestOptions kForceHoloMQProcessLocalFanout{
-    .force_holomq_process_local_fanout = true,
+    .delivery = ProcessLocalDeliveryControls::holomq_fanout(),
 };
 inline constexpr LowerForTestOptions kForceHoloMQProcessLocalInline{
-    .force_holomq_process_local_inline = true,
+    .delivery = ProcessLocalDeliveryControls::holomq(),
 };
 inline constexpr LowerForTestOptions kForceHoloMQProcessLocalInlineAndEventWake{
-    .force_holomq_process_local_inline = true,
-    .force_holomq_process_local_event_wake = true,
+    .delivery = ProcessLocalDeliveryControls::holomq_event_wake(),
 };
 
 [[nodiscard]] PhysicalPlanLoweringResult lower_for_test(

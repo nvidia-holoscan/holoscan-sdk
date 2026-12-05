@@ -157,7 +157,7 @@ template <typename Integer>
 [[nodiscard]] consteval std::uint16_t integer_bit_width() {
   constexpr int digits =
       std::numeric_limits<Integer>::digits + (std::numeric_limits<Integer>::is_signed ? 1 : 0);
-  static_assert(digits > 0 && digits <= std::numeric_limits<std::uint16_t>::max(),
+  static_assert(digits > 0 && digits <= (std::numeric_limits<std::uint16_t>::max)(),
                 "parameter integer width must fit the portable shape record");
   return static_cast<std::uint16_t>(digits);
 }
@@ -317,21 +317,22 @@ template <typename TargetRep>
   static_assert(std::is_integral_v<TargetRep> && sizeof(TargetRep) <= sizeof(std::uint64_t));
   if constexpr (std::is_signed_v<TargetRep>) {
     constexpr std::uint64_t positive_limit =
-        static_cast<std::uint64_t>(std::numeric_limits<TargetRep>::max());
+        static_cast<std::uint64_t>((std::numeric_limits<TargetRep>::max)());
     constexpr std::uint64_t negative_limit = positive_limit + 1U;
     if ((!negative && magnitude > positive_limit) || (negative && magnitude > negative_limit)) {
       return {};
     }
     const std::int64_t encoded =
         negative ? (magnitude == negative_limit
-                        ? static_cast<std::int64_t>(std::numeric_limits<TargetRep>::min())
+                        ? static_cast<std::int64_t>((std::numeric_limits<TargetRep>::min)())
                         : -static_cast<std::int64_t>(magnitude))
                  : static_cast<std::int64_t>(magnitude);
     return {
         ParamConstraintScalar{.kind = ParamConstraintScalarKind::kSigned, .signed_value = encoded},
         true};
   } else {
-    if (negative || magnitude > static_cast<std::uint64_t>(std::numeric_limits<TargetRep>::max())) {
+    if (negative ||
+        magnitude > static_cast<std::uint64_t>((std::numeric_limits<TargetRep>::max)())) {
       return {};
     }
     return {ParamConstraintScalar{.kind = ParamConstraintScalarKind::kUnsigned,
@@ -350,7 +351,7 @@ template <typename TargetDuration, typename SourceDuration>
   constexpr std::uint64_t denominator_a = static_cast<std::uint64_t>(SourceDuration::period::den);
   constexpr std::uint64_t denominator_b = static_cast<std::uint64_t>(TargetDuration::period::num);
   constexpr std::uint64_t positive_limit =
-      static_cast<std::uint64_t>(std::numeric_limits<TargetRep>::max());
+      static_cast<std::uint64_t>((std::numeric_limits<TargetRep>::max)());
   constexpr std::uint64_t target_limit =
       std::is_signed_v<TargetRep> ? positive_limit + 1U : positive_limit;
   std::uint64_t scaled{};
@@ -387,7 +388,7 @@ template <typename TargetDuration, typename SourceDuration>
   }
   if constexpr (std::is_integral_v<TargetRep>) {
     if (scaled < static_cast<long double>(std::numeric_limits<TargetRep>::lowest()) ||
-        scaled > static_cast<long double>(std::numeric_limits<TargetRep>::max())) {
+        scaled > static_cast<long double>((std::numeric_limits<TargetRep>::max)())) {
       return {};
     }
     const TargetRep converted = static_cast<TargetRep>(scaled);
@@ -397,7 +398,7 @@ template <typename TargetDuration, typename SourceDuration>
     return {to_scalar(converted), true};
   } else {
     if (scaled < static_cast<long double>(std::numeric_limits<TargetRep>::lowest()) ||
-        scaled > static_cast<long double>(std::numeric_limits<TargetRep>::max())) {
+        scaled > static_cast<long double>((std::numeric_limits<TargetRep>::max)())) {
       return {};
     }
     const ParamConstraintScalar scalar = to_scalar(static_cast<TargetRep>(scaled));
@@ -2233,7 +2234,7 @@ template <typename Duration>
     }
     if (converted.scalar.kind == ParamConstraintScalarKind::kUnsigned &&
         converted.scalar.unsigned_value <=
-            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
       result = static_cast<std::int64_t>(converted.scalar.unsigned_value);
       return true;
     }
@@ -2249,14 +2250,14 @@ template <typename Duration>
     return false;
   } else if constexpr (std::is_signed_v<Rep>) {
     if (scalar.kind != ParamConstraintScalarKind::kSigned ||
-        scalar.signed_value < static_cast<std::int64_t>(std::numeric_limits<Rep>::min()) ||
-        scalar.signed_value > static_cast<std::int64_t>(std::numeric_limits<Rep>::max())) {
+        scalar.signed_value < static_cast<std::int64_t>((std::numeric_limits<Rep>::min)()) ||
+        scalar.signed_value > static_cast<std::int64_t>((std::numeric_limits<Rep>::max)())) {
       return false;
     }
     return duration_to_canonical_ns(Duration{static_cast<Rep>(scalar.signed_value)}, result);
   } else {
     if (scalar.kind != ParamConstraintScalarKind::kUnsigned ||
-        scalar.unsigned_value > static_cast<std::uint64_t>(std::numeric_limits<Rep>::max())) {
+        scalar.unsigned_value > static_cast<std::uint64_t>((std::numeric_limits<Rep>::max)())) {
       return false;
     }
     return duration_to_canonical_ns(Duration{static_cast<Rep>(scalar.unsigned_value)}, result);

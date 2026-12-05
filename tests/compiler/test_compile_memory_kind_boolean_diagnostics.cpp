@@ -24,7 +24,7 @@
 #include "compile_test_graph.hpp"
 #include "compiler/compiler_diagnostic.hpp"
 #include "compiler/execution_plan_state.hpp"
-#include "compiler/tensor_memory_kind_derivation.hpp"
+#include "compiler/tensor_fact_derivation.hpp"
 #include "core/diagnostic_context.hpp"
 #include "core/graph_compiler_access.hpp"
 #include "core/parameter_schema_test_access.hpp"
@@ -125,7 +125,7 @@ namespace {
 // Specialize only the reader for fresh test member paths, before expression instantiation.
 // Schema, typed identity, ancestry sensitivity, and production admission predicates stay intact.
 template <>
-bool TensorMemoryKindParameterDependencyModel<&MemoryBooleanProbeParams::memory_kind>::read_initial(
+bool TensorFactParameterDependencyModel<&MemoryBooleanProbeParams::memory_kind>::read_initial(
     const void* aggregate, ParamScalarValue& result) noexcept {
   if (aggregate == nullptr) {
     return false;
@@ -135,7 +135,7 @@ bool TensorMemoryKindParameterDependencyModel<&MemoryBooleanProbeParams::memory_
 }
 
 template <>
-bool TensorMemoryKindParameterDependencyModel<&MemoryBooleanProbeParams::selection>::read_initial(
+bool TensorFactParameterDependencyModel<&MemoryBooleanProbeParams::selection>::read_initial(
     const void* aggregate, ParamScalarValue& result) noexcept {
   if (aggregate == nullptr) {
     return false;
@@ -145,7 +145,7 @@ bool TensorMemoryKindParameterDependencyModel<&MemoryBooleanProbeParams::selecti
 }
 
 template <>
-bool TensorMemoryKindParameterDependencyModel<
+bool TensorFactParameterDependencyModel<
     &MemoryBooleanProbeParams::secret,
     &MemoryBooleanLeafParams::memory_kind>::read_initial(const void* aggregate,
                                                          ParamScalarValue& result) noexcept {
@@ -158,7 +158,7 @@ bool TensorMemoryKindParameterDependencyModel<
 }
 
 template <>
-bool TensorMemoryKindParameterDependencyModel<
+bool TensorFactParameterDependencyModel<
     &MemoryBooleanProbeParams::intermediate, &MemoryBooleanIntermediateParams::secret,
     &MemoryBooleanLeafParams::memory_kind>::read_initial(const void* aggregate,
                                                          ParamScalarValue& result) noexcept {
@@ -330,14 +330,13 @@ class MemoryKindBooleanDiagnostics : public ::testing::Test {
     ASSERT_NE(entry, factories_.operators.end());
     probe_ = std::make_shared<MemoryBooleanFactory>(entry->factory, params, null_value);
     entry->factory = probe_;
-    lowered_ =
-        detail::lower_tensor_memory_kind_derivations(factories_, physical, generation_, fields_);
+    lowered_ = detail::lower_tensor_fact_derivations(factories_, physical, generation_, fields_);
   }
 
   void expect_failure(std::string_view token, std::string_view required, std::uint32_t reads) {
     ASSERT_NE(probe_, nullptr);
     EXPECT_EQ(probe_->reader_calls(), reads);
-    EXPECT_TRUE(lowered_.records.empty());
+    EXPECT_TRUE(lowered_.memory_kinds.empty());
     ASSERT_EQ(lowered_.diagnostics.size(), 1U);
     const auto& row = lowered_.diagnostics.front();
     EXPECT_EQ(row.token, token);
@@ -399,14 +398,14 @@ class MemoryKindBooleanDiagnostics : public ::testing::Test {
       parameter_address << value;
       EXPECT_EQ(all_text.find(parameter_address.str()), std::string::npos);
     }
-    const std::array readers{&detail::TensorMemoryKindParameterDependencyModel<
+    const std::array readers{&detail::TensorFactParameterDependencyModel<
                                  &MemoryBooleanProbeParams::memory_kind>::read_initial,
-                             &detail::TensorMemoryKindParameterDependencyModel<
+                             &detail::TensorFactParameterDependencyModel<
                                  &MemoryBooleanProbeParams::selection>::read_initial,
-                             &detail::TensorMemoryKindParameterDependencyModel<
+                             &detail::TensorFactParameterDependencyModel<
                                  &MemoryBooleanProbeParams::secret,
                                  &MemoryBooleanLeafParams::memory_kind>::read_initial,
-                             &detail::TensorMemoryKindParameterDependencyModel<
+                             &detail::TensorFactParameterDependencyModel<
                                  &MemoryBooleanProbeParams::intermediate,
                                  &MemoryBooleanIntermediateParams::secret,
                                  &MemoryBooleanLeafParams::memory_kind>::read_initial};
@@ -428,7 +427,7 @@ class MemoryKindBooleanDiagnostics : public ::testing::Test {
   PortId output_{};
   VertexId owner_{};
   std::shared_ptr<MemoryBooleanFactory> probe_;
-  detail::TensorMemoryKindDerivationLowering lowered_;
+  detail::TensorFactDerivationLowering lowered_;
 };
 
 // REQ: COMPILE-076
@@ -438,8 +437,8 @@ TEST_F(MemoryKindBooleanDiagnostics, AdmittedPrivateInputReadsOnceAndResolves) {
   ASSERT_NE(probe_, nullptr);
   EXPECT_EQ(probe_->reader_calls(), 1U);
   EXPECT_TRUE(lowered_.diagnostics.empty());
-  ASSERT_EQ(lowered_.records.size(), 1U);
-  EXPECT_EQ(lowered_.records.front().resolved_memory_kind, MemoryKind::kHost);
+  ASSERT_EQ(lowered_.memory_kinds.size(), 1U);
+  EXPECT_EQ(lowered_.memory_kinds.front().resolved_memory_kind, MemoryKind::kHost);
 }
 
 // REQ: COMPILE-076

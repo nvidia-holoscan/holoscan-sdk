@@ -427,9 +427,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--source-work-us", type=int)
     parser.add_argument("--sink-work-us", type=int)
     parser.add_argument("--emit-then-work", action="store_true")
-    parser.add_argument(
-        "--experimental-fanout", choices=("disabled", "cut", "emit"), default="disabled"
-    )
+    parser.add_argument("--experimental-fanout", choices=("disabled", "emit"), default="disabled")
     parser.add_argument("--burst-size", type=int, default=1)
     parser.add_argument("--lane-fifo-priority", type=int, default=0)
     parser.add_argument("--sink-fifo-priorities", type=parse_cpu_list, default=[])
@@ -1794,7 +1792,7 @@ def validate_runtime_thread_usage(
     if (
         usage.get("scope") != "whole_runtime_thread_lifetime_including_startup_and_teardown"
         or not isinstance(roles, list)
-        or len(roles) != 4
+        or len(roles) != 5
         or not isinstance(aggregate, dict)
         or aggregate.get("scope") != "sum_of_runtime_roles"
     ):
@@ -1807,6 +1805,9 @@ def validate_runtime_thread_usage(
         ),
         "channel_pump": 1 if uses_channel_pump(args) else 0,
         "notification_driver": 1 if uses_notification_driver(args) else 0,
+        # This runner authors no exports or cross-process services. Its transported Tensor/schema
+        # edges use same-process sidecars and must never start a maintenance worker.
+        "publisher_maintenance": 0,
     }
     fields = (
         "samples",
@@ -2576,7 +2577,12 @@ def checked_result(path: Path, args: argparse.Namespace) -> dict[str, Any]:
         expected_support_threads["channel_pump"] = args.channel_pump_cpu
     if uses_notification_driver(args):
         expected_support_threads["notification_driver"] = args.notification_driver_cpu
-    known_support_thread_roles = {"controller", "channel_pump", "notification_driver"}
+    known_support_thread_roles = {
+        "controller",
+        "channel_pump",
+        "notification_driver",
+        "publisher_maintenance",
+    }
     if (
         len(support_threads) != len(by_role)
         or not set(expected_support_threads).issubset(by_role)
@@ -2670,7 +2676,7 @@ def checked_result(path: Path, args: argparse.Namespace) -> dict[str, Any]:
     ):
         raise RuntimeError(f"{path} reported unexpected concurrent_admission")
     validate_fanout_timing(timing, counts, args, path)
-    expected_experiment = {"disabled": 0, "cut": 1, "emit": 2}[args.experimental_fanout]
+    expected_experiment = {"disabled": 0, "emit": 2}[args.experimental_fanout]
     if geometry.get("fanout_experiment", 0) != expected_experiment:
         raise RuntimeError(f"{path} reported an unexpected private fanout experiment")
     bulk_payload = args.scenario in TENSOR_BACKED_SCENARIOS
@@ -3958,7 +3964,12 @@ def summarize_results(
         "placement": results[0]["placement"],
         "runtime_support_threads": ",".join(
             role
-            for role in ("controller", "channel_pump", "notification_driver")
+            for role in (
+                "controller",
+                "channel_pump",
+                "notification_driver",
+                "publisher_maintenance",
+            )
             if any(
                 isinstance(item, dict) and item.get("role") == role and item.get("entered") is True
                 for item in results[0]["placement"]["support_threads"]

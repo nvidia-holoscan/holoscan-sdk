@@ -1,0 +1,31 @@
+From ef7a36430d5b4fec09edf2528c4a1ecfc200c90a Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Tue, 17 Nov 2026 15:53:07 +0000
+Subject: [PATCH] build: allow overriding the CMake package install directory
+
+Holoscan installs FlatBuffers as a private dependency and places its package
+config beside the Holoscan package config, while the static library remains in a
+private library directory. FB_CMAKE_DIR is always derived from
+CMAKE_INSTALL_LIBDIR, so the two cannot be separated.
+
+Add the FLATBUFFERS_INSTALL_CMAKEDIR cache variable. Its default keeps the
+existing <libdir>/cmake/flatbuffers destination.
+
+Upstream-Status: Pending [upstream submission not yet prepared]
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7bf48e6a..72b9a175 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -627,7 +627,9 @@ if(FLATBUFFERS_INSTALL)
+ 
+   install(DIRECTORY include/flatbuffers DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+ 
+-  set(FB_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/flatbuffers")
++  set(FLATBUFFERS_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/flatbuffers" CACHE STRING
++    "Install directory for the FlatBuffers CMake package files")
++  set(FB_CMAKE_DIR "${FLATBUFFERS_INSTALL_CMAKEDIR}")
+ 
+   configure_file(CMake/flatbuffers-config-version.cmake.in flatbuffers-config-version.cmake @ONLY)
+   install(

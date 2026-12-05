@@ -1615,6 +1615,47 @@ TEST(TensorMemoryReference, CopyCreatesIndependentOwningContiguousTensor) {
 }
 
 // REQ: TENSOR-CORE-018
+TEST(TensorMemoryReference, InvalidCopyDestinationsPreserveSourceAndAllowLaterCopy) {
+  // Key setup: Retain source storage while trying unsupported device types and ordinals.
+  auto destroyed = std::make_shared<std::atomic<int>>(0);
+  void* backing = nullptr;
+  auto context = make_test_context(destroyed, &backing);
+  const Tensor source(context);
+  const auto* source_data = static_cast<const std::uint8_t*>(source.data());
+  const std::array destinations{DLDevice{kDLCPU, -1},
+                                DLDevice{kDLCPU, 1},
+                                DLDevice{kDLCUDA, -1},
+                                DLDevice{kDLCUDAHost, -1},
+                                DLDevice{kDLCUDAHost, 1},
+                                DLDevice{kDLCUDAManaged, -1},
+                                DLDevice{kDLCUDAManaged, 1},
+                                DLDevice{kDLOpenCL, 0}};
+  for (const auto destination : destinations) {
+    SCOPED_TRACE(destination.device_type);
+    SCOPED_TRACE(destination.device_id);
+    const auto rejected = source.copy_to(destination);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(rejected.error().message,
+              "Tensor copy target device is unsupported (type=" +
+                  std::to_string(static_cast<int>(destination.device_type)) +
+                  ", id=" + std::to_string(destination.device_id) + ")");
+    // Key assertion: Each rejected destination preserves the source and permits a later valid copy.
+    EXPECT_EQ(destroyed->load(), 0);
+    EXPECT_EQ(source.data(), source_data);
+
+    auto recovered = source.copy_to(DLDevice{kDLCPU, 0});
+    ASSERT_TRUE(recovered) << recovered.error().message;
+    EXPECT_NE(recovered->data(), source.data());
+    EXPECT_TRUE(recovered->is_dlpack_copied());
+    EXPECT_EQ(recovered->shape(), source.shape());
+    EXPECT_TRUE(std::equal(source_data,
+                           source_data + source.nbytes(),
+                           static_cast<const std::uint8_t*>(recovered->data())));
+  }
+}
+
+// REQ: TENSOR-CORE-018
 TEST(TensorMemoryReference, CopyAcceptsZeroByteTensorWithNullData) {
   // Key setup: Represent a structurally valid empty Tensor without any backing data pointer.
   auto destroyed_counter = std::make_shared<std::atomic<int>>(0);

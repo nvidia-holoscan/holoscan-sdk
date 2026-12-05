@@ -206,12 +206,15 @@ int main(int argc, char** argv) {
   // Layer 0 (backmost) is the image and the trigger: every admitted frame is presented. Layer 1
   // composites the text over it; its budget is the most bytes one records sample can carry, so
   // a full sample is never rejected as over budget.
+  // add_*_layer returns a typed handle; keeping the image layer's handle lets the wiring below
+  // name that layer without depending on its position in the stack.
   holoscan::visualization::LayerStack stack;
-  stack.add_image_layer("video",
-                        holoscan::visualization::ImageLayerDesc{
-                            .format = holoscan::visualization::ImageFormat::kR8G8B8A8Unorm,
-                            .max_width = kWidth,
-                            .max_height = kHeight});
+  const holoscan::visualization::ImageLayerHandle video_layer =
+      stack.add_image_layer("video",
+                            holoscan::visualization::ImageLayerDesc{
+                                .format = holoscan::visualization::ImageFormat::kR8G8B8A8Unorm,
+                                .max_width = kWidth,
+                                .max_height = kHeight});
   // The source lays its labels out as fractions of the frame (the disc label follows a
   // normalized orbit, and under --fullscreen/--display the source never learns the framebuffer
   // size), so the layer opts into normalized positions; the default unit is framebuffer pixels.
@@ -223,8 +226,10 @@ int main(int argc, char** argv) {
   // Depth-1 "latest frame" mailboxes: never backpressure the source while the window starts up.
   const holoscan::ConnectionOptions mailbox{.queue_policy = holoscan::QueuePolicy::kDropOldest,
                                             .queue_depth = 1U};
-  graph.add_flow(source->frame, viz->image_layer_input(0), mailbox);
-  graph.add_flow(source->labels, viz->tensor_layer_input(1), mailbox);
+  // Wire the trigger edge by handle and the text edge by layer name; the declared-index form
+  // (image_layer_input(0), tensor_layer_input(1)) remains equivalent.
+  graph.add_flow(source->frame, viz->image_layer_input(video_layer), mailbox);
+  graph.add_flow(source->labels, viz->tensor_layer_input("labels"), mailbox);
 
   graph.partition("display").add(viz);
   graph.auto_partition_remaining();

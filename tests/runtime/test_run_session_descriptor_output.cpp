@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,7 @@
 #include <cuda_runtime_api.h>
 
 #include <holoscan/core/compile.hpp>
+#include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/graph.hpp>
@@ -33,6 +35,7 @@
 #include <holoscan/core/sample.hpp>
 #include <holoscan/core/tensor_output_loan.hpp>
 #include <holoscan/memory/tensor_storage.hpp>
+#include <holoscan/memory/unbounded_allocator.hpp>
 // Provides generated owning types and schema-trait specializations.
 #include <holoscan/schema/sdk_schemas.hpp>  // NOLINT(misc-include-cleaner)
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
@@ -41,6 +44,9 @@
 #include "compiler/compile_internal.hpp"
 #include "compiler/execution_plan_state.hpp"
 #include "image_generated.h"
+#include "prepared_descriptor_schema_traits.hpp"
+#include "runtime/runtime_channel_binding.hpp"
+#include "runtime/runtime_channel_binding_test_access.hpp"
 #include "runtime/runtime_fanout_test_control.hpp"
 #include "runtime/runtime_phase_counters.hpp"
 #include "runtime/runtime_test_access.hpp"
@@ -311,6 +317,49 @@ class RuntimeDescriptorOutputSinkOperator final : public Operator<> {
   }
 
   Input<Native> input;
+};
+
+// Receives Images whose encoding is one value. The producers in these tests promise no
+// encoding, so compile admits the connection with a warning and delivery checks the requirement.
+// Used by the consumer encoding requirement tests.
+class RuntimeEncodingSinkOperator final : public Operator<> {
+ public:
+  explicit RuntimeEncodingSinkOperator(schema::ImageEncoding accepted) : accepted_(accepted) {}
+
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .queue_depth(1U)
+        .expects_tensor(TensorInputSpec{
+            .representation =
+                holoscan::TensorRepresentation{
+                    .memory_kind = MemoryKind::kHost,
+                    .dtype = DLDataType{kDLUInt, 8U, 1U},
+                    .rank = 1U,
+                },
+        })
+        .expects_field(schema::ImageFields::encoding, {accepted_});
+  }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample) {
+      RuntimeDescriptorOutputProbeState<schema::ImageT>::fail(sample.error().code);
+      return make_unexpected(std::move(sample).error());
+    }
+    RuntimeDescriptorOutputProbeState<schema::ImageT>::record_sink(*sample);
+    return {};
+  }
+
+  Input<schema::ImageT> input;
+
+ private:
+  schema::ImageEncoding accepted_;
 };
 
 // Consumes the producer's Tensor field off a payload-narrowing edge. The port admits a projected
@@ -656,6 +705,8 @@ TYPED_TEST(DescriptorOutputScenarioTest, PreservesProviderBackingAndMetadata) {
 // arrives must be the provider allocation itself rather than a copy of it.
 //
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(RunSessionDescriptorOutput, ProjectedTensorEdgeDeliversTheFieldWithoutCopying) {
   using Probe = RuntimeDescriptorOutputProbeState<schema::ImageT>;
   Probe::reset();
@@ -684,6 +735,231 @@ TEST(RunSessionDescriptorOutput, ProjectedTensorEdgeDeliversTheFieldWithoutCopyi
   EXPECT_FALSE(Probe::error.has_value())
       << static_cast<std::uint32_t>(Probe::error.value_or(ErrorCode::kInvalidArgument));
   EXPECT_TRUE(Probe::valid);
+}
+
+// The application states that the source emits RGB8 images, but the source emits an
+// uninterpreted one. The emit fails at the source and names the field, the value, and the promise.
+// REQ: SCHEMA-021
+TEST(RunSessionDescriptorOutput, AnEncodingOutsideThePromiseFailsAtTheSource) {
+  using Probe = RuntimeDescriptorOutputProbeState<schema::ImageT>;
+  Probe::reset();
+  Graph graph{"runtime-descriptor-output-encoding"};
+  auto source = graph.op<RuntimeDescriptorOutputSourceOperator<schema::ImageT>>("source");
+  auto sink = graph.op<RuntimeDescriptorOutputSinkOperator<schema::ImageT>>("sink");
+  graph.configure(source->output)
+      .produces_field(schema::ImageFields::encoding, {schema::ImageEncoding_RGB8});
+  graph.add_flow(source->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-test-clock"));
+  const ExecutionPlan plan = compile(graph, CompileOptions{});
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  RunSession session = run_async(plan);
+  const bool observed = Probe::wait();
+  session.request_stop();
+  session.wait();
+
+  ASSERT_TRUE(observed);
+  {
+    const std::lock_guard lock(Probe::mutex);
+    EXPECT_EQ(Probe::error, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(Probe::observations, 0U);
+  }
+  const auto diagnostics = session.diagnostics();
+  const auto found =
+      std::ranges::find(diagnostics, "RUNTIME_OPERATOR_CALLBACK_FAILED", &Diagnostic::token);
+  ASSERT_NE(found, diagnostics.end());
+  ASSERT_TRUE(found->detail.has_value());
+  EXPECT_EQ(found->detail->port_name, "output");
+  ASSERT_EQ(found->detail->mismatches.size(), 1U);
+  EXPECT_EQ(found->detail->mismatches.front().field, "encoding");
+  EXPECT_EQ(found->detail->mismatches.front().provided, "CUSTOM");
+  EXPECT_EQ(found->detail->mismatches.front().required, "RGB8");
+}
+
+// Graph topology:
+//   source (promises no encoding, emits CUSTOM) --> sink (accepts `first`)
+//                                               `-> second-sink (accepts `second`, when set)
+[[nodiscard]] ExecutionPlan make_encoding_requirement_plan(
+    schema::ImageEncoding first, std::optional<schema::ImageEncoding> second = std::nullopt) {
+  Graph graph{"runtime-descriptor-encoding-requirement"};
+  auto source = graph.op<RuntimeDescriptorOutputSourceOperator<schema::ImageT>>("source");
+  auto sink = graph.op<RuntimeEncodingSinkOperator>("sink", first);
+  graph.add_flow(source->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+  if (second) {
+    auto second_sink = graph.op<RuntimeEncodingSinkOperator>("second-sink", *second);
+    graph.add_flow(source->output, second_sink->input, ConnectionOptions{.queue_depth = 1U});
+  }
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-test-clock"));
+  return compile(graph, CompileOptions{});
+}
+
+[[nodiscard]] bool relaxed_encoding(const ExecutionPlan& plan) {
+  const auto diagnostics = plan.diagnostics();
+  return std::ranges::any_of(diagnostics, [](const Diagnostic& diagnostic) {
+    return diagnostic.token == "PORT_CONTRACT_RELAXED" &&
+           diagnostic.severity == DiagnosticSeverity::kWarning;
+  });
+}
+
+// The producer promises no encoding, so compile admits the connection with a warning. The consumer
+// still never receives an encoding it does not accept: the emit fails and names both ends.
+// REQ: SCHEMA-021
+TEST(RunSessionDescriptorOutput, AnEncodingTheConsumerDoesNotAcceptFailsTheEmit) {
+  using Probe = RuntimeDescriptorOutputProbeState<schema::ImageT>;
+  Probe::reset();
+  const ExecutionPlan plan = make_encoding_requirement_plan(schema::ImageEncoding_RGB8);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  EXPECT_TRUE(relaxed_encoding(plan)) << plan.json();
+
+  RunSession session = run_async(plan);
+  const bool observed = Probe::wait();
+  session.request_stop();
+  session.wait();
+
+  ASSERT_TRUE(observed);
+  {
+    const std::lock_guard lock(Probe::mutex);
+    EXPECT_EQ(Probe::error, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(Probe::observations, 0U);
+  }
+  const auto diagnostics = session.diagnostics();
+  const auto found =
+      std::ranges::find(diagnostics, "RUNTIME_OPERATOR_CALLBACK_FAILED", &Diagnostic::token);
+  ASSERT_NE(found, diagnostics.end());
+  ASSERT_TRUE(found->detail.has_value());
+  EXPECT_EQ(found->detail->port_name, "output");
+  EXPECT_EQ(found->detail->related_operator_path, "sink");
+  EXPECT_EQ(found->detail->related_port_name, "input");
+  ASSERT_EQ(found->detail->mismatches.size(), 1U);
+  EXPECT_EQ(found->detail->mismatches.front().field, "encoding");
+  EXPECT_EQ(found->detail->mismatches.front().provided, "CUSTOM");
+  EXPECT_EQ(found->detail->mismatches.front().required, "RGB8");
+}
+
+// The same unproved connection delivers every value the consumer accepts.
+// REQ: SCHEMA-021
+TEST(RunSessionDescriptorOutput, AnEncodingTheConsumerAcceptsIsDelivered) {
+  using Probe = RuntimeDescriptorOutputProbeState<schema::ImageT>;
+  Probe::reset();
+  const ExecutionPlan plan = make_encoding_requirement_plan(schema::ImageEncoding_CUSTOM);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  EXPECT_TRUE(relaxed_encoding(plan)) << plan.json();
+
+  RunSession session = run_async(plan);
+  const bool observed = Probe::wait();
+  session.request_stop();
+  session.wait();
+
+  ASSERT_TRUE(observed);
+  EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  const std::lock_guard lock(Probe::mutex);
+  EXPECT_FALSE(Probe::error.has_value());
+  EXPECT_EQ(Probe::observations, 1U);
+  EXPECT_TRUE(Probe::valid);
+}
+
+// A fanout delivers through HoloMQ, so each subscriber checks its own requirement when the message
+// arrives. A subscriber that does not accept the encoding fails the run and names its connection;
+// the other subscriber's requirement does not excuse it.
+// REQ: SCHEMA-021
+TEST(RunSessionDescriptorOutput, AFanoutSubscriberRejectsAnEncodingItDoesNotAccept) {
+  using Probe = RuntimeDescriptorOutputProbeState<schema::ImageT>;
+  Probe::reset();
+  const ExecutionPlan plan =
+      make_encoding_requirement_plan(schema::ImageEncoding_CUSTOM, schema::ImageEncoding_RGB8);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto state = detail::ExecutionPlanAccess::retain(plan);
+  ASSERT_NE(state, nullptr);
+  const auto service =
+      std::ranges::find_if(state->process_local_channel_services, [](const auto& row) {
+        return row.payload_identity.payload_kind == PayloadKind::kDescriptorBacked;
+      });
+  ASSERT_NE(service, state->process_local_channel_services.end());
+  ASSERT_EQ(service->delivery_kind, detail::ProcessLocalChannelDeliveryKind::kHoloMQ);
+
+  RunSession session = run_async(plan);
+  for (int waited = 0; waited < 50 && !session.wait_for(100ms); ++waited) {
+  }
+  session.request_stop();
+  session.wait();
+
+  EXPECT_EQ(session.termination(), RunTermination::kFailed);
+  std::string messages;
+  for (const Diagnostic& diagnostic : session.diagnostics()) {
+    messages += diagnostic.token + ": " +
+                (diagnostic.detail ? diagnostic.detail->error.message : std::string{}) + "\n";
+  }
+  EXPECT_NE(messages.find("Schema sample on connection source.output -> second-sink.input "
+                          "violated its field requirement: encoding provided=CUSTOM, "
+                          "required=RGB8"),
+            std::string::npos)
+      << messages;
+}
+
+// Hold the producer before its post-compute drain so the real pump must report the rejection.
+// Used by PumpFailureRetainsRejectedEncodingCause; no injected Error or logging barrier is needed.
+class WaitForChannelFailureBeforeRetirement final
+    : public detail::RuntimeChannelSessionBindTestControl {
+ public:
+  [[nodiscard]] expected<void, Error> bind(
+      detail::RuntimeChannelSession& session) noexcept override {
+    session_ = &session;
+    return detail::RuntimeChannelSessionTestAccess::set_activation_retirement_observer(
+        session,
+        this,
+        [](void* state, VertexId, std::uint64_t, bool) noexcept -> expected<void, Error> {
+          auto& self = *static_cast<WaitForChannelFailureBeforeRetirement*>(state);
+          const auto deadline = std::chrono::steady_clock::now() + 5s;
+          do {
+            if (!self.session_->status()) {
+              self.observed_.store(true, std::memory_order_release);
+              return {};
+            }
+            std::this_thread::yield();
+          } while (std::chrono::steady_clock::now() < deadline);
+          return {};
+        });
+  }
+
+  [[nodiscard]] bool observed() const noexcept { return observed_.load(std::memory_order_acquire); }
+
+ private:
+  detail::RuntimeChannelSession* session_{};
+  std::atomic_bool observed_{};
+};
+
+// REQ: SCHEMA-021
+// REQ: EXPECTED-030
+TEST(RunSessionDescriptorOutput, PumpFailureRetainsRejectedEncodingCause) {
+  using Probe = RuntimeDescriptorOutputProbeState<schema::ImageT>;
+  Probe::reset();
+  const ExecutionPlan baseline =
+      make_encoding_requirement_plan(schema::ImageEncoding_CUSTOM, schema::ImageEncoding_RGB8);
+  ASSERT_TRUE(baseline.ok()) << baseline.json();
+  const auto control = std::make_shared<WaitForChannelFailureBeforeRetirement>();
+  // Key setup: the pump consumes a real invalid descriptor while the producer's cut is held.
+  const ExecutionPlan plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(
+      detail::RuntimeTestPlanAccess::force_process_local_channel_pump_for_test(baseline), control);
+  RunSession session = run_async(plan);
+  const bool finished = session.wait_for(10s);
+  session.request_stop();
+  session.wait();
+
+  ASSERT_TRUE(finished);
+  ASSERT_TRUE(control->observed());
+  EXPECT_EQ(session.termination(), RunTermination::kFailed);
+  const auto diagnostics = session.diagnostics();
+  const auto found = std::ranges::find_if(diagnostics, [](const Diagnostic& diagnostic) {
+    return diagnostic.detail &&
+           diagnostic.detail->error.message ==
+               "Schema sample on connection source.output -> second-sink.input "
+               "violated its field requirement: encoding provided=CUSTOM, required=RGB8";
+  });
+  // Key assertion: a code-only poll of a pump failure still projects its owned cause to the user.
+  ASSERT_NE(found, diagnostics.end()) << format_diagnostics(diagnostics, {});
+  EXPECT_EQ(found->token, "RUNTIME_READINESS_BINDING_UNAVAILABLE");
+  EXPECT_EQ(found->detail->error.code, ErrorCode::kProtocolError);
+  EXPECT_FALSE(found->detail->truncated);
 }
 
 // REQ: COMPILE-067
@@ -1137,7 +1413,7 @@ class RuntimeImageFanoutExperimentSink final : public Operator<> {
   Input<schema::ImageT> input;
 };
 
-enum class ImageFanoutArm : std::uint8_t { kPump, kEmit, kEmitConcurrent };
+enum class ImageFanoutArm : std::uint8_t { kPump, kEmit };
 
 class RuntimeImageFanoutExperiment : public ::testing::TestWithParam<ImageFanoutArm> {
  protected:
@@ -1157,16 +1433,11 @@ class RuntimeImageFanoutExperiment : public ::testing::TestWithParam<ImageFanout
     graph.set_default_clock(clock);
     ExecutionPlan plan =
         arm == ImageFanoutArm::kPump
-            ? compile(graph)
+            ? detail::compile_with_process_local_pump_delivery(graph, CompileOptions{})
             : detail::compile_with_process_local_fanout_experiment(
                   graph, CompileOptions{}, detail::ProcessLocalFanoutExperiment::kEmitRecipients);
     EXPECT_TRUE(plan.ok()) << plan.json();
     plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
-    if (arm == ImageFanoutArm::kEmitConcurrent) {
-      auto control = std::make_shared<detail::RuntimeFanoutTestControl>();
-      control->concurrent_admission = true;
-      plan = detail::RuntimeTestPlanAccess::with_fanout_test_control(plan, std::move(control));
-    }
     RunSession session = run_async(plan);
     if (!session.wait_for(10s)) {
       using Probe = RuntimeImageFanoutExperimentProbe;
@@ -1256,19 +1527,400 @@ TEST_P(RuntimeImageFanoutExperiment, DepthOnePressureReportsTheBlockedPublicatio
 
 // Arm names give each case a readable test identity.
 INSTANTIATE_TEST_SUITE_P(Arms, RuntimeImageFanoutExperiment,
-                         ::testing::Values(ImageFanoutArm::kPump, ImageFanoutArm::kEmit,
-                                           ImageFanoutArm::kEmitConcurrent),
+                         ::testing::Values(ImageFanoutArm::kPump, ImageFanoutArm::kEmit),
                          [](const ::testing::TestParamInfo<ImageFanoutArm>& info) {
                            switch (info.param) {
                              case ImageFanoutArm::kPump:
                                return std::string{"Pump"};
                              case ImageFanoutArm::kEmit:
                                return std::string{"Emit"};
-                             case ImageFanoutArm::kEmitConcurrent:
-                               return std::string{"EmitConcurrent"};
                            }
                            return std::string{"Unknown"};
                          });
+
+struct ProducerFamilyProbe {
+  static inline std::atomic<unsigned> received{};
+};
+
+// An unconstrained recipient makes producer-side admission observable independently.
+template <typename Native>
+class ProducerFamilySink final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override { spec.input(input, "input"); }
+  expected<void, Error> compute(ExecutionContext&) override {
+    const auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(sample.error());
+    ProducerFamilyProbe::received.fetch_add(1U);
+    return {};
+  }
+  Input<Native> input;
+};
+
+template <typename Native>
+class ProducerFamilySource final : public Operator<> {
+ public:
+  ProducerFamilySource(DLDataType dtype, std::uint32_t rank, bool field, bool correlated)
+      : dtype_(dtype), rank_(rank), field_(field), correlated_(correlated) {}
+  void setup(OperatorSpec& spec) override {
+    static constexpr std::array same_rank{
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 8U, 1U},
+                                             .rank = 1U},
+                          .bounds = tensor_bounds(64U)},
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 16U, 1U},
+                                             .rank = 1U},
+                          .bounds = tensor_bounds(64U)}};
+    static constexpr std::array correlated{
+        same_rank[0],
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 16U, 1U},
+                                             .rank = 2U},
+                          .bounds = tensor_bounds(64U)}};
+    const TensorOutputSpec contract{
+        .storage = TensorOutputStorage::kRuntimePool,
+        .transfer =
+            TensorTransferPolicy{.foreign_emit_policy = InterfaceTensorEmitPolicy::kCopyIfNeeded},
+        .alternatives = correlated_ ? std::span{correlated} : std::span{same_rank}};
+    auto& declaration = spec.output(output, "output");
+    if constexpr (std::is_same_v<Native, schema::ImageT>) {
+      if (field_)
+        declaration.tensor_field(schema::ImageTensorFields::data).produces_tensor(contract);
+      else
+        declaration.produces_tensor(contract);
+    } else {
+      declaration.tensor_field(prepared_schema_test::PacketTensorFields::first)
+          .produces_tensor(contract);
+      declaration.tensor_field(prepared_schema_test::PacketTensorFields::second)
+          .produces_tensor(contract);
+    }
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1ms}).complete_after(ComputeCalls{1U});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    const std::vector<std::int64_t> shape(rank_, 2);
+    auto tensor = make_tensor(shape,
+                              dtype_,
+                              std::nullopt,
+                              MemoryStorageType::kSystem,
+                              std::make_shared<UnboundedAllocator>());
+    if (!tensor)
+      return make_unexpected(tensor.error());
+    Native value;
+    if constexpr (std::is_same_v<Native, schema::ImageT>) {
+      value.width = 2;
+      value.height = rank_ == 1U ? 1 : 2;
+      value.encoding = schema::ImageEncoding_CUSTOM;
+      value.data = std::make_shared<Tensor>(std::move(*tensor));
+    } else {
+      constexpr std::array<std::int64_t, 1> first_shape{2};
+      auto first = make_tensor(first_shape,
+                               DLDataType{kDLUInt, 8U, 1U},
+                               std::nullopt,
+                               MemoryStorageType::kSystem,
+                               std::make_shared<UnboundedAllocator>());
+      if (!first)
+        return make_unexpected(first.error());
+      value.first = std::make_shared<Tensor>(std::move(*first));
+      value.second = std::make_shared<Tensor>(std::move(*tensor));
+    }
+    return output.emit(std::move(value));
+  }
+  Output<Native> output;
+
+ private:
+  DLDataType dtype_;
+  std::uint32_t rank_;
+  bool field_;
+  bool correlated_;
+};
+
+template <typename Native>
+void check_schema_producer_families() {
+  for (const bool transported : {false, true}) {
+    for (const bool field : {false, true}) {
+      if constexpr (!std::is_same_v<Native, schema::ImageT>) {
+        if (!field)
+          continue;
+      }
+      for (const bool correlated : {false, true}) {
+        for (const auto dtype : {DLDataType{kDLUInt, 8U, 1U},
+                                 DLDataType{kDLUInt, 16U, 1U},
+                                 DLDataType{kDLFloat, 32U, 1U}}) {
+          for (const std::uint32_t rank : {1U, 2U}) {
+            if (!correlated && rank == 2U)
+              continue;
+            ProducerFamilyProbe::received.store(0U);
+            const bool admitted = dtype.code == kDLUInt &&
+                                  (!correlated || (dtype.bits == 8U ? rank == 1U : rank == 2U));
+            Graph graph{"schema-producer-family"};
+            graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+            const auto source =
+                graph.op<ProducerFamilySource<Native>>("source", dtype, rank, field, correlated);
+            const auto sink = graph.op<ProducerFamilySink<Native>>("sink");
+            graph.add_flow(source->output, sink->input);
+            const auto plan =
+                transported ? detail::compile_with_process_local_holomq(graph, {}) : compile(graph);
+            ASSERT_TRUE(plan.ok()) << plan.json();
+            auto session = run_async(plan);
+            const bool ended = session.wait_for(5s);
+            session.request_stop();
+            session.wait();
+            ASSERT_TRUE(ended);
+            EXPECT_EQ(session.termination(),
+                      admitted ? RunTermination::kCompleted : RunTermination::kFailed);
+            EXPECT_EQ(ProducerFamilyProbe::received.load(), admitted ? 1U : 0U);
+          }
+        }
+      }
+    }
+  }
+}
+
+// REQ: COMPILE-114
+TEST(RunSessionDescriptorOutput, ImageProducerEnforcesTheWholeAlternativeFamily) {
+  check_schema_producer_families<schema::ImageT>();
+}
+// REQ: COMPILE-114
+TEST(RunSessionDescriptorOutput, EverySchemaFieldEnforcesItsOwnAlternativeFamily) {
+  check_schema_producer_families<prepared_schema_test::PacketT>();
+}
+
+class ConsumerFieldFamilySink final : public Operator<> {
+ public:
+  explicit ConsumerFieldFamilySink(bool correlated) : correlated_(correlated) {}
+  void setup(OperatorSpec& spec) override {
+    static constexpr std::array same_rank{
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 8U, 1U},
+                                             .rank = 1U}},
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 16U, 1U},
+                                             .rank = 1U}}};
+    static constexpr std::array correlated{
+        same_rank[0],
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 16U, 1U},
+                                             .rank = 2U}}};
+    spec.input(input, "input")
+        .tensor_field(prepared_schema_test::PacketTensorFields::second)
+        .expects_tensor(TensorInputSpec{.alternatives = correlated_ ? std::span{correlated}
+                                                                    : std::span{same_rank}});
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    const auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(sample.error());
+    ProducerFamilyProbe::received.fetch_add(1U);
+    return {};
+  }
+  Input<prepared_schema_test::PacketT> input;
+
+ private:
+  bool correlated_;
+};
+
+class UnstatedFieldFamilySource final : public Operator<> {
+ public:
+  UnstatedFieldFamilySource(DLDataType dtype, std::uint32_t rank) : dtype_(dtype), rank_(rank) {}
+  void setup(OperatorSpec& spec) override {
+    auto& output_spec = spec.output(output, "output");
+    const auto contract_for = [](std::uint32_t rank) {
+      return TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kHost, .rank = rank},
+                              .bounds = TensorBounds{.max_rank = 2U, .max_byte_span = 64U},
+                              .storage = TensorOutputStorage::kRuntimePool,
+                              .transfer = TensorTransferPolicy{
+                                  .foreign_emit_policy = InterfaceTensorEmitPolicy::kCopyIfNeeded}};
+    };
+    output_spec.tensor_field(prepared_schema_test::PacketTensorFields::first)
+        .produces_tensor(contract_for(1U));
+    output_spec.tensor_field(prepared_schema_test::PacketTensorFields::second)
+        .produces_tensor(contract_for(rank_));
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1ms}).complete_after(ComputeCalls{1U});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    constexpr std::array<std::int64_t, 1U> first_shape{2};
+    const std::vector<std::int64_t> second_shape(rank_, 2);
+    auto first = make_tensor(first_shape,
+                             DLDataType{kDLUInt, 8U, 1U},
+                             std::nullopt,
+                             MemoryStorageType::kSystem,
+                             std::make_shared<UnboundedAllocator>());
+    auto second = make_tensor(second_shape,
+                              dtype_,
+                              std::nullopt,
+                              MemoryStorageType::kSystem,
+                              std::make_shared<UnboundedAllocator>());
+    if (!first)
+      return make_unexpected(first.error());
+    if (!second)
+      return make_unexpected(second.error());
+    prepared_schema_test::PacketT value;
+    value.first = std::make_shared<Tensor>(std::move(*first));
+    value.second = std::make_shared<Tensor>(std::move(*second));
+    return output.emit(std::move(value));
+  }
+  Output<prepared_schema_test::PacketT> output;
+
+ private:
+  DLDataType dtype_;
+  std::uint32_t rank_;
+};
+
+// REQ: COMPILE-114
+TEST(RunSessionDescriptorOutput, RelaxedSchemaInputsEnforceCompleteConsumerFieldFamilies) {
+  for (const bool transported : {false, true}) {
+    for (const bool correlated : {false, true}) {
+      for (const auto dtype : {DLDataType{kDLUInt, 8U, 1U},
+                               DLDataType{kDLUInt, 16U, 1U},
+                               DLDataType{kDLFloat, 32U, 1U}}) {
+        for (const std::uint32_t rank : {1U, 2U}) {
+          if (!correlated && rank == 2U)
+            continue;
+          ProducerFamilyProbe::received.store(0U);
+          Graph graph{"consumer-schema-field-family"};
+          graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+          const auto source = graph.op<UnstatedFieldFamilySource>("source", dtype, rank);
+          const auto sink = graph.op<ConsumerFieldFamilySink>("sink", correlated);
+          graph.add_flow(source->output, sink->input);
+          const auto compile_with = [&](MissingEvidencePolicy policy) {
+            CompileOptions options;
+            options.missing_tensor_evidence = policy;
+            return transported ? detail::compile_with_process_local_holomq(graph, options)
+                               : compile(graph, options);
+          };
+          EXPECT_FALSE(compile_with(MissingEvidencePolicy::kReject).ok());
+          const auto plan = compile_with(MissingEvidencePolicy::kWarn);
+          ASSERT_TRUE(plan.ok()) << plan.json();
+          auto session = run_async(plan);
+          const bool ended = session.wait_for(5s);
+          session.request_stop();
+          session.wait();
+          ASSERT_TRUE(ended);
+          const bool admitted = dtype.code == kDLUInt &&
+                                (!correlated || (dtype.bits == 8U ? rank == 1U : rank == 2U));
+          EXPECT_EQ(session.termination(),
+                    admitted ? RunTermination::kCompleted : RunTermination::kFailed);
+          EXPECT_EQ(ProducerFamilyProbe::received.load(), admitted ? 1U : 0U);
+        }
+      }
+    }
+  }
+}
+
+class UnstatedRawFamilySource final : public Operator<> {
+ public:
+  UnstatedRawFamilySource(DLDataType dtype, bool family) : dtype_(dtype), family_(family) {}
+  void setup(OperatorSpec& spec) override {
+    static constexpr std::array forms{
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost, .rank = 1U},
+                          .bounds = tensor_bounds(64U)}};
+    spec.output(output, "output")
+        .produces_tensor(
+            family_
+                ? TensorOutputSpec{.storage = TensorOutputStorage::kRuntimePool,
+                                   .alternatives = forms}
+                : TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kHost, .rank = 1U},
+                                   .bounds = tensor_bounds(64U),
+                                   .storage = TensorOutputStorage::kRuntimePool});
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = 1ms}).complete_after(ComputeCalls{1U});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    constexpr std::array<std::int64_t, 1U> shape{4};
+    auto loan = output.allocate_tensor(TensorLoanRequest{.shape = shape, .dtype = dtype_});
+    if (!loan)
+      return make_unexpected(loan.error());
+    auto writer = loan->write_host();
+    if (!writer)
+      return make_unexpected(writer.error());
+    auto committed = std::move(*writer).commit();
+    if (!committed)
+      return make_unexpected(committed.error());
+    return output.emit(std::move(*loan));
+  }
+  Output<Tensor> output;
+
+ private:
+  DLDataType dtype_;
+  bool family_;
+};
+
+class AssertedRawFamilyRelay final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input");
+    spec.output(output, "output")
+        .produces_tensor(TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kHost}})
+        .preserves(input, TensorFact::kRank);
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    auto value = input.receive();
+    if (!value)
+      return make_unexpected(value.error());
+    return output.emit(std::move(*value));
+  }
+  Input<Tensor> input;
+  Output<Tensor> output;
+};
+class RawFamilySink final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override { spec.input(input, "input"); }
+  expected<void, Error> compute(ExecutionContext&) override {
+    if (input.receive())
+      ProducerFamilyProbe::received.fetch_add(1U);
+    return {};
+  }
+  Input<Tensor> input;
+};
+// REQ: COMPILE-116
+// REQ: COMPILE-123
+// REQ: COMPILE-120
+TEST(RunSessionDescriptorOutput, PreservedFamiliesEnforceApplicationAlternativesOnEmit) {
+  const std::array declared{
+      TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                           .dtype = DLDataType{kDLUInt, 8U, 1U},
+                                           .rank = 1U}},
+      TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                           .dtype = DLDataType{kDLUInt, 16U, 1U},
+                                           .rank = 1U}}};
+  for (const bool family : {false, true}) {
+    for (const auto dtype : {DLDataType{kDLUInt, 8U, 1U},
+                             DLDataType{kDLUInt, 16U, 1U},
+                             DLDataType{kDLFloat, 32U, 1U}}) {
+      ProducerFamilyProbe::received.store(0U);
+      Graph graph{"preserved-asserted-family"};
+      graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+      const auto source = graph.op<UnstatedRawFamilySource>("source", dtype, family);
+      const auto relay = graph.op<AssertedRawFamilyRelay>("relay");
+      const auto sink = graph.op<RawFamilySink>("sink");
+      graph.configure(relay->output).produces_tensor(TensorOutputSpec{.alternatives = declared});
+      graph.add_flow(source->output, relay->input);
+      graph.add_flow(relay->output, sink->input);
+      const auto plan = compile(graph);
+      ASSERT_TRUE(plan.ok()) << plan.json();
+      auto session = run_async(plan);
+      const bool ended = session.wait_for(5s);
+      session.request_stop();
+      session.wait();
+      ASSERT_TRUE(ended);
+      EXPECT_EQ(session.termination(),
+                dtype.code == kDLUInt ? RunTermination::kCompleted : RunTermination::kFailed);
+      EXPECT_EQ(ProducerFamilyProbe::received.load(), dtype.code == kDLUInt ? 1U : 0U);
+    }
+  }
+}
 
 }  // namespace
 }  // namespace holoscan

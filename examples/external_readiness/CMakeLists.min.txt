@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+cmake_minimum_required(VERSION 4.0)
+project(holoscan_external_readiness_examples LANGUAGES CXX)
+
+include(CTest)
+include(GNUInstallDirs)
+find_package(holoscan REQUIRED COMPONENTS essential OPTIONAL_COMPONENTS rdma_readiness)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HoloscanExampleInstall.cmake")
+set(HOLOSCAN_EXAMPLES_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/..")
+set(HOLOSCAN_EXAMPLES_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/holoscan/examples")
+holoscan_configure_python_examples(READINESS_ONLY)
+set(HOLOSCAN_EXAMPLES_IN_SDK_BUILD OFF)
+include("${CMAKE_CURRENT_LIST_DIR}/readiness_examples.cmake")

@@ -2,7 +2,7 @@
   "$schema": "urn:holoscan:module:v2",
   "module": {
     "name": "holoscan-inference",
-    "version": "5.0.0",
+    "version": "5.1.0",
     "description": "Holoscan SDK TensorRT inference toolkit (HoloInfer) and inference operators",
     "authors": [
       {
@@ -20,9 +20,9 @@
       "python": "holoscan.inference"
     },
     "holoscan_sdk": {
-      "minimum_required_version": "5.0.0",
+      "minimum_required_version": "5.1.0",
       "tested_versions": [
-        "5.0.0"
+        "5.1.0"
       ]
     },
     "platforms": [

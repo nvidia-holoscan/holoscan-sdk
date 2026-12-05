@@ -34,6 +34,7 @@
 #include <holoscan/memory/block_memory_pool.hpp>
 #include <holoscan/memory/cuda_memory_resource_allocator.hpp>
 #include <holoscan/memory/tensor_storage.hpp>
+#include <holoscan/memory/unbounded_allocator.hpp>
 #include "core/domain/tensor_access.hpp"
 
 namespace holoscan {
@@ -44,6 +45,7 @@ using ::holoscan::test::blocking_host_callback;
 using ::holoscan::test::BlockingHostState;
 using ::holoscan::test::create_non_blocking_cuda_stream;
 using ::holoscan::test::CudaPinnedHostDeleter;
+using ::holoscan::test::has_cuda_device;
 using ::holoscan::test::release_blocking_host;
 using ::holoscan::test::ScopedAllocationCounter;
 using ::holoscan::test::skip_without_cuda_device;
@@ -170,6 +172,51 @@ void run_dlpack_cross_stream_readiness_test(bool versioned_export) {
 
 }  // namespace
 
+// REQ: RUNTIME-100
+TEST(TensorDevice, RetirementScopePreservesNativeIdentityWithoutInventingUntrackedUse) {
+  using detail::TensorConsumerScope;
+  EXPECT_FALSE(TensorConsumerScope::active());
+  EXPECT_FALSE(TensorConsumerScope::may_introduce_untracked_use());
+  {
+    const TensorConsumerScope user;
+    EXPECT_TRUE(TensorConsumerScope::active());
+    EXPECT_TRUE(TensorConsumerScope::may_introduce_untracked_use());
+    EXPECT_FALSE(TensorConsumerScope::stream());
+    {
+      const TensorConsumerScope retirement{TensorConsumerScope::Mode::kRetirementOnly};
+      // Native queue-saturation fallback must still recognize this thread as a callback.
+      EXPECT_TRUE(TensorConsumerScope::active());
+      EXPECT_FALSE(TensorConsumerScope::may_introduce_untracked_use());
+      EXPECT_FALSE(TensorConsumerScope::stream());
+      EXPECT_FALSE(TensorConsumerScope::capturing());
+      {
+        const TensorConsumerScope nested_user{cudaStreamPerThread};
+        EXPECT_TRUE(TensorConsumerScope::may_introduce_untracked_use());
+        EXPECT_EQ(TensorConsumerScope::stream(), cudaStreamPerThread);
+      }
+      EXPECT_FALSE(TensorConsumerScope::may_introduce_untracked_use());
+      {
+        const TensorConsumerScope capture{cudaStreamPerThread, nullptr, true};
+        EXPECT_TRUE(TensorConsumerScope::capturing());
+        EXPECT_TRUE(TensorConsumerScope::may_introduce_untracked_use());
+        EXPECT_FALSE(TensorConsumerScope::stream());
+        {
+          const TensorConsumerScope nested_retirement{TensorConsumerScope::Mode::kRetirementOnly};
+          EXPECT_FALSE(TensorConsumerScope::capturing());
+          EXPECT_FALSE(TensorConsumerScope::may_introduce_untracked_use());
+        }
+        EXPECT_TRUE(TensorConsumerScope::capturing());
+        EXPECT_TRUE(TensorConsumerScope::may_introduce_untracked_use());
+      }
+      EXPECT_FALSE(TensorConsumerScope::capturing());
+      EXPECT_FALSE(TensorConsumerScope::may_introduce_untracked_use());
+    }
+    EXPECT_TRUE(TensorConsumerScope::may_introduce_untracked_use());
+  }
+  EXPECT_FALSE(TensorConsumerScope::active());
+  EXPECT_FALSE(TensorConsumerScope::may_introduce_untracked_use());
+}
+
 // Verifies reshape_custom() attaches a native TensorMemoryReference so
 // Tensor::set_deallocation_stream() can update the stream passed to allocator free.
 TEST(TensorDevice, ReshapeCustomUsesNativeMemoryReferenceForStreamAwareRelease) {
@@ -289,6 +336,79 @@ TEST(TensorDevice, ReshapeCustomUsesCudaMemoryResourceAllocatorForPinnedHostStor
   EXPECT_EQ(maybe_used.value(), 0U);
 
   EXPECT_TRUE(allocator->deinitialize_pool());
+}
+
+// REQ: TENSOR-CORE-018
+TEST(TensorDevice, CopiesToPinnedAndManagedStorageOutliveSourceAndPreserveData) {
+  // Key setup: Copy host data into pinned and managed destinations, then overwrite and retire the
+  // source.
+  // GTEST_SKIP() returns only from the function that contains it, so skip from this test body.
+  if (!has_cuda_device()) {
+    GTEST_SKIP() << "No CUDA devices available";
+  }
+  UniqueCudaStream stream;
+  ASSERT_EQ(create_non_blocking_cuda_stream(stream), cudaSuccess);
+  constexpr std::array<std::uint8_t, 6U> expected{3U, 5U, 7U, 11U, 13U, 17U};
+  constexpr std::array<std::int64_t, 2U> shape{2, 3};
+  const TensorByteStrides padded{4, 1};
+  const std::array destinations{DLDevice{kDLCUDAHost, 0}, DLDevice{kDLCUDAManaged, 0}};
+  for (const auto target : destinations) {
+    SCOPED_TRACE(target.device_type);
+    auto unsupported = make_tensor(shape,
+                                   uint8_dtype(),
+                                   padded,
+                                   MemoryStorageType::kSystem,
+                                   std::make_shared<UnboundedAllocator>());
+    ASSERT_TRUE(unsupported);
+    const auto* original_pointer = unsupported->data();
+    auto rejected = unsupported->copy_to(target, stream.get());
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(rejected.error().message, "Tensor copy only supports contiguous tensors");
+    EXPECT_EQ(unsupported->data(), original_pointer);
+    EXPECT_EQ(unsupported->strides(), padded);
+    Tensor destination;
+    {
+      auto source = make_tensor(shape,
+                                uint8_dtype(),
+                                std::nullopt,
+                                MemoryStorageType::kSystem,
+                                std::make_shared<UnboundedAllocator>());
+      ASSERT_TRUE(source) << source.error().message;
+      auto writable = source->mutable_data_as<std::uint8_t>();
+      ASSERT_TRUE(writable);
+      std::copy(expected.begin(), expected.end(), *writable);
+
+      auto copied = source->copy_to(target, stream.get());
+      ASSERT_TRUE(copied) << copied.error().message;
+      EXPECT_NE(copied->data(), source->data());
+      EXPECT_EQ(copied->device().device_type, target.device_type);
+      EXPECT_EQ(copied->device().device_id, 0);
+      EXPECT_EQ(copied->shape(), source->shape());
+      EXPECT_EQ(copied->dtype().code, source->dtype().code);
+      EXPECT_EQ(copied->dtype().bits, source->dtype().bits);
+      EXPECT_EQ(copied->dtype().lanes, source->dtype().lanes);
+      EXPECT_TRUE(copied->is_contiguous());
+      EXPECT_EQ(copied->strides(), (TensorByteStrides{3, 1}));
+      EXPECT_EQ(copied->byte_offset(), 0U);
+      EXPECT_TRUE(copied->is_dlpack_copied());
+      destination = std::move(*copied);
+      // copy_to must finish reading source storage before this mutation and destruction.
+      std::fill_n(*writable, source->nbytes(), std::uint8_t{0xFF});
+    }
+
+    std::array<std::uint8_t, expected.size()> actual{};
+    ASSERT_TRUE(destination.copy_to_host(actual.data(), actual.size(), stream.get()));
+    // Key assertion: Independent destination storage retains the original data after source
+    // destruction.
+    EXPECT_EQ(actual, expected);
+    auto host_copy = destination.copy_to(DLDevice{kDLCPU, 0}, stream.get());
+    ASSERT_TRUE(host_copy) << host_copy.error().message;
+    EXPECT_NE(host_copy->data(), destination.data());
+    const auto* data = host_copy->data_as<std::uint8_t>();
+    ASSERT_NE(data, nullptr);
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), data));
+  }
 }
 
 // Verifies unversioned DLPack export can be paired with Tensor's readiness hook so a consumer

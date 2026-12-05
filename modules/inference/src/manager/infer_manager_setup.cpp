@@ -13,7 +13,11 @@
 
 #include "manager/fallback_runtime.hpp"
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <sys/sysinfo.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -22,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -320,10 +325,11 @@ void ManagerInfer::initialize_parallel_dispatch(InferenceSpecs& inference_specs)
           }
         }
       } else {
-        // Stream-pool insufficiency, detected here rather than at InferenceOp::start(): the pool
-        // advertised enough capacity but could not actually hand out N distinct streams (it was
-        // shared with other operators, or it handed back a duplicate). par_streams_ stays empty,
-        // which makes the par-fast dispatch entry point fall back to the canonical path.
+        // Stream-pool insufficiency, detected here rather than in InferenceOp's Discover
+        // callback: the pool advertised enough capacity but could not actually hand out N
+        // distinct streams (it was shared with other operators, or it handed back a duplicate).
+        // par_streams_ stays empty, which makes the par-fast dispatch entry point fall back to
+        // the canonical path.
         emit_runtime_fallback(
             FallbackReason::kStreamPoolInsufficient,
             fallback::DispatchKind::kParFast,
@@ -407,8 +413,18 @@ InferStatus ManagerInfer::set_inference_params(std::shared_ptr<InferenceSpecs>& 
     if (inference_specs->parallel_processing_) {
       // create the work queue for parallel processing, limit the worker count the available core
       // count
+#if defined(_WIN32)
+      const DWORD processor_count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+      if (processor_count == 0) {
+        throw std::runtime_error("GetActiveProcessorCount failed: Windows error " +
+                                 std::to_string(GetLastError()));
+      }
+      work_queue_ = std::make_unique<WorkQueue>(
+          std::min(infer_param_.size(), static_cast<size_t>(processor_count)));
+#else
       work_queue_ = std::make_unique<WorkQueue>(
           std::min(infer_param_.size(), static_cast<size_t>(get_nprocs())));
+#endif
     }
 
     // Cache the single-model raw pointers used by run_core_inference_fast.

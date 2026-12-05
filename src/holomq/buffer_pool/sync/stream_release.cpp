@@ -4,6 +4,7 @@
  */
 
 #include "buffer_pool/sync/stream_release.hpp"
+#include "helper_thread_affinity.hpp"
 
 #include <array>
 #include <atomic>
@@ -14,13 +15,16 @@
 #include <fstream>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 
+#if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#endif
 
 #include <cuda.h>
 #include <holomq/logger.hpp>
@@ -58,6 +62,7 @@ namespace {
 using Entry = BufferStreamRelease::Entry;
 using Lifetime = cuda::StreamLifetime;
 
+#if defined(__linux__)
 // Preserve the process CPU set instead of inheriting the first importing lane's pin.
 const cpu_set_t kInitialCPUAffinity = [] {
   cpu_set_t allowed{};
@@ -141,6 +146,7 @@ void restore_worker_affinity(pthread_t thread, bool creator = false) noexcept {
     log_literal(LogLevel::Error, "buffer release worker could not restore process CPU affinity");
   }
 }
+#endif
 
 // Endpoint streams must not borrow a callback's Green Context or a caller's temporary
 // context. Aliasing lifetime pointers retain this primary context independently of the
@@ -379,9 +385,12 @@ void process_release(Entry* entry) noexcept {
 class ReleaseWorker {
  public:
   ReleaseWorker() : thread_([this] { run(); }) {
+#if defined(__linux__)
     // Restore from the creator as well: the inherited real-time CPU may never schedule us.
     restore_worker_affinity(thread_.native_handle(), true);
+#endif
   }
+  [[nodiscard]] bool running() const noexcept { return !stopped_.load(std::memory_order_acquire); }
   void enqueue(Entry* entry) noexcept {
     if (stopped_.load(std::memory_order_acquire)) {
       return;  // late releases retain the entry; the inert worker remains allocated
@@ -418,8 +427,10 @@ class ReleaseWorker {
     sequence_.notify_all();
   }
   void run() noexcept {
+#if defined(__linux__)
     restore_worker_affinity(pthread_self());
     static_cast<void>(pthread_setname_np(pthread_self(), "holomq-retire"));
+#endif
     for (;;) {
       const auto sequence = sequence_.load(std::memory_order_acquire);
       auto* batch = head_.exchange(nullptr, std::memory_order_acquire);
@@ -450,13 +461,13 @@ class ReleaseWorker {
 ReleaseWorker* created_worker{};
 ReleaseWorker& worker() {
   static auto* instance = [] {
-    auto* result = new ReleaseWorker;
-    created_worker = result;
+    auto result = std::make_unique<ReleaseWorker>();
     if (std::atexit([] { created_worker->shutdown(); }) != 0) {
-      // Keeping the worker alive is safe; process exit does not destroy its thread object.
-      log_literal(LogLevel::Error, "could not register buffer release worker shutdown");
+      result->shutdown();
+      throw std::runtime_error("could not register buffer release worker shutdown");
     }
-    return result;
+    created_worker = result.release();
+    return created_worker;
   }();
   return *instance;
 }
@@ -652,6 +663,20 @@ void BufferStreamRelease::prepare_for_reuse() noexcept {
   });
   if (entries_.empty()) {
     group_.reset();
+  }
+}
+
+#if defined(__linux__)
+void restore_helper_affinity(pthread_t thread, const bool creator) noexcept {
+  restore_worker_affinity(thread, creator);
+}
+#endif
+
+bool EndpointStream::try_start_retirement_worker() noexcept {
+  try {
+    return worker().running();
+  } catch (...) {
+    return false;
   }
 }
 

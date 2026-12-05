@@ -32,7 +32,7 @@ class Logger : public nvinfer1::ILogger {
         log_level = LogLevel::CRITICAL;
         break;
       case Severity::kERROR:
-        log_level = LogLevel::ERROR;
+        log_level = static_cast<LogLevel>(HOLOSCAN_LOG_LEVEL_ERROR);
         break;
       case Severity::kWARNING:
         log_level = LogLevel::WARN;

@@ -20,14 +20,18 @@
 #include <holoscan/vision/reformat_op.hpp>
 
 #include "detail/cvcuda_tensor.hpp"
+#include "detail/image_filter.hpp"
 #include "detail/image_payload.hpp"
 
 namespace holoscan::vision {
-namespace {
 
-constexpr TensorRepresentation kCudaTensorRepresentation{
-    .memory_kind = MemoryKind::kCudaDevice,
-};
+const void* ReformatOp::graph_operator_type_token(std::type_identity<ReformatOp>) noexcept {
+  // Writable storage keeps distinct concrete identities separate under data folding.
+  static constinit std::byte token{};
+  return &token;
+}
+
+namespace {
 
 [[nodiscard]] auto failure(ErrorCode code, std::string message) {
   return make_unexpected(Error{code, std::move(message)});
@@ -46,23 +50,13 @@ ReformatOp::ReformatOp() : impl_(std::make_unique<Impl>()) {}
 ReformatOp::~ReformatOp() = default;
 
 void ReformatOp::setup(OperatorSpec& spec) {
-  spec.input(input, "input")
-      .queue_depth(1U)
-      .tensor_field(schema::ImageTensorFields::data)
-      .expects_tensor(TensorInputSpec{
-          .representation = kCudaTensorRepresentation,
-          .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
-      });
-  spec.output(output, "output")
-      .tensor_field(schema::ImageTensorFields::data)
-      .produces_tensor(
-          TensorOutputSpec{
-              .representation = {.memory_kind = MemoryKind::kCudaDevice,
-                                 .strides = TensorStridePolicy::kContiguousOnly},
-              .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
-              .storage = TensorOutputStorage::kRuntimePool,
-          },
-          input_max_byte_span(input));
+  detail::setup_image_filter(spec,
+                             input,
+                             output,
+                             input_max_byte_span(input),
+                             {.change = detail::ImageFieldChange::kReformat,
+                              .values_may_change = false,
+                              .axis_layouts = detail::kInterleavedPlanarSwap});
 }
 
 Contract ReformatOp::contract() const {
@@ -116,17 +110,24 @@ expected<void, Error> ReformatOp::compute(ExecutionContext& context) {
     return make_unexpected(std::move(sample).error());
   }
   const bool interleaved_to_planar = configuration.mode == ReformatMode::kInterleavedToPlanar;
-  const detail::ImageTensorLayout input_layout = interleaved_to_planar
-                                                     ? detail::ImageTensorLayout::kInterleaved
-                                                     : detail::ImageTensorLayout::kPlanar;
-  const detail::ImageTensorLayout output_layout = interleaved_to_planar
-                                                      ? detail::ImageTensorLayout::kPlanar
-                                                      : detail::ImageTensorLayout::kInterleaved;
-  auto input_view = detail::describe_image_payload(
-      sample->data(), detail::TensorOperation::kReformat, kMaximumBatchSize, input_layout);
+  auto input_view = detail::describe_reformat_image_payload(
+      sample->data(), interleaved_to_planar, kMaximumBatchSize);
   if (!input_view) {
     return make_unexpected(std::move(input_view).error());
   }
+  const TensorAxisLayout input_axes =
+      input_view->image_layout == detail::ImageTensorLayout::kPlanar
+          ? (input_view->rank == 3U ? TensorAxisLayout::kCHW : TensorAxisLayout::kNCHW)
+          : (input_view->rank == 3U ? TensorAxisLayout::kHWC : TensorAxisLayout::kNHWC);
+  const auto output_axes = detail::reformat_axis_layout(interleaved_to_planar, input_axes);
+  if (!output_axes) {
+    return failure(ErrorCode::kIncompatible,
+                   "ReformatOp input layout is incompatible with its mode");
+  }
+  const auto output_layout =
+      *output_axes == TensorAxisLayout::kCHW || *output_axes == TensorAxisLayout::kNCHW
+          ? detail::ImageTensorLayout::kPlanar
+          : detail::ImageTensorLayout::kInterleaved;
   auto metadata_copied = image_metadata.copy_metadata_from(sample->data());
   if (!metadata_copied) {
     return make_unexpected(std::move(metadata_copied).error());

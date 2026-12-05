@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 
+#if defined(__linux__)
 #include <sched.h>
 #include <unistd.h>
 
@@ -36,9 +37,11 @@
   }
   return CPU_COUNT(&expected) != 0 ? expected : allowed;
 }
+#endif
 
 // REQ: THREAD-LINUX-012
 int main() {
+#if defined(__linux__)
   cpu_set_t allowed{};
   if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
     return 1;
@@ -79,4 +82,9 @@ int main() {
   }
   std::cerr << "release worker did not start\n";
   return 1;
+#else
+  std::cerr << "Skipped: requires Linux helper-affinity restoration, thread names, "
+               "and /proc policy\n";
+  return 77;
+#endif
 }

@@ -71,7 +71,7 @@ class SmokeOperator final : public holoscan::Operator<> {
 //
 //   1  Contract normalization + OnWindow trigger
 //   2  Trigger-kind dispatch: OnAnyInput / OnEach / OnClock / OnAligned / OnPredicate
-//   3  Readiness-source trigger kinds: OnReadable / OnNotified / OnDoorbell / OnSpin
+//   3  Readiness-source trigger kinds: OnReadable / OnNotified / OnDoorbell / OnCondition
 //   4  ReadinessPreselectionState creation for all four source kinds
 //   5  Readiness witness fields (disposition, sequences, skipped tokens)
 //   6  Direct-affine clock conversion + exact-interval and health checks
@@ -89,7 +89,7 @@ class SmokeOperator final : public holoscan::Operator<> {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int main() {
   const SmokeOperator op;
-  auto normalized = holoscan::detail::ContractTestAccess::normalize(op.contract(), 2U);
+  auto normalized = holoscan::detail::TemporalContractAccess::normalize(op.contract(), 2U);
   if (!normalized || normalized->inputs.size() != 2U) {
     return 1;  // exit 1: OnWindow contract normalization failed or input count wrong
   }
@@ -97,7 +97,7 @@ int main() {
   auto accepts = [](const holoscan::Contract& contract,
                     std::size_t input_count,
                     holoscan::detail::TemporalTriggerKind kind) {
-    auto value = holoscan::detail::ContractTestAccess::normalize(contract, input_count);
+    auto value = holoscan::detail::TemporalContractAccess::normalize(contract, input_count);
     return value && value->trigger.kind == kind;
   };
   const holoscan::Contract any;
@@ -128,7 +128,7 @@ int main() {
   holoscan::ReadableSource readable;
   holoscan::NotificationSource notified;
   holoscan::DoorbellSource doorbell;
-  holoscan::SpinSource spin;
+
   holoscan::detail::ReadinessSourceAccess::bind(
       readable,
       holoscan::detail::ReadinessSourceAccess::make_ref<holoscan::ReadinessSourceKind::kReadable>(
@@ -141,10 +141,6 @@ int main() {
       doorbell,
       holoscan::detail::ReadinessSourceAccess::make_ref<holoscan::ReadinessSourceKind::kDoorbell>(
           holoscan::detail::make_source_id(3), 1));
-  holoscan::detail::ReadinessSourceAccess::bind(
-      spin,
-      holoscan::detail::ReadinessSourceAccess::make_ref<holoscan::ReadinessSourceKind::kSpin>(
-          holoscan::detail::make_source_id(4), 1));
   holoscan::Contract readable_contract;
   readable_contract.trigger(holoscan::OnReadable{.event = readable});
   holoscan::Contract notified_contract;
@@ -152,11 +148,13 @@ int main() {
   holoscan::Contract doorbell_contract;
   doorbell_contract.trigger(holoscan::OnDoorbell{.event = doorbell});
   holoscan::Contract spin_contract;
-  spin_contract.trigger(holoscan::OnSpin{.event = spin});
+  spin_contract.trigger(holoscan::OnCondition{
+      holoscan::condition_flag("ready", holoscan::ConditionOptions{.invocation_budget = 1ms}),
+      holoscan::ConditionFiring::kRisingEdge});
   if (!accepts(readable_contract, 0U, holoscan::detail::TemporalTriggerKind::kReadable) ||
       !accepts(notified_contract, 0U, holoscan::detail::TemporalTriggerKind::kNotified) ||
       !accepts(doorbell_contract, 0U, holoscan::detail::TemporalTriggerKind::kDoorbell) ||
-      !accepts(spin_contract, 0U, holoscan::detail::TemporalTriggerKind::kSpin)) {
+      !accepts(spin_contract, 0U, holoscan::detail::TemporalTriggerKind::kCondition)) {
     return 3;  // exit 3: a readiness-source trigger kind did not round-trip through normalization
   }
 
@@ -166,19 +164,16 @@ int main() {
       holoscan::ReadinessSourceKind::kNotification, 2U);
   auto doorbell_state = holoscan::detail::ReadinessPreselectionState::create(
       holoscan::ReadinessSourceKind::kDoorbell, 2U);
-  auto spin_state = holoscan::detail::ReadinessPreselectionState::create(
-      holoscan::ReadinessSourceKind::kSpin, 1U);
-  if (!readable_state || !notification_state || !doorbell_state || !spin_state) {
+  if (!readable_state || !notification_state || !doorbell_state) {
     return 4;  // exit 4: ReadinessPreselectionState could not be created for one of the kinds
   }
   const auto readable_witness = readable_state->observe_readable(true);
   const auto notification_witness = notification_state->post_notification();
   const auto doorbell_witness = doorbell_state->observe_doorbell(3U);
-  const auto spin_witness = spin_state->observe_spin(true);
-  if (!readable_witness || !notification_witness || !doorbell_witness || !spin_witness ||
+  if (!readable_witness || !notification_witness || !doorbell_witness ||
       readable_witness->disposition != holoscan::detail::ReadinessWitnessDisposition::kAccepted ||
       notification_witness->source_sequence != 1U ||
-      doorbell_witness->skipped_doorbell_tokens != 2U || spin_witness->source_sequence != 1U) {
+      doorbell_witness->skipped_doorbell_tokens != 2U) {
     // Exit 5: witness absent, disposition wrong, sequence not incremented, or
     //         skipped doorbell token count unexpected (observed 3 tokens, threshold 1 → 2 skipped)
     return 5;
@@ -283,7 +278,8 @@ int main() {
     return 15;
   }
 
-  auto storage = holoscan::detail::ContractTestAccess::clone_predicate_storage(predicate_binding);
+  auto storage =
+      holoscan::detail::TemporalContractAccess::clone_predicate_storage(predicate_binding);
   if (!storage) {
     return 16;  // exit 16: predicate storage could not be cloned from the binding
   }

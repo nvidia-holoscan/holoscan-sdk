@@ -23,6 +23,14 @@
 #include "detail/cvcuda_tensor.hpp"
 
 namespace holoscan::vision {
+
+const void* NonMaximumSuppressionOp::graph_operator_type_token(
+    std::type_identity<NonMaximumSuppressionOp>) noexcept {
+  // Writable storage keeps distinct concrete identities separate under data folding.
+  static constinit std::byte token{};
+  return &token;
+}
+
 namespace {
 
 constexpr DLDataType kS16{kDLInt, 16U, 1U};

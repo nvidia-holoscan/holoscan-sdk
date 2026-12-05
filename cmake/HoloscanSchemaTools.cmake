@@ -813,6 +813,10 @@ function(holoscan_add_flatbuffer_schema)
     target_include_directories("${HAFS_TARGET}" INTERFACE
         "$<BUILD_INTERFACE:${_holoscan_schema_output_dir}>"
     )
+    target_include_directories("${HAFS_TARGET}" SYSTEM INTERFACE
+        "$<BUILD_INTERFACE:$<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>>"
+        "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:$<BUILD_INTERFACE:${_holoscan_schema_output_dir}>>"
+    )
     target_link_libraries("${HAFS_TARGET}" INTERFACE flatbuffers::flatbuffers)
     if(TARGET holoscan::schema)
         target_link_libraries("${HAFS_TARGET}" INTERFACE holoscan::schema)

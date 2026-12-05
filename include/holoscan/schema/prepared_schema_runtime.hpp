@@ -29,7 +29,7 @@ struct PreparedSchemaRuntimeStorage {
     PreparedMemoryBudget budget{Traits::max_prepared_bytes};
     typename Traits::Storage fields;
   };
-  static constexpr std::size_t alignment = std::max(alignof(Sample<Native>), alignof(Inventory));
+  static constexpr std::size_t alignment = (std::max)(alignof(Sample<Native>), alignof(Inventory));
   static constexpr std::size_t inventory_offset =
       (sizeof(Sample<Native>) + alignof(Inventory) - 1) / alignof(Inventory) * alignof(Inventory);
   static constexpr std::size_t size = inventory_offset + sizeof(Inventory);

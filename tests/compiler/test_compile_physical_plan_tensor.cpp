@@ -67,6 +67,57 @@ class CudaPassThroughSource final : public Operator<> {
   MemoryKind memory_;
 };
 
+class ClockedTensorSideConsumer final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override { spec.input(input, "input").queue_depth(1U); }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = std::chrono::milliseconds{20}}).input(input, DrainAll{});
+    return result;
+  }
+
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+  Input<Tensor> input;
+};
+
+// A device producer feeds a blocking processing lane and a clocked drop-oldest side consumer.
+// Public queue policies and partitions suffice: blocking Tensor fanout is transported, and device
+// services are not emit-admitted by default. No private routing override is involved.
+// REQ: CHAN-131
+TEST(CompilePhysicalPlan, PublicMixedPolicyDeviceTensorFanoutUsesThePump) {
+  Graph graph{"public-device-tensor-pump"};
+  test::add_compile_test_default_clock(graph);
+  const auto source = graph.op<DeviceTensorOperator>("source");
+  const auto processing = graph.op<ManifestTensorSinkOperator>("processing");
+  const auto control = graph.op<ClockedTensorSideConsumer>("control");
+  graph.add_flow(source->tensor,
+                 processing->input,
+                 ConnectionOptions{.queue_policy = QueuePolicy::kBlocking, .queue_depth = 2U});
+  graph.add_flow(source->tensor,
+                 control->input,
+                 ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 1U});
+  graph.partition("source").add(source);
+  graph.partition("processing").add(processing);
+  graph.partition("control").add(control);
+  CompileOptions options;
+  options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+      .operator_path = "source", .output_port = "tensor", .device = DeviceId{0}});
+  const auto plan = compile(graph, std::move(options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto state = ExecutionPlanAccess::retain(plan);
+  ASSERT_TRUE(state);
+  ASSERT_EQ(state->process_local_channel_services.size(), 2U);
+  for (const auto& service : state->process_local_channel_services) {
+    EXPECT_EQ(service.delivery_kind, ProcessLocalChannelDeliveryKind::kHoloMQ);
+    EXPECT_TRUE(service.event_wake);
+    EXPECT_FALSE(service.emit_admitted);
+    EXPECT_EQ(service.event_wake_reason,
+              ProcessLocalHoloMQEventWakeReason::kSplitExecutionPartition);
+  }
+}
+
 class CudaPassThroughRelay final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
@@ -551,6 +602,8 @@ void project_multi_tensor_fixture_onto_tensor_sink(GraphSnapshotData& snapshot,
 //   multi-source --[frames: project field 7]--> tensor-sink
 //
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(CompilePhysicalPlan, ProjectedTensorEdgeRecordsNarrowingOnItsSubscriber) {
   const RuntimePortTypeOps* const type_ops = runtime_port_type_ops<schema::ImageT>();
   ASSERT_NE(type_ops, nullptr);
@@ -635,6 +688,8 @@ TEST(CompilePhysicalPlan, ProjectedTensorRejectedAllocationHasOnlyItsOriginalDia
 
 // A direct subscriber cannot join a queued service: both members must agree on delivery kind.
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(CompilePhysicalPlan, ProjectedTensorEdgeRejectsExistingQueuedService) {
   auto fixture = make_multi_tensor_snapshot(runtime_port_type_ops<schema::ImageT>()->wire_capacity);
   auto& snapshot = fixture.graph;
@@ -658,7 +713,10 @@ TEST(CompilePhysicalPlan, ProjectedTensorEdgeRejectsExistingQueuedService) {
   pending.process_local_channel_services = std::move(queued.process_local_channel_services);
   pending.process_local_channel_publishers = std::move(queued.process_local_channel_publishers);
   pending.process_local_channel_subscribers = std::move(queued.process_local_channel_subscribers);
+  // Topology lowering records the projected edge's final delivery kind before this pass.
   PhysicalTopologyFacts topology;
+  topology.delivery_by_edge.emplace(pending.payload_edges.front().edge.value,
+                                    ProcessLocalChannelDeliveryKind::kDirectRetained);
   const auto placements = default_process_placements(snapshot);
   const auto rejected_fanout =
       lower_preallocation_channel_services(pending, snapshot, 42U, placements, topology, false, {});
@@ -677,6 +735,8 @@ TEST(CompilePhysicalPlan, ProjectedTensorEdgeRejectsExistingQueuedService) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(CompilePhysicalPlan, ProjectedTensorSharesQueuedSiblingDelivery) {
   for (const bool reversed : {false, true}) {
     SCOPED_TRACE(reversed);
@@ -803,6 +863,8 @@ TEST(CompilePhysicalPlan, MixedLocalityMultiTensorSchemaKeepsItsLocalSinkDirect)
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(CompilePhysicalPlan, ProjectedTensorPlanRejectsInconsistentSelection) {
   auto fixture = make_multi_tensor_snapshot(runtime_port_type_ops<schema::ImageT>()->wire_capacity);
   auto& snapshot = fixture.graph;
@@ -872,6 +934,8 @@ TEST(CompilePhysicalPlan, ProjectedTensorPlanRejectsInconsistentSelection) {
 }
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(CompilePhysicalPlan, CrossProcessProjectedPlanRejectsInconsistentSelection) {
   auto fixture = make_multi_tensor_snapshot(runtime_port_type_ops<schema::ImageT>()->wire_capacity);
   project_multi_tensor_fixture_onto_tensor_sink(fixture.graph, 7U, 1U, 2U);
@@ -935,6 +999,8 @@ TEST(CompilePhysicalPlan, CrossProcessProjectedPlanRejectsInconsistentSelection)
 //   multi-source --[frames: project field 7]--X--> rank-3 tensor-sink
 //
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 TEST(CompilePhysicalPlan, ProjectedTensorEdgeRejectsAConsumerTheFieldCannotSatisfy) {
   const RuntimePortTypeOps* const type_ops = runtime_port_type_ops<schema::ImageT>();
   ASSERT_NE(type_ops, nullptr);
@@ -989,8 +1055,10 @@ TEST(CompilePhysicalPlan, ProjectedTensorEdgeRejectsAConsumerTheFieldCannotSatis
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-128
 // REQ: MEM-STREAM-016
 // REQ: TENSOR-STORAGE-015
+// REQ: COMPILE-135
 TEST(CompilePhysicalPlan, DescriptorStagingAddsReleaseStreamToMixedLocalAndCrossProcessFanout) {
   const RuntimePortTypeOps* const type_ops = runtime_port_type_ops<schema::ImageT>();
   ASSERT_NE(type_ops, nullptr);
@@ -1045,8 +1113,7 @@ TEST(CompilePhysicalPlan, DescriptorStagingAddsReleaseStreamToMixedLocalAndCross
                                             {},
                                             fixture.partitions,
                                             bindings,
-                                            false,
-                                            false,
+                                            {},
                                             {},
                                             {},
                                             {},
@@ -1950,20 +2017,26 @@ TEST(CompilePhysicalPlan, DeliversADropOldestTensorFanoutFamilyByDirectRetention
 }
 
 // The fixed tick-survivor obligation applies to every descriptor field, even though the fields
-// share one Channel publication and one selection.
-// REQ: CHAN-131
-// REQ: TENSOR-STORAGE-016
-TEST(CompilePhysicalPlan, DirectDrainAllBudgetsATickSurvivorForEveryTensorField) {
+// share one Channel publication and one selection. Pump receive headroom is independent too.
+void expect_descriptor_field_tick_survivors(const bool transported, const bool clocked = true) {
   const auto* type_ops = runtime_port_type_ops<schema::ImageT>();
   ASSERT_NE(type_ops, nullptr);
   auto fixture = make_multi_tensor_snapshot(type_ops->wire_capacity);
   fixture.graph.edges.front().add_flow_options.queue_policy = QueuePolicy::kDropOldest;
+  const std::array triggers{TemporalTriggerPlanRecord{
+      .owner = {.id = 2U, .plan_generation = 45U},
+      .kind = clocked ? TemporalRecordTriggerKind::kClock : TemporalRecordTriggerKind::kEach,
+      .trigger_input = clocked ? PortId{} : PortId{2U},
+  }};
+  auto options = transported ? kForceHoloMQProcessLocalInline : LowerForTestOptions{};
+  options.temporal_triggers = triggers;
   const auto lower = [&](const InputSelectorKind selector) {
     const std::array selections{InputSelectionPlanRecord{.input = PortId{2U},
                                                          .selector = selector,
                                                          .max_selected_samples = 2U,
                                                          .cache_capacity = 2U}};
-    return lower_for_test(fixture.graph, 45U, fixture.profiles, selections);
+    return lower_for_test(
+        fixture.graph, 45U, fixture.profiles, selections, {}, {}, nullptr, {}, {}, options);
   };
   const auto drain = lower(InputSelectorKind::kDrainAll);
   const auto exact = lower(InputSelectorKind::kExact);
@@ -1977,9 +2050,29 @@ TEST(CompilePhysicalPlan, DirectDrainAllBudgetsATickSurvivorForEveryTensorField)
     const auto* exact_slots = find_contributor(exact, field.pool_id, ".transport-retention");
     ASSERT_NE(drain_slots, nullptr);
     ASSERT_NE(exact_slots, nullptr);
-    EXPECT_EQ(drain_slots->maximum_distinct_slots, exact_slots->maximum_distinct_slots + 1U);
-    EXPECT_EQ(field.slot_count, exact.tensor_field_allocations[index].slot_count + 1U);
+    const std::uint32_t headroom = clocked ? (transported ? 3U : 2U) : 0U;
+    EXPECT_EQ(drain_slots->maximum_distinct_slots, exact_slots->maximum_distinct_slots + headroom);
+    EXPECT_EQ(field.slot_count, exact.tensor_field_allocations[index].slot_count + headroom);
   }
+}
+
+// REQ: CHAN-131
+// REQ: TENSOR-STORAGE-016
+TEST(CompilePhysicalPlan, DirectDrainAllBudgetsBothTickSurvivorsForEveryTensorField) {
+  ASSERT_NO_FATAL_FAILURE(expect_descriptor_field_tick_survivors(false));
+}
+
+// REQ: CHAN-131
+// REQ: TENSOR-STORAGE-016
+TEST(CompilePhysicalPlan, HoloMQDrainAllBudgetsBothTickSurvivorsForEveryTensorField) {
+  ASSERT_NO_FATAL_FAILURE(expect_descriptor_field_tick_survivors(true));
+}
+
+// REQ: CHAN-131
+// REQ: TENSOR-STORAGE-016
+TEST(CompilePhysicalPlan, OnlyClockedDrainSideInputsBudgetTickHeadroom) {
+  ASSERT_NO_FATAL_FAILURE(expect_descriptor_field_tick_survivors(false, false));
+  ASSERT_NO_FATAL_FAILURE(expect_descriptor_field_tick_survivors(true, false));
 }
 
 // A HoloMQ drop-oldest subscriber stages the arrivals its pump drains while its typed slots are
@@ -2029,15 +2122,11 @@ TEST(CompilePhysicalPlan, BudgetsTransportedDropOldestTensorStaging) {
                                {},
                                fixture.partitions,
                                bindings,
-                               false,
-                               false,
+                               ProcessLocalDeliveryControls::pump_delivery(),
                                {},
                                {},
                                {},
-                               CudaComputeStreamPolicy::kPerExecutionPartition,
-                               false,
-                               ProcessLocalEmitAdmissionScope::kNone,
-                               true);
+                               CudaComputeStreamPolicy::kPerExecutionPartition);
   };
 
   const auto blocking = lower(QueuePolicy::kBlocking);
@@ -2862,6 +2951,9 @@ TEST(CompilePhysicalPlan, AssignsOnlyStrictLinearTensorChainsToTheSharedDeviceSt
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePhysicalPlan, RecomputesFusionFromFinalBindingsAcrossPartitionBoundaries) {
   GraphSnapshotData snapshot;
   snapshot.generation = GraphGeneration{1U};
@@ -2988,6 +3080,9 @@ TEST(CompilePhysicalPlan, RejectsDuplicateCudaOperatorPartitionMembership) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePhysicalPlan, PartitionsOwnOneExactStreamPerDevice) {
   GraphSnapshotData snapshot;
   snapshot.generation = GraphGeneration{1U};
@@ -3059,6 +3154,9 @@ TEST(CompilePhysicalPlan, PartitionsOwnOneExactStreamPerDevice) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePhysicalPlan, HostOnlyPartitionOwnsNoCudaStreamBinding) {
   GraphSnapshotData snapshot;
   snapshot.generation = GraphGeneration{1U};
@@ -3099,6 +3197,9 @@ TEST(CompilePhysicalPlan, HostOnlyPartitionOwnsNoCudaStreamBinding) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePhysicalPlan, FanInKeepsDistinctUpstreamPartitionStreamsUnfused) {
   GraphSnapshotData snapshot;
   snapshot.generation = GraphGeneration{1U};
@@ -3164,6 +3265,9 @@ TEST(CompilePhysicalPlan, FanInKeepsDistinctUpstreamPartitionStreamsUnfused) {
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
+// REQ: COMPILE-135
 TEST(CompilePhysicalPlan, CanonicalPartitionsRemainDistinctAcrossProcessGroups) {
   GraphSnapshotData snapshot;
   snapshot.generation = GraphGeneration{1U};
@@ -3220,8 +3324,7 @@ TEST(CompilePhysicalPlan, CanonicalPartitionsRemainDistinctAcrossProcessGroups) 
                                           {},
                                           partitions,
                                           device_bindings,
-                                          false,
-                                          false,
+                                          {},
                                           {},
                                           {},
                                           {},
@@ -3345,7 +3448,10 @@ TEST(CompilePhysicalPlan, AssignsExactStreamsPerExecutionPartitionAndKeepsBounda
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
 // REQ: TENSOR-STORAGE-015
+// REQ: COMPILE-135
 TEST(CompilePhysicalPlan, ForwardedTensorBackingUsesProcessDeviceReleaseStreamBound) {
   GraphSnapshotData snapshot;
   snapshot.generation = GraphGeneration{1U};
@@ -3441,7 +3547,10 @@ TEST(CompilePhysicalPlan, ForwardedTensorBackingUsesProcessDeviceReleaseStreamBo
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
 // REQ: TENSOR-STORAGE-015
+// REQ: COMPILE-135
 TEST(CompilePhysicalPlan, ForkGeometryUsesExactFinalStreamsUnderBothPolicies) {
   GraphSnapshotData snapshot;
   snapshot.generation = GraphGeneration{1U};
@@ -4130,7 +4239,7 @@ TEST(CompilePhysicalPlan, CudaPassThroughTensorPlacementRequiresNoAllocationPool
                                    nullptr,
                                    devices,
                                    {},
-                                   {.force_holomq_process_local_inline = holomq});
+                                   {.delivery = {.force_holomq_inline = holomq}});
 
       ASSERT_TRUE(result.errors.empty());
       EXPECT_TRUE(result.tensor_allocations.empty());
@@ -4607,6 +4716,7 @@ TEST(CompilePhysicalPlan, CrossProcessTensorRejectsUnrealizableDirectLayouts) {
         .memory_kind = source_memory,
         .dtype = DLDataType{kDLUInt, 8U, 1U},
         .rank = 1U,
+        .strides = TensorStridePolicy::kContiguousOnly,
     };
     snapshot.ports[1].setup.tensor_layout = target_layout;
     snapshot.edges = {edge(1U, 1U, 2U, 1U)};
@@ -4773,12 +4883,13 @@ TEST(CompilePhysicalPlan, SameProcessDirectTensorPoolSatisfiesEveryTargetLayout)
   EXPECT_EQ(accepted.process_local_channel_services.size(), 1U);
 }
 
-// A direct allocation can leave some axis bounds unconstrained, but it cannot satisfy an input
-// that requires bounds for more axes than the allocation records.
+// A direct allocation can leave some axis bounds unconstrained, but an input that requires bounds
+// for more axes than the allocation records is unproved rather than satisfied.
 //
 // Graph topology:
 //   source.out -- Tensor --> sink.in
 // REQ: GRAPH-025
+// REQ: COMPILE-113
 TEST(CompilePhysicalPlan, SameProcessDirectTensorPoolRejectsIncompleteAxisInventory) {
   GraphSnapshotData snapshot;
   snapshot.generation = GraphGeneration{1U};
@@ -4816,10 +4927,9 @@ TEST(CompilePhysicalPlan, SameProcessDirectTensorPoolRejectsIncompleteAxisInvent
   // Key setup: the direct provider has one axis row while the input requires two.
   const auto result = lower_for_test(snapshot, 42U, standard_profiles(snapshot.vertices.size()));
 
-  // Key assertion: direct admission delegates to the complete provider-compatibility contract.
-  EXPECT_TRUE(std::ranges::any_of(result.errors, [](const auto& error) {
-    return error.token == "PHYSICAL_TENSOR_LAYOUT_MISMATCH";
-  }));
+  // Key assertion: the missing second-axis bound is reported as unresolved evidence.
+  EXPECT_TRUE(std::ranges::any_of(
+      result.errors, [](const auto& error) { return error.token == "PORT_CONTRACT_UNRESOLVED"; }));
   EXPECT_TRUE(result.process_local_channel_services.empty());
 }
 

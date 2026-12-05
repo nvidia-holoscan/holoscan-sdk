@@ -136,3 +136,56 @@ function(holoscan_configure_linux_archive_hiding target_name archive_name)
     endif()
     unset(_holoscan_linux_archive_hiding)
 endfunction()
+
+# Keep build-tree DLLs beside executables, including the generator's configuration subdirectory.
+# Import libraries retain CMAKE_ARCHIVE_OUTPUT_DIRECTORY; installed destinations are unchanged.
+# Directory-wide definitions also apply to dependencies built as subdirectories.
+function(holoscan_configure_windows_build)
+    if(WIN32)
+        set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${holoscan_BINARY_DIR}/bin" PARENT_SCOPE)
+        # Prevent min/max macro collisions and retain GDI declarations used by Windows dependencies.
+        add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+    if(MSVC)
+        # Dependencies need the same __cplusplus value and source encoding as SDK targets.
+        # /bigobj accommodates the section count in templated channel/schema translation units.
+        foreach(_option IN ITEMS /Zc:__cplusplus /utf-8 /bigobj)
+            add_compile_options(
+                "$<$<COMPILE_LANGUAGE:CXX>:${_option}>"
+                "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:-Xcompiler=${_option}>"
+            )
+        endforeach()
+        # nvcc's front end can still reject fmt's UTF-8 assertion despite the host /utf-8 flag.
+        # Disable fmt's Unicode mode only in those CUDA units. This also changes fmt's Unicode
+        # formatting behavior there; it is not equivalent to enabling UTF-8 in both compilers.
+        add_compile_definitions("$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:FMT_UNICODE=0>")
+    endif()
+endfunction()
+
+# Clangd searches parent directories and build/ for a compile database. Only the top-level,
+# out-of-source SDK build owns the source-tree convenience link to CMake's complete database.
+function(holoscan_prepare_compile_commands)
+    if(NOT holoscan_IS_TOP_LEVEL)
+        return()
+    endif()
+    if(holoscan_SOURCE_DIR STREQUAL holoscan_BINARY_DIR)
+        message(STATUS "Skipping compile_commands.json symlink because this is an in-source build.")
+        return()
+    endif()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E create_symlink
+                "${CMAKE_BINARY_DIR}/compile_commands.json"
+                "${holoscan_SOURCE_DIR}/compile_commands.json"
+        RESULT_VARIABLE _result
+        ERROR_VARIABLE _error
+    )
+    if(_result)
+        # Windows symlink creation may require Developer Mode or elevation. An unavailable editor
+        # convenience should not prevent configuration there; preserve other platforms' policy.
+        if(WIN32)
+            message(WARNING "Failed to create symbolic link for compile_commands.json: ${_error}")
+        else()
+            message(FATAL_ERROR "Failed to create symbolic link for compile_commands.json: ${_error}")
+        endif()
+    endif()
+endfunction()

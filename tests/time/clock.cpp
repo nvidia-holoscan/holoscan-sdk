@@ -5,16 +5,19 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <holoscan/time/clock.hpp>
 #include <holoscan/time/manual_clock.hpp>
@@ -241,6 +244,124 @@ TEST(SyntheticClock, AdvanceSaturatesInsteadOfOverflowing) {
   SyntheticClock clock(std::numeric_limits<int64_t>::max() - 100);
   clock.advance_by(1'000);
   EXPECT_EQ(clock.timestamp(), std::numeric_limits<int64_t>::max());
+}
+
+// Own relative sleepers so every early test failure stops and joins them before clock teardown.
+// Representative test: RelativeSleepsUseTheirOwnStartAndStopOnlyUnfinishedWaits.
+class RelativeClockSleepers {
+ public:
+  explicit RelativeClockSleepers(const std::int64_t initial)
+      : clock(std::make_unique<SyntheticClock>(initial)) {
+    workers_.reserve(4U);
+  }
+  ~RelativeClockSleepers() {
+    if (clock) {
+      clock->stop();
+    }
+    join();
+  }
+  std::future<expected<void, Error>> start(const std::int64_t duration) {
+    std::promise<expected<void, Error>> completion;
+    auto result = completion.get_future();
+    workers_.emplace_back(
+        [sleeper = clock.get(), duration, completion = std::move(completion)]() mutable {
+          // The clock may be destroyed as soon as sleep_for returns. Touch only the promise
+          // afterward.
+          completion.set_value(sleeper->sleep_for(duration));
+        });
+    return result;
+  }
+  bool registered(const int count) const {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (detail::SyntheticClockTestAccess::active_sleepers(*clock) != count &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    return detail::SyntheticClockTestAccess::active_sleepers(*clock) == count;
+  }
+  void join() {
+    for (auto& worker : workers_) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  }
+  std::unique_ptr<SyntheticClock> clock;
+
+ private:
+  std::vector<std::thread> workers_;
+};
+
+// REQ: CLOCK-SYN-001
+// REQ: CLOCK-SYN-002
+// REQ: CLOCK-SYN-003
+TEST(SyntheticClock, RelativeSleepsUseTheirOwnStartAndStopOnlyUnfinishedWaits) {
+  // Key setup: register two relative deadlines at 100, then a new deadline at 115.
+  //   time: 100 [A+10, B+20] --> 115 [C+20] --> 120 --> stop
+  RelativeClockSleepers sleepers{100};
+  auto first = sleepers.start(10);
+  auto second = sleepers.start(20);
+  ASSERT_TRUE(sleepers.registered(2));
+  sleepers.clock->advance_to(115);
+  ASSERT_EQ(first.wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(first.get());
+  EXPECT_EQ(second.wait_for(0s), std::future_status::timeout);
+  ASSERT_TRUE(sleepers.registered(1));
+  auto later = sleepers.start(20);
+  ASSERT_TRUE(sleepers.registered(2));
+  sleepers.clock->advance_to(120);
+  ASSERT_EQ(second.wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(second.get());
+  EXPECT_EQ(later.wait_for(0s), std::future_status::timeout);
+  ASSERT_TRUE(sleepers.registered(1));
+  sleepers.clock->stop();
+  ASSERT_EQ(later.wait_for(5s), std::future_status::ready);
+  auto stopped = later.get();
+  // Key assertion: each target uses its registration time; stop closes only the unreached wait.
+  ASSERT_FALSE(stopped);
+  EXPECT_EQ(stopped.error().code, ErrorCode::kClosed);
+  EXPECT_EQ(detail::SyntheticClockTestAccess::active_sleepers(*sleepers.clock), 0);
+  sleepers.join();
+}
+
+// REQ: CLOCK-008
+// REQ: CLOCK-SYN-001
+// REQ: CLOCK-SYN-002
+TEST(SyntheticClock, RelativeDeadlineSaturatesAndDoesNotWakeBeforeInt64Maximum) {
+  // Key setup: adding ten to max-5 must clamp to max, not wrap to an already reached deadline.
+  constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+  RelativeClockSleepers sleepers{maximum - 5};
+  auto pending = sleepers.start(10);
+  ASSERT_TRUE(sleepers.registered(1));
+  sleepers.clock->advance_by(4);
+  EXPECT_EQ(sleepers.clock->timestamp(), maximum - 1);
+  EXPECT_EQ(pending.wait_for(0s), std::future_status::timeout);
+  ASSERT_TRUE(sleepers.registered(1));
+  sleepers.clock->advance_by(1);
+  ASSERT_EQ(pending.wait_for(5s), std::future_status::ready);
+  // Key assertion: only the saturated deadline completes the wait successfully.
+  EXPECT_TRUE(pending.get());
+  EXPECT_EQ(sleepers.clock->timestamp(), maximum);
+  sleepers.join();
+}
+
+// REQ: CLOCK-SYN-001
+// REQ: CLOCK-SYN-003
+TEST(SyntheticClock, DestructorDrainsMultipleRelativeSleepers) {
+  // Key setup: destroy the clock only after every worker is registered inside sleep_for.
+  RelativeClockSleepers sleepers{50};
+  std::array<std::future<expected<void, Error>>, 3U> pending{
+      sleepers.start(10), sleepers.start(20), sleepers.start(30)};
+  ASSERT_TRUE(sleepers.registered(3));
+  sleepers.clock.reset();
+  sleepers.join();
+  // Key assertion: destruction drains all in-flight waits and each reports closed, not success.
+  for (auto& completion : pending) {
+    ASSERT_EQ(completion.wait_for(0s), std::future_status::ready);
+    auto result = completion.get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::kClosed);
+  }
 }
 
 // REQ: CLOCK-SYN-001

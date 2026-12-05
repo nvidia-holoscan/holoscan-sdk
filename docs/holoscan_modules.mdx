@@ -1,6 +1,6 @@
 <Note title="You will learn">
   - What a Holoscan module is and how modules relate to the core runtime and HoloMQ
-  - The difference between SDK core modules and HoloHub ecosystem modules
+  - The difference between SDK core modules and external modules
   - Which core modules ship with Holoscan SDK 5 and how to enable and consume them
   - Where to start when you want to build a module of your own or contribute one to the SDK
 </Note>
@@ -31,7 +31,7 @@ reporting — follows the same rules as an operator you write yourself (see
 Core-integrated subsystems such as HoloMQ are part of the runtime and are not
 modules.
 
-## Core modules and ecosystem modules
+## Core modules and external modules
 
 Two kinds of module exist, with different owners and support levels:
 
@@ -40,10 +40,10 @@ Two kinds of module exist, with different owners and support levels:
 | Source location | `modules/` in the Holoscan SDK repository | A standalone `holoscan-<name>` repository, or [HoloHub](/holoscan/sdk-user-guide/resources/holohub) |
 | Released by | NVIDIA, with each Holoscan SDK release | The module's maintainers, on their own cadence |
 | Support | Holoscan SDK release qualification and support channels | Community-supported unless the module documents otherwise |
-| Discover | This section of the user guide | The [HoloHub Modules catalog](https://nvidia-holoscan.github.io/holohub/modules/) |
+| Discover | This section of the user guide | The [Holoscan Ecosystem Modules catalog](https://nvidia-holoscan.github.io/modules/) |
 | Contributor guide | [`modules/DEVELOPER.md`](https://github.com/nvidia-holoscan/holoscan-sdk/blob/main/modules/DEVELOPER.md) | [Holoscan Module Template and tutorials](#build-your-own-external-holoscan-module) |
 
-Generally new modules are started as external modules  in dedicated project
+Generally new modules are started as external modules in dedicated project
 repositories and iterated on with the community. Capabilities that prove broadly useful and
 meet the SDK's quality bar can graduate into core modules. The two layers are
 complementary: use core modules for supported domain capabilities, and browse
@@ -55,8 +55,8 @@ are not part of the core SDK.
 | Module | Provides | Backend | Namespace | Build option |
 |---|---|---|---|---|
 | [Inference](/holoscan/sdk-user-guide/modules/inference) | `InferenceOp`: multi-model TensorRT inference with automatic dispatch selection | HoloInfer (NVIDIA TensorRT) | `holoscan::ops` | `HOLOSCAN_BUILD_INFERENCE` |
-| [Vision](/holoscan/sdk-user-guide/modules/vision) | Nine GPU image and detection operators: Bayer demosaic, resize, crop, border, remap, normalize, convert, reformat, NMS | NVIDIA CV-CUDA and NPP | `holoscan::vision` | `HOLOSCAN_BUILD_VISION` |
-| [Visualization](/holoscan/sdk-user-guide/modules/visualization) | `HolovizOp`: fixed-rate layered rendering of image, geometry, text, and LUT layers | HoloViz (CUDA/Vulkan) | `holoscan::visualization` | `HOLOSCAN_BUILD_VISUALIZATION` |
+| [Vision](/holoscan/sdk-user-guide/modules/vision) | Eleven GPU image and detection operators: Bayer demosaic, resize, crop, border, remap, normalize, convert, reformat, pixel-format conversion, color-space conversion, NMS | NVIDIA CV-CUDA, NPP, and dedicated CUDA kernels | `holoscan::vision` | `HOLOSCAN_BUILD_VISION` |
+| [Visualization](/holoscan/sdk-user-guide/modules/visualization) | `HolovizOp`: layered rendering of image, geometry, text, and LUT layers, per input sample or at a fixed rate; `DirectDisplayOp`: one image stream shown full screen on an exclusive display; `WindowDisplayOp`: one image stream shown in a desktop window; `FullscreenWindowDisplayOp`: one image stream shown on a whole desktop monitor, including with G-SYNC; `ImGuiOp`: the same with a Dear ImGui overlay (C++); `CompositorOp`: CUDA-only alpha blending of N images | HoloViz (CUDA/Vulkan); CUDA only for `CompositorOp` | `holoscan::visualization` | `HOLOSCAN_BUILD_VISUALIZATION` |
 
 All three build options default to `ON`, so a default SDK build, Debian
 package, or container image carries every core module. Set an option to `OFF`
@@ -70,11 +70,21 @@ to omit a module from a source build.
 ## Holoscan Camera
 
 <Note title="Availability">
-  Holoscan Camera is not included in the Holoscan SDK 5.0 GA release. A separate
-  release is planned. This guide will be updated with Camera documentation and
-  public source links when that release becomes available.
+  See the [Holoscan Camera module page](https://nvidia-holoscan.github.io/modules/camera/)
+  for published versions, SDK compatibility, supported platforms, and setup
+  instructions.
 </Note>
 {/* holoscan-module-availability:camera:end */}
+
+{/* holoscan-module-availability:multimedia:begin */}
+## Holoscan Multimedia
+
+<Note title="Documentation forthcoming">
+  This section is a placeholder for Holoscan Multimedia documentation. Module
+  setup, supported platforms, operator interfaces, and examples will be documented
+  here when available.
+</Note>
+{/* holoscan-module-availability:multimedia:end */}
 
 ## Use a core module
 
@@ -118,11 +128,11 @@ descriptor, and a CMake layout that consumes an installed SDK):
   holoscan create my-module
   ```
 
-- Follow the [Create a Holoscan module](https://nvidia-holoscan.github.io/holohub/tutorials/holoscan-modules/create-a-module/)
-  and [Use a Holoscan module](https://nvidia-holoscan.github.io/holohub/tutorials/holoscan-modules/use-a-module/)
+- Follow the [Create a Holoscan module](https://nvidia-holoscan.github.io/tutorials/create-a-module/)
+  and [Use a Holoscan module](https://nvidia-holoscan.github.io/tutorials/use-a-module/)
   tutorials for the end-to-end workflow, from scaffold to a downstream
   application that consumes your installed package.
-- List your module in the [Holoscan Ecosystem Modules catalog](https://nvidia-holoscan.github.io/holohub/modules/)
+- List your module in the [Holoscan Ecosystem Modules catalog](https://nvidia-holoscan.github.io/modules/)
   so other developers can find it.
 
 The [HoloHub Overview](/holoscan/sdk-user-guide/resources/holohub) page
@@ -132,8 +142,9 @@ describes the surrounding ecosystem.
 
 - A module is a library of operators and supporting components that extends
   `holoscan::core` with a domain capability.
-- Core modules ship and are supported with the SDK; ecosystem modules are
-  published through HoloHub, which is also the graduation path into the SDK.
+- Core modules ship and are supported with the SDK; external modules live in
+  their own repositories or in HoloHub, are listed in the Holoscan Ecosystem
+  Modules catalog, and can graduate into core modules.
 - Holoscan SDK 5.x ships three core modules — Inference, Vision, and
   Visualization — enabled by default and consumed through
   `find_package(holoscan COMPONENTS ...)` or `find_package(holoscan-<module>)`.

@@ -626,9 +626,7 @@ struct Percentiles {
               std::to_string(options.offered_burst_size);
   }
   if (options.fanout_experiment != detail::ProcessLocalFanoutExperiment::kDisabled) {
-    result += options.fanout_experiment == detail::ProcessLocalFanoutExperiment::kPostComputeCut
-                  ? "_experimental_cut"
-                  : "_experimental_emit";
+    result += "_experimental_emit";
   }
   if (options.fanout_attribution) {
     result += "_fanout_attribution";
@@ -1659,9 +1657,17 @@ class BenchmarkRunState {  // NOLINT(clang-analyzer-optin.performance.Padding)
   }
 
   void record_activation_completion(const std::uint64_t sequence, const std::int64_t timestamp) {
-    activation_completions_.fetch_add(1U, std::memory_order_release);
     if (notification_latency()) {
+      // The notification driver checks this count under completion_mutex_ before it waits.
+      // Updating the count under the same mutex keeps the wakeup from landing between that check
+      // and the wait.
+      {
+        const std::lock_guard lock(completion_mutex_);
+        activation_completions_.fetch_add(1U, std::memory_order_release);
+      }
       completion_cv_.notify_all();
+    } else {
+      activation_completions_.fetch_add(1U, std::memory_order_release);
     }
     if (sequence != final_sequence()) {
       return;
@@ -7057,7 +7063,7 @@ void print_usage(std::ostream& output) {
          << "  --callback-work-us <0|1|5|20|100>\n"
          << "  --source-work-us <0..1000000> --sink-work-us <0..1000000>\n"
          << "  --emit-then-work --burst-size <1..64>\n"
-         << "  --experimental-fanout <cut|emit>\n"
+         << "  --experimental-fanout emit\n"
          << "  --fanout-attribution --measure-source-period (separate timing runs)\n"
          << "  --disable-blocked-head-wake (private A/B control)\n"
          << "  --sink-fifo-priorities <p1,p2,...>\n"
@@ -7391,12 +7397,10 @@ void print_usage(std::ostream& output) {
         return std::nullopt;
       }
     } else if (argument == "--experimental-fanout") {
-      if (value == "cut") {
-        options.fanout_experiment = detail::ProcessLocalFanoutExperiment::kPostComputeCut;
-      } else if (value == "emit") {
+      if (value == "emit") {
         options.fanout_experiment = detail::ProcessLocalFanoutExperiment::kEmitRecipients;
       } else {
-        std::cerr << "--experimental-fanout requires cut or emit\n";
+        std::cerr << "--experimental-fanout requires emit\n";
         return std::nullopt;
       }
     } else if (argument == "--source-work-us" || argument == "--sink-work-us") {
@@ -8058,6 +8062,18 @@ void print_usage(std::ostream& output) {
     return 2;
   }
   g_run_state = &state;
+  const std::int64_t compile_started_ns = now_ns();
+  ExecutionPlan plan = make_plan(state.options());
+  const auto* compiled = detail::ExecutionPlanAccess::state(plan);
+  // The native option mapping selects BufferHandle only for cross-process services. Ordinary
+  // same-process Tensor/schema services use sidecars, even when HoloMQ delivery is forced.
+  const bool maintenance =
+      compiled != nullptr &&
+      std::ranges::any_of(compiled->process_local_channel_services, [](const auto& service) {
+        return (service.tensor_payload || !service.tensor_fields.empty()) &&
+               service.delivery_kind != detail::ProcessLocalChannelDeliveryKind::kDirectRetained &&
+               service.cross_process_transport;
+      });
   auto thread_control = std::make_shared<BenchmarkSupportThreadControl>(
       std::vector<SupportThreadBinding>{
           {.role = SupportThreadRole::kController,
@@ -8069,23 +8085,24 @@ void print_usage(std::ostream& output) {
            .forbidden = state.options().fanout_experiment !=
                             detail::ProcessLocalFanoutExperiment::kDisabled ||
                         default_emit_delivery(state.options())},
+          {.role = SupportThreadRole::kPublisherMaintenance,
+           .requested_cpu = maintenance ? state.options().channel_pump_cpu : -1,
+           .required = maintenance,
+           .forbidden = !maintenance},
           {.role = SupportThreadRole::kNotificationDriver,
            .requested_cpu = state.options().notification_driver_cpu,
            .required = state.notification_driven()},
       },
       false);
-  const std::int64_t compile_started_ns = now_ns();
-  ExecutionPlan plan = detail::RuntimeTestPlanAccess::with_support_thread_control(
-      make_plan(state.options()), thread_control);
   // The support-thread requirements above follow default_emit_delivery(); fail rather than measure
   // a run whose plan delivers differently.
-  if (const auto* compiled = detail::ExecutionPlanAccess::state(plan);
-      compiled != nullptr && default_emit_delivery(state.options()) &&
+  if (compiled != nullptr && default_emit_delivery(state.options()) &&
       std::ranges::none_of(compiled->process_local_channel_services,
                            [](const auto& service) { return service.emit_admitted; })) {
     std::cerr << "compiled plan does not deliver inside emit() as the benchmark predicts\n";
     return 2;
   }
+  plan = detail::RuntimeTestPlanAccess::with_support_thread_control(plan, thread_control);
   plan = detail::RuntimeTestPlanAccess::with_diagnostic_sink(plan, thread_control);
   if (state.options().force_process_local_channel_pump) {
     plan = detail::RuntimeTestPlanAccess::force_process_local_channel_pump_for_test(plan);

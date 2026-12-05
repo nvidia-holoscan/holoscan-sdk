@@ -1949,6 +1949,7 @@ TEST(ChannelLifecycleRestart,
 // A connected arrival populates temporal retention for an OnNotified Operator but never owns
 // activation authority. The first notification selects LatestWithin; the second observes the same
 // committed sample through ReuseLast after the arrival credit has already retired.
+// REQ: RUNTIME-105
 TEST(ChannelLifecycleRestart, NotifiedSideInputWaitsForIndependentReadinessBeforeActivation) {
   NotifiedSideInputProbeState::reset();
   const ExecutionPlan plan = make_notified_side_input_plan();
@@ -2005,6 +2006,7 @@ TEST(ChannelLifecycleRestart, NotifiedSideInputWaitsForIndependentReadinessBefor
 }
 
 // REQ: CONTRACT-001
+// REQ: CONTRACT-026
 // REQ: RUNTIME-018
 TEST(ChannelLifecycleRestart, ImplicitAndExplicitOnAnyInputPinArrivalWitnessIdentically) {
   for (const bool explicit_contract : {false, true}) {
@@ -2321,9 +2323,11 @@ TEST(ChannelLifecycleRestart, NextComputePreservesChannelEpochAndPublishedSequen
 }
 
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: PARAM-017
 // REQ: PARAM-018
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-018
 TEST(ChannelLifecycleRestart, NextComputeLatestWithinUsesOnePinnedGenerationAcrossSelectorRoutes) {
   constexpr std::array kRoutes{ChannelSelectorCoherenceRoute::kOnEach,
@@ -2402,6 +2406,7 @@ TEST(ChannelLifecycleRestart, NextComputeLatestWithinUsesOnePinnedGenerationAcro
 
 // REQ: PARAM-017
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 // REQ: RUNTIME-018
 TEST(ChannelLifecycleRestart, OrphanRuntimeLatestWithinTermFailsBeforeDispatch) {
   ChannelSelectorCoherenceProbeState::reset();

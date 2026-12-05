@@ -210,7 +210,7 @@ def test_hosted_callbacks_keep_one_thread_state_per_runtime_thread():
 
 
 # REQ: PY-OP-016
-# REQ: PY-API-005
+# REQ: PY-API-045
 @pytest.mark.parametrize("cleanup", ["last-owner", "explicit-wait"])
 def test_retained_thread_state_cleanup_preserves_session_wait_restrictions(cleanup):
     # Key setup: Two partitions create dedicated execution lanes. One lane takes a session
@@ -1112,7 +1112,7 @@ def test_truncated_callback_tracebacks_remain_valid_utf8():
             message.encode("utf-8")
 
 
-# REQ: PY-API-005
+# REQ: PY-API-045
 @pytest.mark.parametrize("session_count", [1, 3])
 def test_hosted_session_reaper_reclaims_last_completed_batch(session_count):
     # Key setup: Drop every RunSession reference from its own hosted callback, then start no more
@@ -1192,3 +1192,448 @@ def test_hosted_session_reaper_reclaims_last_completed_batch(session_count):
 
 
 # REQ: PY-OP-003
+
+
+# REQ: PY-API-037
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+@pytest.mark.parametrize("authored", [False, True])
+@pytest.mark.parametrize("depth", [None, 4])
+def test_inferred_names_default_contract_and_owned_defaults(authored, depth):
+    received = []
+
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.uint32)
+
+        def start(self):
+            self.value = 0
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(10)
+
+        def compute(self, context):
+            self.value += 1
+            self.out.emit(self.value)
+
+    class Sink(hs.Operator):
+        samples = hs.Input("in", hs.payload.uint32)
+
+        def contract(self):
+            if authored:
+                return hs.Contract().trigger(hs.OnEach(self.samples))
+            return hs.Contract()
+
+        def compute(self, context):
+            received.append(self.samples.receive_data())
+
+    graph = hs.Graph("default-contract", default_clock=hs.RealtimeClock)
+    source = graph.op(Source, "source")
+    sink = graph.op(Sink, "sink")
+    assert source.out.name == "out"
+    assert sink.samples.name == sink.in_.name == sink["in"].name == "in"
+    graph.add_flow(source.out, sink.samples, queue_depth=depth)
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    original_json = plan.json()
+    report = hs.inspect_resolved_defaults(plan)
+    assert report.accepted
+    assert report.queues[0].depth == (4 if depth else 1)
+    assert report.queues[0].origin is (
+        hs.execution.QueueDepthOrigin.ADD_FLOW_OPTION
+        if depth
+        else hs.execution.QueueDepthOrigin.FRAMEWORK_FALLBACK
+    )
+    row = next(op for op in report.operators if op.path == "sink")
+    assert row.input == "sink.in"
+    assert row.reference_clock == "default_clock"
+    assert row.trigger.kind is hs.execution.TemporalRecordTriggerKind.EACH
+    assert row.trigger.origin is (
+        hs.execution.TemporalRecordOrigin.AUTHORED
+        if authored
+        else hs.execution.TemporalRecordOrigin.CORE_SYNTHESIZED
+    )
+    assert plan.json() == original_json
+    session = hs.run(plan)
+    assert session.termination is hs.RunTermination.COMPLETED
+    assert session.diagnostics == []
+    assert received == list(range(1, 11))
+    progress = session.operator_completion_progress
+    assert len(progress) == 1
+    assert progress[0].configured_limit == progress[0].successful_compute_calls == 10
+    assert progress[0].limit_reached
+    paths = {op.operator_id: op.path for op in report.operators}
+    assert paths[progress[0].operator_id] == "source"
+    assert "Experimental" in type(progress[0]).__doc__
+    rendered = report.format()
+    del plan, session, graph, source, sink
+    gc.collect()
+    assert report.format() == rendered
+    assert progress[0].successful_compute_calls == 10
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+def test_port_alias_precedence_inheritance_and_descriptor_reuse():
+    class Base(hs.Operator):
+        inherited = hs.Input(hs.payload.uint32)
+        alias = hs.Input("in", hs.payload.uint32)
+        literal = hs.Input("in_", hs.payload.uint32)
+
+        def compute(self, context):
+            pass
+
+    class Derived(Base):
+        extra = hs.Output(hs.payload.uint32)
+
+    graph = hs.Graph("aliases")
+    op = graph.op(Derived, "op")
+    assert op.inherited.name == "inherited"
+    assert op.in_.name == "in_"
+    assert op.alias.name == op["in"].name == "in"
+    assert op.extra.name == "extra"
+
+    class Override(Base):
+        inherited = None
+        alias = hs.Input(hs.payload.uint32)
+
+    override = graph.op(Override, "override")
+    assert override.alias.name == "alias"
+    with pytest.raises(AttributeError):
+        _ = override.inherited
+    with pytest.raises(KeyError):
+        _ = override["in"]
+    with pytest.raises(ValueError, match="nonempty"):
+        hs.Input("", hs.payload.uint32)
+    with pytest.raises(ValueError, match="nonempty"):
+        hs.Output("", hs.payload.uint32)
+    descriptor = hs.Input(hs.payload.uint32)
+    with pytest.raises((ValueError, RuntimeError), match="different attributes|__set_name__"):
+
+        class Invalid(hs.Operator):
+            first = descriptor
+            second = descriptor
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+def test_declarative_tensor_spec_uses_existing_setup_lowering():
+    class Source(hs.Operator):
+        out = hs.Output(
+            hs.payload.Tensor,
+            tensor_spec=hs.tensor.OutputSpec(
+                storage=hs.tensor.OutputStorage.RUNTIME_POOL,
+                memory_kind=hs.tensor.MemoryKind.HOST,
+                dtype="uint8",
+                rank=1,
+                bounds=hs.tensor.TensorBounds(max_shape=(8,)),
+            ),
+        )
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(0)
+
+        def compute(self, context):
+            raise AssertionError("zero-limit source must not execute")
+
+    graph = hs.Graph("tensor-declaration", default_clock=hs.RealtimeClock)
+    graph.op(Source, "source")
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    report = hs.inspect_resolved_defaults(plan)
+    assert len(report.tensor_pools) == 1
+    pool = report.tensor_pools[0]
+    assert pool.max_slot_bytes == 8
+    assert pool.entries > 0
+    assert pool.logical_payload_bytes == pool.entries * 8
+    assert pool.physical_reserved_bytes is None
+    assert [(item.family, item.reason) for item in report.not_reported] == [
+        ("physical_allocator_reservations", "known_after_allocation"),
+        ("process_local_memory_converter_insertion", "sdk_does_not_insert_converters"),
+        ("clock_implementation_type", "not_recorded_in_plan"),
+    ]
+    assert "not_reported=physical_allocator_reservations reason=known_after_allocation" in (
+        report.format()
+    )
+    assert hs.run(plan).termination is hs.RunTermination.COMPLETED
+
+
+# REQ: PY-API-005
+@pytest.mark.skipif(sys.platform != "linux", reason="controlled Linux SIGINT qualification")
+def test_blocking_run_sigint_cooperatively_joins_callbacks():
+    script = textwrap.dedent(
+        """
+        import os
+        import signal
+        import threading
+        import holoscan as hs
+
+        ready = threading.Event()
+        stopped = threading.Event()
+        class Source(hs.Operator):
+            def contract(self):
+                return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1)))
+            def compute(self, context):
+                ready.set()
+            def stop(self):
+                stopped.set()
+
+        graph = hs.Graph("sigint", default_clock=hs.RealtimeClock)
+        graph.op(Source, "source")
+        plan = hs.compile(graph)
+        plan.require_no_errors()
+        def interrupt():
+            if ready.wait(5):
+                os.kill(os.getpid(), signal.SIGINT)
+        sender = threading.Thread(target=interrupt)
+        sender.start()
+        try:
+            hs.run(plan)
+            raise AssertionError("SIGINT was not raised")
+        except KeyboardInterrupt:
+            assert stopped.wait(5), "callback retirement did not finish"
+            print("SIGINT joined", flush=True)
+        finally:
+            sender.join(5)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SIGINT joined" in result.stdout
+
+
+# REQ: PY-API-037
+def test_resolved_report_override_origins_shadowing_and_rejection():
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.uint32)
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(0)
+
+        def compute(self, context):
+            pass
+
+    class Sink(hs.Operator):
+        inp = hs.Input(hs.payload.uint32)
+
+        def setup(self, spec):
+            spec.input(self.inp, queue_depth=8)
+
+        def compute(self, context):
+            pass
+
+    graph = hs.Graph("shadowed", default_clock=hs.RealtimeClock)
+    source = graph.op(Source, "source")
+    sink = graph.op(Sink, "sink")
+    graph.configure(sink.inp).queue_depth(6)
+    flow = graph.add_flow(source.out, sink.inp, queue_depth=4)
+    before = hs.inspect_resolved_defaults(hs.compile(graph))
+    assert before.accepted
+    assert before.queues[0].depth == 4
+    assert before.queues[0].origin is hs.execution.QueueDepthOrigin.ADD_FLOW_OPTION
+    graph.configure(flow).queue_depth(2)
+    after = hs.inspect_resolved_defaults(hs.compile(graph))
+    assert after.accepted
+    assert after.queues[0].depth == 2
+    assert after.queues[0].origin is hs.execution.QueueDepthOrigin.GRAPH_EDGE_OVERRIDE
+    assert [row.depth for row in after.queues[0].shadowed] == [4, 6, 8]
+    assert before.queues[0].depth == 4
+    missing_clock = hs.Graph("missing-clock")
+    missing_clock.add_clock(hs.RealtimeClock, "unselected")
+    missing_clock.op(Source, "source")
+    rejected = hs.inspect_resolved_defaults(hs.compile(missing_clock))
+    assert not rejected.accepted
+    assert rejected.diagnostics
+    assert rejected.operators == rejected.queues == rejected.clocks == []
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+@pytest.mark.parametrize("declaration", [hs.Input, hs.Output])
+def test_explicitly_named_descriptor_aliases_share_one_port(declaration):
+    class Aliased(hs.Operator):
+        frame = camera = declaration("frame", hs.payload.uint32)
+
+        def compute(self, context):
+            pass
+
+    graph = hs.Graph("named-aliases")
+    op = graph.op(Aliased, "op")
+    assert op.frame.name == op.camera.name == op["frame"].name == "frame"
+    document = json.loads(hs.compile(graph).json())
+    assert [port["local_name"] for port in document["ports"]] == ["frame"]
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+def test_port_alias_collision_with_a_different_port_is_rejected():
+    class Ambiguous(hs.Operator):
+        left = hs.Input("right", hs.payload.uint32)
+        right = hs.Input("left", hs.payload.uint32)
+
+        def compute(self, context):
+            pass
+
+    class Derived(Ambiguous):
+        pass
+
+    for operator_type in (Ambiguous, Derived):
+        with pytest.raises(ValueError, match="left.*right.*collides.*left"):
+            hs.Graph("ambiguous").op(operator_type, "op")
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+def test_inferred_descriptor_can_be_shared_under_the_same_attribute():
+    descriptor = hs.Input(hs.payload.uint32)
+
+    class First(hs.Operator):
+        samples = descriptor
+
+        def compute(self, context):
+            pass
+
+    class Second(First):
+        samples = descriptor
+
+    graph = hs.Graph("shared-inference")
+    assert graph.op(First, "first").samples.name == "samples"
+    assert graph.op(Second, "second").samples.name == "samples"
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+def test_static_tensor_spec_is_rejected_on_graph_interface():
+    class Interface(hs.Graph):
+        frames = hs.Input(hs.payload.Tensor, tensor_spec=hs.tensor.InputSpec(rank=1))
+
+    with pytest.raises(
+        (TypeError, ValueError), match="tensor_spec.*Operator|tensor_spec.*operator"
+    ):
+        hs.compile(Interface("interface"))
+
+
+# REQ: PY-OP-018
+# REQ: PY-OP-021
+@pytest.mark.parametrize("declaration", [hs.Input, hs.Output])
+def test_keyword_alias_collision_is_rejected_after_inheritance(declaration):
+    class Base(hs.Operator):
+        in_ = declaration("data", hs.payload.uint32)
+
+        def compute(self, context):
+            pass
+
+    class Ambiguous(Base):
+        other = declaration("in", hs.payload.uint32)
+
+    with pytest.raises(ValueError, match="in_.*data.*collides.*in"):
+        hs.Graph("keyword-collision").op(Ambiguous, "op")
+
+    class Exact(Base):
+        in_ = declaration("in_", hs.payload.uint32)
+        other = declaration("in", hs.payload.uint32)
+
+    graph = hs.Graph("exact-keyword")
+    op = graph.op(Exact, "op")
+    assert op.in_.name == "in_"
+    assert op.other.name == "in"
+
+
+# REQ: COMPILE-126
+# REQ: COMPILE-138
+def test_standard_root_clock_is_owned_recorded_and_explicit_selection_wins():
+    received = []
+
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.uint32)
+
+        def start(self):
+            self.value = 0
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(10))).complete_after(3)
+
+        def compute(self, context):
+            self.value += 1
+            self.out.emit(self.value)
+
+    class Sink(hs.Operator):
+        inp = hs.Input(hs.payload.uint32)
+
+        def compute(self, context):
+            received.append(self.inp.receive_data())
+
+    graph = hs.Graph("automatic-clock")
+    source = graph.op(Source, "source")
+    sink = graph.op(Sink, "sink")
+    graph.add_flow(source.out, sink.inp)
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    report = hs.inspect_resolved_defaults(plan)
+    assert len(report.clocks) == 1
+    assert report.clocks[0].origin is hs.execution.ClockOrigin.CORE_SYNTHESIZED
+    assert report.clocks[0].name == "holoscan.default_realtime"
+    assert "origin=core_synthesized" in report.format()
+    del graph, source, sink
+    gc.collect()
+    assert hs.run(plan).termination is hs.RunTermination.COMPLETED
+    assert received == [1, 2, 3]
+
+    graph = hs.Graph("explicit-clock", default_clock=hs.RealtimeClock)
+    graph.op(Source, "source")
+    authored = hs.inspect_resolved_defaults(hs.compile(graph))
+    assert authored.accepted
+    assert len(authored.clocks) == 1
+    assert authored.clocks[0].origin is hs.execution.ClockOrigin.AUTHORED
+
+
+# REQ: COMPILE-126
+# REQ: COMPILE-138
+def test_root_clock_policy_preserves_ambiguity_named_errors_and_empty_graphs():
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.uint32)
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(0)
+
+        def compute(self, context):
+            raise AssertionError("zero work")
+
+    empty = hs.inspect_resolved_defaults(hs.compile(hs.Graph("empty")))
+    assert empty.accepted
+    assert empty.clocks == []
+    graph = hs.Graph("ambiguous")
+    graph.add_clock(hs.RealtimeClock, "unselected")
+    graph.op(Source, "source")
+    plan = hs.compile(graph)
+    assert not plan
+    assert any(d.token == "TEMPORAL_CLOCK_UNDECLARED" for d in plan.diagnostics)
+    assert "default_clock" in plan.summary()
+
+
+# REQ: COMPILE-126
+# REQ: COMPILE-138
+def test_explicit_clock_compile_policy_is_owned_and_can_be_changed():
+    class Source(hs.Operator):
+        out = hs.Output(hs.payload.uint32)
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(0)
+
+        def compute(self, context):
+            raise AssertionError("zero work")
+
+    graph = hs.Graph("explicit-clock-policy")
+    graph.op(Source, "source")
+    options = hs.CompileOptions(require_explicit_clock=True)
+    assert options.require_explicit_clock
+    rejected = hs.compile(graph, options)
+    assert not rejected
+    assert "TEMPORAL_CLOCK_UNDECLARED" in {error.token for error in rejected.errors}
+    assert hs.inspect_resolved_defaults(rejected).clocks == []
+    options.require_explicit_clock = False
+    assert hs.compile(graph, options).ok
+    options.require_explicit_clock = True
+    graph.set_default_clock(graph.add_clock(hs.RealtimeClock, "controlled-explicit"))
+    assert hs.compile(graph, options).ok

@@ -113,6 +113,8 @@ TextDemoSource::TextDemoSource(std::uint32_t width, std::uint32_t height,
 void TextDemoSource::setup(holoscan::OperatorSpec& spec) {
   const std::uint64_t frame_bytes = static_cast<std::uint64_t>(width_) * height_ * 4U;
   spec.output(frame, "frame")
+      .produces_field(holoscan::schema::ImageFields::encoding,
+                      {holoscan::schema::ImageEncoding_RGBA8})
       .produces_tensor(holoscan::TensorOutputSpec{
           .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice,
                              .dtype = kRgbaDtype,

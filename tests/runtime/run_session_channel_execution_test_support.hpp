@@ -88,7 +88,7 @@ enum class RuntimePayloadRoundTripRoot : std::uint8_t {
   kClock,
   kNotification,
   kReadable,
-  kSpin,
+  kCondition,
 };
 
 enum class RuntimeDirectContinuationPayloadKind : std::uint8_t {

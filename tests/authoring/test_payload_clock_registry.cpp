@@ -11,6 +11,7 @@
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/operator.hpp>
 #include <holoscan/core/operator_spec.hpp>
+#include <holoscan/memory/tensor_storage.hpp>
 #include <holoscan/schema/authoring_registry.hpp>
 #include <holoscan/schema/sdk_schemas.hpp>
 
@@ -31,13 +32,24 @@
 
 #include <gtest/gtest.h>
 
-#include <unistd.h>
-
 #include "../common/allocation_counter.hpp"
+#include "../support/host_unique_test_name.hpp"
 
 namespace holoscan {
 
 using RegistrySchema = schema::StringT;
+
+// Supplies the fixed object identity to exercise only erased error translation.
+// Representative test: AuthoringPayloadRegistry.ContainsCooperativeObjectDiagnosticAllocation.
+// This native fixture does not establish interpreter ownership or Python behavior.
+struct RegistryObjectPayload {
+  std::uint32_t value{};
+};
+
+template <>
+consteval SchemaIdentity schema_identity<RegistryObjectPayload>() {
+  return detail::py_object_payload_schema_identity();
+}
 
 // Distinct C++ declarations with one complete raw-POD identity exercise registry dispatch by
 // semantic contract rather than by either declaration's template specialization.
@@ -182,6 +194,44 @@ HOLOSCAN_REGISTER_OPERATOR(IntSink, kIntSinkName);
 HOLOSCAN_REGISTER_OPERATOR(PodSourceA, kPodSourceAName);
 HOLOSCAN_REGISTER_OPERATOR(PodSourceB, kPodSourceBName);
 HOLOSCAN_REGISTER_OPERATOR(PodSinkB, kPodSinkBName);
+
+// Fail each allocation in a warmed invalid-port call, including diagnostic translation.
+// Representative test: AuthoringPayloadRegistry.ContainsCooperativeScalarDiagnosticAllocation.
+template <typename Invoke>
+void expect_cooperative_diagnostic_containment(const Invoke& invoke) {
+  const auto normal = invoke();
+  ASSERT_FALSE(normal);
+  ASSERT_EQ(normal.error().code, holoscan::ErrorCode::kInvalidArgument);
+  ASSERT_EQ(normal.error().message, "GRAPH_HANDLE_INVALID");
+  std::size_t allocations{};
+  {
+    const holoscan::test::ScopedAllocationCounter counter;
+    static_cast<void>(invoke());
+    allocations = counter.count();
+  }
+  ASSERT_GT(allocations, 0U);
+  bool original_code_only = false;
+  for (std::size_t checkpoint = 0U; checkpoint < allocations; ++checkpoint) {
+    SCOPED_TRACE(checkpoint);
+    std::optional<decltype(invoke())> result;
+    {
+      const holoscan::test::ScopedAllocationFailure failure{checkpoint};
+      result.emplace(invoke());
+    }
+    ASSERT_FALSE(*result);
+    const holoscan::Error& error = result->error();
+    EXPECT_TRUE(error.code == holoscan::ErrorCode::kInvalidArgument ||
+                error.code == holoscan::ErrorCode::kFailure);
+    original_code_only =
+        original_code_only ||
+        (error.code == holoscan::ErrorCode::kInvalidArgument && error.message.empty());
+  }
+  EXPECT_TRUE(original_code_only);
+  const auto recovered = invoke();
+  ASSERT_FALSE(recovered);
+  EXPECT_EQ(recovered.error().code, normal.error().code);
+  EXPECT_EQ(recovered.error().message, normal.error().message);
+}
 
 // Checks that a registered payload retains flow and interface authoring operations.
 // Representative test: AuthoringPayloadRegistry.PreservesStablePayloadRegistrationFamilies.
@@ -357,6 +407,60 @@ TEST(AuthoringPayloadRegistry, ContainsAllocationFailureWhileTranslatingPodError
   check("selected_pod_batch_item", [&] { return row.selected_pod_batch_item(unresolved, 0U); });
   check("receive_pod_data", [&] { return row.receive_pod_data(unresolved); });
   check("emit_pod", [&] { return row.emit_pod(unresolved, exact, holoscan::EmitOptions{}); });
+}
+
+// REQ: AUTHOR-021
+// REQ: RUNTIME-114
+TEST(AuthoringPayloadRegistry, ContainsCooperativeScalarDiagnosticAllocation) {
+  // Key setup: Prepare a valid scalar before failing allocations in invalid-port resolution.
+  const auto row = holoscan::authoring::detail::make_registered_payload<std::uint32_t>("scalar");
+  const auto value = holoscan::ParamScalarValue::from(std::uint32_t{37U});
+  const holoscan::authoring::OpaquePortRef unresolved;
+  ASSERT_NE(row.try_emit_scalar, nullptr);
+
+  // Key assertion: The noexcept thunk preserves the original code when its error copy fails.
+  expect_cooperative_diagnostic_containment(
+      [&] { return row.try_emit_scalar(unresolved, value, holoscan::EmitOptions{}); });
+}
+
+// REQ: AUTHOR-021
+// REQ: RUNTIME-114
+TEST(AuthoringPayloadRegistry, ContainsCooperativeObjectDiagnosticAllocation) {
+  // Key setup: Construct the native object carrier and fixed identity before injection.
+  using Thunks =
+      holoscan::authoring::detail::PayloadRegistrationThunks<holoscan::RegistryObjectPayload>;
+  const auto value =
+      holoscan::authoring::ForeignPayloadValue::from(holoscan::RegistryObjectPayload{37U});
+  const holoscan::authoring::OpaquePortRef unresolved;
+  static_cast<void>(Thunks::payload_identity());
+
+  // Key assertion: The erased object thunk contains diagnostic-copy failure without an
+  // interpreter; this fixture makes no Python ownership or runtime-behavior claim.
+  expect_cooperative_diagnostic_containment(
+      [&] { return Thunks::try_emit_object(unresolved, value, holoscan::EmitOptions{}); });
+}
+
+// REQ: AUTHOR-021
+// REQ: RUNTIME-114
+TEST(AuthoringPayloadRegistry, ContainsCooperativeTensorDiagnosticAllocation) {
+  // Key setup: Construct valid CPU storage before injecting failure into port resolution.
+  const auto row = holoscan::authoring::detail::make_registered_payload<holoscan::Tensor>("tensor");
+  std::array<std::uint8_t, 1> storage{37U};
+  const std::array<std::int64_t, 1> shape{1};
+  const auto value = holoscan::make_tensor(shape,
+                                           DLDataType{kDLUInt, 8U, 1U},
+                                           std::nullopt,
+                                           holoscan::MemoryStorageType::kSystem,
+                                           storage.data());
+  ASSERT_TRUE(value);
+  ASSERT_EQ(value->device().device_type, kDLCPU);
+  ASSERT_EQ(value->data(), storage.data());
+  const holoscan::authoring::OpaquePortRef unresolved;
+  ASSERT_NE(row.try_emit_tensor, nullptr);
+
+  // Key assertion: Failure to allocate the translated message cannot escape the noexcept row.
+  expect_cooperative_diagnostic_containment(
+      [&] { return row.try_emit_tensor(unresolved, *value, holoscan::EmitOptions{}); });
 }
 
 // REQ: GRAPH-045
@@ -727,7 +831,7 @@ TEST(AuthoringPayloadRegistry, ChannelThunksOwnTypedScalarEndpointsAndPreserveEr
   holoscan::ChannelOptions options{};
   options.enable_event_wake = true;
   const std::string channel_name =
-      "authoring_registry_channel_" + std::to_string(static_cast<long>(::getpid()));
+      holoscan::test::make_host_unique_test_name("authoring_registry_channel");
   auto publisher =
       uint32_row->get().channel->create_name_publisher(*runtime, channel_name, options);
   auto subscriber =
@@ -821,7 +925,7 @@ TEST(AuthoringPayloadRegistry, TensorChannelRowRequiresCatalogForItsBoundedPubli
   holoscan::ChannelOptions options{};
   options.enable_event_wake = true;
   const std::string channel_name =
-      "authoring_registry_tensor_channel_" + std::to_string(static_cast<long>(::getpid()));
+      holoscan::test::make_host_unique_test_name("authoring_registry_tensor_channel");
   auto publisher = tensor->get().channel->create_name_publisher(*runtime, channel_name, options);
   auto subscriber = tensor->get().channel->create_name_subscriber(*runtime, channel_name, options);
 

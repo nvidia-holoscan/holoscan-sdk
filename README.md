@@ -1,6 +1,13 @@
 # Holoscan SDK
 
-The **Holoscan SDK** is part of [NVIDIA Holoscan](https://developer.nvidia.com/holoscan-sdk), the AI sensor processing platform that combines hardware systems for low-latency sensor and network connectivity, optimized libraries for data processing and AI, and core microservices to run streaming, imaging, and other applications, from embedded to edge to cloud. It can be used to build streaming AI pipelines for a variety of domains, including Medical Devices, High Performance Computing at the Edge, Industrial Inspection and more.
+The **Holoscan SDK 5** provides C++ and Python APIs for multi-rate sensor-processing
+pipelines. Applications compose operators through typed ports, declare timing
+requirements, and compile the graph into an inspectable execution plan before
+running it. Core modules provide inference, vision, and visualization operators.
+
+The SDK is part of [NVIDIA Holoscan](https://developer.nvidia.com/holoscan-sdk),
+alongside GPU platforms, sensor connectivity, HoloHub, and developer tools.
+See the [SDK overview](./docs/overview.mdx) for the architecture and current scope.
 
 ## Table of Contents
 
@@ -15,6 +22,9 @@ The **Holoscan SDK** is part of [NVIDIA Holoscan](https://developer.nvidia.com/h
 
 ## Getting Started
 
+Check the [supported hardware and prerequisites](./docs/sdk_installation.mdx#prerequisites)
+for this SDK version before selecting an installation method.
+
 Start with a prebuilt [NGC container](https://docs.nvidia.com/holoscan/sdk-user-guide/setup/sdk-installation#ngc-container),
 [Debian package](https://docs.nvidia.com/holoscan/sdk-user-guide/setup/sdk-installation#debian-package),
 or [Python wheel](https://docs.nvidia.com/holoscan/sdk-user-guide/setup/sdk-installation#python-wheel),
@@ -26,11 +36,14 @@ Building from source is documented in [DEVELOP.md](./DEVELOP.md). Running the SD
 test suite with `./run test` requires GPU access through the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
-The Holoscan User Guide includes:
+Use the guide for these next steps:
 
-- An introduction to the NVIDIA Holoscan platform, including the Holoscan C++/Python SDK;
-- Requirements and setup steps;
-- Detailed SDK documentation, including a developer introduction, examples, and API details.
+- [Compose, compile, and run a first graph](./docs/getting_started.mdx) in C++ or Python.
+- [Choose domain modules](./docs/holoscan_modules.mdx) for inference, vision, and visualization.
+- [Move an existing application from 5.0 to 5.1](./docs/migrating_from_50.mdx).
+- Review [API compatibility boundaries](./docs/api_stability.mdx) and the
+  [channel](./docs/benchmarks_channel.mdx) and [runtime](./docs/benchmarks_core_runtime.mdx)
+  measurements, including their hardware, build, and workload caveats.
 
 We also recommend visiting [NVIDIA HoloHub](https://github.com/nvidia-holoscan/holohub) to view
 community projects and reusable components available for your Holoscan project.
@@ -64,7 +77,12 @@ See the [GitHub Releases](https://github.com/nvidia-holoscan/holoscan-sdk/releas
 The Holoscan SDK user guide includes
 [AI Coding Assistants](./docs/ai_coding_agents.mdx)
 guidance for grounding AI coding assistants in the 5.x API, examples, and
-compile-time diagnostics.
+plan-admission diagnostics.
+
+For this checkout, use the local guide and its `docs/fern/index.yml` page map.
+For a published SDK, the hosted [machine-readable documentation index](https://docs.nvidia.com/holoscan/sdk-user-guide/llms.txt)
+lists documentation versions. Use the matching version's index to find Markdown
+pages; use matching source when the development version is not listed.
 
 Holoscan also publishes coding-assistant skills in [`skills/`](./skills/README.md).
 Install them from the NVIDIA catalog with the `skills` CLI:

@@ -31,8 +31,11 @@ if(HOLOSCAN_PACKAGE_FIND_MODE STREQUAL "module")
 elseif(NOT holoscan_visualization_FOUND)
     message(FATAL_ERROR "Installed package did not report the visualization component")
 endif()
-# The visualization component imports HolovizOp together with the HoloViz library it links.
-foreach(visualization_target IN ITEMS
+# The visualization component imports HolovizOp, every further operator library (the runner passes
+# their names, comma-joined, in HOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES) and the HoloViz library.
+string(REPLACE "," ";" visualization_operators "${HOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES}")
+list(TRANSFORM visualization_operators PREPEND holoscan::visualization::op_)
+foreach(visualization_target IN LISTS visualization_operators ITEMS
         holoscan::visualization holoscan::visualization::op_holoviz
         holoscan::visualization::holoviz)
     if(NOT TARGET ${visualization_target})

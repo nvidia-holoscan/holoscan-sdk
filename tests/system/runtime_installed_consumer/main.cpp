@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <holoscan/core/condition.hpp>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -23,7 +25,13 @@
 #include <holoscan/core/parameter_update.hpp>
 #include <holoscan/core/run.hpp>
 #include <holoscan/core/run_session.hpp>
+#include <holoscan/testing/compile_options.hpp>
 #include <holoscan/time/clock.hpp>
+#include <holoscan/version.hpp>
+
+static_assert(HOLOSCAN_VERSION_AT_LEAST(5, 1));
+static_assert(!HOLOSCAN_VERSION_AT_LEAST(HOLOSCAN_VERSION_MAJOR + 1, 0));
+static_assert(!HOLOSCAN_VERSION_AT_LEAST(HOLOSCAN_VERSION_MAJOR, HOLOSCAN_VERSION_MINOR + 1));
 
 namespace {
 
@@ -51,12 +59,12 @@ class InstalledRuntimeClock final : public holoscan::Clock {
 class InstalledRuntimeOperator final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spec.readable_source(readiness_, "activation");
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_});
+    result.trigger(holoscan::OnReadable{readiness_});
     return result;
   }
 
@@ -73,19 +81,23 @@ class InstalledRuntimeOperator final : public holoscan::Operator<> {
   static inline std::atomic<std::uint32_t> callbacks{};
 
  private:
-  holoscan::SpinSource spin_;
+  holoscan::ReadableSource readiness_;
 };
 
 class InstalledInterprocessSource final : public holoscan::Operator<> {
  public:
   void setup(holoscan::OperatorSpec& spec) override {
     spec.output(output, "output").max_emits_per_compute(1U);
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
-    result.trigger(holoscan::OnSpin{.event = spin_});
+    result.trigger(holoscan::OnCondition{
+        spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -103,7 +115,9 @@ class InstalledInterprocessSource final : public holoscan::Operator<> {
   holoscan::Output<std::uint32_t> output;
 
  private:
-  holoscan::SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 class InstalledInterprocessSink final : public holoscan::Operator<> {
@@ -164,6 +178,9 @@ static_assert(!HasBindProcessRoleMember<holoscan::DeploymentBinding>);
 // REQ: COMPILE-096
 // REQ: COMPILE-099
 // REQ: COMPILE-100
+// REQ: COMPILE-125
+// REQ: COMPILE-130
+// REQ: COMPILE-137
 static_assert(HasBindSupportThreadAffinityMember<holoscan::DeploymentBinding>);
 static_assert(!HasProcessRolesMember<holoscan::ExecutionPlan>);
 static_assert(!HasProcessSelectorsMember<holoscan::ExecutionPlan>);

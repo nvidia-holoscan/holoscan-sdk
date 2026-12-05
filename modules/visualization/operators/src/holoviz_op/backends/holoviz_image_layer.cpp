@@ -64,6 +64,11 @@ expected<ImageLayout> validate_image_frame(const ImageLayerDesc& desc,
 expected<HolovizImageLayerState> allocate_holoviz_image_layer(holoviz::Device& device,
                                                               const ImageLayerDesc& desc,
                                                               uint32_t frames_in_flight) {
+  if (!is_unit_interval(desc.opacity)) {
+    return make_unexpected(
+        Error{.code = ErrorCode::kInvalidArgument,
+              .message = "[holoviz] ImageLayerDesc::opacity must be in [0, 1]."});
+  }
   const auto layout = image_layout(desc.format, desc.max_width, desc.max_height);
   if (!layout) {
     return make_unexpected(Error{.code = ErrorCode::kInvalidArgument,
@@ -325,7 +330,7 @@ expected<void> record_holoviz_image_layer(HolovizImageLayerState& state, holoviz
           (state.desc.format == ImageFormat::kB8G8R8A8Unorm ? shader::kImageFlagSwizzleBGRA : 0U) |
           (state.desc.format == ImageFormat::kNV12 ? shader::kImageFlagNV12 : 0U) |
           (state.desc.format == ImageFormat::kYUYV422 ? shader::kImageFlagYUYV422 : 0U),
-      0U,
+      state.desc.opacity,
   };
   push.frame_size[0] = static_cast<float>(frame.width);
   push.frame_size[1] = static_cast<float>(frame.height);

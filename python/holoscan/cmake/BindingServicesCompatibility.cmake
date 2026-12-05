@@ -4,8 +4,8 @@
 # This private bridge passes C++ values between extensions. Hash a conservative superset of its
 # declarations, including nanobind's internals identity. This detects stale interface/build pairs;
 # it is not a general proof of C++ ABI compatibility or a substitute for package dependencies.
-function(holoscan_configure_binding_services_compatibility sdk_include core_headers nanobind_root output_dir)
-    set(_identity "holoscan-python-binding-services-v2\n")
+function(holoscan_configure_binding_services_compatibility sdk_include core_headers private_core_headers nanobind_root output_dir)
+    set(_identity "holoscan-python-binding-services-v3\n")
     foreach(_setting IN ITEMS
             HOLOSCAN_BUILD_VERSION CMAKE_SYSTEM_NAME CMAKE_SYSTEM_PROCESSOR CMAKE_SIZEOF_VOID_P
             CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_CXX_STANDARD
@@ -15,7 +15,7 @@ function(holoscan_configure_binding_services_compatibility sdk_include core_head
     endforeach()
     # Absolute checkout paths and the build/runtime Python minor are deliberately excluded:
     # cp312-abi3 modules must keep their identity when loaded by Python 3.13 or 3.14.
-    foreach(_group IN ITEMS sdk_include core_headers nanobind_root)
+    foreach(_group IN ITEMS sdk_include core_headers private_core_headers nanobind_root)
         if(_group STREQUAL "nanobind_root")
             file(GLOB_RECURSE _headers CONFIGURE_DEPENDS RELATIVE "${${_group}}"
                 "${${_group}}/include/*.h" "${${_group}}/src/*.h")

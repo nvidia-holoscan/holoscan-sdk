@@ -11,6 +11,15 @@ endif()
 
 include(GNUInstallDirs)
 
+if(NOT COMMAND holoscan_require_example_contract_evidence)
+    if(EXISTS "${holoscan_SOURCE_DIR}/examples/cmake/HoloscanExampleInstall.cmake")
+        include("${holoscan_SOURCE_DIR}/examples/cmake/HoloscanExampleInstall.cmake")
+    else()
+        include("${holoscan_DIR}/HoloscanExampleInstall.cmake")
+    endif()
+endif()
+
+# Direct configuration of cpp/ bypasses the parent install defaults.
 if(NOT HOLOSCAN_VISION_EXAMPLES_INSTALL_COMPONENT)
     set(HOLOSCAN_VISION_EXAMPLES_INSTALL_COMPONENT holoscan-vision-examples)
 endif()
@@ -63,6 +72,9 @@ if(BUILD_TESTING)
             LABELS "vision;examples"
             PASS_REGULAR_EXPRESSION "vision_pipeline: image and detection branches passed"
             SKIP_RETURN_CODE 77
+            RESOURCE_LOCK "vision-pipeline-example-gpu"
             TIMEOUT 30
     )
 endif()
+
+holoscan_require_example_contract_evidence()

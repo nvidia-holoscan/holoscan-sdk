@@ -269,6 +269,8 @@ void add_graph_edge_error(std::vector<PlanLoweringDiagnostic>& errors,
       return "doorbell";
     case TemporalTriggerKind::kSpin:
       return "spin";
+    case TemporalTriggerKind::kCondition:
+      return "condition";
     case TemporalTriggerKind::kAligned:
       return "aligned";
     case TemporalTriggerKind::kWindow:
@@ -421,6 +423,9 @@ void add_graph_edge_error(std::vector<PlanLoweringDiagnostic>& errors,
       case TemporalTriggerKind::kSpin:
         return {.contract = make_contract_record(
                     replay, plan_generation, TemporalRecordTriggerKind::kSpin)};
+      case TemporalTriggerKind::kCondition:
+        return {.contract = make_contract_record(
+                    replay, plan_generation, TemporalRecordTriggerKind::kCondition)};
       case TemporalTriggerKind::kAligned:
       case TemporalTriggerKind::kWindow:
       case TemporalTriggerKind::kPredicate:
@@ -495,11 +500,12 @@ void add_graph_edge_error(std::vector<PlanLoweringDiagnostic>& errors,
                            contract.trigger == TemporalRecordTriggerKind::kReadable ||
                            contract.trigger == TemporalRecordTriggerKind::kNotified ||
                            contract.trigger == TemporalRecordTriggerKind::kDoorbell ||
-                           contract.trigger == TemporalRecordTriggerKind::kSpin;
+                           contract.trigger == TemporalRecordTriggerKind::kSpin ||
+                           contract.trigger == TemporalRecordTriggerKind::kCondition;
     return supported && !contract.trigger_input && !contract.synthesized_default;
   }
   if (contract.trigger == TemporalRecordTriggerKind::kEach) {
-    return contract.trigger_input == expected_input && !contract.synthesized_default;
+    return contract.trigger_input == expected_input;
   }
   return contract.trigger == TemporalRecordTriggerKind::kAnyInput && !contract.trigger_input;
 }
@@ -824,6 +830,16 @@ CUDAGraphRegionLoweringResult lower_cuda_graph_regions(
                          region,
                          cuda_graph_region_rule::kNormalizedMemberContract,
                          "normalized_contract=missing",
+                         region.order[index]);
+        invalid = true;
+        break;
+      }
+      // A captured member has no ordinary per-callback action/retirement boundary.
+      if (replay->contract.allow_continuation) {
+        add_region_error(result.errors,
+                         region,
+                         cuda_graph_region_rule::kSupportedMemberContract,
+                         "continuation requires ordinary Runtime callback retirement",
                          region.order[index]);
         invalid = true;
         break;

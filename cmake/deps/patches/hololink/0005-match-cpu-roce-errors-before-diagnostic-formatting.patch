@@ -1,0 +1,190 @@
+From 5f7f2a42ef5a625193cd85a96e3e0a134b84fa56 Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Fri, 13 Nov 2026 10:47:51 -0800
+Subject: [PATCH] fix(test): match CPU RoCE errors before diagnostic formatting
+
+The CPU RoCE transceiver, Linux receiver, and operator catalog tests
+search the formatted diagnostic text for expected error messages. The
+Holoscan SDK diagnostic formatter can change that text. Match the
+expected messages in the structured diagnostic error and its causes
+instead, and print the formatted diagnostics on failure.
+
+Upstream-Status: Pending [accepted for the next Holoscan Sensor Bridge release]
+
+diff --git a/tests/cpu_roce_transceiver_op_test.cpp b/tests/cpu_roce_transceiver_op_test.cpp
+index e79d3a16..035cc085 100644
+--- a/tests/cpu_roce_transceiver_op_test.cpp
++++ b/tests/cpu_roce_transceiver_op_test.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+@@ -23,6 +24,7 @@
+ #include <thread>
+ #include <tuple>
+ #include <utility>
++#include <vector>
+ 
+ #include <cuda.h>
+ 
+@@ -100,8 +102,15 @@ struct RunResult {
+     bool compiled = false;
+     holoscan::RunTermination termination = holoscan::RunTermination::kFailed;
+     std::string diagnostics; // every diagnostic of the run, formatted
++    std::vector<std::string> error_messages;
+ };
+ 
++bool has_error_message(const RunResult& result, const std::string& message)
++{
++    return std::any_of(result.error_messages.begin(), result.error_messages.end(),
++        [&message](const std::string& error) { return error.find(message) != std::string::npos; });
++}
++
+ // Declares the transceiver as "rx" with a sink on its tensor output (as an app's graph has),
+ // compiles the graph and, when \p run, runs it until it ends by itself or 10 s pass.
+ RunResult run_transceiver(std::shared_ptr<hololink::DataChannel> channel,
+@@ -137,6 +146,12 @@ RunResult run_transceiver(std::shared_ptr<hololink::DataChannel> channel,
+     for (const auto& diagnostic : session.diagnostics()) {
+         result.diagnostics += holoscan::format_diagnostic(diagnostic, plan.graph());
+         result.diagnostics += '\n';
++        if (diagnostic.detail) {
++            result.error_messages.push_back(diagnostic.detail->error.message);
++            for (const auto& cause : diagnostic.detail->causes) {
++                result.error_messages.push_back(cause.message);
++            }
++        }
+     }
+     return result;
+ }
+@@ -148,7 +163,7 @@ void expect_start_failure(std::shared_ptr<hololink::DataChannel> channel,
+     const RunResult result = run_transceiver(std::move(channel), params);
+     ASSERT_TRUE(result.compiled);
+     EXPECT_EQ(result.termination, holoscan::RunTermination::kFailed);
+-    EXPECT_NE(result.diagnostics.find(message), std::string::npos) << result.diagnostics;
++    EXPECT_TRUE(has_error_message(result, message)) << result.diagnostics;
+ }
+ 
+ class CpuRoceTransceiverOpTest : public ::testing::Test {
+@@ -303,11 +318,11 @@ TEST_F(CpuRoceTransceiverOpTest, GpuRingFailsAtTheAllocationOrTheNic)
+     const RunResult result = run_transceiver(unconnected_channel(), params);
+     ASSERT_TRUE(result.compiled);
+     EXPECT_EQ(result.termination, holoscan::RunTermination::kFailed);
+-    const bool fell_back = result.diagnostics.find("fell back to pinned host memory") != std::string::npos;
++    const bool fell_back = has_error_message(result, "fell back to pinned host memory");
+     if (integrated) {
+         EXPECT_TRUE(fell_back) << result.diagnostics;
+     } else {
+-        EXPECT_TRUE(fell_back || result.diagnostics.find(kNoIbvDevice) != std::string::npos)
++        EXPECT_TRUE(fell_back || has_error_message(result, kNoIbvDevice))
+             << result.diagnostics;
+     }
+ }
+diff --git a/tests/linux_receiver_op_test.cpp b/tests/linux_receiver_op_test.cpp
+index 43a5f105..f4e5dd11 100644
+--- a/tests/linux_receiver_op_test.cpp
++++ b/tests/linux_receiver_op_test.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+@@ -502,6 +503,7 @@ protected:
+         holoscan::RunTermination termination { holoscan::RunTermination::kRunning };
+         int frames { 0 };
+         std::vector<std::string> diagnostics;
++        std::vector<std::string> error_messages;
+     };
+ 
+     // Runs a LinuxCoeReceiverOp with \p stall_timeout_ms on the loopback interface. serve_coe_file
+@@ -588,6 +590,12 @@ protected:
+         run.frames = results->count.load();
+         for (const auto& diagnostic : session.diagnostics()) {
+             run.diagnostics.push_back(holoscan::format_diagnostic(diagnostic, plan.graph()));
++            if (diagnostic.detail) {
++                run.error_messages.push_back(diagnostic.detail->error.message);
++                for (const auto& cause : diagnostic.detail->causes) {
++                    run.error_messages.push_back(cause.message);
++                }
++            }
+         }
+     }
+ 
+@@ -671,11 +679,22 @@ TEST_F(LinuxReceiverOpTest, RejectsAnOutOfRangeAffinity)
+     ASSERT_TRUE(session.wait_for(std::chrono::seconds(15))) << "the run did not end";
+     EXPECT_EQ(session.termination(), holoscan::RunTermination::kFailed);
+     bool reported = false;
++    std::string diagnostics;
+     for (const auto& diagnostic : session.diagnostics()) {
+-        reported = reported
+-            || holoscan::format_diagnostic(diagnostic, plan.graph()).find("CPU affinity") != std::string::npos;
++        diagnostics += holoscan::format_diagnostic(diagnostic, plan.graph());
++        diagnostics += '\n';
++        if (diagnostic.detail) {
++            const auto matches = [](const auto& error) {
++                return error.message.find("CPU affinity") != std::string::npos;
++            };
++            reported = reported || matches(diagnostic.detail->error);
++            for (const auto& cause : diagnostic.detail->causes) {
++                reported = reported || matches(cause);
++            }
++        }
+     }
+-    EXPECT_TRUE(reported) << "no diagnostic names the out-of-range affinity";
++    EXPECT_TRUE(reported) << "no diagnostic names the out-of-range affinity\n"
++                          << diagnostics;
+ }
+ 
+ // The receiver thread starts before device_start, and a failed start() gets no stop(): the
+@@ -762,11 +781,14 @@ TEST_F(LinuxCoeReceiverOpTest, FailsTheRunWhenTheCaptureStalls)
+     // A few frames may be lost on the way; a timeout that the frames didn't reset fails the run
+     // after kStallTimeoutMs of them, half as many.
+     EXPECT_GE(run.frames, static_cast<int>(kFrames) - 5);
+-    bool reported = false;
++    const bool reported = std::any_of(run.error_messages.begin(), run.error_messages.end(),
++        [](const std::string& error) { return error.find("stalled for") != std::string::npos; });
++    std::string diagnostics;
+     for (const auto& diagnostic : run.diagnostics) {
+-        reported = reported || diagnostic.find("stalled for") != std::string::npos;
++        diagnostics += diagnostic + '\n';
+     }
+-    EXPECT_TRUE(reported) << "no diagnostic names the stall";
++    EXPECT_TRUE(reported) << "no diagnostic names the stall\n"
++                          << diagnostics;
+ }
+ 
+ // Without a stall timeout (the default), the run outlives its last frame until it is stopped.
+diff --git a/tests/operator_catalog_test.cpp b/tests/operator_catalog_test.cpp
+index 874aab47..4ed55ae5 100644
+--- a/tests/operator_catalog_test.cpp
++++ b/tests/operator_catalog_test.cpp
+@@ -342,12 +342,21 @@ namespace {
+         session.wait();
+         EXPECT_EQ(session.termination(), holoscan::RunTermination::kFailed);
+         std::string diagnostics;
++        bool reported = false;
+         for (const auto& diagnostic : session.diagnostics()) {
+             diagnostics += holoscan::format_diagnostic(diagnostic, plan.graph());
+             diagnostics += '\n';
++            if (diagnostic.detail) {
++                const auto matches = [](const auto& error) {
++                    return error.message.find("No InfiniBand device is bound to interface \"lo\"") != std::string::npos;
++                };
++                reported = reported || matches(diagnostic.detail->error);
++                for (const auto& cause : diagnostic.detail->causes) {
++                    reported = reported || matches(cause);
++                }
++            }
+         }
+-        EXPECT_NE(diagnostics.find("No InfiniBand device is bound to interface \"lo\""), std::string::npos)
+-            << diagnostics;
++        EXPECT_TRUE(reported) << diagnostics;
+     }
+ #endif // HOLOLINK_BUILD_ROCE
+ 

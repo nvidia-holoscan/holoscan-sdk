@@ -30,6 +30,139 @@ POSE_LAYOUT = struct.Struct("=Q3dfh2B")
 SINGLETON = hs.payload.resolve("holoscan.test.Singleton")
 SINGLETON_VALUE = {"count": 3, "ids": (42,), "gains": (0.5,)}
 SINGLETON_LAYOUT = struct.Struct("=2If")
+NUMERIC = hs.payload.resolve("holoscan.test.NumericRecord")
+NUMERIC_VALUE = {
+    "wide": -(2**62) - 19,
+    "wide_array": (-(2**63), 2**63 - 1),
+    "mid": -(2**30) - 7,
+    "mid_array": (-(2**31), 2**31 - 1),
+    "narrow": 65535,
+    "narrow_array": (0, 32769),
+    "tiny": -128,
+    "tiny_array": (-127, 127),
+    "reserved": b"\x00\x00\x00",
+}
+NUMERIC_LAYOUT = struct.Struct("=3q3i3H3b3s")
+
+
+def numeric_record_bytes(value):
+    """Pack native widths independently of the SDK's POD field converter."""
+    return NUMERIC_LAYOUT.pack(
+        value["wide"],
+        *value["wide_array"],
+        value["mid"],
+        *value["mid_array"],
+        value["narrow"],
+        *value["narrow_array"],
+        value["tiny"],
+        *value["tiny_array"],
+        value["reserved"],
+    )
+
+
+def numeric_record_round_trip(value, *, rejected=None, field=None):
+    """Run Python -> registered C++ echo -> Python and compare native object bytes.
+
+    Representative: test_numeric_pod_field_widths_match_native_bytes.
+    """
+    # Key setup: source[Python] --NumericRecord--> echo[C++] --> sink[Python].
+    received = []
+    rejections = []
+
+    class Source(hs.Operator):
+        out = hs.Output("out", NUMERIC)
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnClock(period=hs.time.ms(1))).complete_after(1)
+
+        def compute(self, context):
+            if rejected is not None:
+                try:
+                    self.out.emit(rejected)
+                except hs.errors.InvalidArgumentError as error:
+                    rejections.append((error.code, str(error)))
+                else:
+                    rejections.append(None)
+            self.out.emit(value)
+
+    class Sink(hs.Operator):
+        inp = hs.Input("in", NUMERIC)
+
+        def compute(self, context):
+            received.append(self.inp.receive_data())
+
+    holoscan_test_support._reset_numeric_record()
+    graph = hs.Graph("numeric-pod-round-trip", default_clock=hs.RealtimeClock)
+    source = graph.op(Source, "source")
+    echo = graph.op("holoscan.test.NumericRecordEcho", "echo")
+    sink = graph.op(Sink, "sink")
+    graph.add_flow(source.out, echo["in"], queue_depth=2)
+    graph.add_flow(echo.out, sink["in"], queue_depth=2)
+    plan = hs.compile(graph)
+    plan.require_no_errors()
+    session = hs.run(plan)
+    assert session.diagnostics == []
+    if rejected is not None:
+        assert len(rejections) == 1
+        assert rejections[0] is not None, "out-of-range POD value was accepted"
+        code, message = rejections[0]
+        assert code is hs.errors.ErrorCode.INVALID_ARGUMENT
+        assert "AUTHORING_PAYLOAD_VALUE_OUT_OF_RANGE" in message
+        assert f"'{field}'" in message
+    assert received == [NUMERIC_VALUE]
+    assert holoscan_test_support._numeric_record_bytes() == numeric_record_bytes(NUMERIC_VALUE)
+
+
+# REQ: PY-OP-017
+@pytest.mark.parametrize("mode", ["mapping", "integer-subclasses", "buffer"])
+def test_numeric_pod_field_widths_match_native_bytes(mode):
+    """Round-trip every numeric POD width and compare its independent native-byte representation."""
+    # Key setup: Pass mappings, integer subclasses, and packed buffers through a registered C++
+    # echo.
+    #
+    #   source[Python] --NumericRecord--> echo[C++] --> sink[Python]
+    value = dict(NUMERIC_VALUE)
+    if mode == "integer-subclasses":
+        value = {
+            key: tuple(DerivedInt(item) for item in field)
+            if isinstance(field, tuple)
+            else DerivedInt(field)
+            if isinstance(field, int)
+            else field
+            for key, field in value.items()
+        }
+    elif mode == "buffer":
+        value = numeric_record_bytes(value)
+    # Key assertion: Decoded fields and native bytes agree with independent struct packing for
+    # every input form.
+    numeric_record_round_trip(value)
+
+
+# REQ: PY-OP-017
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("wide", 2**63),
+        ("mid", 2**31),
+        ("narrow", 65536),
+        ("tiny", 128),
+        ("wide", -(2**63) - 1),
+        ("tiny", -129),
+        ("narrow", -1),
+        ("tiny_array", (0, 128)),
+    ],
+)
+def test_numeric_pod_overflow_rejects_without_poisoning_next_emit(field, value):
+    """Reject POD overflow and underflow before a later valid value crosses the same native edge."""
+    # Key setup: Try invalid signed, unsigned, and array-element values before the valid POD
+    # emission.
+    #
+    #   source[Python] --NumericRecord--> echo[C++] --> sink[Python]
+    # Key assertion: Errors identify the field, no truncated value arrives, and the next valid
+    # native bytes match.
+    numeric_record_round_trip(
+        dict(NUMERIC_VALUE), rejected={**NUMERIC_VALUE, field: value}, field=field
+    )
 
 
 def native_pose(value):

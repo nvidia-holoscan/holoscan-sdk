@@ -115,6 +115,7 @@ class DiagnosticLoggingClockOperator final : public Operator<> {
 TEST_F(DiagnosticLogging, CompileRemainsSilentAndPlanHelperPreservesIdentity) {
   Graph graph{"logging-plan"};
   graph.op<DiagnosticLoggingClockOperator>("source");
+  const auto clock = graph.add_clock<ManualClock>("clock");
   testing::internal::CaptureStderr();
   const auto rejected = compile(graph);
   EXPECT_TRUE(testing::internal::GetCapturedStderr().empty());
@@ -127,7 +128,7 @@ TEST_F(DiagnosticLogging, CompileRemainsSilentAndPlanHelperPreservesIdentity) {
   EXPECT_NE(output.find("TEMPORAL_CLOCK_UNDECLARED"), std::string::npos);
   EXPECT_EQ(rejected.json(), json);
   EXPECT_EQ(rejected.digest(), digest);
-  graph.set_default_clock(graph.add_clock<ManualClock>("clock"));
+  graph.set_default_clock(clock);
   const auto accepted = compile(graph);
   ASSERT_TRUE(accepted.ok());
   testing::internal::CaptureStderr();
@@ -145,8 +146,8 @@ TEST_F(DiagnosticLogging, ExplicitReportsIgnoreAutomaticPolicyAndRetainIndices) 
     testing::internal::CaptureStderr();
     log_diagnostics(diagnostics, ExecutionGraphView{});
     const auto output = testing::internal::GetCapturedStderr();
-    EXPECT_NE(output.find("error: error ERROR_RECORD [diagnostic_index=1]"), std::string::npos);
-    EXPECT_NE(output.find("warning: warning WARNING_RECORD [diagnostic_index=0]"),
+    EXPECT_NE(output.find("error: error ERROR_RECORD\ndiagnostic_index=1"), std::string::npos);
+    EXPECT_NE(output.find("warning: warning WARNING_RECORD\ndiagnostic_index=0"),
               std::string::npos);
     EXPECT_LT(output.find("ERROR_RECORD"), output.find("WARNING_RECORD"));
   }
@@ -189,6 +190,22 @@ TEST_F(DiagnosticLogging, BoundsOneReportAcrossSeveritiesAndEscapesControlText) 
   EXPECT_LE(output.size(), 16410U);  // Two logger-owned severity prefixes and newlines.
   EXPECT_NE(output.find("diagnostic report truncated"), std::string::npos);
   EXPECT_EQ(output.find('\033'), std::string::npos);
+}
+
+// REQ: EXPECTED-032
+TEST_F(DiagnosticLogging, RedirectedNarrativeFieldsRemainPlainWithTerminalEnvironment) {
+  const test::ScopedTestEnvironment term{"TERM", "xterm-256color"};
+  const test::ScopedTestEnvironment no_color{"NO_COLOR", nullptr};
+  const std::array diagnostics{Diagnostic{
+      .token = "RUNTIME_OPERATOR_CALLBACK_FAILED",
+      .detail = DiagnosticDetail{.operation = DiagnosticOperation::kCompute,
+                                 .error = Error{ErrorCode::kBackpressured}},
+  }};
+  testing::internal::CaptureStderr();
+  log_diagnostics(diagnostics, ExecutionGraphView{});
+  const auto report = testing::internal::GetCapturedStderr();
+  EXPECT_NE(report.find("\ncause=\n  kBackpressured"), std::string::npos);
+  EXPECT_EQ(report.find('\033'), std::string::npos);
 }
 
 // REQ: EXPECTED-032
@@ -624,6 +641,54 @@ TEST(DiagnosticPolicyDeathTest, InvalidEnvironmentFormattingFailureIsContained) 
       },
       testing::ExitedWithCode(0),
       "");
+}
+
+class MissingEvidenceSource final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.output(output, "output")
+        .produces_tensor(TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kHost}});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Output<Tensor> output;
+};
+class MissingEvidenceSink final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .expects_tensor(
+            TensorInputSpec{.representation = {.dtype = DLDataType{kDLUInt, 8U, 1U}, .rank = 1U}});
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<Tensor> input;
+};
+
+// REQ: COMPILE-113
+TEST_F(DiagnosticLogging, AcceptedMissingEvidenceLogsOneSummaryUnderAutomaticPolicy) {
+  Graph graph{"missing-evidence-logging"};
+  graph.set_default_clock(graph.add_clock<ManualClock>("clock"));
+  const auto source = graph.op<MissingEvidenceSource>("source");
+  const auto sink = graph.op<MissingEvidenceSink>("sink");
+  graph.add_flow(source->output, sink->input);
+  for (const bool enabled : {false, true}) {
+    set_automatic_diagnostic_logging_enabled(enabled);
+    testing::internal::CaptureStderr();
+    const auto plan = compile(graph);
+    const auto output = testing::internal::GetCapturedStderr();
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    if (enabled) {
+      const auto first = output.find("PORT_CONTRACT_RELAXED");
+      EXPECT_NE(first, std::string::npos) << output;
+      EXPECT_EQ(first, output.rfind("PORT_CONTRACT_RELAXED")) << output;
+      EXPECT_NE(output.find("5.3"), std::string::npos);
+      EXPECT_NE(output.find("log_diagnostics(plan)"), std::string::npos);
+      EXPECT_NE(output.find("CompileOptions::missing_tensor_evidence"), std::string::npos);
+      EXPECT_NE(output.find("MissingEvidencePolicy::kReject"), std::string::npos);
+      EXPECT_NE(output.find("CompileOptions::missing_field_evidence"), std::string::npos);
+    } else {
+      EXPECT_TRUE(output.empty()) << output;
+    }
+  }
 }
 
 }  // namespace

@@ -3,15 +3,34 @@
 
 #include <concepts>
 
+#if defined(_WIN32)
+// REQ: CXX-HEADER-001
+#if defined(NOMINMAX)
+#error "This consumer must exercise ordinary Windows min/max macros"
+#endif
+#include <windows.h>
+#endif
+
 #include <holoscan/vision/bayer_demosaic_op.hpp>
+#include <holoscan/vision/color_space_converter_op.hpp>
 #include <holoscan/vision/convert_to_op.hpp>
 #include <holoscan/vision/copy_make_border_op.hpp>
 #include <holoscan/vision/custom_crop_op.hpp>
 #include <holoscan/vision/non_maximum_suppression_op.hpp>
 #include <holoscan/vision/normalize_op.hpp>
+#include <holoscan/vision/pixel_format_converter_op.hpp>
 #include <holoscan/vision/reformat_op.hpp>
 #include <holoscan/vision/remap_op.hpp>
 #include <holoscan/vision/resize_op.hpp>
+
+#if defined(_WIN32)
+#if !defined(min) || !defined(max)
+#error "Vision headers must preserve the consumer's min/max macros"
+#endif
+#if min(2, 3) != 2 || max(2, 3) != 3
+#error "Vision headers changed the consumer's min/max macro behavior"
+#endif
+#endif
 
 static_assert(std::derived_from<holoscan::vision::BayerDemosaicOp,
                                 holoscan::Operator<holoscan::vision::BayerDemosaicOpParams>>);
@@ -74,8 +93,15 @@ static_assert(std::same_as<decltype(holoscan::vision::NonMaximumSuppressionOp::s
 static_assert(std::same_as<decltype(holoscan::vision::NonMaximumSuppressionOp::mask),
                            holoscan::Output<holoscan::Tensor>>);
 
+static_assert(std::same_as<decltype(holoscan::vision::PixelFormatConverterOp::input),
+                           holoscan::Input<holoscan::schema::ImageT>>);
+static_assert(std::same_as<decltype(holoscan::vision::ColorSpaceConverterOp::output),
+                           holoscan::Output<holoscan::schema::ImageT>>);
+
 int main() {
   holoscan::vision::BayerDemosaicOp bayer;
+  holoscan::vision::PixelFormatConverterOp pixels;
+  holoscan::vision::ColorSpaceConverterOp colors;
   holoscan::vision::ResizeOp resize;
   holoscan::vision::CustomCropOp crop;
   holoscan::vision::CopyMakeBorderOp border;
@@ -86,6 +112,7 @@ int main() {
   holoscan::vision::NonMaximumSuppressionOp nms;
   const bool ports_are_available =
       bayer.input.name() == "input" && bayer.output.name() == "output" &&
+      pixels.input.name() == "input" && colors.output.name() == "output" &&
       resize.input.name() == "input" && crop.output.name() == "output" &&
       border.input.name() == "input" && remap.map.name() == "map" &&
       normalize.output.name() == "output" && convert.input.name() == "input" &&

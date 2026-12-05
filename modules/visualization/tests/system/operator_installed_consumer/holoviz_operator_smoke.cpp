@@ -15,7 +15,8 @@ int holoviz_operator_smoke() {
   holoscan::visualization::HolovizOp op{
       std::move(layers),
       holoscan::visualization::WindowSinkDesc{.title = "installed-consumer"},
-      holoscan::visualization::ClockTrigger{}};
+      holoscan::visualization::HolovizOpOptions{.trigger =
+                                                    holoscan::visualization::ClockTrigger{}}};
   static_cast<void>(op.image_layer_input(0));
   return 0;
 }

@@ -38,9 +38,11 @@ holoscan_configure_example_install(holoinfer_example
     RUNTIME_DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/inference/cpp"
 )
 
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
+include(HoloscanInferenceExampleHelper)
+holoscan_inference_configure_python_example()
+
 if(HOLOSCAN_BUILD_INFERENCE AND BUILD_TESTING)
-    list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
-    include(HoloscanInferenceExampleHelper)
     holoscan_inference_add_example_test("01_single_model.yaml")
     holoscan_inference_add_example_test("02_multi_model_independent.yaml")
     holoscan_inference_add_example_test("03_multi_model_chained.yaml")
@@ -63,6 +65,11 @@ install(DIRECTORY models
     DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/inference"
     COMPONENT holoscan-inference-examples
 )
+if(_inference_python_examples)
+    install(FILES python/holoinfer_example.py
+        DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/inference/python"
+        COMPONENT holoscan-inference-examples)
+endif()
 
 # Ship the source files (holoinfer_example.cpp, CMakeLists.min.txt, cmake/ helpers, README.md)
 # under the same component as the binary so a downstream user who installs only
@@ -90,5 +97,8 @@ if(HOLOSCAN_INSTALL_EXAMPLE_SOURCE)
         PATTERN "build-*" EXCLUDE
         PATTERN "CMakeFiles" EXCLUDE
         PATTERN "_deps" EXCLUDE
+        PATTERN "python" EXCLUDE
     )
 endif()
+
+holoscan_require_example_contract_evidence()

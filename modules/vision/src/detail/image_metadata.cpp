@@ -94,8 +94,14 @@ ImageEncoding converted_encoding(ImageEncoding encoding, ::DLDataType dtype) {
       return scalar_encoding(
           dtype, ImageEncoding_RGBA8, ImageEncoding_RGBA16, ImageEncoding_RGBA32F);
     case ImageEncoding_BGR8:
+    case ImageEncoding_BGR16:
+    case ImageEncoding_BGR32F:
+      return scalar_encoding(dtype, ImageEncoding_BGR8, ImageEncoding_BGR16, ImageEncoding_BGR32F);
     case ImageEncoding_BGRA8:
-      return dtype_is(dtype, kDLUInt, 8) ? encoding : ImageEncoding_CUSTOM;
+    case ImageEncoding_BGRA16:
+    case ImageEncoding_BGRA32F:
+      return scalar_encoding(
+          dtype, ImageEncoding_BGRA8, ImageEncoding_BGRA16, ImageEncoding_BGRA32F);
     case ImageEncoding_YUV32F:
       return dtype_is(dtype, kDLFloat, 32) ? encoding : ImageEncoding_CUSTOM;
     default:
@@ -139,10 +145,12 @@ expected<void, Error> validate_image_payload(const ImageT& image, const ImageTen
       channels = 4;
       break;
     case ImageEncoding_RGB16:
+    case ImageEncoding_BGR16:
       channels = 3;
       bits = 16;
       break;
     case ImageEncoding_RGBA16:
+    case ImageEncoding_BGRA16:
       channels = 4;
       bits = 16;
       break;
@@ -163,12 +171,14 @@ expected<void, Error> validate_image_payload(const ImageT& image, const ImageTen
       code = kDLFloat;
       break;
     case ImageEncoding_RGB32F:
+    case ImageEncoding_BGR32F:
     case ImageEncoding_YUV32F:
       channels = 3;
       bits = 32;
       code = kDLFloat;
       break;
     case ImageEncoding_RGBA32F:
+    case ImageEncoding_BGRA32F:
       channels = 4;
       bits = 32;
       code = kDLFloat;
@@ -340,6 +350,13 @@ expected<void, Error> update_image_metadata(ImageT& image, const ImageTensorView
     for (std::int64_t i = 0; i < output.channels; ++i) {
       image.plane_layouts.emplace_back(i * plane_stride, row_stride, plane_span);
     }
+  } else if (image.encoding == ImageEncoding_CUSTOM && output.channels > 1 &&
+             output.height == output.width && output.width == output.channels) {
+    const auto row_axis = output.rank == 3U ? 0U : 1U;
+    const auto row_stride = static_cast<std::uint32_t>(output.byte_strides[row_axis]);
+    const auto active_span = static_cast<std::uint64_t>(row_stride) * (output.height - 1) +
+                             output.width * output.channels * (output.dtype.bits / 8U);
+    image.plane_layouts.emplace_back(0U, row_stride, active_span);
   }
   return validate_image_payload(image, output);
 }

@@ -427,6 +427,21 @@ const ReadinessPlanRecord* find_readiness_by_owner(const ExecutionPlanState& pla
   return found == plan.readiness.end() ? nullptr : &*found;
 }
 
+const ReadinessPlanRecord* find_referenced_readiness_by_owner(const ExecutionPlanState& plan,
+                                                              VertexId owner) noexcept {
+  const ReadinessPlanRecord* result = nullptr;
+  for (const auto& source : plan.readiness) {
+    if (source.owner != owner || !source.referenced) {
+      continue;
+    }
+    if (result != nullptr) {
+      return nullptr;
+    }
+    result = &source;
+  }
+  return result;
+}
+
 const TemporalTriggerPlanRecord* find_temporal_trigger_by_owner(const ExecutionPlanState& plan,
                                                                 OperatorInstanceId owner) noexcept {
   const auto found = std::find_if(plan.temporal_triggers.begin(),

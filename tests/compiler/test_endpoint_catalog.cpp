@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -2506,6 +2507,408 @@ TEST(EndpointCatalog, CompatibilityReportsRawProvenanceAsANonsemanticWarning) {
   EXPECT_EQ(report.diagnostics().front().severity, DiagnosticSeverity::kWarning);
   EXPECT_NE(report.json().find("\"severity\":\"warning\""), std::string::npos);
   EXPECT_EQ(canonical->json().find("\"profile\""), std::string::npos);
+}
+
+// REQ: COMPILE-074
+// REQ: COMPILE-104
+TEST(EndpointCatalog, EditingOptionsPreservesOriginalViewsClocksAndUnrelatedEndpoints) {
+  // Key setup: Edit one option set while retaining both clocks, a conversion, and an unrelated
+  // endpoint.
+  //   capture[Manual] --affine--> reference[Realtime, default]
+  //   import[sensor on capture]; export[unrelated]
+  Graph graph{"catalog-edit"};
+  const auto capture = graph.add_clock<ManualClock>("capture", std::int64_t{0});
+  const auto reference = graph.add_clock<RealtimeClock>("reference");
+  graph.set_default_clock(reference);
+  graph.add_clock_conversion(capture, reference, AffineClockConversion{});
+  TopicOptions original_options;
+  original_options.endpoint_name = "sensor";
+  original_options.capture_time = RequireCaptureTime{.clock = capture};
+  original_options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 1U};
+  (void)graph.import_topic<std::uint32_t>("holomq://catalog-edit-sensor", original_options);
+  TopicOptions unrelated_options;
+  unrelated_options.endpoint_name = "unrelated";
+  (void)graph.export_topic<std::int64_t>("holomq://catalog-edit-other", unrelated_options);
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto original = plan.endpoint_catalog();
+  const auto original_json = original.json();
+  const std::string original_digest{original.digest()};
+  const auto retained_view = original.endpoint("sensor");
+  ASSERT_TRUE(retained_view);
+  auto draft = original.edit();
+  auto options = original_options;
+  options.attach.max_wait = std::chrono::milliseconds{17};
+  options.bounds.publisher->max_loaned_samples = 3U;
+  ASSERT_TRUE(draft.set_topic_options("sensor", options));
+  auto edited = std::move(draft).build();
+  ASSERT_TRUE(edited) << runtime_error_message(edited.error());
+  const auto changed = edited->endpoint("sensor");
+  ASSERT_TRUE(changed);
+  EXPECT_EQ(changed->bounds().publisher->max_loaned_samples, 3U);
+  EXPECT_EQ(changed->attach_policy().max_wait, std::chrono::milliseconds{17});
+  EXPECT_EQ(retained_view->bounds().publisher->max_loaned_samples, 1U);
+  EXPECT_EQ(original.json(), original_json);
+  EXPECT_EQ(original.digest(), original_digest);
+  EXPECT_NE(edited->digest(), original_digest);
+  const auto* state = detail::ChannelEndpointCatalogAccess::state(*edited);
+  ASSERT_NE(state, nullptr);
+  EXPECT_EQ(state->clocks.size(), 2U);
+  EXPECT_EQ(state->clock_conversions.size(), 1U);
+  ASSERT_TRUE(edited->endpoint("unrelated"));
+  EXPECT_EQ(edited->endpoint("unrelated")->scalar_identity(), ScalarIdentityKind::kInt64);
+  auto round_trip = ChannelEndpointCatalog::parse_json(edited->json());
+  ASSERT_TRUE(round_trip);
+  EXPECT_EQ(round_trip->json(), edited->json());
+  const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("holoscan_edited_catalog_" + std::to_string(unique) + ".json");
+  ASSERT_TRUE(edited->save_json(path));
+  auto loaded = ChannelEndpointCatalog::load_json(path);
+  std::error_code cleanup_error;
+  std::filesystem::remove(path, cleanup_error);
+  ASSERT_TRUE(loaded);
+  EXPECT_EQ(loaded->json(), edited->json());
+  // Key assertion: restoring the one changed endpoint reproduces the entire original artifact,
+  // including its unrelated endpoints, capture-clock identities, and conversion provenance.
+  auto restored_draft = round_trip->edit();
+  ASSERT_TRUE(restored_draft.set_topic_options("sensor", original_options));
+  auto restored = std::move(restored_draft).build();
+  ASSERT_TRUE(restored);
+  EXPECT_EQ(restored->json(), original_json);
+  EXPECT_EQ(restored->digest(), original_digest);
+}
+
+// REQ: COMPILE-074
+// REQ: COMPILE-104
+TEST(EndpointCatalog, FailedOptionEditsLeaveTheDraftUnchangedAndRecoverable) {
+  // Key setup: Stage distinct options in four rejected edits, then recover and deliberately reuse a
+  // consumed builder.
+  auto builder = ChannelEndpointCatalog::builder("edit-rollback");
+  ASSERT_TRUE(builder.import_topic<std::uint32_t>("sensor", "holomq://edit-rollback"));
+  auto original = std::move(builder).build();
+  ASSERT_TRUE(original);
+  auto draft = original->edit();
+  auto missing = draft.set_topic_options("missing", {});
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.error().code, ErrorCode::kNotFound);
+  EXPECT_EQ(missing.error().message, "ENDPOINT_NOT_FOUND");
+  TopicOptions invalid;
+  invalid.endpoint_name = "other";
+  auto renamed = draft.set_topic_options("sensor", invalid);
+  ASSERT_FALSE(renamed);
+  EXPECT_EQ(renamed.error().message, "ENDPOINT_NAME_MISMATCH");
+  invalid = {};
+  invalid.attach.max_wait = std::chrono::milliseconds{11};
+  invalid.bounds.subscriber = SubscriberEndpointBounds{.queue_depth = 1U};
+  auto wrong_direction = draft.set_topic_options("sensor", invalid);
+  ASSERT_FALSE(wrong_direction);
+  EXPECT_EQ(wrong_direction.error().message, "GRAPH_TOPIC_DIRECTION_BOUNDS_INVALID");
+  // This fails during normalized cross-field validation after options have been staged.
+  invalid = {};
+  invalid.attach.max_wait = std::chrono::milliseconds{13};
+  invalid.bounds.publisher =
+      PublisherEndpointBounds{.max_loaned_samples = std::numeric_limits<std::uint32_t>::max()};
+  auto excessive_bound = draft.set_topic_options("sensor", invalid);
+  ASSERT_FALSE(excessive_bound);
+  EXPECT_EQ(excessive_bound.error().message, "ENDPOINT_BOUNDS_INVALID");
+  auto unchanged = std::move(draft).build();
+  ASSERT_TRUE(unchanged);
+  EXPECT_EQ(unchanged->json(), original->json());
+
+  auto recovery = unchanged->edit();
+  TopicOptions valid;
+  valid.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 2U};
+  ASSERT_TRUE(recovery.set_topic_options("sensor", valid));
+  auto recovered = std::move(recovery).build();
+  ASSERT_TRUE(recovered);
+  EXPECT_EQ(recovered->endpoint("sensor")->bounds().publisher->max_loaned_samples, 2U);
+  // Key assertion: failed edits preserve the artifact, and consuming build closes every mutator.
+  // Reusing the moved-from builder deliberately verifies its documented consumed state.
+  auto closed = recovery.set_topic_options("sensor", valid);  // NOLINT(bugprone-use-after-move)
+  ASSERT_FALSE(closed);
+  EXPECT_EQ(closed.error().code, ErrorCode::kClosed);
+  // NOLINTNEXTLINE(bugprone-use-after-move)
+  auto closed_add = recovery.import_topic<std::uint32_t>("later", "holomq://later");
+  ASSERT_FALSE(closed_add);
+  EXPECT_EQ(closed_add.error().code, ErrorCode::kClosed);
+}
+
+// REQ: COMPILE-074
+// REQ: COMPILE-024
+// REQ: COMPILE-105
+TEST(EndpointCatalog, UnicodeEscapesPreserveCanonicalIdentityAndRawSourceProvenance) {
+  // Key setup: Mix lowercase BMP, uppercase surrogate-pair, and ASCII escapes in equivalent catalog
+  // text.
+  const std::string scope = "catalog-\xCE\xA9-\xF0\x9F\x9A\x80";
+  auto builder = ChannelEndpointCatalog::builder(scope);
+  ASSERT_TRUE(builder.import_topic<std::uint32_t>("sensor", "holomq://unicode-sensor"));
+  auto original = std::move(builder).build();
+  ASSERT_TRUE(original);
+  std::string escaped = original->json();
+  const auto name = escaped.find("\"sensor\"");
+  ASSERT_NE(name, std::string::npos);
+  escaped.replace(name, 8U, R"("\u0073ensor")");
+  const auto unicode = escaped.find('"' + scope + '"');
+  ASSERT_NE(unicode, std::string::npos);
+  escaped.replace(unicode, scope.size() + 2U, R"("catalog-\u03a9-\uD83D\uDE80")");
+  auto direct = ChannelEndpointCatalog::parse_json(original->json());
+  auto decoded = ChannelEndpointCatalog::parse_json(escaped);
+  ASSERT_TRUE(direct);
+  ASSERT_TRUE(decoded) << runtime_error_message(decoded.error());
+  // Key assertion: escape spelling changes raw provenance but neither canonical identity nor
+  // binding.
+  EXPECT_EQ(decoded->json(), original->json());
+  EXPECT_EQ(decoded->digest(), original->digest());
+  EXPECT_EQ(decoded->scope(), scope);
+  EXPECT_NE(decoded->raw_source_sha256(), direct->raw_source_sha256());
+  EXPECT_TRUE(original->compatibility_with(*decoded).compatible());
+}
+
+// REQ: COMPILE-074
+// REQ: COMPILE-105
+TEST(EndpointCatalog, MalformedEscapesAndDecodedDuplicateKeysCannotBypassAdmission) {
+  // Key setup: Reject malformed Unicode, decoded controls, duplicate keys, and duplicate endpoint
+  // names.
+  auto builder = ChannelEndpointCatalog::builder("escaped-key-admission");
+  ASSERT_TRUE(builder.import_topic<std::uint32_t>("sensor", "holomq://unicode-sensor"));
+  ASSERT_TRUE(builder.import_topic<std::uint32_t>("second", "holomq://unicode-second"));
+  auto original = std::move(builder).build();
+  ASSERT_TRUE(original);
+  for (const std::string_view bad :
+       {R"(\u12)", R"(\u00xz)", R"(\uDC00)", R"(\uD800)", R"(\uD800\u0041)", R"(\uD800\uE000)"}) {
+    SCOPED_TRACE(bad);
+    auto source = original->json();
+    const auto name = source.find("\"sensor\"");
+    ASSERT_NE(name, std::string::npos);
+    source.replace(name, 8U, '"' + std::string(bad) + '"');
+    auto rejected = ChannelEndpointCatalog::parse_json(source);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().message, "ENDPOINT_CATALOG_PARSE_FAILED");
+  }
+  auto duplicate = original->json();
+  duplicate.insert(1U, R"("\u0066ormat":"holoscan.channel-endpoints",)");
+  auto rejected = ChannelEndpointCatalog::parse_json(duplicate);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().message, "ENDPOINT_CATALOG_DUPLICATE_KEY");
+  // Key assertion: validation operates on decoded names, not their harmless-looking escapes.
+  for (const std::string_view control : {R"(sensor\u0000)", R"(sensor\u0007)"}) {
+    auto source = original->json();
+    const auto name = source.find("\"sensor\"");
+    ASSERT_NE(name, std::string::npos);
+    source.replace(name, 8U, '"' + std::string(control) + '"');
+    auto invalid_name = ChannelEndpointCatalog::parse_json(source);
+    ASSERT_FALSE(invalid_name);
+    EXPECT_EQ(invalid_name.error().message, "ENDPOINT_NAME_INVALID");
+  }
+  auto duplicate_name = original->json();
+  const auto second = duplicate_name.find("\"second\"");
+  ASSERT_NE(second, std::string::npos);
+  duplicate_name.replace(second, 8U, R"("\u0073ensor")");
+  auto rejected_name = ChannelEndpointCatalog::parse_json(duplicate_name);
+  ASSERT_FALSE(rejected_name);
+  EXPECT_EQ(rejected_name.error().message, "ENDPOINT_NAME_DUPLICATE");
+}
+
+// REQ: COMPILE-024
+// REQ: COMPILE-110
+// REQ: COMPILE-023
+TEST(EndpointCatalog, CompatibilityChecksMissingAndChangedClockConversionsWithoutMutation) {
+  // Key setup: Compare a required conversion chain against missing, changed, and reordered
+  // candidates.
+  //   capture --affine--> middle --affine--> reference[default]; import[sensor on capture]
+  Graph graph{"clock-conversion-compatibility"};
+  const auto capture = graph.add_clock<ManualClock>("capture", std::int64_t{0});
+  const auto middle = graph.add_clock<ManualClock>("middle", std::int64_t{0});
+  const auto reference = graph.add_clock<ManualClock>("reference", std::int64_t{0});
+  graph.set_default_clock(reference);
+  graph.add_clock_conversion(capture, middle, AffineClockConversion{});
+  graph.add_clock_conversion(middle, reference, AffineClockConversion{});
+  TopicOptions options;
+  options.endpoint_name = "sensor";
+  options.capture_time = RequireCaptureTime{.clock = capture};
+  (void)graph.import_topic<std::uint32_t>("holomq://conversion-compatibility", options);
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto required = plan.endpoint_catalog();
+  const auto original_json = required.json();
+  const auto* state = detail::ChannelEndpointCatalogAccess::state(required);
+  ASSERT_NE(state, nullptr);
+  ASSERT_EQ(state->clock_conversions.size(), 2U);
+  auto reordered_clocks = state->clocks;
+  auto reordered_conversions = state->clock_conversions;
+  std::reverse(reordered_clocks.begin(), reordered_clocks.end());
+  std::reverse(reordered_conversions.begin(), reordered_conversions.end());
+  auto reordered = detail::ChannelEndpointCatalogAccess::normalize(
+      std::string{required.scope()}, state->endpoints, reordered_clocks, reordered_conversions);
+  ASSERT_TRUE(reordered);
+  EXPECT_TRUE(required.compatibility_with(*reordered).compatible());
+  EXPECT_EQ(reordered->json(), original_json);
+  for (const bool missing : {true, false}) {
+    SCOPED_TRACE(missing);
+    auto conversions = state->clock_conversions;
+    if (missing)
+      conversions.erase(conversions.begin());
+    else
+      ++conversions.front().offset_ns;
+    auto candidate = detail::ChannelEndpointCatalogAccess::normalize(
+        std::string{required.scope()}, state->endpoints, state->clocks, conversions);
+    ASSERT_TRUE(candidate) << runtime_error_message(candidate.error());
+    const auto candidate_json = candidate->json();
+    const auto report = required.compatibility_with(*candidate);
+    EXPECT_FALSE(report.compatible());
+    const auto found = std::find_if(
+        report.diagnostics().begin(), report.diagnostics().end(), [](const auto& diagnostic) {
+          return diagnostic.token == "ENDPOINT_CLOCK_CONVERSION_MISMATCH";
+        });
+    ASSERT_NE(found, report.diagnostics().end());
+    EXPECT_EQ(found->json_pointer, "/clock_conversions/0");
+    EXPECT_FALSE(found->required.empty());
+    EXPECT_EQ(found->provided == "absent", missing);
+    auto reverse_clocks = state->clocks;
+    std::reverse(reverse_clocks.begin(), reverse_clocks.end());
+    std::reverse(conversions.begin(), conversions.end());
+    auto reverse_candidate = detail::ChannelEndpointCatalogAccess::normalize(
+        std::string{required.scope()}, state->endpoints, reverse_clocks, conversions);
+    ASSERT_TRUE(reverse_candidate);
+    // Key assertion: independently reordered construction yields identical attributed evidence;
+    // a provided superset may contain conversions that the required catalog never requested.
+    EXPECT_EQ(report.json(), required.compatibility_with(*reverse_candidate).json());
+    if (missing)
+      EXPECT_TRUE(candidate->compatibility_with(required).compatible());
+    EXPECT_EQ(required.json(), original_json);
+    EXPECT_EQ(candidate->json(), candidate_json);
+  }
+}
+
+// REQ: COMPILE-110
+// REQ: COMPILE-024
+TEST(EndpointCatalog, CompatibilityRejectsChangedClockLoanAndHealthContractsWithoutMutation) {
+  // Key setup: Change service-static clock identity or endpoint-local loan and health policy
+  // independently.
+  using namespace std::chrono_literals;
+  TopicOptions options;
+  options.capture_time = RequireCaptureTime{.clock = ClockKey{"sensor_clock"}};
+  options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 2U};
+  options.clock_health = ClockHealthOptions{
+      .capability = ClockHealthCapability::kStatusReports,
+      .requirement = ClockHealthRequirement::kFreshHealthyReport,
+      .max_report_age = 5s,
+  };
+  auto builder = ChannelEndpointCatalog::builder("deployment-contracts");
+  ASSERT_TRUE(builder.import_topic<std::uint32_t>("sensor", "holomq://sensor-contracts", options));
+  TopicOptions unrelated;
+  unrelated.capture_time = RequireCaptureTime{.clock = ClockKey{"unrelated_clock"}};
+  ASSERT_TRUE(
+      builder.export_topic<std::int64_t>("unrelated", "holomq://unrelated-contracts", unrelated));
+  auto required = std::move(builder).build();
+  ASSERT_TRUE(required) << runtime_error_message(required.error());
+  const auto original_json = required->json();
+  const auto* state = detail::ChannelEndpointCatalogAccess::state(*required);
+  ASSERT_NE(state, nullptr);
+  ASSERT_EQ(state->clocks.size(), 2U);
+  constexpr std::array<std::string_view, 6U> tokens{
+      "ENDPOINT_CLOCK_DOMAIN_MISMATCH",
+      "ENDPOINT_PUBLISHER_LOAN_LIMIT_MISMATCH",
+      "ENDPOINT_CLOCK_HEALTH_CAPABILITY_MISMATCH",
+      "ENDPOINT_CLOCK_HEALTH_REQUIREMENT_UNSATISFIED",
+      "ENDPOINT_CLOCK_HEALTH_REQUIREMENT_UNSATISFIED",
+      "ENDPOINT_SERVICE_QUEUE_POLICY_MISMATCH",
+  };
+  constexpr std::array<std::string_view, 6U> paths{
+      "/clocks/0",
+      "/endpoints/0/publisher/max_loaned_samples",
+      "/endpoints/0/clock_health/capability",
+      "/endpoints/0/clock_health/requirement",
+      "/endpoints/0/clock_health/requirement",
+      "/services/0/queue/policy",
+  };
+  for (std::size_t scenario = 0U; scenario < tokens.size(); ++scenario) {
+    SCOPED_TRACE(scenario);
+    SCOPED_TRACE(tokens[scenario]);
+    auto changed = options;
+    if (scenario == 1U)
+      changed.bounds.publisher->max_loaned_samples = 1U;
+    else if (scenario == 2U)
+      changed.clock_health = ClockHealthOptions{};
+    else if (scenario == 3U)
+      changed.clock_health->max_report_age = 10s;
+    else if (scenario == 4U)
+      changed.clock_health->max_report_age = 1s;
+    std::optional<ChannelEndpointCatalog> candidate;
+    if (scenario == 0U) {
+      auto clocks = state->clocks;
+      clocks.front().discipline_identity = "replacement-sensor-clock";
+      auto normalized = detail::ChannelEndpointCatalogAccess::normalize(
+          std::string{required->scope()}, state->endpoints, std::move(clocks));
+      ASSERT_TRUE(normalized) << runtime_error_message(normalized.error());
+      candidate = std::move(*normalized);
+    } else if (scenario == 5U) {
+      auto endpoints = state->endpoints;
+      endpoints.front().queue_policy = QueuePolicy::kDropOldest;
+      auto normalized = detail::ChannelEndpointCatalogAccess::normalize(
+          std::string{required->scope()}, std::move(endpoints), state->clocks);
+      ASSERT_TRUE(normalized) << runtime_error_message(normalized.error());
+      candidate = std::move(*normalized);
+    } else {
+      auto draft = required->edit();
+      ASSERT_TRUE(draft.set_topic_options("sensor", changed));
+      auto built = std::move(draft).build();
+      ASSERT_TRUE(built) << runtime_error_message(built.error());
+      candidate = std::move(*built);
+    }
+    // Both artifacts must also be accepted by deployment-file ingress.
+    ASSERT_TRUE(ChannelEndpointCatalog::parse_json(candidate->json()));
+    const auto candidate_json = candidate->json();
+    const auto report = required->compatibility_with(*candidate);
+    EXPECT_FALSE(report.compatible());
+    const auto found = std::find_if(
+        report.diagnostics().begin(), report.diagnostics().end(), [&](const auto& diagnostic) {
+          return diagnostic.token == tokens[scenario];
+        });
+    ASSERT_NE(found, report.diagnostics().end());
+    EXPECT_EQ(found->json_pointer, paths[scenario]);
+    EXPECT_FALSE(found->required.empty());
+    EXPECT_FALSE(found->provided.empty());
+    EXPECT_NE(found->required, found->provided);
+    const auto* candidate_state = detail::ChannelEndpointCatalogAccess::state(*candidate);
+    ASSERT_NE(candidate_state, nullptr);
+    auto reversed_endpoints = candidate_state->endpoints;
+    auto reversed_clocks = candidate_state->clocks;
+    std::reverse(reversed_endpoints.begin(), reversed_endpoints.end());
+    std::reverse(reversed_clocks.begin(), reversed_clocks.end());
+    auto reversed =
+        detail::ChannelEndpointCatalogAccess::normalize(std::string{candidate->scope()},
+                                                        reversed_endpoints,
+                                                        reversed_clocks,
+                                                        candidate_state->clock_conversions);
+    ASSERT_TRUE(reversed);
+    // Key assertion: order-independent comparison preserves the directional capacity rule and
+    // changes service binding for the service-static queue, not endpoint-local policy or global
+    // clock declarations. The latter can reject catalog compatibility without changing wire
+    // binding.
+    EXPECT_EQ(report.json(), required->compatibility_with(*reversed).json());
+    const bool binding_mismatch = std::any_of(
+        report.diagnostics().begin(), report.diagnostics().end(), [](const auto& diagnostic) {
+          return diagnostic.token == "ENDPOINT_BINDING_MISMATCH";
+        });
+    EXPECT_EQ(binding_mismatch, scenario == 5U);
+    if (binding_mismatch) {
+      const auto binding = std::find_if(
+          report.diagnostics().begin(), report.diagnostics().end(), [](const auto& diagnostic) {
+            return diagnostic.token == "ENDPOINT_BINDING_MISMATCH";
+          });
+      ASSERT_NE(binding, report.diagnostics().end());
+      ASSERT_TRUE(binding->cause_id);
+      EXPECT_EQ(binding->cause_id->value, found->id.value);
+    }
+    if (scenario == 1U)
+      EXPECT_TRUE(candidate->compatibility_with(*required).compatible());
+    // Health policy is compared as a complete endpoint-local equality contract, so both a
+    // stricter and a looser freshness age use the requirement-level token and pointer above.
+    EXPECT_EQ(required->json(), original_json);
+    EXPECT_EQ(candidate->json(), candidate_json);
+  }
 }
 
 }  // namespace

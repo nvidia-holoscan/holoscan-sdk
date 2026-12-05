@@ -75,6 +75,16 @@ class CudaDeviceCursor final {
     return true;
   }
 
+  // A final-owner callback can change this thread's CUDA device without updating the cursor.
+  // Reconcile the cache with the real device before restoring the ambient selection.
+  [[nodiscard]] bool restore_after_callback() noexcept {
+    if (!active_ || cudaGetDevice(&current_) != cudaSuccess) {
+      active_ = false;
+      return false;
+    }
+    return restore();
+  }
+
  private:
   int previous_{};
   int current_{};
@@ -185,6 +195,79 @@ class ReadClaimPool {
   std::atomic<std::uint32_t> references_{1U};
   std::atomic<std::uint32_t> live_claims_{};
 };
+
+/// Name one element type as `code:bits:lanes`.
+struct TensorDtypeCode {
+  DLDataType dtype;
+};
+
+/// Name the element types one form admits.
+struct AdmittedTensorDtypes {
+  std::span<const DLDataType> dtypes;
+};
+
+/// Name the ranks one form admits.
+struct AdmittedTensorRanks {
+  std::uint32_t mask;
+};
+
+/// Name what the closest of several declared forms requires.
+struct ClosestTensorForm {
+  std::string_view required;
+  std::size_t count;
+};
+
+}  // namespace holoscan::detail
+
+template <>
+struct fmt::formatter<holoscan::detail::TensorDtypeCode> : fmt::formatter<std::string_view> {
+  auto format(const holoscan::detail::TensorDtypeCode& value, fmt::format_context& context) const {
+    return fmt::format_to(
+        context.out(), "{}:{}:{}", value.dtype.code, value.dtype.bits, value.dtype.lanes);
+  }
+};
+
+template <>
+struct fmt::formatter<holoscan::detail::AdmittedTensorDtypes> : fmt::formatter<std::string_view> {
+  auto format(const holoscan::detail::AdmittedTensorDtypes& value,
+              fmt::format_context& context) const {
+    auto out = fmt::format_to(context.out(), "one of {{");
+    for (std::size_t index = 0U; index < value.dtypes.size(); ++index) {
+      out = fmt::format_to(out,
+                           "{}{}",
+                           index == 0U ? "" : ", ",
+                           holoscan::detail::TensorDtypeCode{value.dtypes[index]});
+    }
+    return fmt::format_to(out, "}}");
+  }
+};
+
+template <>
+struct fmt::formatter<holoscan::detail::AdmittedTensorRanks> : fmt::formatter<std::string_view> {
+  auto format(const holoscan::detail::AdmittedTensorRanks& value,
+              fmt::format_context& context) const {
+    auto out = fmt::format_to(context.out(), "one of {{");
+    bool first = true;
+    for (std::uint32_t rank = 0U; rank < 32U; ++rank) {
+      if (((value.mask >> rank) & 1U) != 0U) {
+        out = fmt::format_to(out, "{}{}", first ? "" : ", ", rank);
+        first = false;
+      }
+    }
+    return fmt::format_to(out, "}}");
+  }
+};
+
+template <>
+struct fmt::formatter<holoscan::detail::ClosestTensorForm> : fmt::formatter<std::string_view> {
+  auto format(const holoscan::detail::ClosestTensorForm& value,
+              fmt::format_context& context) const {
+    return fmt::format_to(
+        context.out(), "{} (closest of {} declared forms)", value.required, value.count);
+  }
+};
+
+namespace holoscan::detail {
 
 // Retain only the first mismatch. Formatting runs on a rejected output, into owned fixed storage;
 // callers that only validate retain the existing allocation-free predicate path.
@@ -430,44 +513,36 @@ inline bool capture_tensor_dtype_mismatch(TensorContractMismatchCapture* capture
   return stride;
 }
 
-[[nodiscard]] inline bool tensor_matches_port_contract(
+[[nodiscard]] inline bool tensor_matches_port_bounds(
     const Tensor& tensor, const TensorAccessSnapshot& snapshot,
-    const TensorContractRecord& contract,
-    TensorContractMismatchCapture* capture = nullptr) noexcept {
-  if (!snapshot.initialized || !snapshot.valid) {
-    return capture_tensor_mismatch(capture, "snapshot", "invalid", "initialized and valid");
-  }
-  if (!tensor_matches_port_layout(tensor, snapshot, contract.representation, capture)) {
-    return false;
-  }
+    const std::optional<std::uint32_t>& max_rank, const std::optional<std::uint64_t>& max_byte_span,
+    std::span<const TensorAxisBounds> axes, TensorContractMismatchCapture* capture) noexcept {
   const auto rank = tensor.ndim();
   if (rank < 0) {
     return capture_tensor_mismatch(capture, "rank", rank, ">= 0");
   }
-  if (contract.max_rank && static_cast<std::uint32_t>(rank) > *contract.max_rank) {
-    return capture_tensor_mismatch(capture, "max_rank", rank, *contract.max_rank);
+  if (max_rank && static_cast<std::uint32_t>(rank) > *max_rank) {
+    return capture_tensor_mismatch(capture, "max_rank", rank, *max_rank);
   }
-  if (contract.max_byte_span && snapshot.byte_span > *contract.max_byte_span) {
-    return capture_tensor_mismatch(
-        capture, "max_byte_span", snapshot.byte_span, *contract.max_byte_span);
+  if (max_byte_span && snapshot.byte_span > *max_byte_span) {
+    return capture_tensor_mismatch(capture, "max_byte_span", snapshot.byte_span, *max_byte_span);
   }
   const auto shape = tensor.shape_span();
-  if (contract.axes.size() > shape.size()) {
-    return capture_tensor_mismatch(capture, "axes", shape.size(), contract.axes.size());
+  if (axes.size() > shape.size()) {
+    return capture_tensor_mismatch(capture, "axes", shape.size(), axes.size());
   }
   const std::uint64_t item_bytes = dlpack_dtype_item_size_bytes(tensor.dtype());
   if (item_bytes == 0U) {
     return capture_tensor_mismatch(capture, "dtype.item_bytes", item_bytes, "> 0");
   }
-  for (std::size_t axis = 0U; axis < contract.axes.size(); ++axis) {
-    if (shape[axis] < 0 ||
-        static_cast<std::uint64_t>(shape[axis]) > contract.axes[axis].max_extent) {
+  for (std::size_t axis = 0U; axis < axes.size(); ++axis) {
+    if (shape[axis] < 0 || static_cast<std::uint64_t>(shape[axis]) > axes[axis].max_extent) {
       return capture_tensor_mismatch(
-          capture, "max_extent", shape[axis], contract.axes[axis].max_extent, axis);
+          capture, "max_extent", shape[axis], axes[axis].max_extent, axis);
     }
     const auto stride = tensor_axis_byte_stride(tensor, axis, item_bytes);
-    if (!stride || (contract.axes[axis].max_abs_stride_bytes != 0U &&
-                    *stride > contract.axes[axis].max_abs_stride_bytes)) {
+    if (!stride ||
+        (axes[axis].max_abs_stride_bytes != 0U && *stride > axes[axis].max_abs_stride_bytes)) {
       if (!stride) {
         return capture_tensor_mismatch(capture,
                                        "stride_bytes",
@@ -476,10 +551,117 @@ inline bool capture_tensor_dtype_mismatch(TensorContractMismatchCapture* capture
                                        axis);
       }
       return capture_tensor_mismatch(
-          capture, "max_abs_stride_bytes", *stride, contract.axes[axis].max_abs_stride_bytes, axis);
+          capture, "max_abs_stride_bytes", *stride, axes[axis].max_abs_stride_bytes, axis);
     }
   }
   return true;
+}
+
+/// How far a Tensor gets through one form's checks, in the order they run.
+enum class TensorFormProgress : std::uint8_t {
+  kLayout = 0,   ///< An exact fact differs.
+  kDtypes = 1,   ///< The element type is not among the admitted ones.
+  kRanks = 2,    ///< The rank is not among the admitted ones.
+  kBounds = 3,   ///< Element type and rank are admitted, but a bound is exceeded.
+  kMatched = 4,  ///< Every fact of the form holds.
+};
+
+// A form's exact facts, admitted sets, and bounds must all hold for the Tensor. The first failure
+// is captured when requested.
+[[nodiscard]] inline TensorFormProgress tensor_alternative_progress(
+    const Tensor& tensor, const TensorAccessSnapshot& snapshot, const TensorAlternativeRecord& form,
+    TensorContractMismatchCapture* capture = nullptr) noexcept {
+  if (!tensor_matches_port_layout(tensor, snapshot, form.representation, capture)) {
+    return TensorFormProgress::kLayout;
+  }
+  const DLDataType dtype = tensor.dtype();
+  const auto admitted = form.dtypes();
+  if (!admitted.empty() &&
+      std::none_of(admitted.begin(), admitted.end(), [dtype](const DLDataType listed) {
+        return listed.code == dtype.code && listed.bits == dtype.bits &&
+               listed.lanes == dtype.lanes;
+      })) {
+    capture_tensor_mismatch(
+        capture, "dtype", TensorDtypeCode{dtype}, AdmittedTensorDtypes{admitted});
+    return TensorFormProgress::kDtypes;
+  }
+  const auto rank = tensor.ndim();
+  if (rank < 0 || static_cast<std::uint32_t>(rank) < form.min_rank) {
+    capture_tensor_mismatch(capture, "min_rank", rank, form.min_rank);
+    return TensorFormProgress::kRanks;
+  }
+  if (form.rank_mask != 0U && (rank < 0 || rank >= 32 ||
+                               ((form.rank_mask >> static_cast<std::uint32_t>(rank)) & 1U) == 0U)) {
+    capture_tensor_mismatch(capture, "rank", rank, AdmittedTensorRanks{form.rank_mask});
+    return TensorFormProgress::kRanks;
+  }
+  if (!tensor_matches_port_bounds(
+          tensor, snapshot, form.max_rank, form.max_byte_span, form.axes, capture)) {
+    return TensorFormProgress::kBounds;
+  }
+  return TensorFormProgress::kMatched;
+}
+
+[[nodiscard]] inline bool tensor_matches_alternative(const Tensor& tensor,
+                                                     const TensorAccessSnapshot& snapshot,
+                                                     const TensorAlternativeRecord& form) noexcept {
+  return tensor_alternative_progress(tensor, snapshot, form) == TensorFormProgress::kMatched;
+}
+
+// On rejection only, report the concrete first mismatch of the form that came closest to admitting
+// the Tensor, so a bound failure names the bound and axis rather than only the form count.
+inline bool capture_closest_tensor_form(const Tensor& tensor, const TensorAccessSnapshot& snapshot,
+                                        std::span<const TensorAlternativeRecord> forms,
+                                        TensorContractMismatchCapture* capture) noexcept {
+  if (capture == nullptr || capture->field[0] != '\0' || forms.empty()) {
+    return false;
+  }
+  std::size_t closest = 0U;
+  auto best = TensorFormProgress::kLayout;
+  for (std::size_t index = 0U; index < forms.size(); ++index) {
+    const auto progress = tensor_alternative_progress(tensor, snapshot, forms[index]);
+    if (index == 0U || progress > best) {
+      closest = index;
+      best = progress;
+    }
+  }
+  TensorContractMismatchCapture form{};
+  static_cast<void>(tensor_alternative_progress(tensor, snapshot, forms[closest], &form));
+  std::array<char, 48U> field{};
+  const auto written = fmt::format_to_n(
+      field.data(), field.size() - 1U, "alternative[{}].{}", closest, form.field.data());
+  field[std::min(written.size, field.size() - 1U)] = '\0';
+  capture_tensor_mismatch(capture,
+                          std::string_view{field.data()},
+                          std::string_view{form.provided.data()},
+                          ClosestTensorForm{form.required.data(), forms.size()});
+  capture->truncated = capture->truncated || form.truncated || written.size >= field.size();
+  return false;
+}
+
+[[nodiscard]] inline bool tensor_matches_port_contract(
+    const Tensor& tensor, const TensorAccessSnapshot& snapshot,
+    const TensorContractRecord& contract,
+    TensorContractMismatchCapture* capture = nullptr) noexcept {
+  if (!snapshot.initialized || !snapshot.valid) {
+    return capture_tensor_mismatch(capture, "snapshot", "invalid", "initialized and valid");
+  }
+  // The summary is a necessary condition for every declared form, so it rejects most violations
+  // before any form is examined.
+  if (!tensor_matches_port_layout(tensor, snapshot, contract.representation, capture) ||
+      !tensor_matches_port_bounds(
+          tensor, snapshot, contract.max_rank, contract.max_byte_span, contract.axes, capture)) {
+    return false;
+  }
+  if (contract.alternatives.empty() || std::any_of(contract.alternatives.begin(),
+                                                   contract.alternatives.end(),
+                                                   [&](const TensorAlternativeRecord& form) {
+                                                     return tensor_matches_alternative(
+                                                         tensor, snapshot, form);
+                                                   })) {
+    return true;
+  }
+  return capture_closest_tensor_form(tensor, snapshot, contract.alternatives, capture);
 }
 
 [[nodiscard]] inline bool tensor_matches_logical_requirements(
@@ -507,10 +689,10 @@ inline bool capture_tensor_dtype_mismatch(TensorContractMismatchCapture* capture
   if (shape.size() != static_cast<std::size_t>(rank)) {
     return capture_tensor_mismatch(capture, "shape.size", shape.size(), rank);
   }
-  if (requirements.axes.size() > shape.size()) {
-    return capture_tensor_mismatch(capture, "axes", shape.size(), requirements.axes.size());
-  }
-  for (std::size_t axis = 0U; axis < requirements.axes.size(); ++axis) {
+  // A variable-rank contract carries one bound for each axis up to max_rank. The rank checks above
+  // admit a lower actual rank, so bound only the axes this Tensor has.
+  const std::size_t bounded_axes = std::min(shape.size(), requirements.axes.size());
+  for (std::size_t axis = 0U; axis < bounded_axes; ++axis) {
     if (shape[axis] < 0 ||
         static_cast<std::uint64_t>(shape[axis]) > requirements.axes[axis].max_extent) {
       return capture_tensor_mismatch(
@@ -521,28 +703,27 @@ inline bool capture_tensor_dtype_mismatch(TensorContractMismatchCapture* capture
   if (item_size == 0U) {
     return capture_tensor_mismatch(capture, "dtype.item_bytes", item_size, "> 0");
   }
-  std::uint64_t contiguous_stride = item_size;
-  for (std::size_t reverse = shape.size(); reverse > 0U; --reverse) {
-    const std::size_t axis = reverse - 1U;
+  for (std::size_t axis = 0U; axis < shape.size(); ++axis) {
+    const auto stride = tensor_axis_byte_stride(tensor, axis, item_size);
+    if (!stride) {
+      return capture_tensor_mismatch(capture,
+                                     "stride_bytes",
+                                     "invalid or overflowing",
+                                     "representable nonnegative stride",
+                                     axis);
+    }
     if (axis < requirements.axes.size() && requirements.axes[axis].max_abs_stride_bytes != 0U &&
-        contiguous_stride > requirements.axes[axis].max_abs_stride_bytes) {
+        *stride > requirements.axes[axis].max_abs_stride_bytes) {
       return capture_tensor_mismatch(capture,
                                      "max_abs_stride_bytes",
-                                     contiguous_stride,
+                                     *stride,
                                      requirements.axes[axis].max_abs_stride_bytes,
                                      axis);
     }
-    const std::uint64_t extent =
-        std::max<std::uint64_t>(static_cast<std::uint64_t>(shape[axis]), 1U);
-    if (contiguous_stride > std::numeric_limits<std::uint64_t>::max() / extent) {
-      return capture_tensor_mismatch(
-          capture, "stride_bytes", "overflow", "representable stride", axis);
-    }
-    contiguous_stride *= extent;
   }
-  // Baseline external Tensor execution admits only contiguous storage. Keep this check at the live
-  // import boundary so an explicitly strided DLPack view cannot bypass catalog-time validation.
-  return (requirements.strides == TensorStridePolicy::kContiguousOnly && tensor.is_contiguous()) ||
+  // Recheck actual strides at the live boundary; admission alone cannot validate a peer's layout.
+  return requirements.strides == TensorStridePolicy::kBoundedStrided ||
+         (requirements.strides == TensorStridePolicy::kContiguousOnly && tensor.is_contiguous()) ||
          capture_tensor_mismatch(capture,
                                  "strides",
                                  tensor.is_contiguous() ? "contiguous" : "strided",

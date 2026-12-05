@@ -32,6 +32,15 @@ struct Settings {
   friend bool operator==(const Settings&, const Settings&) = default;
 };
 
+// Compose object, vector, and ordered-map codecs with observable nested patch state.
+// Representative tests: NestedAggregateFailuresPreservePathsAndPolicies;
+// SharedAllocationBudgetSpansNestedAggregateFields.
+struct NestedSettings {
+  std::vector<Settings> items;
+  std::map<std::string, std::vector<std::uint16_t>> gains;
+  friend bool operator==(const NestedSettings&, const NestedSettings&) = default;
+};
+
 // Intentionally incomplete decoder: ConfigCodec::decode returns without calling
 // ObjectDecoder::finish(), simulating a codec that forgets the finalization step.
 // Used to verify the package boundary enforces finish() even when the caller appears
@@ -106,6 +115,15 @@ struct holoscan::config::ConfigCodec<holoscan::config::test::Settings>
   static constexpr auto fields = std::tuple{
       object_field("count", &test::Settings::count),
       defaulted_object_field("name", &test::Settings::name),
+  };
+};
+
+template <>
+struct holoscan::config::ConfigCodec<holoscan::config::test::NestedSettings>
+    : holoscan::config::ObjectCodec<holoscan::config::test::NestedSettings> {
+  static constexpr auto fields = std::tuple{
+      object_field("items", &test::NestedSettings::items),
+      object_field("gains", &test::NestedSettings::gains),
   };
 };
 
@@ -345,6 +363,89 @@ TEST(ConfigCodec, ExplicitWholeObjectCodecRoundTripsWithoutSchema) {
   auto empty_object_failure = try_decode_config<EmptySettings>(scalar->view());
   ASSERT_FALSE(empty_object_failure);
   EXPECT_EQ(empty_object_failure.error().code(), ConfigErrorCode::kTypeMismatch);
+}
+
+// REQ: CONFIG-007
+// REQ: CONFIG-008
+// REQ: CONFIG-021
+TEST(ConfigCodec, NestedAggregateFailuresPreservePathsAndPolicies) {
+  // Key setup: Earlier fields decode successfully before a later nested value fails.
+  const NestedSettings baseline{{{1, "left"}, {2, "right"}}, {{"lane/~fast", {3, 4}}}};
+  auto successor = baseline;
+  successor.items.front().count = 99;
+  const auto encoded = try_encode_config(successor);
+  ASSERT_TRUE(encoded);
+  const auto document = Document::from_value(*encoded);
+  const auto checked = DecodeOptions{MissingValuePolicy::kReject,
+                                     UnknownFieldPolicy::kReject,
+                                     NumericConversionPolicy::kAllowCheckedLossy};
+  const std::string path = "/gains/lane~1~0fast/1";
+  auto integral = document.try_replace(path, ConfigValue::floating(4.0));
+  ASSERT_TRUE(integral);
+  auto strict = integral->try_patch(Path::root(), baseline);
+  ASSERT_FALSE(strict);
+  EXPECT_EQ(strict.error().code(), ConfigErrorCode::kTypeMismatch);
+  EXPECT_EQ(strict.error().path(), path);
+  auto converted = integral->try_patch(Path::root(), baseline, checked);
+  ASSERT_TRUE(converted);
+  EXPECT_EQ(*converted, successor);
+  auto fractional = document.try_replace(path, ConfigValue::floating(4.75));
+  ASSERT_TRUE(fractional);
+  auto inexact = fractional->try_patch(Path::root(), baseline, checked);
+  ASSERT_FALSE(inexact);
+  EXPECT_EQ(inexact.error().code(), ConfigErrorCode::kOutOfRange);
+  EXPECT_EQ(inexact.error().path(), path);
+
+  struct BadValue {
+    std::string_view path;
+    ConfigValue value;
+    ConfigErrorCode code;
+  };
+  const std::array cases{
+      BadValue{"/items/1/count", ConfigValue::string("wrong"), ConfigErrorCode::kTypeMismatch},
+      BadValue{"/gains/lane~1~0fast/1",
+               ConfigValue::unsigned_integer(65536),
+               ConfigErrorCode::kOutOfRange},
+  };
+  for (const auto& item : cases) {
+    auto invalid = document.try_replace(item.path, item.value);
+    ASSERT_TRUE(invalid);
+    auto rejected = invalid->try_patch(Path::root(), baseline);
+    ASSERT_FALSE(rejected);
+    // Key assertion: Nested failures retain the complete escaped path and numeric/type code.
+    EXPECT_EQ(rejected.error().path(), item.path);
+    EXPECT_EQ(rejected.error().code(), item.code);
+  }
+}
+
+// REQ: CONFIG-008
+// REQ: CONFIG-021
+TEST(ConfigCodec, SharedAllocationBudgetSpansNestedAggregateFields) {
+  // Key setup: Lower the existing private context budget instead of allocating 64 MiB.
+  // Each field fits alone; both fields must consume one shared package-call budget.
+  const NestedSettings source{{{1, "left"}, {2, "right"}}, {{"lane", {3, 4}}}};
+  const auto decode = [](ConfigView view) {
+    detail::CodecCallState state;
+    state.remaining_allocation_bytes = 2U * sizeof(Settings) + 32U;
+    auto context = detail::CodecContextFactory::decode_root(state);
+    return ConfigCodec<NestedSettings>::decode(view, DecodeOptions{}, context);
+  };
+  auto items_only = source;
+  items_only.gains.clear();
+  auto gains_only = source;
+  gains_only.items.clear();
+  const auto first = encode_config(items_only);
+  const auto second = encode_config(gains_only);
+  EXPECT_TRUE(decode(first.view()));
+  EXPECT_TRUE(decode(second.view()));
+  const auto combined = encode_config(source);
+  auto rejected = decode(combined.view());
+  // Key assertion: Child contexts cannot reset the allocation budget after the first field.
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code(), ConfigErrorCode::kLimitExceeded);
+  EXPECT_EQ(rejected.error().path(), "/gains");
+  EXPECT_TRUE(try_decode_config<NestedSettings>(combined.view()));
+  EXPECT_TRUE(decode(second.view()));
 }
 
 TEST(ConfigCodec, StrictNumericPolicyRejectsNarrowingAndCheckedLossyIsExplicit) {

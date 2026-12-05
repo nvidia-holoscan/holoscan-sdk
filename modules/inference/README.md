@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 HoloInfer is the TensorRT inference toolkit backing `holoscan::ops::InferenceOp`. It owns the
 per-model TensorRT contexts (`TrtInfer`), the multi-model dispatch manager (`ManagerInfer`) and
-the fast dispatch paths that `InferenceOp` selects automatically at `start()`.
+the fast dispatch paths that `InferenceOp` selects automatically when it loads its models at Discover.
 
 ## Python authoring package
 
@@ -57,7 +57,7 @@ component does not install Python files. Wheel assembly uses the independent
 
 ## Dispatch kinds
 
-`InferenceOp::start()` picks one of seven dispatch kinds
+`InferenceOp`'s Discover callback picks one of seven dispatch kinds
 (`include/holoscan/operators/inference/fast_path_eligibility.hpp`) from the operator's existing
 configuration. There is no user-facing opt-in.
 
@@ -242,7 +242,7 @@ missing from the node.
 
 ### Dispatch selection
 
-`InferenceOp::start()` uses `resolve_dispatch_with_fallback()` (see
+`InferenceOp`'s Discover callback uses `resolve_dispatch_with_fallback()` (see
 `include/holoscan/operators/inference/fallback_ladder.hpp`) to pick the fastest safe
 dispatch path for your configuration, and to emit a WARN if a fallback rung fires. The
 seven possible dispatch modes are documented in
@@ -252,7 +252,7 @@ their triggers are documented in the "Fallback ladder" section of this file.
 ## Fallback ladder
 
 InferenceOp automatically degrades to a safe dispatch mode when a config is
-unsafe. Configuration-time rungs are resolved at start(); runtime rungs fire
+unsafe. Configuration-time rungs are resolved at Discover; runtime rungs fire
 during compute() if a specific fault surfaces. Every degrade emits a WARN (or INFO, per the
 table) log in the standard format:
 
@@ -262,7 +262,7 @@ table) log in the standard format:
         reason:    <one-line explanation>
         fix:       <user-side suggestion>
 
-### Configuration-time rungs (start())
+### Configuration-time rungs (Discover)
 
 | Reason | Trigger | Fallback |
 |---|---|---|
@@ -271,6 +271,7 @@ table) log in the standard format:
 | GreenContextPartitionsInsufficient | GC pool present but `num_partitions < N_models` | Mutex net (static shapes) or serialize (dynamic shapes) |
 | ChainedModels | Overlapping `input_map`/`output_map` values (chained pipeline) | `kStandard` |
 | HostInputs | `input_on_cuda: false` | `kStandard` |
+| HostOutputs | `output_on_cuda: false` with more than one model | `kStandard` |
 | NonTrtBackend | Any non-TRT model in the map | `kStandard` |
 | ParallelRequestedSerialSelected | `parallel_inference: true` but a blocker forced sequential | (informational summary) |
 

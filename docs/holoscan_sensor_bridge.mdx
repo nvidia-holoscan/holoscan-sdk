@@ -2,4 +2,15 @@ Holoscan Sensor Bridge provides an FPGA-based interface for low-latency sensor d
 
 The Holoscan SDK development container includes pre-built Holoscan Sensor Bridge binaries and related files for development targeting platforms with **discrete GPU** and **ConnectX smartNIC** hardware.
 
+The binaries are installed under `/opt/nvidia/hololink`. The container adds that location to
+`CMAKE_PREFIX_PATH`, `PYTHONPATH`, and `PATH`, so CMake projects can use
+`find_package(Hololink)` after `find_package(holoscan)`, Python applications can `import hololink`, and the Sensor Bridge
+tools such as `hololink-enumerate` are on the command path.
+
+To build the container locally with Holoscan Sensor Bridge, run:
+
+```bash
+./run build_dev_image --feature sensor-bridge
+```
+
 Please refer to the [Holoscan Sensor Bridge User Guide](https://docs.nvidia.com/holoscan/sensor-bridge/latest/index.html) to get started with Holoscan Sensor Bridge and Holoscan SDK.

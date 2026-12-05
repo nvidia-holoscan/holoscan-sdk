@@ -93,7 +93,7 @@ Every line is printed by `main()` after `session.wait()` returns, so the
 output is deterministic; the smoke test anchors on the final line alone.
 The `[failure-styles]` lines are produced by *deliberate* mistakes on
 scratch graphs (a second edge into a connected input; a graph whose
-`OnClock` trigger has no default clock) — the real run stays clean, which is
+`OnClock` trigger has a declared but unselected clock) — the real run stays clean, which is
 why the run-diagnostics count is `0`.
 
 ## Code walkthrough
@@ -165,7 +165,7 @@ fails the run. The finale then maps the territory: mistakes made while
 *composing* throw immediately (the second `add_flow` into a connected input
 violates the single-writer rule — `GRAPH_INPUT_FANIN_UNSUPPORTED`);
 mistakes in *structure* reject the compile with stable tokens
-(`TEMPORAL_CLOCK_UNDECLARED` from the clockless scratch graph, read off
+(`TEMPORAL_CLOCK_UNDECLARED` from the declared-but-unselected scratch graph, read off
 `plan.diagnostics()`); failures *while running* accumulate as bounded
 evidence in `session.diagnostics()` — empty here precisely because the
 transient errors were handled as values. A fourth style never reaches

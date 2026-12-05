@@ -176,6 +176,13 @@ class RuntimeChannelBindingAccess {
         false);
   }
 
+  // Borrow the fixture-owned upstream publisher; tests must not drive a RunSession export here.
+  template <ChannelDescriptorFlatBufferPayload Payload>
+  [[nodiscard]] static channel_internal::TensorSchemaPayloadPublisher*
+  tensor_schema_publisher_for_test(ChannelTensorSchemaPublisher<Payload>& publisher) noexcept {
+    return publisher.publisher_.get();
+  }
+
   template <ChannelDescriptorFlatBufferPayload Payload>
   [[nodiscard]] static ChannelTensorSchemaPublisher<Payload> bind_tensor_schema_publisher(
       std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher> publisher,
@@ -211,6 +218,11 @@ class RuntimeChannelBindingAccess {
                                : std::nullopt;
   }
 
+  [[nodiscard]] static channel_internal::WaitSetSubscriber* wait_set_subscriber(
+      ChannelSubscriber<Tensor>& subscriber) noexcept {
+    return subscriber.wait_set_subscriber();
+  }
+
   [[nodiscard]] static channel_internal::StagedDataWaitSetSubscriber* staged_tensor_subscriber(
       ChannelSubscriber<Tensor>& subscriber) noexcept {
     auto* const waitable = subscriber.wait_set_subscriber();
@@ -223,6 +235,16 @@ class RuntimeChannelBindingAccess {
       const ChannelSubscriber<Tensor>& subscriber) noexcept {
     return subscriber.accepted_end_of_stream_sequence();
   }
+
+  /// Source-tree observation of native ports, independent of the typed EOS state.
+  struct TensorNativePublisherPresence {
+    bool data{};
+    std::optional<bool> health;
+    std::optional<bool> terminal;
+  };
+
+  [[nodiscard]] HOLOSCAN_CORE_EXPORT static expected<TensorNativePublisherPresence, Error>
+  tensor_native_publisher_presence_for_test(ChannelSubscriber<Tensor>& subscriber);
 
   [[nodiscard]] static expected<Sample<Tensor>, Error> receive_tensor_sample(
       ChannelSubscriber<Tensor>& subscriber, const bool accept_data) {

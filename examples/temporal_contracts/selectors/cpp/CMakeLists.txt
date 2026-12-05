@@ -14,6 +14,7 @@ target_link_libraries(contract_selectors PRIVATE holoscan::core)
 holoscan_configure_example_install(contract_selectors)
 
 if(BUILD_TESTING)
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     add_test(NAME EXAMPLE_CPP_CONTRACT_SELECTORS_TEST COMMAND contract_selectors)
     set_tests_properties(EXAMPLE_CPP_CONTRACT_SELECTORS_TEST

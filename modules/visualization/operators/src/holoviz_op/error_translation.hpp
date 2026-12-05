@@ -39,6 +39,14 @@ namespace holoscan::visualization {
 [[nodiscard]] holoscan::expected<void, holoscan::Error> destroy_cuda_stream(CUcontext context,
                                                                             CUstream stream);
 
+/// Create a timing-disabled CUDA event on \p context (pushed for the duration of the call if not
+/// current).
+[[nodiscard]] holoscan::expected<CUevent, holoscan::Error> create_cuda_event(CUcontext context);
+
+/// Destroy an event created by create_cuda_event(); no-op success for a null event.
+[[nodiscard]] holoscan::expected<void, holoscan::Error> destroy_cuda_event(CUcontext context,
+                                                                           CUevent event);
+
 /// Throw a holoscan::RuntimeError from a holoviz backend failure, using the same mapping and
 /// message shape as translate_error(). For start() paths, which have no error return channel.
 [[noreturn]] void throw_holoviz_error(const holoviz::Error& e, const char* what);

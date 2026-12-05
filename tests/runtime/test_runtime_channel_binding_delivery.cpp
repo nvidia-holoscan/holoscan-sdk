@@ -29,10 +29,12 @@
 #include <holoscan/time/manual_clock.hpp>
 #include <holoscan/time/realtime_clock.hpp>
 
+#include "channel/blocked_head_wait_set.hpp"
 #include "channel/channel_common.hpp"
 #include "common/allocation_counter.hpp"
 #include "compiler/execution_plan_state.hpp"
 #include "compiler/process_placement_internal.hpp"
+#include "core/diagnostic_context.hpp"
 #include "core/operator_spec_compiler_access.hpp"
 #include "core/source_id_internal.hpp"
 #include "runtime/bounded_lock.hpp"
@@ -40,6 +42,7 @@
 #include "runtime/graph_exec.hpp"
 #include "runtime/runtime_channel_binding.hpp"
 #include "runtime/runtime_channel_storage.hpp"
+#include "runtime/runtime_fanout_test_control.hpp"
 #include "runtime/runtime_phase_counters.hpp"
 #include "runtime/runtime_rate_state.hpp"
 #include "time/clock_registry_internal.hpp"
@@ -401,6 +404,73 @@ TEST(RuntimeChannelBinding, HoloMQDrainSignalsExactSubscriberOwner) {
   ASSERT_TRUE((*session)->join());
 }
 
+// REQ: EXPECTED-030
+TEST(RuntimeChannelBinding, TerminalFailureRetainsFirstCauseWithoutAllocation) {
+  // Key setup: two terminal failures compete for one bounded, owning cause record.
+  SessionFixture fixture;
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  EXPECT_EQ((*session)->terminal_failure_capture(), nullptr);
+  const std::string message =
+      "source.output -> sink.input: encoding provided=CUSTOM, required=RGB8";
+  Error first{ErrorCode::kProtocolError, message};
+  const Error later{ErrorCode::kFailure, "a later failure must not replace the first cause"};
+  std::size_t allocations{};
+  {
+    const test::ScopedAllocationCounter counter;
+    RuntimeChannelSessionTestAccess::fail(**session, first);
+    RuntimeChannelSessionTestAccess::fail(**session, later);
+    allocations = counter.count();
+  }
+  // Key assertion: the first cause outlives its Error and later failures cannot replace it.
+  first.message.clear();
+  EXPECT_EQ(allocations, 0U);
+  const auto status = (*session)->status();
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error().code, ErrorCode::kProtocolError);
+  EXPECT_TRUE(status.error().message.empty());
+  const auto* capture = (*session)->terminal_failure_capture();
+  ASSERT_NE(capture, nullptr);
+  ASSERT_EQ(capture->count, 1U);
+  const auto detail = capture->detail(DiagnosticOperation::kRuntime);
+  EXPECT_EQ(detail.error.code, ErrorCode::kProtocolError);
+  EXPECT_EQ(detail.error.message, message);
+  EXPECT_FALSE(detail.truncated);
+  EXPECT_FALSE((*session)->reset());
+  EXPECT_FALSE((*session)->arm());
+  EXPECT_EQ((*session)->terminal_failure_capture(), capture);
+}
+
+// REQ: EXPECTED-030
+TEST(RuntimeChannelBinding, TerminalFailureBoundsItsCauseAndKeepsPollingAllocationFree) {
+  // Key setup: the producer message exceeds the capture bound while allocation is unavailable.
+  SessionFixture fixture;
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  const Error failure{ErrorCode::kProtocolError,
+                      std::string(DiagnosticCapture::kTextCapacity + 128U, 'x')};
+  expected<void, Error> status;
+  std::size_t allocations{};
+  {
+    const test::ScopedAllocationCounter counter;
+    const test::ScopedAllocationExhaustion exhausted{0U};
+    RuntimeChannelSessionTestAccess::fail(**session, failure);
+    status = (*session)->status();
+    allocations = counter.count();
+  }
+  EXPECT_EQ(allocations, 0U);
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error().code, ErrorCode::kProtocolError);
+  const auto* capture = (*session)->terminal_failure_capture();
+  ASSERT_NE(capture, nullptr);
+  ASSERT_EQ(capture->count, 1U);
+  EXPECT_EQ(capture->size, DiagnosticCapture::kTextCapacity);
+  EXPECT_TRUE(capture->truncated);
+  const auto detail = capture->detail(DiagnosticOperation::kRuntime);
+  EXPECT_EQ(detail.error.message, failure.message.substr(0U, DiagnosticCapture::kTextCapacity));
+  EXPECT_TRUE(detail.truncated);
+}
+
 // A failed session closes every binding, but a parked owner sees that only when it next runs. The
 // first failure therefore wakes every owner once; a later failure neither replaces the cause nor
 // signals again.
@@ -430,9 +500,9 @@ TEST(RuntimeChannelBinding, SessionFailureWakesEveryOwnerOnce) {
   const std::uint32_t before = wake.generic_signals.load(std::memory_order_relaxed);
 
   // Key assertion: the first failure wakes every owner once, and a second one does not.
-  RuntimeChannelSessionTestAccess::fail(**session, ErrorCode::kProtocolError);
+  RuntimeChannelSessionTestAccess::fail(**session, Error{ErrorCode::kProtocolError});
   EXPECT_EQ(wake.generic_signals.load(std::memory_order_relaxed) - before, 1U);
-  RuntimeChannelSessionTestAccess::fail(**session, ErrorCode::kFailure);
+  RuntimeChannelSessionTestAccess::fail(**session, Error{ErrorCode::kFailure});
   EXPECT_EQ(wake.generic_signals.load(std::memory_order_relaxed) - before, 1U);
   const auto status = (*session)->status();
   ASSERT_FALSE(status);
@@ -447,6 +517,7 @@ TEST(RuntimeChannelBinding, SessionFailureWakesEveryOwnerOnce) {
 // than leave the record to the owner's bounded fallback poll.
 // REQ: RUNTIME-025
 // REQ: RUNTIME-068
+// REQ: RUNTIME-105
 TEST(RuntimeChannelBinding, DirectEndOfStreamSignalsItsConsumerOwner) {
   SessionFixture fixture;
   fixture.use_direct_retained_delivery();
@@ -1645,6 +1716,256 @@ TEST(RuntimeChannelBinding, PumpWaitHidesABlockedHeadUntilAReleaseWakesIt) {
   }
 }
 
+/// Forward ordinary waits and isolate one masked wait from readiness and old notifications.
+/// The session owns this decorator and its delegate. The test acquires state before reading
+/// waiting_thread or the returned-wait fields, and joins the pump before destroying the session.
+class ReleaseWakeWaitSet final : public channel_internal::InlinePayloadWaitSet,
+                                 public channel_internal::BlockedHeadWaitSet {
+ public:
+  enum class State : std::uint8_t { kOrdinary, kRequested, kArmed, kReturned, kFailed, kAborted };
+
+  /// Adopt the cold session's wait set, retaining its subscriber and wake attachments.
+  /// The install seam guarantees a delegate with the blocked-head capability.
+  void take_delegate(std::unique_ptr<channel_internal::InlinePayloadWaitSet> delegate) noexcept {
+    delegate_ = std::move(delegate);
+    capability_ = channel_internal::blocked_head_wait_set(*delegate_);
+  }
+
+  /// Preserve the delegate's handle identity for any subscriber attached through the wrapper.
+  expected<std::uint64_t, Error> attach(channel_internal::WaitSetSubscriber& subscriber) override {
+    return delegate_->attach(subscriber);
+  }
+
+  /// Forward wake attachment; cold decoration itself preserves the already attached wake.
+  expected<void, Error> attach_wake() override { return capability_->attach_wake(); }
+
+  /// Retain the single test input's real mask only after its delegate binding succeeds.
+  /// The isolated wait temporarily substitutes a different flag directly on the delegate.
+  expected<void, Error> set_readiness_mask(
+      const std::uint64_t handle, std::shared_ptr<const std::atomic<bool>> mask) noexcept override {
+    auto bound = capability_->set_readiness_mask(handle, mask);
+    if (bound) {
+      handle_ = handle;
+      runtime_mask_ = std::move(mask);
+    }
+    return bound;
+  }
+
+  /// Record whether Runtime unmasked before posting its real wake to the delegate.
+  /// Cleanup bypasses this method so its notification cannot count as release evidence.
+  expected<void, Error> wake() const noexcept override {
+    release_wakes.fetch_add(1U, std::memory_order_relaxed);
+    unmasked_at_wake.store(!runtime_mask_->load(std::memory_order_acquire),
+                           std::memory_order_release);
+    return capability_->wake();
+  }
+
+  /// Preserve the delegate's readiness scan, including the currently bound isolation mask.
+  expected<std::size_t, Error> ready_handles(
+      std::span<std::uint64_t> destination) const noexcept override {
+    return delegate_->ready_handles(destination);
+  }
+
+  /// Isolate the requested masked wait, draining old notifications before publishing kArmed.
+  /// Use a 30-second delegated timeout beyond the test watchdog and restore Runtime's mask on
+  /// exit. kArmed publishes waiting_thread; kReturned publishes the result fields. Neither state
+  /// proves kernel sleep entry. Setup or restoration errors publish kFailed instead of success.
+  expected<bool, Error> wait_for(const std::chrono::nanoseconds timeout) noexcept override {
+    if (state.load(std::memory_order_acquire) != State::kRequested || !runtime_mask_ ||
+        !runtime_mask_->load(std::memory_order_acquire)) {
+      return delegate_->wait_for(timeout);
+    }
+    auto isolated = capability_->set_readiness_mask(handle_, isolated_mask_);
+    if (!isolated) {
+      state.store(State::kFailed, std::memory_order_release);
+      return make_unexpected(std::move(isolated).error());
+    }
+    auto restore = ScopeExit([&] {
+      auto restored = capability_->set_readiness_mask(handle_, runtime_mask_);
+      if (!restored) {
+        state.store(State::kFailed, std::memory_order_release);
+      }
+    });
+    bool drained = false;
+    // Only four publications preceded the request. A fifth zero-duration call must time out.
+    for (std::size_t attempt = 0U; attempt < 5U; ++attempt) {
+      auto pending = delegate_->wait_for(0ns);
+      std::array<std::uint64_t, 1U> handles{};
+      auto count = delegate_->ready_handles(handles);
+      if (!pending || !count || *count != 0U) {
+        state.store(State::kFailed, std::memory_order_release);
+        return make_unexpected(Error{ErrorCode::kProtocolError});
+      }
+      if (!*pending) {
+        drained = true;
+        break;
+      }
+    }
+    if (!drained) {
+      state.store(State::kFailed, std::memory_order_release);
+      return make_unexpected(Error{ErrorCode::kResourceExhausted});
+    }
+    waiting_thread = std::this_thread::get_id();
+    State requested = State::kRequested;
+    if (!state.compare_exchange_strong(requested, State::kArmed, std::memory_order_acq_rel)) {
+      return make_unexpected(Error{ErrorCode::kClosed});
+    }
+    // The extra mask excludes the initial readiness scan, even if release precedes this call.
+    // This is a real delegated wait; its timeout is longer than the test's deadlock watchdog.
+    auto waited = delegate_->wait_for(30s);
+    std::array<std::uint64_t, 1U> handles{};
+    auto count = delegate_->ready_handles(handles);
+    returned_ready = waited && *waited;
+    returned_no_handles = count && *count == 0U;
+    auto restored = capability_->set_readiness_mask(handle_, runtime_mask_);
+    restore.release();
+    if (!restored) {
+      state.store(State::kFailed, std::memory_order_release);
+      return make_unexpected(std::move(restored).error());
+    }
+    State armed = State::kArmed;
+    state.compare_exchange_strong(armed, State::kReturned, std::memory_order_acq_rel);
+    return waited;
+  }
+
+  /// Mark the attempt aborted before posting a teardown-only wake, preventing false success.
+  /// The owner must still join the pump before destroying this decorator or its delegate.
+  void abort_and_wake() noexcept {
+    // Freeze failure before posting the cleanup token. The waiter cannot publish success after it.
+    state.store(State::kAborted, std::memory_order_release);
+    static_cast<void>(capability_->wake());
+  }
+
+  std::atomic<State> state{State::kOrdinary};
+  mutable std::atomic<std::uint64_t> release_wakes{};
+  mutable std::atomic<bool> unmasked_at_wake{};
+  std::thread::id waiting_thread;
+  bool returned_ready{};
+  bool returned_no_handles{};
+
+ private:
+  std::unique_ptr<channel_internal::InlinePayloadWaitSet> delegate_;
+  channel_internal::BlockedHeadWaitSet* capability_{};
+  std::uint64_t handle_{};
+  std::shared_ptr<const std::atomic<bool>> runtime_mask_;
+  std::shared_ptr<const std::atomic<bool>> isolated_mask_ =
+      std::make_shared<const std::atomic<bool>>(true);
+};
+
+/// Verify the default spin boundary, ready-observation prerequisite and reset after storage.
+/// Real receives use a positive simulated clock; this does not measure a wall-clock deadline.
+// REQ: RUNTIME-090
+TEST(RuntimeChannelBinding, DefaultBlockedHeadSpinTransitionsToMasked) {
+  for (const bool report_ready : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "report_ready=" << report_ready);
+    // Zero is the receive path's unset sentinel. The test clock must start at a positive epoch.
+    std::int64_t now_ns = 1'000'000;
+    SessionFixture fixture;
+    fixture.use_two_slot_blocking_queue();
+    const auto control = std::make_shared<RuntimeFanoutTestControl>();
+    control->context = &now_ns;
+    control->blocked_head_now_ns = [](void* context) noexcept {
+      return *static_cast<const std::int64_t*>(context);
+    };
+    ASSERT_FALSE(control->blocked_head_spin.has_value());
+    fixture.plan.executable_factories.test_fanout_control = control;
+    const auto counters = std::make_shared<RuntimePhaseCounters>();
+    fixture.plan.executable_factories.phase_counters = counters;
+    auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+    ASSERT_TRUE(session) << runtime_error_message(session.error());
+    auto binding =
+        (*session)->create_readiness_binding(VertexId{2U},
+                                             RuntimePortBindingRequest{
+                                                 .plan_generation = fixture.plan.plan_generation,
+                                                 .run_generation = 1U,
+                                                 .kind = RuntimeEventKind::kInputArrival,
+                                                 .source = make_source_id(1U),
+                                                 .source_clock = ClockId{1U},
+                                                 .reference_clock = ClockId{1U},
+                                                 .capacity = 4U,
+                                             });
+    ASSERT_TRUE(binding) << runtime_error_message(binding.error());
+    ASSERT_TRUE((*session)->refresh_connections());
+    const auto emit = [&](const std::int32_t value) {
+      EXPECT_TRUE((*session)->prepare_activation(VertexId{1U}, 1U, {}));
+      auto emitted = fixture.source.output.emit(value);
+      EXPECT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
+      return emitted;
+    };
+    const auto expect_blocked = [&](const bool hidden, const std::uint64_t transitions) {
+      auto received = RuntimeChannelSessionTestAccess::receive_one(**session, PortId{2U});
+      ASSERT_FALSE(received);
+      EXPECT_EQ(received.error().code, ErrorCode::kBackpressured);
+      auto masked = RuntimeChannelSessionTestAccess::blocked_head_masked(**session, PortId{2U});
+      ASSERT_TRUE(masked);
+      EXPECT_EQ(*masked, hidden);
+      EXPECT_EQ(counters->snapshot()[RuntimePhaseCounters::index(
+                    RuntimePhaseCounter::kChannelBlockedHeadsMasked)],
+                transitions);
+    };
+    for (const std::int32_t value : {1, 2}) {
+      ASSERT_TRUE(emit(value));
+      ASSERT_TRUE(RuntimeChannelSessionTestAccess::receive_one(**session, PortId{2U}));
+    }
+    ASSERT_TRUE(emit(3));
+    expect_blocked(false, 0U);
+    ASSERT_TRUE(emit(4));
+    if (!report_ready) {
+      // An aged refusal alone is insufficient: a real pump-ready observation is also required.
+      now_ns += 1'000'000;
+      expect_blocked(false, 0U);
+      continue;
+    }
+    auto ready = RuntimeChannelSessionTestAccess::wait_as_pump(**session, PortId{2U}, 0ns);
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(ready->input_ready);
+    expect_blocked(false, 0U);
+    now_ns += 19'999;
+    expect_blocked(false, 0U);
+    ++now_ns;
+    expect_blocked(true, 1U);
+    now_ns += 10'000;
+    expect_blocked(true, 1U);
+
+    auto first = wait_for_event(**session, **binding);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->source_sequence, 1U);
+    auto record = (*session)->temporal_sample(first->port, first->source_sequence);
+    ASSERT_TRUE(record);
+    const std::array selection{RuntimeChannelActivationSelection{
+        .port = PortId{2U},
+        .selection = {InputState::kSelected, SelectionReason::kNone},
+        .samples = std::span<const TemporalSampleRecord>{&*record, 1U},
+        .batch = false,
+        .destructive = true,
+    }};
+    ASSERT_TRUE((*session)->prepare_activation(VertexId{2U}, 1U, selection));
+    auto received = fixture.sink.input.receive();
+    ASSERT_TRUE(received);
+    EXPECT_EQ(received->data, 1);
+    ASSERT_TRUE((*binding)->retire(first->source_sequence));
+    ASSERT_TRUE((*session)->retire_samples(PortId{2U}, selection.front().samples));
+    ASSERT_TRUE((*session)->retire_activation(VertexId{2U}, 1U, true));
+    auto released = RuntimeChannelSessionTestAccess::blocked_head_masked(**session, PortId{2U});
+    ASSERT_TRUE(released);
+    EXPECT_FALSE(*released);
+    ASSERT_TRUE(RuntimeChannelSessionTestAccess::receive_one(**session, PortId{2U}));
+
+    // Successful storage resets the spin origin. The next refused head gets its own full grace.
+    now_ns += 1'000'000;
+    expect_blocked(false, 1U);
+    ASSERT_TRUE(emit(5));
+    ready = RuntimeChannelSessionTestAccess::wait_as_pump(**session, PortId{2U}, 0ns);
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(ready->input_ready);
+    expect_blocked(false, 1U);
+    now_ns += 19'999;
+    expect_blocked(false, 1U);
+    ++now_ns;
+    expect_blocked(true, 2U);
+  }
+}
+
 // With a running pump, a consumer that holds both typed slots must not keep the pump waking for
 // the head it cannot store, however long the hold lasts. Retiring one sample then wakes the pump,
 // which stores the head, and the head after it is hidden in turn.
@@ -1739,6 +2060,166 @@ TEST(RuntimeChannelBinding, PumpSleepsThroughAConsumerHoldAndWakesOnItsRelease) 
 
   (*session)->cancel();
   ASSERT_TRUE((*session)->join());
+}
+
+/// Verify that a real release wake ends an isolated wait and delivers on the same pump thread.
+/// Exclude queued readiness and the normal 10 ms fallback without promising a latency bound.
+// REQ: RUNTIME-090
+TEST(RuntimeChannelBinding, ReleaseWakeDeliversBlockedHeadWithoutTimeout) {
+  const auto counters = std::make_shared<RuntimePhaseCounters>();
+  struct Delivery {
+    const RuntimePhaseCounters* counters{};
+    std::atomic<bool> observed{};
+    std::uint64_t timeouts{};
+    std::thread::id thread;
+  } delivery{.counters = counters.get()};
+  SessionFixture fixture;
+  fixture.use_two_slot_blocking_queue();
+  fixture.plan.executable_factories.phase_counters = counters;
+  const auto control = std::make_shared<RuntimeFanoutTestControl>();
+  control->context = &delivery;
+  control->observe = [](void* context,
+                        PortId input,
+                        std::uint64_t sequence,
+                        RuntimeFanoutObservationPoint point) noexcept {
+    constexpr PortId kObservedInput{2U};
+    if (input != kObservedInput || sequence != 3U ||
+        point != RuntimeFanoutObservationPoint::kAdmissionCompleted) {
+      return;
+    }
+    // One actual admission owns these fields. No Runtime calls or barriers in this observer.
+    auto& result = *static_cast<Delivery*>(context);
+    result.timeouts = result.counters->snapshot()[RuntimePhaseCounters::index(
+        RuntimePhaseCounter::kChannelPumpWaitTimeouts)];
+    result.thread = std::this_thread::get_id();
+    result.observed.store(true, std::memory_order_release);
+  };
+  fixture.plan.executable_factories.test_fanout_control = control;
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  auto binding =
+      (*session)->create_readiness_binding(VertexId{2U},
+                                           RuntimePortBindingRequest{
+                                               .plan_generation = fixture.plan.plan_generation,
+                                               .run_generation = 1U,
+                                               .kind = RuntimeEventKind::kInputArrival,
+                                               .source = make_source_id(1U),
+                                               .source_clock = ClockId{1U},
+                                               .reference_clock = ClockId{1U},
+                                               .capacity = 4U,
+                                           });
+  ASSERT_TRUE(binding) << runtime_error_message(binding.error());
+  ASSERT_TRUE((*session)->refresh_connections());
+  auto decorator = std::make_unique<ReleaseWakeWaitSet>();
+  auto* const wait_set = decorator.get();
+  const auto take_delegate = [](channel_internal::InlinePayloadWaitSet& wrapper,
+                                std::unique_ptr<channel_internal::InlinePayloadWaitSet>
+                                    delegate) noexcept {
+    static_cast<ReleaseWakeWaitSet&>(wrapper).take_delegate(std::move(delegate));
+  };
+  ASSERT_TRUE(RuntimeChannelSessionTestAccess::decorate_wait_set(
+      **session, std::move(decorator), take_delegate));
+  const auto stop = ScopeExit([&] {
+    (*session)->cancel();
+    wait_set->abort_and_wake();
+    EXPECT_TRUE((*session)->join());
+  });
+  ASSERT_TRUE((*session)->arm());
+  auto rejected = RuntimeChannelSessionTestAccess::decorate_wait_set(
+      **session, std::make_unique<ReleaseWakeWaitSet>(), take_delegate);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+  auto indexes = RuntimeChannelSessionTestAccess::pump_index_state(**session);
+  ASSERT_TRUE(indexes);
+  ASSERT_TRUE(indexes->background_thread_running);
+  const auto phase = [&](const RuntimePhaseCounter counter) {
+    return counters->snapshot()[RuntimePhaseCounters::index(counter)];
+  };
+  const auto emit = [&](const std::int32_t value) {
+    EXPECT_TRUE((*session)->prepare_activation(VertexId{1U}, 1U, {}));
+    auto emitted = fixture.source.output.emit(value);
+    EXPECT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
+    return emitted;
+  };
+  const auto wait_until = [](const auto& predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(100us);
+    }
+    return predicate();
+  };
+
+  ASSERT_TRUE(emit(1));
+  auto first = wait_for_event(**session, **binding);
+  ASSERT_TRUE(first);
+  auto first_record = (*session)->temporal_sample(first->port, first->source_sequence);
+  ASSERT_TRUE(first_record);
+  const std::array first_selection{RuntimeChannelActivationSelection{
+      .port = PortId{2U},
+      .selection = {InputState::kSelected, SelectionReason::kNone},
+      .samples = std::span<const TemporalSampleRecord>{&*first_record, 1U},
+      .batch = false,
+      .destructive = true,
+  }};
+  ASSERT_TRUE((*session)->prepare_activation(VertexId{2U}, 1U, first_selection));
+  auto first_sample = fixture.sink.input.receive();
+  ASSERT_TRUE(first_sample);
+  EXPECT_EQ(first_sample->data, 1);
+  // Release the witness and temporal claim now. The selected activation remains the sole owner
+  // holding this slot; its eventual retirement frees capacity and posts exactly one wake.
+  ASSERT_TRUE((*binding)->retire(first->source_sequence));
+  ASSERT_TRUE((*session)->retire_samples(PortId{2U}, first_selection.front().samples));
+  ASSERT_TRUE(emit(2));
+  auto second = wait_for_event(**session, **binding);
+  ASSERT_TRUE(second);
+  ASSERT_EQ(second->source_sequence, 2U);
+  ASSERT_TRUE(emit(3));
+  ASSERT_TRUE(emit(4));
+  wait_set->state.store(ReleaseWakeWaitSet::State::kRequested, std::memory_order_release);
+  ASSERT_TRUE(wait_until([&] {
+    return wait_set->state.load(std::memory_order_acquire) != ReleaseWakeWaitSet::State::kRequested;
+  }));
+  ASSERT_EQ(wait_set->state.load(std::memory_order_acquire), ReleaseWakeWaitSet::State::kArmed);
+  // If witness/claim retirement had released the selected slot, sequence 3 could not be blocked.
+  EXPECT_EQ(phase(RuntimePhaseCounter::kChannelSamplesReceived), 2U);
+  EXPECT_EQ(phase(RuntimePhaseCounter::kChannelBlockedHeadsMasked), 1U);
+  EXPECT_FALSE(delivery.observed.load(std::memory_order_acquire));
+  EXPECT_EQ(phase(RuntimePhaseCounter::kChannelPumpWakesSignaled), 0U);
+  const auto timeouts_before_release = phase(RuntimePhaseCounter::kChannelPumpWaitTimeouts);
+  ASSERT_TRUE((*session)->retire_activation(VertexId{2U}, 1U, true));
+
+  ASSERT_TRUE(wait_until([&] {
+    return wait_set->state.load(std::memory_order_acquire) != ReleaseWakeWaitSet::State::kArmed;
+  })) << "release did not end the real isolated wait; cleanup has not posted a wake";
+  ASSERT_EQ(wait_set->state.load(std::memory_order_acquire), ReleaseWakeWaitSet::State::kReturned);
+  EXPECT_TRUE(wait_set->returned_ready);
+  EXPECT_TRUE(wait_set->returned_no_handles);
+  EXPECT_TRUE(wait_set->unmasked_at_wake.load(std::memory_order_acquire));
+  EXPECT_EQ(wait_set->release_wakes.load(std::memory_order_acquire), 1U);
+  EXPECT_EQ(phase(RuntimePhaseCounter::kChannelPumpWakesSignaled), 1U);
+  ASSERT_TRUE(wait_until([&] { return delivery.observed.load(std::memory_order_acquire); }));
+  EXPECT_EQ(delivery.thread, wait_set->waiting_thread);
+  EXPECT_EQ(delivery.timeouts, timeouts_before_release);
+
+  // For this pump-served process-local input, poll only inspects cached data; it cannot retry the
+  // transport. No explicit receive or activation cut participates in delivery of sequence 3.
+  auto third = wait_for_event(**session, **binding);
+  ASSERT_TRUE(third);
+  ASSERT_EQ(third->source_sequence, 3U);
+  auto third_record = (*session)->temporal_sample(third->port, third->source_sequence);
+  ASSERT_TRUE(third_record);
+  const std::array third_selection{RuntimeChannelActivationSelection{
+      .port = PortId{2U},
+      .selection = {InputState::kSelected, SelectionReason::kNone},
+      .samples = std::span<const TemporalSampleRecord>{&*third_record, 1U},
+      .batch = false,
+      .destructive = true,
+  }};
+  ASSERT_TRUE((*session)->prepare_activation(VertexId{2U}, 2U, third_selection));
+  auto third_sample = fixture.sink.input.receive();
+  ASSERT_TRUE(third_sample);
+  EXPECT_EQ(third_sample->data, 3);
+  ASSERT_TRUE((*session)->status());
 }
 
 // A cross-process receive is not evidence that an eventless process-local publication has reached
@@ -1852,9 +2333,10 @@ TEST(RuntimeChannelBinding, CrossProcessRelayReceiveCannotSkipLocalActivationCut
   EXPECT_EQ(snapshot[RuntimePhaseCounters::index(RuntimePhaseCounter::kChannelActivationCutSkips)],
             0U);
 
-  ASSERT_TRUE((*sink_binding)->poll(TimePoint{.timestamp_ns = 1, .clock_id = ClockId{1U}}));
+  ASSERT_TRUE(
+      (*sink_binding)->poll(TimePoint{.timestamp_ns = 1, .clock_id = ClockId{1U}}, nullptr));
   RuntimeEvent sink_event;
-  auto sink_events = (*sink_binding)->drain(std::span<RuntimeEvent>{&sink_event, 1U});
+  auto sink_events = (*sink_binding)->drain(std::span<RuntimeEvent>{&sink_event, 1U}, nullptr);
   ASSERT_TRUE(sink_events) << runtime_error_message(sink_events.error());
   ASSERT_EQ(*sink_events, 1U);
   auto sink_record = (*worker)->temporal_sample(sink_event.port, sink_event.source_sequence);
@@ -2008,10 +2490,10 @@ TEST(RuntimeChannelBinding, LossyInlineReservationPreservesSuccessAndFailureRead
         RuntimeChannelSessionTestAccess::reclaim_reserved_input_slot(**session, PortId{2U});
     const auto retained_after_reclaim =
         RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
-    const auto blocked_poll = (*binding)->poll(TimePoint{1, ClockId{1U}});
+    const auto blocked_poll = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
     const bool retry_remains_visible = (*binding)->poll_target().has_value();
     std::array<RuntimeEvent, 1U> blocked_events{};
-    const auto blocked_drain = (*binding)->drain(blocked_events);
+    const auto blocked_drain = (*binding)->drain(blocked_events, nullptr);
     blocking->release_receive.store(true, std::memory_order_release);
     receiver.join();
 
@@ -2041,9 +2523,9 @@ TEST(RuntimeChannelBinding, LossyInlineReservationPreservesSuccessAndFailureRead
     ASSERT_TRUE(released) << runtime_error_message(released.error());
     EXPECT_EQ(*released, 0U);
     ASSERT_TRUE((*binding)->poll_target().has_value());
-    ASSERT_TRUE((*binding)->poll(TimePoint{2, ClockId{1U}}));
+    ASSERT_TRUE((*binding)->poll(TimePoint{2, ClockId{1U}}, nullptr));
     RuntimeEvent event;
-    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
     ASSERT_TRUE(drained) << runtime_error_message(drained.error());
     ASSERT_EQ(*drained, 1U);
     auto record = (*session)->temporal_sample(event.port, event.source_sequence);
@@ -2577,6 +3059,235 @@ TEST(RuntimeChannelBinding, TransportReplacementCountsAsASettledDelivery) {
   ASSERT_TRUE(sample);
   EXPECT_EQ(sample->source_sequence, 2U);
   ASSERT_TRUE((*binding)->retire(event->source_sequence));
+  (*session)->cancel();
+  ASSERT_TRUE((*session)->join());
+}
+
+// REQ: RUNTIME-090
+TEST(RuntimeChannelBinding, CrossProcessPumpMaskSuppressesHeldBacklogAndRearmsOnRelease) {
+  for (const bool disable_mask : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "disable_mask=" << disable_mask);
+    SessionFixture fixture;
+    fixture.use_cross_process_edge();
+    if (disable_mask) {
+      fixture.disable_blocked_head_wake();
+    }
+    const auto counters = std::make_shared<RuntimePhaseCounters>();
+    fixture.plan.executable_factories.phase_counters = counters;
+    auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+    ASSERT_TRUE(session) << runtime_error_message(session.error());
+    ASSERT_TRUE((*session)->refresh_connections());
+    // Deliberately do not arm a background pump: every probe below uses its actual wait/receive
+    // seams synchronously. Destruction cancels/joins even on a fatal assertion.
+    const auto emit = [&](const std::int32_t value) {
+      EXPECT_TRUE((*session)->prepare_activation(VertexId{1U}, 1U, {}));
+      auto emitted = fixture.source.output.emit(value);
+      EXPECT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
+      return emitted;
+    };
+    const auto masked = [&] {
+      auto state = RuntimeChannelSessionTestAccess::blocked_head_masked(**session, PortId{2U});
+      EXPECT_TRUE(state);
+      return state && *state;
+    };
+    for (std::int32_t value = 1; value <= 8; ++value) {
+      ASSERT_TRUE(emit(value));
+      ASSERT_TRUE(RuntimeChannelSessionTestAccess::receive_one(**session, PortId{2U}));
+    }
+    ASSERT_TRUE(emit(9));
+    auto blocked = RuntimeChannelSessionTestAccess::receive_one(**session, PortId{2U});
+    ASSERT_FALSE(blocked);
+    ASSERT_EQ(blocked.error().code, ErrorCode::kBackpressured);
+    EXPECT_FALSE(masked());
+    ASSERT_TRUE(emit(10));
+
+    if (disable_mask) {
+      // Red control: the same held backlog reports its input on every synchronous probe. This
+      // discriminates masking without requiring any scheduler to produce 1920 ready returns.
+      for (std::size_t probe = 0U; probe < 16U; ++probe) {
+        auto waited = RuntimeChannelSessionTestAccess::wait_as_pump(**session, PortId{2U}, 0ns);
+        ASSERT_TRUE(waited) << runtime_error_message(waited.error());
+        EXPECT_TRUE(waited->ready);
+        EXPECT_TRUE(waited->input_ready);
+        auto refused = RuntimeChannelSessionTestAccess::receive_one(**session, PortId{2U});
+        ASSERT_FALSE(refused);
+        ASSERT_EQ(refused.error().code, ErrorCode::kBackpressured);
+        EXPECT_FALSE(masked());
+      }
+      EXPECT_EQ(counters->snapshot()[RuntimePhaseCounters::index(
+                    RuntimePhaseCounter::kChannelBlockedHeadsMasked)],
+                0U);
+      (*session)->cancel();
+      ASSERT_TRUE((*session)->join());
+      continue;
+    }
+
+    // Keep the production default20us spin. Observe the actual mask transition; no fixed sleep
+    // decides that it happened, and no iteration count is inferred from elapsed time.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!masked() && std::chrono::steady_clock::now() < deadline) {
+      auto waited = RuntimeChannelSessionTestAccess::wait_as_pump(**session, PortId{2U}, 0ns);
+      ASSERT_TRUE(waited) << runtime_error_message(waited.error());
+      EXPECT_TRUE(waited->input_ready);
+      auto refused = RuntimeChannelSessionTestAccess::receive_one(**session, PortId{2U});
+      ASSERT_FALSE(refused);
+      ASSERT_EQ(refused.error().code, ErrorCode::kBackpressured);
+    }
+    ASSERT_TRUE(masked());
+    bool quiet = false;
+    for (std::size_t probe = 0U; probe < 16U && !quiet; ++probe) {
+      auto waited = RuntimeChannelSessionTestAccess::wait_as_pump(**session, PortId{2U}, 0ns);
+      ASSERT_TRUE(waited) << runtime_error_message(waited.error());
+      EXPECT_FALSE(waited->input_ready);
+      quiet = !waited->ready;
+    }
+    ASSERT_TRUE(quiet) << "the ten finite publication notifications did not drain";
+    for (std::size_t probe = 0U; probe < 3U; ++probe) {
+      auto waited = RuntimeChannelSessionTestAccess::wait_as_pump(**session, PortId{2U}, 0ns);
+      ASSERT_TRUE(waited) << runtime_error_message(waited.error());
+      EXPECT_FALSE(waited->ready);
+      EXPECT_FALSE(waited->input_ready);
+    }
+
+    // A release hint unmasks/wakes once even before the still-full reservation can succeed.
+    const std::array released{PortId{2U}};
+    ASSERT_TRUE(RuntimeChannelSessionTestAccess::retry_released_inputs(**session, released));
+    EXPECT_FALSE(masked());
+    ASSERT_TRUE(RuntimeChannelSessionTestAccess::retry_released_inputs(**session, released));
+    EXPECT_EQ(counters->snapshot()[RuntimePhaseCounters::index(
+                  RuntimePhaseCounter::kChannelPumpWakesSignaled)],
+              1U);
+    auto woken = RuntimeChannelSessionTestAccess::wait_as_pump(**session, PortId{2U}, 0ns);
+    ASSERT_TRUE(woken) << runtime_error_message(woken.error());
+    EXPECT_TRUE(woken->ready);
+    EXPECT_TRUE(woken->input_ready);
+    auto refused = RuntimeChannelSessionTestAccess::receive_one(**session, PortId{2U});
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code, ErrorCode::kBackpressured);
+    EXPECT_TRUE(masked());
+    (*session)->cancel();
+    ASSERT_TRUE((*session)->join());
+  }
+}
+
+// REQ: RUNTIME-090
+TEST(RuntimeChannelBinding, CrossProcessPumpDefaultSpinSleepsWhileMaskedAndDeliversOnRelease) {
+  SessionFixture fixture;
+  fixture.use_cross_process_edge();
+  const auto counters = std::make_shared<RuntimePhaseCounters>();
+  fixture.plan.executable_factories.phase_counters = counters;
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  auto binding =
+      (*session)->create_readiness_binding(VertexId{2U},
+                                           RuntimePortBindingRequest{
+                                               .plan_generation = fixture.plan.plan_generation,
+                                               .run_generation = 1U,
+                                               .kind = RuntimeEventKind::kInputArrival,
+                                               .source = make_source_id(1U),
+                                               .source_clock = ClockId{1U},
+                                               .reference_clock = ClockId{1U},
+                                               .capacity = 8U,
+                                           });
+  ASSERT_TRUE(binding) << runtime_error_message(binding.error());
+  ASSERT_TRUE((*session)->refresh_connections());
+  auto observed_mask =
+      RuntimeChannelSessionTestAccess::blocked_head_readiness_mask(**session, PortId{2U});
+  ASSERT_TRUE(observed_mask) << runtime_error_message(observed_mask.error());
+  const auto mask = std::move(*observed_mask);
+  ASSERT_NE(mask, nullptr);
+  ASSERT_FALSE(mask->load(std::memory_order_acquire));
+  ASSERT_TRUE((*session)->arm());
+  // Impl destruction cancels and physically joins the pump on every fatal-assertion path.
+  const auto phase = [&](const RuntimePhaseCounter counter) {
+    return counters->snapshot()[RuntimePhaseCounters::index(counter)];
+  };
+  const auto emit = [&](const std::int32_t value) {
+    EXPECT_TRUE((*session)->prepare_activation(VertexId{1U}, 1U, {}));
+    auto emitted = fixture.source.output.emit(value);
+    EXPECT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
+    return emitted;
+  };
+  std::array<RuntimeEvent, 10U> events{};
+  for (std::int32_t value = 1; value <= 8; ++value) {
+    ASSERT_TRUE(emit(value));
+    auto event = wait_for_event(**session, **binding);
+    ASSERT_TRUE(event) << runtime_error_message(event.error());
+    EXPECT_EQ(event->source_sequence, static_cast<std::uint64_t>(value));
+    events[static_cast<std::size_t>(value - 1)] = *event;
+  }
+  ASSERT_TRUE(emit(9));
+  ASSERT_TRUE(emit(10));
+  ASSERT_TRUE(wait_for_phase_count(*counters, RuntimePhaseCounter::kChannelBlockedHeadsMasked));
+  ASSERT_TRUE(mask->load(std::memory_order_acquire));
+
+  // A completed timeout after the mask drains any finite notification tail. Observe two more
+  // actual timeout returns while all eight values remain held and nobody publishes or retires.
+  const auto timeouts_at_mask = phase(RuntimePhaseCounter::kChannelPumpWaitTimeouts);
+  ASSERT_TRUE(wait_for_phase_count(
+      *counters, RuntimePhaseCounter::kChannelPumpWaitTimeouts, timeouts_at_mask + 1U));
+  const auto ready_after_drain = phase(RuntimePhaseCounter::kChannelPumpWaitsReady);
+  const auto timeouts_after_drain = phase(RuntimePhaseCounter::kChannelPumpWaitTimeouts);
+  ASSERT_TRUE(wait_for_phase_count(
+      *counters, RuntimePhaseCounter::kChannelPumpWaitTimeouts, timeouts_after_drain + 2U));
+  EXPECT_EQ(phase(RuntimePhaseCounter::kChannelPumpWaitsReady), ready_after_drain);
+  EXPECT_TRUE(mask->load(std::memory_order_acquire));
+
+  const auto consume = [&](const RuntimeEvent& event,
+                           const std::int32_t expected_value) -> expected<void, Error> {
+    auto record = (*session)->temporal_sample(event.port, event.source_sequence);
+    if (!record) {
+      return make_unexpected(record.error());
+    }
+    const std::array selection{RuntimeChannelActivationSelection{
+        .port = PortId{2U},
+        .selection = {InputState::kSelected, SelectionReason::kNone},
+        .samples = std::span<const TemporalSampleRecord>{&*record, 1U},
+        .batch = false,
+        .destructive = true,
+    }};
+    auto prepared = (*session)->prepare_activation(VertexId{2U}, 1U, selection);
+    if (!prepared) {
+      return prepared;
+    }
+    auto received = fixture.sink.input.receive();
+    if (!received) {
+      return make_unexpected(received.error());
+    }
+    EXPECT_EQ(received->data, expected_value);
+    auto retired = (*binding)->retire(event.source_sequence);
+    if (!retired) {
+      return retired;
+    }
+    retired = (*session)->retire_samples(PortId{2U}, selection.front().samples);
+    if (!retired) {
+      return retired;
+    }
+    return (*session)->retire_activation(VertexId{2U}, 1U, true);
+  };
+  const auto wakes_before_release = phase(RuntimePhaseCounter::kChannelPumpWakesSignaled);
+  ASSERT_TRUE(consume(events[0], 1));
+  auto ninth = wait_for_event(**session, **binding);
+  ASSERT_TRUE(ninth) << runtime_error_message(ninth.error());
+  EXPECT_EQ(ninth->source_sequence, 9U);
+  events[8] = *ninth;
+  // Witness, temporal and activation retirement can each reveal another hidden hold before
+  // typed capacity is finally free, so require progress without collapsing those distinct hints.
+  EXPECT_GT(phase(RuntimePhaseCounter::kChannelPumpWakesSignaled) - wakes_before_release, 0U);
+  ASSERT_TRUE(consume(events[1], 2));
+  auto tenth = wait_for_event(**session, **binding);
+  ASSERT_TRUE(tenth) << runtime_error_message(tenth.error());
+  EXPECT_EQ(tenth->source_sequence, 10U);
+  events[9] = *tenth;
+  for (std::int32_t value = 3; value <= 10; ++value) {
+    ASSERT_TRUE(consume(events[static_cast<std::size_t>(value - 1)], value));
+  }
+  ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = 1000, .clock_id = ClockId{1U}}, nullptr));
+  RuntimeEvent extra;
+  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&extra, 1U}, nullptr);
+  ASSERT_TRUE(drained);
+  EXPECT_EQ(*drained, 0U);
+  EXPECT_TRUE((*session)->status());
   (*session)->cancel();
   ASSERT_TRUE((*session)->join());
 }

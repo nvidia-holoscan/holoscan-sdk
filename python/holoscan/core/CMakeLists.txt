@@ -14,6 +14,22 @@ option(HOLOSCAN_PYTHON_NANOBIND_SPLIT_MODE_PROTOTYPE
     "Build the core Python module against the external nanobind split-mode backend" OFF)
 mark_as_advanced(HOLOSCAN_PYTHON_NANOBIND_SPLIT_MODE_PROTOTYPE)
 
+# Source-private native control code is shared by the extension and its native contract tests.
+# It is linked into the extension, never installed as a separate public library.
+add_library(holoscan_python_session_control STATIC
+    session_reaper.cpp
+    session_registry.cpp
+    session_exit_observer.cpp
+    session_completion.cpp
+)
+target_link_libraries(holoscan_python_session_control PRIVATE holoscan::core)
+target_compile_features(holoscan_python_session_control PRIVATE cxx_std_20)
+set_target_properties(holoscan_python_session_control PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
 set(_HOLOSCAN_PYTHON_CORE_SOURCES
     _core.cpp
     binding_services.cpp
@@ -35,10 +51,12 @@ set(_HOLOSCAN_PYTHON_CORE_SOURCES
     py_object_payload.cpp
     python_path.cpp
     registry.cpp
+    readiness.cpp
+    resolved_defaults.cpp
+    resources.cpp
     sensor_io.cpp
     schema_value.cpp
     session.cpp
-    session_reaper.cpp
     temporal.cpp
     tensor.cpp
     tensor_authoring.cpp
@@ -51,14 +69,20 @@ file(RELATIVE_PATH HOLOSCAN_PYTHON_CORE_INSTALL_LIBDIR_RELATIVE_PATH
 
 function(_holoscan_configure_core_python_target target output_directory output_name)
     target_include_directories(${target} PRIVATE "${holoscan_SOURCE_DIR}/src")
+    if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
+        target_compile_definitions(${target} PRIVATE
+            HOLOSCAN_LOGGER_TEST_ACCESS HOLOSCAN_PYTHON_SESSION_TEST_ACCESS)
+    endif()
     target_link_libraries(${target}
         PRIVATE
+            holoscan_python_session_control
             holoscan::core
             holoscan::config_io
             holoscan::params
             holoscan::schema
             magic_enum::magic_enum
     )
+    target_include_directories(${target} PRIVATE "${holoscan_SOURCE_DIR}/src")
     set_target_properties(${target} PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${output_directory}"
         OUTPUT_NAME "${output_name}"

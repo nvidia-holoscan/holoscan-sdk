@@ -54,9 +54,19 @@ constexpr std::size_t kMaximumTemporaryAttempts = 128U;
 constexpr std::size_t kMaximumManifestTimestampCharacters =
     std::numeric_limits<std::int64_t>::digits10 + 2U;
 constexpr std::int64_t kNoInjectedReplaceFailure = -1;
-std::atomic<std::int64_t> replace_failure_countdown{kNoInjectedReplaceFailure};
-std::atomic<bool> filesystem_exception_pending{};
-std::atomic<bool> temporary_oversize_pending{};
+// Retain eager initialization and the existing atomic test-hook protocol.
+struct ArtifactFailureState {
+  std::atomic<std::int64_t> replace_failure_countdown{kNoInjectedReplaceFailure};
+  std::atomic<bool> filesystem_exception_pending{};
+  std::atomic<bool> temporary_oversize_pending{};
+
+  static ArtifactFailureState& instance() noexcept { return instance_; }
+
+ private:
+  static ArtifactFailureState instance_;
+};
+
+ArtifactFailureState ArtifactFailureState::instance_;
 
 struct PendingFile {
   std::filesystem::path destination;
@@ -691,7 +701,8 @@ class ArtifactDirectory {
       return make_unexpected(Error{ErrorCode::kFailure, "ARTIFACT_TEMPORARY_WRITE_FAILED"});
     }
     const bool injection_failed =
-        temporary_oversize_pending.exchange(false, std::memory_order_relaxed) &&
+        ArtifactFailureState::instance().temporary_oversize_pending.exchange(
+            false, std::memory_order_relaxed) &&
         !directory.append_sentinel(file.temporary);
     std::string verified;
     const BoundedReadResult verify_result =
@@ -713,10 +724,11 @@ class ArtifactDirectory {
     return {};
   }
   bool injected_failure = false;
-  std::int64_t remaining = replace_failure_countdown.load(std::memory_order_relaxed);
+  std::int64_t remaining =
+      ArtifactFailureState::instance().replace_failure_countdown.load(std::memory_order_relaxed);
   while (remaining >= 0) {
     const std::int64_t next = remaining == 0 ? kNoInjectedReplaceFailure : remaining - 1;
-    if (replace_failure_countdown.compare_exchange_weak(
+    if (ArtifactFailureState::instance().replace_failure_countdown.compare_exchange_weak(
             remaining, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
       injected_failure = remaining == 0;
       break;
@@ -808,16 +820,18 @@ void ArtifactEmitterTestAccess::fail_next_replace() noexcept {
 
 void ArtifactEmitterTestAccess::fail_replace_after_successes(
     std::uint32_t successful_replacements) noexcept {
-  replace_failure_countdown.store(static_cast<std::int64_t>(successful_replacements),
-                                  std::memory_order_relaxed);
+  ArtifactFailureState::instance().replace_failure_countdown.store(
+      static_cast<std::int64_t>(successful_replacements), std::memory_order_relaxed);
 }
 
 void ArtifactEmitterTestAccess::throw_next_filesystem_error() noexcept {
-  filesystem_exception_pending.store(true, std::memory_order_relaxed);
+  ArtifactFailureState::instance().filesystem_exception_pending.store(true,
+                                                                      std::memory_order_relaxed);
 }
 
 void ArtifactEmitterTestAccess::oversize_next_temporary() noexcept {
-  temporary_oversize_pending.store(true, std::memory_order_relaxed);
+  ArtifactFailureState::instance().temporary_oversize_pending.store(true,
+                                                                    std::memory_order_relaxed);
 }
 
 std::size_t ArtifactEmitterTestAccess::maximum_manifest_bytes() {
@@ -831,7 +845,8 @@ std::size_t ArtifactEmitterTestAccess::maximum_manifest_bytes() {
 }
 
 void ArtifactEmitterTestAccess::reset_temporary_injection() noexcept {
-  temporary_oversize_pending.store(false, std::memory_order_relaxed);
+  ArtifactFailureState::instance().temporary_oversize_pending.store(false,
+                                                                    std::memory_order_relaxed);
 }
 
 }  // namespace detail
@@ -840,7 +855,8 @@ namespace {
 
 expected<ArtifactEmitResult, Error> emit_artifacts_impl(const ExecutionPlan& plan,
                                                         const ArtifactEmitOptions& options) {
-  if (filesystem_exception_pending.exchange(false, std::memory_order_relaxed)) {
+  if (ArtifactFailureState::instance().filesystem_exception_pending.exchange(
+          false, std::memory_order_relaxed)) {
     throw std::filesystem::filesystem_error{"injected artifact filesystem failure",
                                             std::make_error_code(std::errc::io_error)};
   }

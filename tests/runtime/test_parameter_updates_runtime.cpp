@@ -17,13 +17,16 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
+#include <holoscan/core/expected_macros.hpp>
 #include <holoscan/core/parameter_control.hpp>
 
 #include "../common/allocation_counter.hpp"
@@ -81,7 +84,7 @@ using StartCallbackRelease =
 using StopCallbackRelease =
     ScopedCallbackRelease<&test::RuntimeParamProbeState::release_stop_callback>;
 
-// Synthetic port binding that emits exactly one kSpin event then sets the probe
+// Synthetic port binding that emits exactly one kCondition event then sets the probe
 // runtime clock 50 ns ahead of the start coordinate. Used by
 // DelayedDeadlinePortBindingFactory for PinnedDeadlineGenerationControlsTheInvocationGate.
 class DelayedDeadlinePortBinding final : public detail::PortBinding {
@@ -101,7 +104,8 @@ class DelayedDeadlinePortBinding final : public detail::PortBinding {
   [[nodiscard]] SourceId source() const noexcept override { return source_; }
 
   [[nodiscard]] expected<std::size_t, Error> drain(
-      std::span<detail::RuntimeEvent> destination) noexcept override {
+      std::span<detail::RuntimeEvent> destination,
+      detail::ReadinessErrorOrigin*) noexcept override {
     if (!pending_ || destination.empty()) {
       return 0U;
     }
@@ -147,7 +151,7 @@ class DelayedDeadlinePortBindingFactory final : public detail::RuntimePortBindin
   [[nodiscard]] expected<std::unique_ptr<detail::PortBinding>, Error> bind(
       const detail::RuntimePortBindingRequest& request,
       TimePoint start_coordinate) noexcept override {
-    if (request.kind != detail::RuntimeEventKind::kSpin || !request.source || request.port ||
+    if (request.kind != detail::RuntimeEventKind::kCondition || !request.source || request.port ||
         request.capacity == 0U || request.source_generation == 0U ||
         request.initial_source_sequence == std::numeric_limits<std::uint64_t>::max() ||
         !start_coordinate.valid() || start_coordinate.clock_id != request.reference_clock ||
@@ -169,6 +173,231 @@ class DelayedDeadlinePortBindingFactory final : public detail::RuntimePortBindin
 #endif
   }
 };
+
+// Retain callback-local submission outcomes and pinned generations for compute feedback assertions.
+// Representative test: ComputeFacadeCopiesBoundedFeedbackForFutureActivation.
+struct ComputeFeedbackProbe {
+  ParamFieldId field{};
+  std::uint32_t ingress_capacity{};
+  ParamSubmitResult empty;
+  ParamSubmitResult overflow;
+  ParamSubmitResult foreign_target;
+  ParamSubmitResult oversized_request;
+  OperatorInstanceId foreign_id{};
+  std::vector<ParamInlinePatch> oversized_patches;
+  std::binary_semaphore entered{0};
+  std::binary_semaphore proceed{0};
+  std::vector<ParamSubmitResult> submissions;
+  std::array<std::int32_t, 2U> before_values{};
+  std::array<std::int32_t, 2U> after_values{};
+  std::array<ParamGeneration, 2U> before_generations{};
+  std::array<ParamGeneration, 2U> after_generations{};
+  std::size_t submit_allocations{};
+  std::vector<std::int32_t> outputs;
+};
+
+// Ingress drains on this partition's owner between activations, so filling it inside one
+// compute callback establishes capacity rejection without racing another submitting thread.
+// Representative test: ComputeFacadeCopiesBoundedFeedbackForFutureActivation.
+class ComputeFeedbackSource final : public Operator<test::RuntimeProbeParams> {
+ public:
+  explicit ComputeFeedbackSource(std::shared_ptr<ComputeFeedbackProbe> probe)
+      : probe_(std::move(probe)) {}
+  void setup(OperatorSpec& spec) override {
+    spec.spin_source(spin_, "activation").capacity(1U);
+    spec.output(output, "output");
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnSpin{.event = spin_}).complete_after(ComputeCalls{.limit = 2U});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext& context) override {
+    if (calls_ >= probe_->before_values.size())
+      return make_unexpected(Error{ErrorCode::kFailure});
+    if (calls_ == 0U) {
+      probe_->entered.release();
+      if (!probe_->proceed.try_acquire_for(5s))
+        return make_unexpected(Error{ErrorCode::kTimeout, "compute feedback setup timed out"});
+    }
+    probe_->before_values[calls_] = context.params<test::RuntimeProbeParams>().value;
+    probe_->before_generations[calls_] = context.params_generation();
+    if (calls_ == 0U) {
+      const auto control = context.param_control();
+      probe_->empty = control.try_submit_from_compute({});
+      std::array patches{ParamInlinePatch{
+          .target = {.operator_instance = context.self(), .field = probe_->field},
+          .value = ParamValue::from(std::int32_t{42}),
+          .expected_generation = 0U,
+          .has_expected_generation = true,
+      }};
+      auto foreign = patches.front();
+      foreign.target.operator_instance.id = probe_->foreign_id;
+      probe_->foreign_target = control.try_submit_from_compute(std::span{&foreign, 1U});
+      std::fill(
+          probe_->oversized_patches.begin(), probe_->oversized_patches.end(), patches.front());
+      probe_->oversized_request = control.try_submit_from_compute(probe_->oversized_patches);
+      for (std::uint32_t index = 0U; index < probe_->submissions.size(); ++index) {
+        // Count only the facade; recording observations and output may allocate separately.
+        const test::ScopedAllocationCounter allocations;
+        probe_->submissions[index] = control.try_submit_from_compute(patches);
+        probe_->submit_allocations += allocations.count();
+      }
+      probe_->overflow = control.try_submit_from_compute(patches);
+      // Neither the span nor the caller's storage may be retained by bounded ingress.
+      patches.front().target = {};
+      patches.front().value = ParamValue::from(std::int32_t{-99});
+    }
+    probe_->after_values[calls_] = context.params<test::RuntimeProbeParams>().value;
+    probe_->after_generations[calls_] = context.params_generation();
+    ++calls_;
+    return output.emit(context.params<test::RuntimeProbeParams>().value * 2);
+  }
+  Output<std::int32_t> output{"output"};
+
+ private:
+  std::shared_ptr<ComputeFeedbackProbe> probe_;
+  SpinSource spin_;
+  std::size_t calls_{};
+};
+
+// Observe source values before and after a compute-originated update becomes effective.
+// Representative test: ComputeFacadeCopiesBoundedFeedbackForFutureActivation.
+class ComputeFeedbackSink final : public Operator<> {
+ public:
+  explicit ComputeFeedbackSink(std::shared_ptr<ComputeFeedbackProbe> probe)
+      : probe_(std::move(probe)) {}
+  void setup(OperatorSpec& spec) override { spec.input(input, "input").queue_depth(2U); }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    HOLOSCAN_TRY(auto value, input.receive());
+    probe_->outputs.push_back(value.data);
+    return {};
+  }
+  Input<std::int32_t> input{"input"};
+
+ private:
+  std::shared_ptr<ComputeFeedbackProbe> probe_;
+};
+
+// REQ: PARAM-019
+// Graph: [feedback partition] source --int32--> sink
+TEST(ParameterRuntimeIntegrationTest, ComputeFacadeCopiesBoundedFeedbackForFutureActivation) {
+  // Key setup: Fill bounded ingress from a real callback, then mutate its caller-owned patch
+  // storage.
+  for (const auto [updates_enabled, close_before_compute] :
+       std::array{std::pair{true, false}, std::pair{false, false}, std::pair{true, true}}) {
+    SCOPED_TRACE(updates_enabled);
+    SCOPED_TRACE(close_before_compute);
+    test::RuntimeProbeState::reset();
+    auto probe = std::make_shared<ComputeFeedbackProbe>();
+    Graph graph{"compute-feedback"};
+    auto source = graph.op<ComputeFeedbackSource>("source", probe);
+    auto sink = graph.op<ComputeFeedbackSink>("sink", probe);
+    graph.add_flow(source->output, sink->input, ConnectionOptions{.queue_depth = 2U});
+    graph.partition("feedback").add(source).add(sink);
+    graph.set_default_clock(graph.add_clock<test::RuntimeProbeClock>("clock"));
+    CompileOptions options;
+    if (updates_enabled)
+      options.parameters.runtime_updates = ParamRuntimeUpdatePolicy::kEnabledIfAdmitted;
+    options.deployment.bind_thread_placement("feedback",
+                                             ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+    const auto plan =
+        detail::RuntimeTestPlanAccess::enable_direct_count(compile(graph, options), 2U);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    probe->field = runtime_value_field(plan).field;
+    probe->ingress_capacity =
+        checked_value(plan.parameter_runtime_capacity()).compute_ingress_capacity;
+    probe->submissions.resize(updates_enabled ? probe->ingress_capacity : 1U);
+    const auto capacity = checked_value(plan.parameter_runtime_capacity());
+    probe->oversized_patches.resize(capacity.max_compute_patches_per_request + 1U);
+    probe->foreign_id = sink.id();
+    ASSERT_FALSE(probe->submissions.empty());
+
+    auto session = run_async(plan);
+    const bool entered = probe->entered.try_acquire_for(5s);
+    std::optional<ParamControlHandle> handle;
+    std::optional<ParamEventCursor> cursor;
+    if (entered && updates_enabled) {
+      auto opened = session.parameter_control(full_local_parameter_policy());
+      EXPECT_TRUE(opened);
+      if (opened) {
+        handle.emplace(std::move(*opened));
+        auto events = handle->open_event_cursor();
+        EXPECT_TRUE(events);
+        if (events)
+          cursor.emplace(std::move(*events));
+      }
+      if (close_before_compute)
+        EXPECT_TRUE(session.close_parameter_update_ingress());
+    }
+    probe->proceed.release();
+    session.wait();
+    ASSERT_TRUE(entered);
+    ASSERT_EQ(session.termination(), RunTermination::kCompleted);
+    EXPECT_EQ(probe->submit_allocations, 0U);
+    const bool accepted = updates_enabled && !close_before_compute;
+    const auto immediate = close_before_compute ? ParamUpdateStatus::kClosed
+                           : updates_enabled    ? ParamUpdateStatus::kSubmitted
+                                                : ParamUpdateStatus::kUpdatesDisabled;
+    for (const auto& submitted : probe->submissions) {
+      EXPECT_EQ(submitted.status, immediate);
+      EXPECT_EQ(submitted.state,
+                accepted ? ParamUpdateState::kSubmitted : ParamUpdateState::kRejected);
+      EXPECT_EQ(submitted.update_sequence, 0U);
+    }
+    EXPECT_EQ(probe->overflow.status, accepted ? ParamUpdateStatus::kQueueFull : immediate);
+    EXPECT_EQ(probe->overflow.update_sequence, 0U);
+    EXPECT_EQ(probe->overflow.state, ParamUpdateState::kRejected);
+    EXPECT_EQ(probe->empty.status, ParamUpdateStatus::kRejected);
+    EXPECT_EQ(probe->foreign_target.status, ParamUpdateStatus::kUnsupportedAtomicScope);
+    EXPECT_EQ(probe->foreign_target.state, ParamUpdateState::kRejected);
+    EXPECT_EQ(probe->foreign_target.update_sequence, 0U);
+    EXPECT_EQ(probe->oversized_request.status,
+              accepted ? ParamUpdateStatus::kOutOfBounds : immediate);
+    EXPECT_EQ(probe->oversized_request.state, ParamUpdateState::kRejected);
+    EXPECT_EQ(probe->oversized_request.update_sequence, 0U);
+    // Key assertion: Submission does not change the pinned generation inside the current callback.
+    EXPECT_EQ(probe->before_values, (std::array<std::int32_t, 2U>{7, accepted ? 42 : 7}));
+    EXPECT_EQ(probe->after_values, probe->before_values);
+    EXPECT_EQ(probe->before_generations, (std::array<ParamGeneration, 2U>{0U, accepted ? 1U : 0U}));
+    EXPECT_EQ(probe->after_generations, probe->before_generations);
+    EXPECT_EQ(probe->outputs, (std::vector<std::int32_t>{14, accepted ? 84 : 14}));
+    if (updates_enabled) {
+      ASSERT_TRUE(cursor);
+      // A cursor can prepend a gap marker when early Submitted/Accepted transitions wrap.
+      // Reserve one extra output entry so the final Observed transition is drained as well.
+      std::vector<ParamEvent> events(capacity.event_capacity + 1U);
+      auto drained = cursor->drain(events);
+      ASSERT_TRUE(drained);
+      events.resize(*drained);
+      const auto count = [&](ParamUpdateState state) {
+        return std::ranges::count_if(events, [&](const auto& event) {
+          return event.kind == ParamEventKind::kTransition && event.state == state;
+        });
+      };
+      EXPECT_EQ(count(ParamUpdateState::kPublished), accepted ? 1U : 0U);
+      EXPECT_EQ(count(ParamUpdateState::kObserved), accepted ? 1U : 0U);
+      EXPECT_EQ(count(ParamUpdateState::kRejected), accepted ? probe->ingress_capacity - 1U : 0U);
+      for (const auto& event : events) {
+        if (event.kind == ParamEventKind::kGap)
+          continue;
+        if (event.state == ParamUpdateState::kRejected) {
+          EXPECT_EQ(event.status, ParamUpdateStatus::kExpectedGenerationMismatch);
+          EXPECT_EQ(event.update_sequence, 0U);
+        } else if (event.state == ParamUpdateState::kPublished ||
+                   event.state == ParamUpdateState::kObserved) {
+          EXPECT_EQ(event.update_sequence, 1U);
+          EXPECT_EQ(event.target_generation, 1U);
+        }
+      }
+    }
+  }
+}
 
 // REQ: PARAM-017
 TEST(ParameterRuntimeIntegrationTest, GenerationZeroOnlyLegacyLifecycleUsesOperatorOwnedAggregate) {
@@ -230,7 +459,7 @@ TEST(ParameterRuntimeIntegrationTest, PinnedDeadlineGenerationControlsTheInvocat
   StartCallbackRelease release_start;
 
   // Graph: [deadline-parameterized]  (single op, driven by DelayedDeadlinePortBindingFactory)
-  //   The factory injects a kSpin event and advances the clock 50 ns, so a generation-1
+  //   The factory injects a kCondition event and advances the clock 50 ns, so a generation-1
   //   deadline update submitted before start() returns controls the scheduling gate.
   const ExecutionPlan compiled = test::make_runtime_deadline_param_test_plan();
   ASSERT_TRUE(compiled.ok()) << compiled.json();
@@ -1354,7 +1583,21 @@ TEST(ParameterRuntimeIntegrationTest,
   const ExecutionPlan plan = detail::RuntimeTestPlanAccess::enable_direct_once(raw_plan);
 
   RunSession session = run_async(plan);
-  ASSERT_TRUE(test::LifecycleParamProbeState::wait_until_compute_count(1U));
+  ScopedCallbackRelease<&test::LifecycleParamProbeState::release_first_callback> callback_release;
+  // Key setup: both owners must observe their old generation before a successful restart can
+  // discard uncomputed frozen work. The held first callback keeps both updates in one union.
+  ASSERT_TRUE(test::LifecycleParamProbeState::wait_until_compute_count(2U));
+  const auto initial_compute = test::LifecycleParamProbeState::compute_snapshot();
+  ASSERT_EQ(initial_compute.size(), 2U);
+  std::array<bool, 2U> initial_owners{};
+  for (const auto& observation : initial_compute) {
+    ASSERT_GE(observation.operator_identity, 1);
+    ASSERT_LE(observation.operator_identity, 2);
+    EXPECT_EQ(observation.value, 7);
+    EXPECT_EQ(observation.generation, 0U);
+    initial_owners[static_cast<std::size_t>(observation.operator_identity - 1)] = true;
+  }
+  ASSERT_TRUE(std::ranges::all_of(initial_owners, [](bool value) { return value; }));
   auto control_result = session.parameter_control(full_local_parameter_policy());
   ASSERT_TRUE(control_result);
   ParamControlHandle control = std::move(*control_result);
@@ -1382,7 +1625,7 @@ TEST(ParameterRuntimeIntegrationTest,
     accepted[index] = control.submit(patch);
     ASSERT_TRUE(accepted[index].committed);
   }
-  test::LifecycleParamProbeState::release_first_callback();
+  callback_release.release();
   session.wait();
   EXPECT_EQ(session.termination(), RunTermination::kCompleted);
   std::array<ParamUpdateResult, 2> terminal{};

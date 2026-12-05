@@ -18,8 +18,6 @@
 #include <thread>
 #include <utility>
 
-#include <unistd.h>
-
 #include <cuda_runtime_api.h>
 
 #include <holoscan/channel/channel.hpp>
@@ -62,15 +60,8 @@ using CustomControlPayload =
 using holoscan::channel_test::read_exact;
 using holoscan::channel_test::write_exact;
 
-[[nodiscard]] int env_fd(const char* const name) {
-  const char* const value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') {
-    return -1;
-  }
-  const std::string_view text(value);
-  int fd = -1;
-  const auto result = std::from_chars(text.begin(), text.end(), fd);
-  return result.ec == std::errc() && result.ptr == text.end() && fd >= 0 ? fd : -1;
+[[nodiscard]] holoscan::channel_test::PipeHandle env_fd(const char* const name) {
+  return holoscan::test::subprocess::pipe_from_environment(name);
 }
 
 [[nodiscard]] std::uint32_t env_u32(const char* const name, const std::uint32_t fallback) {
@@ -94,20 +85,22 @@ using holoscan::channel_test::write_exact;
   return value == nullptr ? std::string{} : std::string{value};
 }
 
-[[nodiscard]] int finish(const int result_fd, const std::uint8_t code) {
+[[nodiscard]] int finish(const holoscan::channel_test::PipeHandle result_fd,
+                         const std::uint8_t code) {
   static_cast<void>(write_exact(result_fd, &code, sizeof(code)));
-  ::close(result_fd);
+  holoscan::test::subprocess::close_pipe(result_fd);
   return code == 0U ? 0 : 1;
 }
 
-[[nodiscard]] bool wait_for_start(const int start_fd) {
+[[nodiscard]] bool wait_for_start(const holoscan::channel_test::PipeHandle start_fd) {
   std::uint8_t start_code = 0U;
   const bool started = read_exact(start_fd, &start_code, sizeof(start_code)) && start_code == 1U;
-  ::close(start_fd);
+  holoscan::test::subprocess::close_pipe(start_fd);
   return started;
 }
 
-[[nodiscard]] int run_string_child(const int result_fd, const int start_fd,
+[[nodiscard]] int run_string_child(const holoscan::channel_test::PipeHandle result_fd,
+                                   const holoscan::channel_test::PipeHandle start_fd,
                                    const std::string& channel_name) {
   if (!wait_for_start(start_fd)) {
     return finish(result_fd, 9U);
@@ -159,7 +152,8 @@ using holoscan::channel_test::write_exact;
   return finish(result_fd, 25U);
 }
 
-[[nodiscard]] int run_custom_child(const int result_fd, const int start_fd,
+[[nodiscard]] int run_custom_child(const holoscan::channel_test::PipeHandle result_fd,
+                                   const holoscan::channel_test::PipeHandle start_fd,
                                    const std::string& channel_name) {
   if (!wait_for_start(start_fd)) {
     return finish(result_fd, 9U);
@@ -211,7 +205,8 @@ using holoscan::channel_test::write_exact;
   return finish(result_fd, 55U);
 }
 
-[[nodiscard]] int run_owning_string_child(const int result_fd, const int start_fd,
+[[nodiscard]] int run_owning_string_child(const holoscan::channel_test::PipeHandle result_fd,
+                                          const holoscan::channel_test::PipeHandle start_fd,
                                           const std::string& endpoint_name) {
   if (!wait_for_start(start_fd)) {
     return finish(result_fd, 9U);
@@ -290,7 +285,8 @@ using holoscan::channel_test::write_exact;
   return finish(result_fd, 49U);
 }
 
-[[nodiscard]] int run_descriptor_child(const int result_fd, const int start_fd,
+[[nodiscard]] int run_descriptor_child(const holoscan::channel_test::PipeHandle result_fd,
+                                       const holoscan::channel_test::PipeHandle start_fd,
                                        const std::string& channel_name) {
   if (!wait_for_start(start_fd)) {
     return finish(result_fd, 9U);
@@ -345,7 +341,8 @@ using holoscan::channel_test::write_exact;
   return finish(result_fd, 36U);
 }
 
-[[nodiscard]] int run_image_child(const int result_fd, const int start_fd,
+[[nodiscard]] int run_image_child(const holoscan::channel_test::PipeHandle result_fd,
+                                  const holoscan::channel_test::PipeHandle start_fd,
                                   const std::string& channel_name,
                                   const std::uint64_t expected_bytes,
                                   const std::uint32_t expected_seed) {
@@ -421,15 +418,16 @@ using holoscan::channel_test::write_exact;
 }  // namespace
 
 int main() {
-  const int result_fd = env_fd("HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD");
-  const int start_fd = env_fd("HOLOSCAN_CHANNEL_SCHEMA_START_FD");
+  const holoscan::channel_test::PipeHandle result_fd = env_fd("HOLOSCAN_CHANNEL_SCHEMA_RESULT_FD");
+  const holoscan::channel_test::PipeHandle start_fd = env_fd("HOLOSCAN_CHANNEL_SCHEMA_START_FD");
   const std::string channel_name = env_string("HOLOSCAN_CHANNEL_SCHEMA_NAME");
   const std::string mode = env_string("HOLOSCAN_CHANNEL_SCHEMA_MODE");
   const std::uint64_t expected_bytes =
       env_u64("HOLOSCAN_CHANNEL_SCHEMA_EXPECTED_BYTES", /*fallback=*/0U);
   const std::uint32_t expected_seed =
       env_u32("HOLOSCAN_CHANNEL_SCHEMA_EXPECTED_SEED", /*fallback=*/0U);
-  if (result_fd < 0 || start_fd < 0 || channel_name.empty() || mode.empty()) {
+  if (!holoscan::test::subprocess::valid_pipe(result_fd) ||
+      !holoscan::test::subprocess::valid_pipe(start_fd) || channel_name.empty() || mode.empty()) {
     return 1;
   }
   if (mode == "string") {

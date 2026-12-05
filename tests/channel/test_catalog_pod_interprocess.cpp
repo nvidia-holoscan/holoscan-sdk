@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <csignal>
 
@@ -107,26 +109,13 @@ TEST(CatalogPodBoundaryTest, IndependentCatalogClientDecodesCustomPodAcrossProce
   auto catalog = make_import_catalog(endpoint_name);
   ASSERT_TRUE(catalog) << holoscan::runtime_error_message(catalog.error());
 
-  std::array<int, 2> result_pipe{};
-  std::array<int, 2> start_pipe{};
-  ASSERT_EQ(::pipe(result_pipe.data()), 0);
-  ASSERT_EQ(::pipe(start_pipe.data()), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    ::close(result_pipe[0]);
-    ::close(start_pipe[1]);
-    const std::string result_fd = std::to_string(result_pipe[1]);
-    const std::string start_fd = std::to_string(start_pipe[0]);
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_RESULT_FD", result_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_START_FD", start_fd.c_str(), 1));
-    static_cast<void>(::setenv("HOLOSCAN_CHANNEL_ENDPOINT_NAME", endpoint_name.c_str(), 1));
-    ::execl(child_exe, "channel_catalog_pod_interprocess_child", static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  ::close(result_pipe[1]);
-  ::close(start_pipe[0]);
-  ChildProcessCleanup child_cleanup{child, result_pipe[0], start_pipe[1]};
+  auto child_cleanup =
+      ChildProcessCleanup::spawn(child_exe,
+                                 {{"HOLOSCAN_CHANNEL_ENDPOINT_NAME", endpoint_name}},
+                                 "HOLOSCAN_CHANNEL_RESULT_FD",
+                                 "HOLOSCAN_CHANNEL_START_FD");
+  ASSERT_TRUE(child_cleanup) << "child launch failed, OS error " << child_cleanup.error();
+  const auto child = child_cleanup.child();
 
   auto runtime = holoscan::ChannelRuntime::create();
   ASSERT_TRUE(runtime) << holoscan::runtime_error_message(runtime.error());
@@ -141,10 +130,10 @@ TEST(CatalogPodBoundaryTest, IndependentCatalogClientDecodesCustomPodAcrossProce
   std::uint8_t ready_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &ready_code, sizeof(ready_code)));
   if (ready_code != 1U) {
-    int status = 0;
+    holoscan::channel_test::ProcessStatus status{};
     ASSERT_EQ(child_cleanup.wait(&status), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    FAIL() << "catalog child failed before subscriber-ready handshake; exit=" << WEXITSTATUS(status)
+    ASSERT_TRUE(status.exited);
+    FAIL() << "catalog child failed before subscriber-ready handshake; exit=" << status.exit_code
            << " validation code " << static_cast<unsigned>(ready_code);
   }
 
@@ -163,10 +152,10 @@ TEST(CatalogPodBoundaryTest, IndependentCatalogClientDecodesCustomPodAcrossProce
   std::uint8_t child_code = 0xffU;
   ASSERT_TRUE(read_exact(child_cleanup.result_fd(), &child_code, sizeof(child_code)));
   child_cleanup.close_result();
-  int status = 0;
+  holoscan::channel_test::ProcessStatus status{};
   ASSERT_EQ(child_cleanup.wait(&status), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_TRUE(status.exited);
+  EXPECT_EQ(status.exit_code, 0);
   // Key assertion: child_code==0 and exit status==0 confirm the child decoded the
   //   custom POD sample with correct field values and sample metadata.
   EXPECT_EQ(child_code, 0U) << "child validation stage/error code "

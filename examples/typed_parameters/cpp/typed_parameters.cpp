@@ -153,7 +153,7 @@ class Detector final : public holoscan::Operator<DetectorParams> {
     spec.input(scores, "scores").queue_depth(8U);
   }
 
-  // contract() is omitted: a one-input operator defaults to OnAnyInput{}.
+  // contract() is omitted: a one-input operator defaults to OnEach for its connected input.
 
   [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
       holoscan::ExecutionContext& context) override {

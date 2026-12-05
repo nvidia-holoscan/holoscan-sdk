@@ -27,6 +27,7 @@
 #include <holoscan/channel/pod_type.hpp>
 #include <holoscan/core/activation.hpp>
 #include <holoscan/core/domain/tensor.hpp>
+#include <holoscan/core/emit_attempt.hpp>
 #include <holoscan/core/errors.hpp>
 #include <holoscan/core/expected.hpp>
 #include <holoscan/core/payload_kind.hpp>
@@ -178,6 +179,8 @@ struct OutputBindingOps {
   expected<void, Error> (*emit_ref)(void*, const T&, EmitOptions) noexcept;
   expected<LoanAllocation<T>, Error> (*allocate)(void*) noexcept;
   expected<void, Error> (*emit_loan)(void*, void*, EmitOptions) noexcept;
+  expected<EmitAttempt, Error> (*try_emit_value)(void*, const T&, EmitOptions) noexcept {};
+  expected<EmitAttempt, Error> (*try_emit_sample)(void*, const Sample<T>&) noexcept {};
 };
 
 template <PublishedPayload T>
@@ -239,6 +242,8 @@ struct RuntimeOutputBindingOps {
                                                    EmitOptions) noexcept;
   expected<RuntimeLoanAllocation, Error> (*allocate)(void*) noexcept;
   expected<void, Error> (*emit_loan)(void*, RuntimeLoanBinding*, EmitOptions) noexcept;
+  expected<EmitAttempt, Error> (*try_emit_value)(void*, const void*, EmitOptions) noexcept {};
+  expected<EmitAttempt, Error> (*try_emit_sample)(void*, const void*) noexcept {};
 };
 
 /// @brief Bind one stable replay declaration to session-owned publication state.
@@ -308,6 +313,9 @@ struct RuntimePortTypeOps {
   std::uint32_t descriptor_tensor_static_count{};
   /// Check generated prepared-metadata field bounds before reserving Tensor transport capacity.
   bool (*descriptor_metadata_fits)(const void*) noexcept {};
+  /// Read one constrained enum field of a descriptor-backed schema value by FlatBuffers field id;
+  /// returns false when the schema has no such field.
+  bool (*schema_enum_field_value)(const void*, std::uint16_t, std::int64_t*) noexcept {};
   /// Encode one native payload into caller-provided canonical storage, or null when unnecessary.
   expected<std::size_t, Error> (*encode_payload)(const void*, std::span<std::byte>) noexcept {};
   /// Construct one `Sample<T>` in caller-provided storage from canonical payload bytes.
@@ -1083,6 +1091,48 @@ class Output : public OutputBase {
   /// @brief Destroy this stable output declaration after all runtime bindings have retired.
   ~Output() override = default;
 
+  /// @brief Try one cooperative publication without waiting for data or storage capacity.
+  /// @param value Caller-owned value read synchronously and never moved from by this operation.
+  /// @param options Optional semantic metadata.
+  /// @return Accepted publication, a proven unaccepted blocked attempt, or a typed error.
+  /// @retval ErrorCode::kInvalidArgument The active callback lacks continuation work authority;
+  /// the diagnostic token is `RUNTIME_CONTINUATION_NOT_ACTIVE`. Declare
+  /// `Contract::allow_continuation()` and call only during its active compute callback.
+  /// @retval ErrorCode::kNotSupported The route or controlled-clock operator-test mode does not
+  /// support cooperative publication; `RUNTIME_TRY_EMIT_UNSUPPORTED` names the cause and remedy.
+  /// @note An opted-in live work turn and a supported process-local blocking direct route are
+  /// required. No reservation survives this call. Internal synchronization is not lock-free.
+  /// On block, retain the value and register the matching token before returning. Retaining an
+  /// owning Tensor does not permit changing backing still used by receivers. Partial publication
+  /// poisons further publication and successful work retirement even when its error is ignored.
+  [[nodiscard]] expected<EmitAttempt, Error> try_emit(const T& value,
+                                                      EmitOptions options = {}) noexcept {
+    if (binding_.state == nullptr || binding_.ops == nullptr)
+      return make_unexpected(Error{ErrorCode::kNotReady});
+    if (binding_.ops->try_emit_value == nullptr)
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    return binding_.ops->try_emit_value(binding_.state, value, options);
+  }
+
+  /// @brief Try forwarding an owning sample without consuming its payload or semantic metadata.
+  /// @param sample Caller-owned sample, unchanged on every outcome.
+  /// @return Accepted publication, a matching blocked condition, or a typed error.
+  /// @retval ErrorCode::kInvalidArgument No active continuation work turn is bound; the diagnostic
+  /// token is `RUNTIME_CONTINUATION_NOT_ACTIVE`, as for the value overload.
+  /// @retval ErrorCode::kNotSupported The route or controlled-clock operator-test mode does not
+  /// support cooperative publication. Use ordinary emit in controlled-clock tests.
+  /// @note Call only from the active compute callback of an operator that declares
+  /// `Contract::allow_continuation()`. Diagnostic allocation failure preserves the typed code.
+  /// Framework-owned publication fields are assigned only after complete reservation.
+  /// A partial or indeterminate error is terminal and never permits retrying this sample.
+  [[nodiscard]] expected<EmitAttempt, Error> try_emit(const Sample<T>& sample) noexcept {
+    if (binding_.state == nullptr || binding_.ops == nullptr)
+      return make_unexpected(Error{ErrorCode::kNotReady});
+    if (binding_.ops->try_emit_sample == nullptr)
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    return binding_.ops->try_emit_sample(binding_.state, sample);
+  }
+
   /// @brief Publish one owning logical value with optional semantic metadata.
   /// @param value Value moved into Runtime ownership on every outcome. A retryable publication
   /// error preserves logical publication authority but does not restore this by-value argument;
@@ -1468,6 +1518,50 @@ class Output<Tensor> : public OutputBase {
     return tensor_binding.ops->emit_loan(tensor_binding.state, std::move(loan), nullptr, options);
   }
 
+  /// @brief Try one cooperative publication without waiting for data or storage capacity.
+  /// @param value Caller-owned value read synchronously and never moved from by this operation.
+  /// @param options Optional semantic metadata.
+  /// @return Accepted publication, a proven unaccepted blocked attempt, or a typed error.
+  /// @retval ErrorCode::kInvalidArgument The active callback lacks continuation work authority;
+  /// the diagnostic token is `RUNTIME_CONTINUATION_NOT_ACTIVE`. Declare
+  /// `Contract::allow_continuation()` and call only during its active compute callback.
+  /// @retval ErrorCode::kNotSupported The route or controlled-clock operator-test mode does not
+  /// support cooperative publication; `RUNTIME_TRY_EMIT_UNSUPPORTED` names the cause and remedy.
+  /// @note An opted-in live work turn and a supported process-local blocking direct route are
+  /// required. No reservation survives this call. Internal synchronization is not lock-free.
+  /// On block, retain the value and register the matching token before returning. Retaining an
+  /// owning Tensor does not permit changing backing still used by receivers. Partial publication
+  /// poisons further publication and successful work retirement even when its error is ignored.
+  /// CUDA and CUDA-managed values require an existing readiness contract. Missing readiness
+  /// rejects before reservation; this call never mutates shared readiness metadata.
+  [[nodiscard]] expected<EmitAttempt, Error> try_emit(const Tensor& value,
+                                                      EmitOptions options = {}) noexcept {
+    if (binding_.state == nullptr || binding_.ops == nullptr)
+      return make_unexpected(Error{ErrorCode::kNotReady});
+    if (binding_.ops->try_emit_value == nullptr)
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    return binding_.ops->try_emit_value(binding_.state, value, options);
+  }
+
+  /// @brief Try forwarding an owning sample without consuming its payload or semantic metadata.
+  /// @param sample Caller-owned sample, unchanged on every outcome.
+  /// @return Accepted publication, a matching blocked condition, or a typed error.
+  /// @retval ErrorCode::kInvalidArgument No active continuation work turn is bound; the diagnostic
+  /// token is `RUNTIME_CONTINUATION_NOT_ACTIVE`, as for the value overload.
+  /// @retval ErrorCode::kNotSupported The route or controlled-clock operator-test mode does not
+  /// support cooperative publication. Use ordinary emit in controlled-clock tests.
+  /// @note Call only from the active compute callback of an operator that declares
+  /// `Contract::allow_continuation()`. Diagnostic allocation failure preserves the typed code.
+  /// Framework-owned publication fields are assigned only after complete reservation.
+  /// A partial or indeterminate error is terminal and never permits retrying this sample.
+  [[nodiscard]] expected<EmitAttempt, Error> try_emit(const Sample<Tensor>& sample) noexcept {
+    if (binding_.state == nullptr || binding_.ops == nullptr)
+      return make_unexpected(Error{ErrorCode::kNotReady});
+    if (binding_.ops->try_emit_sample == nullptr)
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    return binding_.ops->try_emit_sample(binding_.state, sample);
+  }
+
   /// @brief Publish an existing owning Tensor value.
   /// @param value Tensor moved into Runtime ownership on every outcome. A retryable publication
   /// error preserves logical publication authority but does not restore this by-value argument;
@@ -1673,6 +1767,32 @@ class RuntimePortBindingAccess {
   }
 
   template <PublishedPayload T>
+  [[nodiscard]] static expected<LoanAllocation<T>, Error> allocate_output_loan(
+      void* state) noexcept {
+    auto& binding = *static_cast<RuntimeOutputBinding*>(state);
+    if (binding.ops == nullptr || binding.ops->allocate == nullptr) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+    auto allocation = binding.ops->allocate(binding.state);
+    if (!allocation) {
+      return make_unexpected(std::move(allocation).error());
+    }
+    if (allocation->value == nullptr || allocation->loan == nullptr ||
+        allocation->loan->state == nullptr || allocation->loan->cancel == nullptr) {
+      if (allocation->loan != nullptr && allocation->loan->state != nullptr &&
+          allocation->loan->cancel != nullptr) {
+        allocation->loan->cancel(allocation->loan->state);
+      }
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+    return LoanAllocation<T>{
+        .value = static_cast<T*>(allocation->value),
+        .state = allocation->loan,
+        .ops = &RuntimePortBindingAccess::loan_ops<T>(),
+    };
+  }
+
+  template <PublishedPayload T>
   [[nodiscard]] static const OutputBindingOps<T>& output_ops() noexcept {
     static const OutputBindingOps<T> ops{
         .emit_sample =
@@ -1690,29 +1810,7 @@ class RuntimePortBindingAccess {
             return make_unexpected(Error{ErrorCode::kNotSupported});
           return binding.ops->emit_ref(binding.state, &value, options);
         },
-        .allocate = [](void* state) noexcept -> expected<LoanAllocation<T>, Error> {
-          auto& binding = *static_cast<RuntimeOutputBinding*>(state);
-          if (binding.ops == nullptr || binding.ops->allocate == nullptr) {
-            return make_unexpected(Error{ErrorCode::kFailure});
-          }
-          auto allocation = binding.ops->allocate(binding.state);
-          if (!allocation) {
-            return make_unexpected(std::move(allocation).error());
-          }
-          if (allocation->value == nullptr || allocation->loan == nullptr ||
-              allocation->loan->state == nullptr || allocation->loan->cancel == nullptr) {
-            if (allocation->loan != nullptr && allocation->loan->state != nullptr &&
-                allocation->loan->cancel != nullptr) {
-              allocation->loan->cancel(allocation->loan->state);
-            }
-            return make_unexpected(Error{ErrorCode::kFailure});
-          }
-          return LoanAllocation<T>{
-              .value = static_cast<T*>(allocation->value),
-              .state = allocation->loan,
-              .ops = &RuntimePortBindingAccess::loan_ops<T>(),
-          };
-        },
+        .allocate = &RuntimePortBindingAccess::allocate_output_loan<T>,
         .emit_loan =
             [](void* state, void* loan_state, EmitOptions options) noexcept {
               auto& binding = *static_cast<RuntimeOutputBinding*>(state);
@@ -1723,6 +1821,21 @@ class RuntimePortBindingAccess {
               return binding.ops->emit_loan(
                   binding.state, static_cast<RuntimeLoanBinding*>(loan_state), options);
             },
+        .try_emit_value = [](void* state,
+                             const T& value,
+                             EmitOptions options) noexcept -> expected<EmitAttempt, Error> {
+          auto& binding = *static_cast<RuntimeOutputBinding*>(state);
+          if (binding.ops == nullptr || binding.ops->try_emit_value == nullptr)
+            return make_unexpected(Error{ErrorCode::kNotSupported});
+          return binding.ops->try_emit_value(binding.state, &value, options);
+        },
+        .try_emit_sample = [](void* state,
+                              const Sample<T>& sample) noexcept -> expected<EmitAttempt, Error> {
+          auto& binding = *static_cast<RuntimeOutputBinding*>(state);
+          if (binding.ops == nullptr || binding.ops->try_emit_sample == nullptr)
+            return make_unexpected(Error{ErrorCode::kNotSupported});
+          return binding.ops->try_emit_sample(binding.state, &sample);
+        },
     };
     return ops;
   }
@@ -1755,7 +1868,9 @@ template <PublishedPayload T>
       "a descriptor-backed Tensor schema must provide a runtime_port_type_ops<T>() specialization");
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   static const RuntimePortTypeOps ops = [] {
-    constexpr std::size_t kWireCapacity = [] {
+    // Static storage keeps this out of the enclosing lambda's capture set. The nested operation
+    // lambdas below read it while still converting to the plain function pointers `ops` stores.
+    static constexpr std::size_t kWireCapacity = [] {
       if constexpr (kRuntimeGeneratedSchemaPayload<T>) {
         return generated_schema_max_serialized_size_v<T>;
       } else if constexpr (kRuntimeInlinePodPayload<T>) {
@@ -1793,6 +1908,15 @@ template <PublishedPayload T>
     };
     if constexpr (kRuntimeInlinePodPayload<T> || kRuntimeGeneratedSchemaPayload<T>) {
       if constexpr (kRuntimeGeneratedSchemaPayload<T>) {
+        if constexpr (requires(const T& payload, std::uint16_t field, std::int64_t* value) {
+                        GeneratedSchemaNativeTraits<T>::enum_field_value(payload, field, value);
+                      }) {
+          result.schema_enum_field_value =
+              [](const void* payload, std::uint16_t field, std::int64_t* value) noexcept {
+                return payload != nullptr && GeneratedSchemaNativeTraits<T>::enum_field_value(
+                                                 *static_cast<const T*>(payload), field, value);
+              };
+        }
         result.encode_payload = [](const void* payload, std::span<std::byte> destination) noexcept
             -> expected<std::size_t, Error> {
           if (payload == nullptr || destination.size() < kWireCapacity) {

@@ -7,11 +7,14 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <holoscan/core/condition.hpp>
+#include <holoscan/core/readiness_source.hpp>
 #include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -22,9 +25,11 @@
 
 #include "../support/optional_assertions.hpp"
 #include "compile_test_graph.hpp"
+#include "compiler/compile_internal.hpp"
 #include "compiler/cuda_graph_region_lowering.hpp"
 #include "compiler/execution_plan_state.hpp"
 #include "compiler/plan_artifact_serialization.hpp"
+#include "compiler/runtime_package_capabilities.hpp"
 #include "core/canonical_text_encoding.hpp"
 
 namespace holoscan {
@@ -49,11 +54,13 @@ enum class CaptureTrigger : std::uint8_t {
   kNotified,
   kDoorbell,
   kSpin,
+  kCondition,
   kClockWithMaxStartDelay,
   kEachSideInput,
   kAnyInputWithSelector,
   kEachWithSelector,
   kEachWithMaxStartDelay,
+  kEachWithContinuation,
 };
 
 class CaptureTensorOperator final : public Operator<> {
@@ -69,7 +76,11 @@ class CaptureTensorOperator final : public Operator<> {
     spec.readable_source(readable, "readable");
     spec.notification_source(notified, "notified").capacity(1).sender_reference_capacity(1);
     spec.doorbell_source(doorbell, "doorbell").capacity(1);
-    spec.spin_source(spin, "spin");
+    spec.spin_source(legacy_spin, "legacy-spin");
+    spin = holoscan::condition(
+        "spin",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.cuda_graph_capture_eligible(eligible_);
   }
 
@@ -94,7 +105,11 @@ class CaptureTensorOperator final : public Operator<> {
         result.trigger(OnDoorbell{doorbell});
         break;
       case CaptureTrigger::kSpin:
-        result.trigger(OnSpin{spin});
+        result.trigger(OnSpin{legacy_spin});
+        break;
+      case CaptureTrigger::kCondition:
+        result.trigger(
+            OnCondition{spin, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
         break;
       case CaptureTrigger::kClockWithMaxStartDelay:
         result.trigger(OnClock{.period = 1ms})
@@ -109,6 +124,9 @@ class CaptureTensorOperator final : public Operator<> {
         break;
       case CaptureTrigger::kEachWithSelector:
         result.trigger(OnEach{input}).input(input, Exact{});
+        break;
+      case CaptureTrigger::kEachWithContinuation:
+        result.trigger(OnEach{input}).allow_continuation();
         break;
       case CaptureTrigger::kEachWithMaxStartDelay:
         result.trigger(OnEach{input}).max_start_delay(1ms).on_violation(OnViolation::kFailRun);
@@ -125,7 +143,10 @@ class CaptureTensorOperator final : public Operator<> {
   ReadableSource readable;
   NotificationSource notified;
   DoorbellSource doorbell;
-  SpinSource spin;
+  SpinSource legacy_spin;
+  holoscan::ConditionBinding spin;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 
  private:
   CaptureTrigger trigger_;
@@ -160,6 +181,28 @@ class CaptureScalarOperator final : public Operator<> {
   CaptureTrigger trigger_;
 };
 
+// A zero-input notification source without completion isolates continuation artifact admission.
+// Representative test: CUDAGraphRegionLowering.RejectsUnseededContinuationInCapturedArtifact.
+class CaptureNotificationSource final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.output(output, "output");
+    spec.notification_source(notified, "notified").capacity(1).sender_reference_capacity(1);
+    spec.cuda_graph_capture_eligible();
+  }
+
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnNotified{notified});
+    return result;
+  }
+
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+
+  Output<Tensor> output;
+  NotificationSource notified;
+};
+
 class CaptureCompletionSourceOperator final : public Operator<> {
  public:
   explicit CaptureCompletionSourceOperator(CaptureTrigger trigger, std::uint64_t limit = 3U)
@@ -170,7 +213,11 @@ class CaptureCompletionSourceOperator final : public Operator<> {
     spec.readable_source(readable, "readable");
     spec.notification_source(notified, "notified").capacity(1).sender_reference_capacity(1);
     spec.doorbell_source(doorbell, "doorbell").capacity(1);
-    spec.spin_source(spin, "spin");
+    spec.spin_source(legacy_spin, "legacy-spin");
+    spin = holoscan::condition(
+        "spin",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.cuda_graph_capture_eligible();
   }
 
@@ -190,7 +237,11 @@ class CaptureCompletionSourceOperator final : public Operator<> {
         result.trigger(OnDoorbell{doorbell});
         break;
       case CaptureTrigger::kSpin:
-        result.trigger(OnSpin{spin});
+        result.trigger(OnSpin{legacy_spin});
+        break;
+      case CaptureTrigger::kCondition:
+        result.trigger(
+            OnCondition{spin, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
         break;
       default:
         break;
@@ -205,7 +256,10 @@ class CaptureCompletionSourceOperator final : public Operator<> {
   ReadableSource readable;
   NotificationSource notified;
   DoorbellSource doorbell;
-  SpinSource spin;
+  SpinSource legacy_spin;
+  holoscan::ConditionBinding spin;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 
  private:
   CaptureTrigger trigger_;
@@ -274,7 +328,7 @@ class EmbeddedCaptureRegionGraph final : public Graph {
   void compose() override {
     const ClockKey clock = add_clock<ManualClock>("default", std::int64_t{0});
     set_default_clock(clock);
-    auto captured = op<CaptureTensorOperator>("captured", CaptureTrigger::kSpin);
+    auto captured = op<CaptureTensorOperator>("captured", CaptureTrigger::kCondition);
     region("nested-capture").add(captured).constrain(RegionConstraint::cuda_graph());
   }
 };
@@ -374,6 +428,7 @@ void expect_rejection_actual_contains(const ExecutionPlan& plan, std::string_vie
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 // REQ: COMPILE-079
 TEST(CUDAGraphRegionLowering, ProducesSourceToSinkCapturePlanForLinearTensorChain) {
   Graph graph{"linear-capture"};
@@ -397,11 +452,12 @@ TEST(CUDAGraphRegionLowering, ProducesSourceToSinkCapturePlanForLinearTensorChai
   EXPECT_FALSE(capture_plan.egress.has_value());
   EXPECT_EQ(capture_plan.contracts.at(0).trigger, TemporalRecordTriggerKind::kClock);
   EXPECT_EQ(capture_plan.contracts.at(1).trigger, TemporalRecordTriggerKind::kEach);
-  EXPECT_EQ(capture_plan.contracts.at(2).trigger, TemporalRecordTriggerKind::kAnyInput);
+  EXPECT_EQ(capture_plan.contracts.at(2).trigger, TemporalRecordTriggerKind::kEach);
   EXPECT_TRUE(capture_plan.contracts.at(2).synthesized_default);
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 // REQ: COMPILE-079
 TEST(CUDAGraphRegionLowering, PreservesOneTensorIngressAndEgress) {
   Graph graph{"capture-boundary"};
@@ -424,11 +480,12 @@ TEST(CUDAGraphRegionLowering, PreservesOneTensorIngressAndEgress) {
   HOLOSCAN_ASSERT_HAS_VALUE(egress);
   EXPECT_EQ(vertex_name(plan, ingress->source), "producer");
   EXPECT_EQ(vertex_name(plan, egress->target), "consumer");
-  EXPECT_EQ(capture_plan.contracts.front().trigger, TemporalRecordTriggerKind::kAnyInput);
+  EXPECT_EQ(capture_plan.contracts.front().trigger, TemporalRecordTriggerKind::kEach);
   EXPECT_TRUE(capture_plan.contracts.front().synthesized_default);
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 // REQ: COMPILE-079
 TEST(CUDAGraphRegionLowering, AcceptsIngressOnlyAndEgressOnlyTensorBoundaries) {
   const auto make_plan = [](bool ingress) {
@@ -521,6 +578,7 @@ struct IndependentTriggerCase {
 class CUDAGraphIndependentTriggerTest : public testing::TestWithParam<IndependentTriggerCase> {};
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST_P(CUDAGraphIndependentTriggerTest, AcceptsSupportedSourceTrigger) {
   Graph graph{"independent-source"};
   add_default_clock(graph);
@@ -540,20 +598,25 @@ INSTANTIATE_TEST_SUITE_P(
         IndependentTriggerCase{CaptureTrigger::kReadable, TemporalRecordTriggerKind::kReadable},
         IndependentTriggerCase{CaptureTrigger::kNotified, TemporalRecordTriggerKind::kNotified},
         IndependentTriggerCase{CaptureTrigger::kDoorbell, TemporalRecordTriggerKind::kDoorbell},
+        IndependentTriggerCase{CaptureTrigger::kCondition, TemporalRecordTriggerKind::kCondition},
         IndependentTriggerCase{CaptureTrigger::kSpin, TemporalRecordTriggerKind::kSpin}));
 
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 // REQ: GRAPH-038
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 // REQ: COMPILE-079
+// REQ: CONTRACT-030
 TEST(CUDAGraphRegionLowering, PreservesSourceCompletionForEverySupportedTrigger) {
   constexpr std::uint64_t kCompletionLimit = 7U;
-  constexpr std::array<IndependentTriggerCase, 5U> kCases{{
+  constexpr std::array<IndependentTriggerCase, 6U> kCases{{
       {CaptureTrigger::kClock, TemporalRecordTriggerKind::kClock},
       {CaptureTrigger::kReadable, TemporalRecordTriggerKind::kReadable},
       {CaptureTrigger::kNotified, TemporalRecordTriggerKind::kNotified},
       {CaptureTrigger::kDoorbell, TemporalRecordTriggerKind::kDoorbell},
+      {CaptureTrigger::kCondition, TemporalRecordTriggerKind::kCondition},
       {CaptureTrigger::kSpin, TemporalRecordTriggerKind::kSpin},
   }};
   for (const auto& trigger : kCases) {
@@ -583,7 +646,9 @@ TEST(CUDAGraphRegionLowering, PreservesSourceCompletionForEverySupportedTrigger)
 
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsCompletionOnRegionSourceWithIngress) {
   Graph graph{"input-driven-source-completion"};
   add_default_clock(graph);
@@ -604,7 +669,9 @@ TEST(CUDAGraphRegionLowering, RejectsCompletionOnRegionSourceWithIngress) {
 
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsCompletionOnCapturedNonSourceMember) {
   Graph graph{"captured-non-source-completion"};
   add_default_clock(graph);
@@ -625,6 +692,7 @@ TEST(CUDAGraphRegionLowering, RejectsCompletionOnCapturedNonSourceMember) {
 
 // REQ: CONTRACT-020
 // REQ: CONTRACT-024
+// REQ: CONTRACT-034
 // REQ: GRAPH-038
 // REQ: COMPILE-079
 TEST(CUDAGraphRegionLowering, RejectsCompletionRuleReboundToCapturedNonSource) {
@@ -649,6 +717,7 @@ TEST(CUDAGraphRegionLowering, RejectsCompletionRuleReboundToCapturedNonSource) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsEmptyIneligibleAndOverlappingRegions) {
   Graph graph{"membership-errors"};
   add_default_clock(graph);
@@ -670,6 +739,7 @@ TEST(CUDAGraphRegionLowering, RejectsEmptyIneligibleAndOverlappingRegions) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, EncodesRegionNameInRejectionEvidence) {
   Graph graph{"encoded-region-name"};
   add_default_clock(graph);
@@ -684,6 +754,7 @@ TEST(CUDAGraphRegionLowering, EncodesRegionNameInRejectionEvidence) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsFanOutTopology) {
   Graph graph{"topology-errors"};
   add_default_clock(graph);
@@ -706,6 +777,7 @@ TEST(CUDAGraphRegionLowering, RejectsFanOutTopology) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsDisconnectedJoinAndParallelEdges) {
   const auto rejects = [](const std::string& name,
                           auto connect,
@@ -759,6 +831,7 @@ TEST(CUDAGraphRegionLowering, GraphRejectsCycleDuringFlowConstruction) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsBoundaryEdgeFromIntermediateOperator) {
   Graph graph{"side-output"};
   add_default_clock(graph);
@@ -782,6 +855,7 @@ TEST(CUDAGraphRegionLowering, RejectsBoundaryEdgeFromIntermediateOperator) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsMultipleIngressAndMultipleEgressIndependently) {
   const auto rejects = [](bool multiple_ingress) {
     Graph graph{multiple_ingress ? "multiple-ingress" : "multiple-egress"};
@@ -815,6 +889,7 @@ TEST(CUDAGraphRegionLowering, RejectsMultipleIngressAndMultipleEgressIndependent
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsIngressToIntermediateOperator) {
   Graph graph{"side-input"};
   add_default_clock(graph);
@@ -838,6 +913,7 @@ TEST(CUDAGraphRegionLowering, RejectsIngressToIntermediateOperator) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsEmbeddedGraphMember) {
   Graph graph{"embedded-capture"};
   add_default_clock(graph);
@@ -856,6 +932,7 @@ TEST(CUDAGraphRegionLowering, RejectsEmbeddedGraphMember) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsRegionDeclaredInsideEmbeddedGraph) {
   Graph graph{"embedded-cuda-graph-region"};
   add_default_clock(graph);
@@ -868,6 +945,7 @@ TEST(CUDAGraphRegionLowering, RejectsRegionDeclaredInsideEmbeddedGraph) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsDirectOperatorMemberOwnedByEmbeddedGraph) {
   Graph graph{"cross-graph-operator-member"};
   auto captured = graph.embed<CaptureChainGraph>("captured");
@@ -895,6 +973,7 @@ TEST(CUDAGraphRegionLowering, RejectsDirectOperatorMemberOwnedByEmbeddedGraph) {
 
 // REQ: GRAPH-038
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsOnEachNamingInputOutsideRegionTopology) {
   Graph graph{"wrong-trigger-input"};
   add_default_clock(graph);
@@ -919,6 +998,7 @@ TEST(CUDAGraphRegionLowering, RejectsOnEachNamingInputOutsideRegionTopology) {
 
 // REQ: GRAPH-038
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, FallsBackToTopologyInputForUnresolvedOnEachName) {
   Graph graph{"unresolved-trigger-input"};
   add_default_clock(graph);
@@ -962,6 +1042,7 @@ TEST(CUDAGraphRegionLowering, FallsBackToTopologyInputForUnresolvedOnEachName) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsExplicitInputSelector) {
   Graph graph{"explicit-input-selector"};
   add_default_clock(graph);
@@ -978,7 +1059,127 @@ TEST(CUDAGraphRegionLowering, RejectsExplicitInputSelector) {
       {{detail::cuda_graph_region_rule::kSupportedMemberContract, "capture", "captured", "input"}});
 }
 
+// REQ: CONTRACT-035
+TEST(CUDAGraphRegionLowering, PreservesOrdinaryHostTensorContinuation) {
+  Graph graph{"host-tensor-continuation"};
+  add_default_clock(graph);
+  auto producer = graph.op<CaptureTensorOperator>("producer", CaptureTrigger::kClock, false);
+  auto consumer =
+      graph.op<CaptureTensorOperator>("consumer", CaptureTrigger::kEachWithContinuation);
+  graph.add_flow(producer->output, consumer->input);
+
+  const ExecutionPlan plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  EXPECT_TRUE(cuda_graph_capture_plans(plan).empty());
+  ASSERT_EQ(plan.operator_continuations().size(), 1U);
+  EXPECT_FALSE(plan.operator_continuations().front().seed_on_run_start);
+}
+
+// REQ: CONTRACT-035
 // REQ: GRAPH-041
+// REQ: GRAPH-049
+TEST(CUDAGraphRegionLowering, RejectsCapturedMemberContinuation) {
+  Graph graph{"captured-continuation"};
+  add_default_clock(graph);
+  auto producer = graph.op<CaptureTensorOperator>("producer", CaptureTrigger::kClock, false);
+  auto captured =
+      graph.op<CaptureTensorOperator>("captured", CaptureTrigger::kEachWithContinuation);
+  graph.add_flow(producer->output, captured->input);
+  graph.region("capture").add(captured).constrain(RegionConstraint::cuda_graph());
+
+  const ExecutionPlan plan = compile(graph);
+  EXPECT_FALSE(plan.ok());
+  EXPECT_TRUE(cuda_graph_capture_plans(plan).empty());
+  expect_region_rejections(
+      plan,
+      {{detail::cuda_graph_region_rule::kSupportedMemberContract, "capture", "captured", ""}});
+  expect_rejection_actual_contains(plan,
+                                   detail::cuda_graph_region_rule::kSupportedMemberContract,
+                                   "continuation requires ordinary Runtime callback retirement");
+}
+
+// Start from a serializable capture recipe whose only changed record is continuation policy.
+// Representative test: CUDAGraphRegionLowering.RejectsUnseededContinuationInCapturedArtifact.
+void expect_captured_continuation_artifact_rejection(bool seed) {
+  Graph graph{"captured-notification-artifact"};
+  add_default_clock(graph);
+  auto source = graph.op<CaptureNotificationSource>("source");
+  graph.region("capture").add(source).constrain(RegionConstraint::cuda_graph());
+  graph.partition("source").add(source);
+
+  // Synthetic compile evidence supplies the edgeless region's device/stream admission.
+  // This fixture neither probes hardware capabilities nor executes a CUDA Graph.
+  const std::array capabilities{detail::CudaGreenContextCapabilityEvidence{
+      .device = DeviceId{0},
+      .deployment_device_id = "gpu.test.uuid.continuation-artifact",
+      .total_sm_count = 80U,
+      .min_sm_partition_size = 8U,
+      .sm_coscheduled_alignment = 8U,
+      .max_structured_context_count = 10U,
+      .evidence_id = "test.cuda.continuation_artifact.capability/v1",
+      .probe_status = PlacementProbeStatus::kPassed,
+  }};
+  auto evidence = detail::runtime_compile_evidence_view();
+  evidence.cuda_green_context_capabilities = capabilities;
+  CompileOptions options;
+  options.deployment.bind_cuda_green_context("source", {.device = DeviceId{0}, .sm_count = 16U});
+  const ExecutionPlan plan =
+      detail::compile_with_runtime_evidence(graph, std::move(options), evidence);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto* state = detail::ExecutionPlanAccess::state(plan);
+  ASSERT_NE(state, nullptr);
+  ASSERT_EQ(state->cuda_graph_capture_plans.size(), 1U);
+  const auto& capture = state->cuda_graph_capture_plans.front();
+  ASSERT_EQ(capture.members.size(), 1U);
+  const auto owner = capture.members.front().operator_ref;
+  ASSERT_TRUE(owner.plan_bound());
+  ASSERT_EQ(state->temporal_triggers.size(), 1U);
+  ASSERT_EQ(state->temporal_triggers.front().owner, owner);
+  ASSERT_EQ(state->temporal_triggers.front().kind, TemporalRecordTriggerKind::kNotified);
+  ASSERT_FALSE(std::any_of(state->ports.begin(), state->ports.end(), [](const auto& port) {
+    return port.direction == PortDirection::kInput;
+  }));
+  ASSERT_TRUE(state->operator_completion_rules.empty());
+  ASSERT_TRUE(state->operator_continuations.empty());
+
+  auto baseline = *state;
+  ASSERT_TRUE(detail::finalize_plan_artifact(baseline));
+  EXPECT_EQ(baseline.json, plan.json());
+  EXPECT_EQ(baseline.digest, plan.digest());
+
+  auto changed = baseline;
+  changed.operator_continuations.push_back({.owner = owner, .seed_on_run_start = seed});
+  ASSERT_TRUE(detail::valid_cuda_graph_capture_plans(changed));
+  const auto rejected = detail::finalize_plan_artifact(changed);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(rejected.error().message, "OPERATOR_CONTINUATION_PLAN_INVALID");
+  EXPECT_EQ(changed.json, baseline.json);
+  EXPECT_EQ(changed.digest, baseline.digest);
+
+  ASSERT_TRUE(detail::finalize_plan_artifact(baseline));
+  EXPECT_EQ(baseline.json, plan.json());
+  EXPECT_EQ(baseline.digest, plan.digest());
+}
+
+// REQ: CONTRACT-035
+// REQ: COMPILE-079
+TEST(CUDAGraphRegionLowering, RejectsUnseededContinuationInCapturedArtifact) {
+  // Key setup: A valid captured source has no inputs, completion rule or continuation policy.
+  // Key assertion: Adding only its unseeded continuation record rejects artifact publication.
+  expect_captured_continuation_artifact_rejection(false);
+}
+
+// REQ: CONTRACT-035
+// REQ: COMPILE-079
+TEST(CUDAGraphRegionLowering, RejectsSeededContinuationInCapturedArtifact) {
+  // Key setup: The same valid source also satisfies ordinary run-start seed prerequisites.
+  // Key assertion: A seeded policy still cannot bypass the captured-member exclusion.
+  expect_captured_continuation_artifact_rejection(true);
+}
+
+// REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsInputDrivenMemberDeadline) {
   Graph graph{"contract-errors"};
   add_default_clock(graph);
@@ -994,6 +1195,7 @@ TEST(CUDAGraphRegionLowering, RejectsInputDrivenMemberDeadline) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsIndependentSourceDeadline) {
   Graph graph{"source-deadline"};
   add_default_clock(graph);
@@ -1007,6 +1209,7 @@ TEST(CUDAGraphRegionLowering, RejectsIndependentSourceDeadline) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsParameterDerivedMemberDeadline) {
   Graph graph{"parameter-deadline"};
   add_default_clock(graph);
@@ -1022,6 +1225,7 @@ TEST(CUDAGraphRegionLowering, RejectsParameterDerivedMemberDeadline) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsIndependentTriggerInsideChain) {
   Graph graph{"independent-internal-trigger"};
   add_default_clock(graph);
@@ -1041,6 +1245,7 @@ TEST(CUDAGraphRegionLowering, RejectsIndependentTriggerInsideChain) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsMemberWithoutNormalizedContract) {
   Graph graph{"missing-normalized-contract"};
   add_default_clock(graph);
@@ -1056,6 +1261,7 @@ TEST(CUDAGraphRegionLowering, RejectsMemberWithoutNormalizedContract) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, PublishesStructuralErrorsWhenTemporalReplayFails) {
   Graph graph{"invalid-temporal-contract"};
   add_default_clock(graph);
@@ -1074,6 +1280,7 @@ TEST(CUDAGraphRegionLowering, PublishesStructuralErrorsWhenTemporalReplayFails) 
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsNonTensorInternalEdge) {
   Graph graph{"non-tensor-edge"};
   add_default_clock(graph);
@@ -1092,6 +1299,7 @@ TEST(CUDAGraphRegionLowering, RejectsNonTensorInternalEdge) {
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, RejectsNonTensorIngressAndEgressIndependently) {
   const auto rejects = [](bool ingress) {
     Graph graph{ingress ? "non-tensor-ingress" : "non-tensor-egress"};
@@ -1184,7 +1392,7 @@ TEST(CUDAGraphRegionLowering, ArtifactValidationRejectsMalformedCapturePlan) {
   // Another supported source trigger is still invalid when it differs from the temporal plan.
   malformed = *compiled;
   malformed.cuda_graph_capture_plans.front().contracts.front().trigger =
-      TemporalRecordTriggerKind::kSpin;
+      TemporalRecordTriggerKind::kCondition;
   expect_rejected(malformed);
 
   // The reduced record must also preserve whether Core synthesized the default contract.
@@ -1276,6 +1484,7 @@ TEST(CUDAGraphRegionLowering, ArtifactValidationRejectsUnorderedAndDuplicateCapt
 }
 
 // REQ: GRAPH-041
+// REQ: GRAPH-049
 TEST(CUDAGraphRegionLowering, ReportsUnresolvedApplicationEdgeAtGraphScopeOnce) {
   Graph graph{"unresolved-application-edge"};
   add_default_clock(graph);

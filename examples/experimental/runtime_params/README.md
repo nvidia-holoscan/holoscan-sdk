@@ -165,7 +165,7 @@ exactly what to `await`.
 
 ## HSDK 4.x comparison
 
-| Concern | HSDK 4.x | HSDK 5.0 |
+| Concern | HSDK 4.x | HSDK 5.x |
 |---|---|---|
 | Change a value mid-run | No supported surface; typical practice was a hand-rolled `std::atomic` member or a side channel next to `Parameter<T>` | First-class `ParamControlHandle` `submit`/`await`/`read` over immutable generations |
 | Read coherence | Ad hoc sharing could tear across fields mid-`compute()` | Each callback pins one coherent generation; batches are same-operator atomic |
@@ -173,7 +173,7 @@ exactly what to `await`.
 
 The 4.x gap was not the lack of a setter — it was that any homegrown setter
 bypassed the scheduler, so authors traded torn reads against locks on the
-hot path. 5.0 moves the update onto the scheduler's own compute boundary,
+hot path. 5.x moves the update onto the scheduler's own compute boundary,
 which is why acceptance and liveness are deliberately separate states.
 
 ## What's next

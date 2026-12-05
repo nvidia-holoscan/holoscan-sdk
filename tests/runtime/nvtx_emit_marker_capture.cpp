@@ -3,15 +3,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #define NVTX_NO_IMPL
 #define NVTX_STATIC_INJECTION_IMPL
 #include <nvtx3/nvToolsExt.h>
+#include <holoscan/profiler/nvtx3.hpp>
+
+#include "nvtx_emit_marker_capture.hpp"
 
 namespace holoscan::test::nvtx_emit_marker_capture {
 namespace {
@@ -23,6 +29,8 @@ struct CaptureState {
   std::mutex strings_mutex;
   std::deque<std::string> strings;
   std::string expected_label;
+  std::atomic<bool> capture_correlated{};
+  std::vector<CorrelatedMarker> markers;
 };
 
 CaptureState& state() {
@@ -38,6 +46,37 @@ void NVTX_API capture_mark(nvtxDomainHandle_t, const nvtxEventAttributes_t* attr
   auto& capture = state();
   if (attributes->message.registered == capture.expected_handle.load(std::memory_order_relaxed)) {
     capture.count.fetch_add(1U, std::memory_order_relaxed);
+  }
+  // Opt-in structured capture resolves registered strings and copies payloads under the mutex.
+  // Used by: RuntimeProfiler.FanoutReceiveMarksCorrelateWithAcceptedSourceSequences.
+  if (capture.capture_correlated.load(std::memory_order_relaxed) &&
+      attributes->payloadType == NVTX_PAYLOAD_TYPE_EXT && attributes->reserved0 == 1U) {
+    const auto* payload = reinterpret_cast<const nvtxPayloadData_t*>(
+        static_cast<std::uintptr_t>(attributes->payload.ullValue));
+    if (payload == nullptr || payload->payload == nullptr ||
+        payload->size != sizeof(profiler::EmitReceiveNVTXPayload)) {
+      return;
+    }
+    const auto* identity = static_cast<const profiler::EmitReceiveNVTXPayload*>(payload->payload);
+    if (identity->source_identity == nullptr)
+      return;
+    const std::lock_guard lock{capture.strings_mutex};
+    const auto find_string = [&](nvtxStringHandle_t handle) {
+      return std::ranges::find_if(capture.strings, [&](const std::string& value) {
+        return static_cast<const void*>(&value) == static_cast<const void*>(handle);
+      });
+    };
+    const auto label = find_string(attributes->message.registered);
+    const auto source = find_string(identity->source_identity);
+    if (label == capture.strings.end() || source == capture.strings.end() ||
+        (!label->ends_with(":emit") && !label->ends_with(":receive"))) {
+      return;
+    }
+    capture.markers.push_back(CorrelatedMarker{
+        .label = *label,
+        .source_identity = *source,
+        .sequence = identity->sequence,
+    });
   }
 }
 
@@ -86,6 +125,26 @@ bool reset(std::string_view label) {
 
 std::size_t emitted() noexcept {
   return state().count.load(std::memory_order_relaxed);
+}
+
+bool begin_correlated_capture() {
+  auto& capture = state();
+  if (!capture.initialized.load(std::memory_order_acquire))
+    return false;
+  const std::lock_guard lock{capture.strings_mutex};
+  capture.markers.clear();
+  capture.capture_correlated.store(true, std::memory_order_relaxed);
+  return true;
+}
+
+void end_correlated_capture() noexcept {
+  state().capture_correlated.store(false, std::memory_order_relaxed);
+}
+
+std::vector<CorrelatedMarker> correlated_markers() {
+  auto& capture = state();
+  const std::lock_guard lock{capture.strings_mutex};
+  return capture.markers;
 }
 
 }  // namespace holoscan::test::nvtx_emit_marker_capture

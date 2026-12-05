@@ -29,6 +29,10 @@ using ::holoscan::test::wait_until_started;
 
 // Verifies the fixed-size system-memory pool checks out unique blocks, reports exhaustion, and
 // reuses a returned block without allocating beyond the configured capacity.
+// REQ: MEM-BLOCK-002
+// REQ: MEM-BLOCK-003
+// REQ: MEM-BLOCK-007
+// REQ: MEM-BLOCK-016
 TEST(BlockMemoryPool, AllocatesAndReusesSystemBlocks) {
   BlockMemoryPool pool(MemoryStorageType::kSystem, 64, 2);
   auto init = pool.initialize_pool();
@@ -41,7 +45,11 @@ TEST(BlockMemoryPool, AllocatesAndReusesSystemBlocks) {
   EXPECT_NE(first.value(), second.value());
 
   auto unavailable = pool.allocate(1, MemoryStorageType::kSystem);
-  EXPECT_FALSE(unavailable);
+  ASSERT_FALSE(unavailable);
+  EXPECT_EQ(unavailable.error().code, ErrorCode::kResourceExhausted);
+  auto full = pool.is_available(1, MemoryStorageType::kSystem);
+  ASSERT_FALSE(full);
+  EXPECT_EQ(full.error().code, ErrorCode::kResourceExhausted);
 
   const auto first_address = reinterpret_cast<std::uintptr_t>(first.value());
   auto free_first = pool.free(first.value());
@@ -90,15 +98,23 @@ TEST(BlockMemoryPool, SystemBlockAcquireReleaseHotPathDoesNotAllocate) {
 }
 
 // Verifies the pool rejects requests that do not match its configured storage class or block size.
+// REQ: MEM-BLOCK-005
+// REQ: MEM-BLOCK-006
+// REQ: MEM-BLOCK-016
 TEST(BlockMemoryPool, RejectsWrongStorageTypeAndOversizedAllocation) {
   BlockMemoryPool pool(MemoryStorageType::kSystem, 64, 1);
   ASSERT_TRUE(pool.initialize_pool());
 
   auto wrong_type = pool.allocate(16, MemoryStorageType::kDevice);
-  EXPECT_FALSE(wrong_type);
+  ASSERT_FALSE(wrong_type);
+  EXPECT_EQ(wrong_type.error().code, ErrorCode::kInvalidArgument);
+  auto wrong_probe = pool.is_available(16, MemoryStorageType::kDevice);
+  ASSERT_FALSE(wrong_probe);
+  EXPECT_EQ(wrong_probe.error().code, ErrorCode::kInvalidArgument);
 
   auto too_large = pool.allocate(65, MemoryStorageType::kSystem);
-  EXPECT_FALSE(too_large);
+  ASSERT_FALSE(too_large);
+  EXPECT_EQ(too_large.error().code, ErrorCode::kInvalidArgument);
 
   EXPECT_TRUE(pool.deinitialize_pool());
 }
@@ -106,19 +122,49 @@ TEST(BlockMemoryPool, RejectsWrongStorageTypeAndOversizedAllocation) {
 // Verifies availability checks match fixed-block allocation semantics: one allocation can only
 // consume one block, so a request larger than block_size is unavailable even when multiple blocks
 // are free.
+// REQ: MEM-BLOCK-006
+// REQ: MEM-BLOCK-007
+// REQ: MEM-BLOCK-016
 TEST(BlockMemoryPool, AvailabilityRejectsOversizedSingleAllocation) {
   BlockMemoryPool pool(MemoryStorageType::kSystem, 64, 2);
   ASSERT_TRUE(pool.initialize_pool());
 
   EXPECT_TRUE(pool.is_available(64, MemoryStorageType::kSystem));
   auto too_large = pool.is_available(65, MemoryStorageType::kSystem);
-  EXPECT_FALSE(too_large);
+  ASSERT_FALSE(too_large);
+  EXPECT_EQ(too_large.error().code, ErrorCode::kInvalidArgument);
 
   EXPECT_TRUE(pool.deinitialize_pool());
 }
 
+// REQ: MEM-BLOCK-002
+// REQ: MEM-BLOCK-016
+TEST(BlockMemoryPool, UninitializedStateIsNotCapacityExhaustion) {
+  // Key setup: Neither a fresh nor a deinitialized pool owns reusable storage.
+  BlockMemoryPool pool(MemoryStorageType::kSystem, 64U, 1U);
+  for (const bool deinitialized : {false, true}) {
+    SCOPED_TRACE(deinitialized);
+    if (deinitialized) {
+      ASSERT_TRUE(pool.initialize_pool());
+      ASSERT_TRUE(pool.deinitialize_pool());
+    }
+    auto availability = pool.is_available(1U, MemoryStorageType::kSystem);
+    ASSERT_FALSE(availability);
+    auto allocation = pool.allocate(1U, MemoryStorageType::kSystem);
+    ASSERT_FALSE(allocation);
+    // Key assertion: Allocator-state failures retain their general failure classification.
+    EXPECT_EQ(availability.error().code, ErrorCode::kFailure);
+    EXPECT_EQ(allocation.error().code, ErrorCode::kFailure);
+    EXPECT_NE(allocation.error().message.find("must be initialized"), std::string::npos);
+  }
+}
+
 // Verifies observability for fixed-pool pressure: checked-out blocks, high-water usage, and
 // failed acquisitions are visible without waiting for deinitialization warnings.
+// REQ: MEM-BLOCK-007
+// REQ: MEM-BLOCK-008
+// REQ: MEM-BLOCK-009
+// REQ: MEM-BLOCK-016
 TEST(BlockMemoryPool, StatsTrackCapacityUsageHighWaterAndFailedAcquisitions) {
   // Key setup: stats-enabled 2-block pool; allocate both blocks, exhaust, then free one block.
   // Key assertion: used, available, high_water_used, and failed_acquisitions all track correctly.
@@ -159,10 +205,18 @@ TEST(BlockMemoryPool, StatsTrackCapacityUsageHighWaterAndFailedAcquisitions) {
   EXPECT_EQ(after_second.used, 2);
   EXPECT_EQ(after_second.high_water_used, 2);
 
-  auto available = pool.allocate(1, MemoryStorageType::kSystem);
-  EXPECT_FALSE(available);
+  for (std::uint64_t attempt = 0U; attempt < 3U; ++attempt) {
+    auto probe = pool.is_available(1, MemoryStorageType::kSystem);
+    ASSERT_FALSE(probe);
+    EXPECT_EQ(probe.error().code, ErrorCode::kResourceExhausted);
+    EXPECT_EQ(pool.stats().failed_acquisitions, attempt);
+    auto available = pool.allocate(1, MemoryStorageType::kSystem);
+    ASSERT_FALSE(available);
+    EXPECT_EQ(available.error().code, ErrorCode::kResourceExhausted);
+  }
   auto exhausted = pool.stats();
-  EXPECT_EQ(exhausted.failed_acquisitions, 1);
+  EXPECT_EQ(exhausted.failed_acquisitions, 3);
+  EXPECT_EQ(exhausted.available, 0);
   EXPECT_EQ(exhausted.used, 2);
   EXPECT_EQ(exhausted.high_water_used, 2);
 
@@ -171,6 +225,14 @@ TEST(BlockMemoryPool, StatsTrackCapacityUsageHighWaterAndFailedAcquisitions) {
   EXPECT_EQ(after_free.available, 1);
   EXPECT_EQ(after_free.used, 1);
   EXPECT_EQ(after_free.high_water_used, 2);
+  for (std::size_t cycle = 0U; cycle < 3U; ++cycle) {
+    auto reused = pool.allocate(64, MemoryStorageType::kSystem);
+    ASSERT_TRUE(reused);
+    EXPECT_EQ(*reused, *first);
+    EXPECT_EQ(pool.stats().used, 2);
+    EXPECT_EQ(pool.stats().failed_acquisitions, 3);
+    EXPECT_TRUE(pool.free(*reused));
+  }
 
   EXPECT_TRUE(pool.free(second.value()));
   EXPECT_TRUE(pool.deinitialize_pool());
@@ -178,6 +240,8 @@ TEST(BlockMemoryPool, StatsTrackCapacityUsageHighWaterAndFailedAcquisitions) {
 
 // Verifies a CUDA-device block freed with a stream is not returned to the fixed pool until the
 // event recorded on that stream has completed.
+// REQ: MEM-BLOCK-010
+// REQ: MEM-BLOCK-016
 TEST(BlockMemoryPool, StreamFreeDefersDeviceBlockReuseUntilEventCompletes) {
   skip_without_cuda_device();
 
@@ -210,6 +274,14 @@ TEST(BlockMemoryPool, StreamFreeDefersDeviceBlockReuseUntilEventCompletes) {
 
   auto unavailable = pool.allocate(1, MemoryStorageType::kDevice);
   EXPECT_FALSE(unavailable);
+  if (!unavailable) {
+    EXPECT_EQ(unavailable.error().code, ErrorCode::kResourceExhausted);
+  }
+  auto availability = pool.is_available(1, MemoryStorageType::kDevice);
+  EXPECT_FALSE(availability);
+  if (!availability) {
+    EXPECT_EQ(availability.error().code, ErrorCode::kResourceExhausted);
+  }
 
   release_blocking_host(state);
   EXPECT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
@@ -252,6 +324,7 @@ TEST(BlockMemoryPool, StreamFreeWorksAcrossRepeatedDeferredCycles) {
 // CUDA event cannot be recorded, the block must remain checked out so callers can retry or fail
 // safely instead of reusing memory while unknown stream work may still be pending.
 // REQ: MEM-BLOCK-012
+// REQ: MEM-BLOCK-016
 TEST(BlockMemoryPool, StreamFreeRecordFailureKeepsDeviceBlockCheckedOut) {
   skip_without_cuda_device();
 
@@ -298,12 +371,18 @@ TEST(BlockMemoryPool, StreamFreeRecordFailureKeepsDeviceBlockCheckedOut) {
 
   auto failed_release = pool.free_async(block.value(), other.stream);
   EXPECT_FALSE(failed_release);
-  EXPECT_NE(runtime_error_message(failed_release.error()).find("cudaEventRecord failed"),
-            std::string::npos);
+  if (!failed_release) {
+    EXPECT_EQ(failed_release.error().code, ErrorCode::kFailure);
+    EXPECT_NE(runtime_error_message(failed_release.error()).find("cudaEventRecord failed"),
+              std::string::npos);
+  }
   (void)cudaGetLastError();
 
   auto available = pool.allocate(1, MemoryStorageType::kDevice);
   EXPECT_FALSE(available);
+  if (!available) {
+    EXPECT_EQ(available.error().code, ErrorCode::kResourceExhausted);
+  }
 
   EXPECT_TRUE(pool.free(block.value()));
   EXPECT_TRUE(pool.deinitialize_pool());

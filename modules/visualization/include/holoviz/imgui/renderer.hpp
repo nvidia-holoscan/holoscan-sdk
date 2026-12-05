@@ -117,8 +117,11 @@ class Renderer {
   [[nodiscard]] HOLOVIZ_EXPORT expected<void> destroy(
       std::chrono::nanoseconds timeout = std::chrono::nanoseconds::zero());
 
-  /// Return the ImGui context this backend created. Callers that build UI directly wrap their
-  /// ImGui calls in ImGui::SetCurrentContext(ctx) — or use render_ui(), which does it for them.
+  /// Return the ImGui context this backend created. Prefer render_ui(): ImGui's current
+  /// context is process-global, and render_ui() serializes its use with every other renderer
+  /// and with input delivery. Callers that build UI directly with ImGui::SetCurrentContext(ctx)
+  /// must ensure that no other thread uses any HoloViz ImGui renderer, text renderer, or
+  /// poll_window_events() meanwhile.
   [[nodiscard]] HOLOVIZ_EXPORT expected<ImGuiContext*> context() const;
 
   /// Start a frame in buffer slot `renderer_slot % frames_in_flight` and make CUDA wait
@@ -163,7 +166,16 @@ class Renderer {
   /// freely — see <holoviz/imgui/ui.hpp>), then Render() and upload_draw_data(). Replaces
   /// the upload_draw_data() step: still call begin_frame() before and record_draws() after.
   /// Correctness over efficiency — this is a debug path. Widgets only react to input when
-  /// forward_input() is wired; without it the UI still renders (output-only overlays).
+  /// install_input_callbacks() or forward_input() is wired; without it the UI still renders
+  /// (output-only overlays).
+  ///
+  /// Thread safety: from NewFrame() through Render(), including \p build, the call holds the
+  /// process-wide lock that also serializes every window's event dispatch
+  /// (poll_window_events()), every other renderer's and text renderer's use of ImGui, and
+  /// context creation and destruction. Renderers driven from different threads therefore
+  /// never see each other's current context or input mid-frame. \p build follows the rules of
+  /// a poll_window_events() callback: it must not poll, create, or destroy windows, and it must
+  /// not block on another thread that may itself be calling into HoloViz.
   [[nodiscard]] HOLOVIZ_EXPORT expected<FrameSync> render_ui(Extent2D framebuffer_extent,
                                                              const std::function<void()>& build);
 
@@ -184,8 +196,8 @@ class Renderer {
 
   /// Event-driven input: install GLFW callbacks on \p window that feed mouse position,
   /// buttons, scroll, keyboard, character input, and focus into this backend's ImGui
-  /// context as the events arrive (during poll_window_events(), on the polling thread; when
-  /// another thread may poll, synchronize with it before render_ui()). One
+  /// context as the events arrive (during poll_window_events(), on the polling thread). Delivery
+  /// is serialized with render_ui(), so another thread may poll while this one renders. One
   /// backend per window: a second install (or a window whose input is already claimed)
   /// fails with kInvalidState. The registration follows the underlying window, not the
   /// handle object: moving \p window into another Window while callbacks are

@@ -95,7 +95,7 @@ def main() -> int:
                 "error RUNTIME_OPERATOR_CALLBACK_FAILED",
                 "operator=sink",
                 "operation=kCompute",
-                "cause=kFailure: intentional sink failure after relay pressure",
+                "cause=\n  kFailure: intentional sink failure after relay pressure",
             )
         ):
             raise RuntimeError(f"stderr omitted the formatted callback evidence:\n{stderr}")

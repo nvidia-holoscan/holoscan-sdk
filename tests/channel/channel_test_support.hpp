@@ -16,8 +16,7 @@
 #include <thread>
 #include <utility>
 
-#include <sys/types.h>
-#include <unistd.h>
+#include "support/subprocess.hpp"
 
 namespace holoscan::channel_test {
 
@@ -32,44 +31,23 @@ namespace holoscan::channel_test {
   return options;
 }
 
+using PipeHandle = holoscan::test::subprocess::PipeHandle;
+using ProcessHandle = holoscan::test::subprocess::ProcessHandle;
+using ProcessStatus = holoscan::test::subprocess::ExitStatus;
+using ChildProcessCleanup = holoscan::test::subprocess::ChildProcess;
+
 /// Read exactly `length` bytes unless EOF or a non-retryable error occurs.
-[[nodiscard]] bool read_exact(int fd, void* buffer, std::size_t length) noexcept;
+[[nodiscard]] bool read_exact(PipeHandle fd, void* buffer, std::size_t length) noexcept;
 
 /// Write exactly `length` bytes unless a non-retryable error occurs.
-[[nodiscard]] bool write_exact(int fd, const void* buffer, std::size_t length) noexcept;
-
-/// Own a child process and its parent-side handshake file descriptors.
-class ChildProcessCleanup {
- public:
-  explicit ChildProcessCleanup(pid_t child, int result_fd = -1, int start_fd = -1) noexcept;
-  ChildProcessCleanup(const ChildProcessCleanup&) = delete;
-  ChildProcessCleanup& operator=(const ChildProcessCleanup&) = delete;
-  ChildProcessCleanup(ChildProcessCleanup&&) = delete;
-  ChildProcessCleanup& operator=(ChildProcessCleanup&&) = delete;
-  ~ChildProcessCleanup() noexcept;
-
-  [[nodiscard]] pid_t child() const noexcept { return child_; }
-  [[nodiscard]] int result_fd() const noexcept { return result_fd_; }
-  [[nodiscard]] int start_fd() const noexcept { return start_fd_; }
-
-  void close_result() noexcept;
-  void close_start() noexcept;
-  [[nodiscard]] pid_t wait(int* status) noexcept;
-
- private:
-  static void close_fd(int& fd) noexcept;
-  void terminate_and_wait() noexcept;
-
-  pid_t child_{-1};
-  int result_fd_{-1};
-  int start_fd_{-1};
-};
+[[nodiscard]] bool write_exact(PipeHandle fd, const void* buffer, std::size_t length) noexcept;
 
 inline std::atomic<std::uint64_t> g_topic_counter{0U};
 
 [[nodiscard]] inline std::string make_unique_channel_name() {
   const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
-  return "holoscan_channel_test_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+  return "holoscan_channel_test_" +
+         std::to_string(static_cast<long>(holoscan::test::subprocess::process_id())) + "_" +
          std::to_string(timestamp) + "_" +
          std::to_string(g_topic_counter.fetch_add(1U, std::memory_order_relaxed));
 }
@@ -94,7 +72,7 @@ inline std::atomic<std::uint64_t> g_topic_counter{0U};
       .payload_kind = holoscan::ChannelPayloadKind::kLocalBufferDescriptor,
       .flags = static_cast<std::uint32_t>(sequence & 0xffU),
       .expected_recipient_count = 1U,
-      .process_id = static_cast<std::uint64_t>(::getpid()),
+      .process_id = holoscan::test::subprocess::process_id(),
       .sidecar_token = 0x1000U + sequence,
       .generation = 0x2000U + sequence,
       .schema_id = make_descriptor_schema_id(sequence),

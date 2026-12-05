@@ -5,17 +5,19 @@
 # - Holoscan Visualization: Top-level project bundling HolovizOp and Holoviz
 # - Holoviz: Backend library for real-time GPU visualization, agnostic of Holoscan SDK APIs
 # - HolovizOp: Holoscan SDK operator wrapping Holoviz for pipeline integration
+# - Further operators (operators/src/<name>_op/): each its own library, op_<name>
 #
 # To build:
 # - Default: Build the top-level Holoscan SDK with "-DHOLOSCAN_BUILD_VISUALIZATION=ON"
 # - (Alternative) standalone: Build from this source and provide a standalone Holoscan SDK installation
 #
 # To consume: find_package(holoscan COMPONENTS visualization) imports
-# holoscan::visualization::holoviz (the rendering library) and holoscan::visualization::op_holoviz
-# (HolovizOp). Every target the module ships lives in the holoscan::visualization:: namespace.
-# Both ship in the module's own export set (holoscan-visualization-exports ->
-# holoscan-visualization-targets.cmake), reachable either through that component or directly via
-# find_package(holoscan-visualization).
+# holoscan::visualization::holoviz (the rendering library), holoscan::visualization::op_holoviz
+# (HolovizOp), one holoscan::visualization::op_<name> per further operator, and the
+# holoscan::visualization umbrella that links them all. Every target the module ships lives in the
+# holoscan::visualization:: namespace. All ship in the module's own export set
+# (holoscan-visualization-exports -> holoscan-visualization-targets.cmake), reachable either
+# through that component or directly via find_package(holoscan-visualization).
 
 cmake_minimum_required(VERSION 4.0)
 
@@ -100,7 +102,7 @@ endif()
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/HolovizShaderHeader.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/holoviz_shader_compiler.py"
-    DESTINATION ${HOLOSCAN_INSTALL_LIB_DIR}/cmake/holoscan
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/holoscan
     COMPONENT ${HOLOSCAN_VISUALIZATION_INSTALL_COMPONENT}
 )
 
@@ -117,11 +119,20 @@ add_subdirectory(operators)
 add_library(holoscan_visualization INTERFACE)
 add_library(holoscan::visualization ALIAS holoscan_visualization)
 set_target_properties(holoscan_visualization PROPERTIES EXPORT_NAME visualization)
+# Operators added through holoscan_visualization_add_operator_library() (operators/cmake/) join the
+# umbrella without editing this list.
+get_property(_visualization_operator_libraries GLOBAL PROPERTY
+    HOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES)
+list(TRANSFORM _visualization_operator_libraries PREPEND holoscan::visualization::op_)
 target_link_libraries(holoscan_visualization INTERFACE
     holoscan::visualization::holoviz
-    holoscan::visualization::op_holoviz)
+    holoscan::visualization::op_holoviz
+    ${_visualization_operator_libraries})
+unset(_visualization_operator_libraries)
+# Match the fixed provider/export identity in standalone builds, where the SDK-root
+# HOLOSCAN_PACKAGE_NAME variable is unset.
 install(TARGETS holoscan_visualization
-    EXPORT ${HOLOSCAN_PACKAGE_NAME}-visualization-exports
+    EXPORT holoscan-visualization-exports
     COMPONENT ${HOLOSCAN_VISUALIZATION_INSTALL_COMPONENT})
 
 ##########################################################
@@ -166,16 +177,21 @@ install(FILES
     DESTINATION "${_holoscan_visualization_cmake_install_dir}"
     COMPONENT ${HOLOSCAN_VISUALIZATION_INSTALL_COMPONENT}
 )
-if(holoscan_visualization_IS_TOP_LEVEL)
-    # Top-level module packages ship the canonical SDK license and their notice at the package root.
-    # When built as part of the Holoscan SDK, the SDK installs these files centrally.
-    install(FILES
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE.txt"
-        NOTICE.txt
-        DESTINATION "${CMAKE_INSTALL_DOCDIR}"
-        COMPONENT ${HOLOSCAN_VISUALIZATION_INSTALL_COMPONENT}
-    )
-endif()
+# Ship this module's legal files with its own package.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-visualization"
+    RENAME NOTICE
+    COMPONENT ${HOLOSCAN_VISUALIZATION_INSTALL_COMPONENT}
+)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-visualization"
+    COMPONENT ${HOLOSCAN_VISUALIZATION_INSTALL_COMPONENT}
+)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE.txt"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/holoscan-visualization"
+    RENAME copyright
+    COMPONENT ${HOLOSCAN_VISUALIZATION_INSTALL_COMPONENT}
+)
 
 unset(_holoscan_visualization_cmake_install_dir)
 unset(_holoscan_visualization_package_dir)

@@ -101,8 +101,7 @@ namespace {
         return false;
       }
     } else if (target.disposition != LifecycleRestartTargetDisposition::kDisabled ||
-               target.self_allowed || target.external_control_allowed ||
-               target.parameter_origin_allowed || target.allowed_from_stage_mask != 0U) {
+               restart_target_self_authority(target) || target.allowed_from_stage_mask != 0U) {
       return false;
     }
   }
@@ -294,8 +293,7 @@ namespace {
         std::any_of(plan.lifecycle_mutable_fields.begin(),
                     plan.lifecycle_mutable_fields.end(),
                     [&](const auto& field) { return field.owner == target.target; });
-    const bool has_authority = target.self_allowed || target.external_control_allowed ||
-                               target.parameter_origin_allowed || has_cross_permission;
+    const bool has_authority = restart_target_self_authority(target) || has_cross_permission;
 
     if (!plan.lifecycle_transaction_capacity) {
       if (target.disposition != LifecycleRestartTargetDisposition::kDisabled || has_authority ||

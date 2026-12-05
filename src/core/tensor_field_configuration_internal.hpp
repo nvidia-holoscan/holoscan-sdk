@@ -57,7 +57,8 @@ namespace holoscan::detail {
         !tensor_field_payload_options_equal(left.payload_options, right.payload_options) ||
         !optional_tensor_contract_equal(left.tensor_contract, right.tensor_contract) ||
         left.tensor_byte_span_expression != right.tensor_byte_span_expression ||
-        left.tensor_memory_kind_expression != right.tensor_memory_kind_expression) {
+        left.tensor_memory_kind_expression != right.tensor_memory_kind_expression ||
+        left.tensor_dtype_expression != right.tensor_dtype_expression) {
       return false;
     }
   }

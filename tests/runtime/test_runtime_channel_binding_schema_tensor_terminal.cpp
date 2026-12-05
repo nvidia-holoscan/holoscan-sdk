@@ -29,7 +29,7 @@
 #include <holoscan/memory/tensor_storage.hpp>
 #include <holoscan/schema/sdk_schemas.hpp>
 #include <holoscan/time/manual_clock.hpp>
-#include <holoscan/time/realtime_clock.hpp>
+#include <holoscan/time/synthetic_clock.hpp>
 
 #include "../../src/channel/channel_common.hpp"
 #include "../../src/channel/channel_payload_frame.hpp"
@@ -46,6 +46,7 @@
 #include "runtime/graph_exec.hpp"
 #include "runtime/runtime_channel_binding.hpp"
 #include "runtime/runtime_phase_counters.hpp"
+#include "runtime/runtime_tensor_publisher.hpp"
 #include "runtime/runtime_test_access.hpp"
 
 #include "../support/optional_assertions.hpp"
@@ -105,6 +106,55 @@ class ScriptedTerminalTensorSchemaPublisher final
 
   std::vector<std::uint64_t> close_sequences;
 };
+
+// A non-local descriptor-schema publisher whose peer is attached at preparation but gone at
+// submit: publication fails before submission with kNotReady.
+class DepartingPeerTensorSchemaPublisher final
+    : public channel_internal::TensorSchemaPayloadPublisher {
+ public:
+  [[nodiscard]] expected<channel_internal::TensorSchemaPayloadReservation, Error> reserve_tensors(
+      std::span<const Tensor> tensors, bool) override {
+    return channel_internal::TensorSchemaPayloadReservation{
+        .field_count = static_cast<std::uint32_t>(tensors.size())};
+  }
+
+  [[nodiscard]] expected<std::uint32_t, Error> publish_payload(
+      std::span<const std::byte>, channel_internal::TensorSchemaPayloadReservation,
+      SampleMetadata) override {
+    ++publications;
+    return make_unexpected(Error{ErrorCode::kNotReady});
+  }
+
+  [[nodiscard]] expected<std::uint32_t, Error> publish_encoded_payload(
+      const channel_internal::TensorSchemaPayloadEncoder&,
+      channel_internal::TensorSchemaPayloadReservation, SampleMetadata) override {
+    ++publications;
+    return make_unexpected(Error{ErrorCode::kNotReady});
+  }
+
+  [[nodiscard]] expected<std::uint64_t, Error> next_operation_sequence() const noexcept override {
+    return 1U;
+  }
+
+  void release_tensor(channel_internal::TensorSchemaPayloadReservation) noexcept override {}
+  [[nodiscard]] expected<void, Error> update_connections() noexcept override { return {}; }
+  [[nodiscard]] bool has_subscribers() const noexcept override { return true; }
+  [[nodiscard]] expected<MemoryBuffer::Options, Error> tensor_memory_options() const override {
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  }
+
+  std::uint32_t publications{};
+};
+// REQ: RUNTIME-100
+TEST(ChannelBindingParityTest, AlternateSchemaPublisherHasNoNativeMaintenanceCapability) {
+  std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher> alternate =
+      std::make_unique<ScriptedTerminalTensorSchemaPublisher>();
+  const RuntimeTensorPublisher<std::unique_ptr<channel_internal::TensorSchemaPayloadPublisher>>
+      publisher{std::move(alternate)};
+  EXPECT_EQ(publisher.maintenance(), nullptr);
+  EXPECT_FALSE(publisher.lock().owns_gate());
+  EXPECT_TRUE(publisher.lock()->has_subscribers());
+}
 
 [[nodiscard]] expected<void, Error> reject_second_image_assignment(
     void* storage, const std::span<const std::byte> encoded, const std::span<Tensor> tensors,
@@ -334,7 +384,8 @@ void run_transported_terminal_reuse_without_following_activation(const std::stri
   graph.add_flow(source->driver, sink->driver, ConnectionOptions{.queue_depth = 1U});
   graph.partition("source").add(source);
   graph.partition("sink").add(sink);
-  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
+  auto clock = std::make_shared<SyntheticClock>(0);
+  graph.set_default_clock(graph.bind_shared_clock("runtime-clock", clock));
   auto counters = std::make_shared<RuntimePhaseCounters>();
   const ExecutionPlan compiled = compile_with_process_local_holomq(graph, CompileOptions{});
   ASSERT_TRUE(compiled.ok()) << compiled.json();
@@ -342,16 +393,41 @@ void run_transported_terminal_reuse_without_following_activation(const std::stri
   ASSERT_TRUE(plan.ok()) << plan.json();
 
   RunSession session = run_async(plan);
-  const auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (session.is_running() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::yield();
+  const auto wait_until = [&](const auto& observed) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!observed()) {
+      if (!session.is_running() || std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::yield();
+    }
+    return true;
+  };
+  // Establish the first ReuseLast claim before publishing its replacement. A real 20 ms period
+  // does not guarantee that the sink has run, especially while a cold Tensor import is pending.
+  // Both completed activations include retirement, rather than only the sink's callback body.
+  const bool retained_first = wait_until([&] {
+    return TransportedTerminalReuseProbe<Traits>::callbacks.load(std::memory_order_acquire) == 1U &&
+           counters->snapshot()[RuntimePhaseCounters::index(
+               RuntimePhaseCounter::kActivationsCompleted)] == 2U;
+  });
+  bool advanced = retained_first;
+  for (std::uint64_t call = 2U; advanced && call <= 4U; ++call) {
+    clock->advance_by(20ms);
+    advanced = wait_until([&] {
+      return TransportedTerminalReuseProbe<Traits>::source_calls.load(std::memory_order_acquire) >=
+             call;
+    });
   }
-  const bool completed = !session.is_running();
+  const bool completed = advanced && wait_until([&] { return !session.is_running(); });
   if (!completed) {
     session.request_stop();
   }
+  clock->stop();
   session.wait();
 
+  ASSERT_TRUE(retained_first) << "the initial sink activation did not retire";
+  ASSERT_TRUE(advanced) << "the source did not execute all four controlled ticks";
   ASSERT_TRUE(completed);
   EXPECT_EQ(session.termination(), RunTermination::kCompleted);
   EXPECT_TRUE(session.diagnostics().empty())
@@ -407,6 +483,47 @@ TEST(ChannelBindingParityTest,
   EXPECT_EQ(observed->close_sequences, (std::vector<std::uint64_t>{1U, 1U}));
   ASSERT_TRUE((*session)->close_owner_outputs(VertexId{1U}));
   EXPECT_EQ(observed->close_sequences, (std::vector<std::uint64_t>{1U, 1U}));
+}
+
+// An optional descriptor-schema peer that leaves between preparation and submit is the same
+// local drop as one absent at preparation; a required peer's departure still fails the emit.
+// REQ: CHAN-090
+TEST(ChannelBindingParityTest, OptionalDescriptorSchemaPeerLeavingBeforeSubmitIsALocalDrop) {
+  for (const bool peer_required : {false, true}) {
+    SCOPED_TRACE(peer_required ? "required peer" : "optional peer");
+    ImageSessionFixture fixture;
+    auto session = RuntimeChannelSession::create(fixture.base.plan, fixture.replay);
+    ASSERT_TRUE(session) << runtime_error_message(session.error());
+    auto publisher = std::make_unique<DepartingPeerTensorSchemaPublisher>();
+    auto* const observed = publisher.get();
+    ASSERT_TRUE(
+        RuntimeChannelSessionTestAccess::replace_output_with_nonlocal_tensor_schema_publisher(
+            **session, PortId{1U}, std::move(publisher), peer_required));
+    ASSERT_TRUE((*session)->prepare_activation(VertexId{1U}, 1U, {}));
+
+    auto owned = make_owned_tensor_sample(11U);
+    ASSERT_TRUE(owned) << runtime_error_message(owned.error());
+    schema::ImageT image{};
+    image.height = 1;
+    image.width = 1;
+    image.encoding = schema::ImageEncoding_CUSTOM;
+    image.header = std::make_shared<schema::HeaderT>();
+    image.data = std::make_shared<Tensor>(std::move(owned->tensor));
+    // The scripted endpoint freezes no capture clock, so the sample carries no capture time.
+    auto emitted = fixture.source.output.emit(Sample<schema::ImageT>{std::move(image), {}});
+
+    // Key assertion: the departed optional peer drops the sample without failing the emit or
+    // the session; a required peer's departure is a pre-submit kNotReady.
+    EXPECT_EQ(observed->publications, 1U);
+    if (peer_required) {
+      ASSERT_FALSE(emitted);
+      EXPECT_EQ(emitted.error().code, ErrorCode::kNotReady);
+    } else {
+      EXPECT_TRUE(emitted) << runtime_error_message(emitted.error());
+    }
+    EXPECT_TRUE((*session)->status()) << "the session must stay healthy";
+    static_cast<void>((*session)->retire_activation(VertexId{1U}, 1U, false));
+  }
 }
 
 void run_catalog_tensor_terminal_exhaustion_scenario(const bool permanent_sequence_exhaustion) {
@@ -891,7 +1008,7 @@ TEST(ChannelBindingParityTest, MalformedDescriptorTensorTerminalDoesNotExposeRun
     ASSERT_TRUE(rejected_state) << runtime_error_message(rejected_state.error());
     EXPECT_FALSE(rejected_state->end_of_stream_received);
     RuntimeEvent unexpected;
-    const auto no_witness = (*binding)->drain(std::span<RuntimeEvent>{&unexpected, 1U});
+    const auto no_witness = (*binding)->drain(std::span<RuntimeEvent>{&unexpected, 1U}, nullptr);
     ASSERT_TRUE(no_witness) << runtime_error_message(no_witness.error());
     EXPECT_EQ(*no_witness, 0U);
 
@@ -1218,7 +1335,7 @@ TEST(ChannelBindingParityTest, InlineFinalDataReplacesDepthOneReuseLastBeforeEnd
   EXPECT_EQ(repeated_state->last_producer_sequence, 3U);
   EXPECT_EQ(repeated_state->end_of_stream_transport_sequence, 3U);
   RuntimeEvent duplicate{};
-  auto duplicate_count = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U});
+  auto duplicate_count = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U}, nullptr);
   ASSERT_TRUE(duplicate_count) << runtime_error_message(duplicate_count.error());
   EXPECT_EQ(*duplicate_count, 0U);
   (*session)->cancel();
@@ -1444,11 +1561,11 @@ TEST(ChannelBindingParityTest, TransportedCacheReplacementPreservesFallbackAcros
   ASSERT_TRUE(transaction);
   ASSERT_TRUE((*session)->replace_staged_reuse(PortId{2U}, *second, *optional_candidate));
   transaction->commit();
-  ASSERT_TRUE((*binding)->poll_blocking(TimePoint{40, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll_blocking(TimePoint{40, ClockId{1U}}, nullptr));
   EXPECT_EQ(incomplete->forced(), 1U);
   EXPECT_TRUE((*binding)->last_poll_incomplete());
   RuntimeEvent event{};
-  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
   ASSERT_TRUE(drained);
   EXPECT_EQ(*drained, 0U);
   auto third_event = wait_for_event(**session, **binding);
@@ -1461,7 +1578,7 @@ TEST(ChannelBindingParityTest, TransportedCacheReplacementPreservesFallbackAcros
   EXPECT_FALSE((*session)->temporal_sample(PortId{2U}, second_event->source_sequence));
   ASSERT_TRUE(selector->push(*third));
   ASSERT_TRUE((*binding)->retire(third_event->source_sequence));
-  drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+  drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
   ASSERT_TRUE(drained);
   EXPECT_EQ(*drained, 0U);
   (*session)->cancel();
@@ -1702,7 +1819,7 @@ TEST(ChannelBindingParityTest, RawTensorFinalDataReplacesDepthOneReuseLastBefore
   EXPECT_EQ(repeated_state->last_producer_sequence, 3U);
   EXPECT_EQ(repeated_state->end_of_stream_transport_sequence, 3U);
   RuntimeEvent duplicate{};
-  auto duplicate_count = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U});
+  auto duplicate_count = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U}, nullptr);
   ASSERT_TRUE(duplicate_count) << runtime_error_message(duplicate_count.error());
   EXPECT_EQ(*duplicate_count, 0U);
   (*session)->cancel();
@@ -1837,7 +1954,7 @@ TEST(ChannelBindingParityTest,
   EXPECT_EQ(repeated_state->last_producer_sequence, 3U);
   EXPECT_EQ(repeated_state->end_of_stream_transport_sequence, 3U);
   RuntimeEvent duplicate{};
-  auto duplicate_count = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U});
+  auto duplicate_count = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U}, nullptr);
   ASSERT_TRUE(duplicate_count) << runtime_error_message(duplicate_count.error());
   EXPECT_EQ(*duplicate_count, 0U);
   (*session)->cancel();
@@ -1912,9 +2029,9 @@ TEST(ChannelBindingParityTest, DescriptorTensorImageFailedReplacementPreservesRe
   ASSERT_TRUE(retained) << runtime_error_message(retained.error());
   EXPECT_EQ(retained->occupied_samples, 1U);
   EXPECT_EQ(retained->next_arrival_sequence, 2U);
-  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
   std::array<RuntimeEvent, 1U> events{};
-  auto drained = (*binding)->drain(events);
+  auto drained = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 1U);
   auto record = (*session)->temporal_sample(events.front().port, events.front().source_sequence);
@@ -2011,9 +2128,9 @@ TEST(ChannelBindingParityTest, FullScalarCatalogCachePublishesOrderedTerminalWit
                                                       });
   ASSERT_TRUE(binding) << runtime_error_message(binding.error());
   ASSERT_TRUE(publisher->close());
-  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
   std::array<RuntimeEvent, 2U> events{};
-  auto drained = (*binding)->drain(events);
+  auto drained = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 2U);
   EXPECT_EQ(events[0].kind, RuntimeEventKind::kInputArrival);
@@ -2093,9 +2210,9 @@ TEST(ChannelBindingParityTest, GeneratedSchemaCatalogImportReservesTerminalReadi
                                                       });
   ASSERT_TRUE(binding) << runtime_error_message(binding.error());
   ASSERT_TRUE(publisher->close());
-  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
   std::array<RuntimeEvent, 2U> events{};
-  auto drained = (*binding)->drain(events);
+  auto drained = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 2U);
   EXPECT_EQ(events[0].kind, RuntimeEventKind::kInputArrival);
@@ -2230,9 +2347,9 @@ TEST(ChannelBindingParityTest, MixedTensorTerminalRetrySkipsResolvedProcessLocal
           .capacity = *readiness_capacity,
       });
   ASSERT_TRUE(binding) << runtime_error_message(binding.error());
-  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
   std::array<RuntimeEvent, 2U> events{};
-  auto drained = (*binding)->drain(events);
+  auto drained = (*binding)->drain(events, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 1U);
   EXPECT_EQ(events[0].kind, RuntimeEventKind::kInputEndOfStream);

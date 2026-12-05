@@ -26,6 +26,7 @@
 #include "derivation_replay.hpp"
 #include "diagnostic_detail.hpp"
 #include "snapshot_lookup.hpp"
+#include "tensor_fact_preservation.hpp"
 
 namespace holoscan::detail {
 namespace {
@@ -183,16 +184,6 @@ void attach_projection_diagnostic_detail(
   }
   result = (value + alignment - 1U) & ~(alignment - 1U);
   return result != 0U;
-}
-
-[[nodiscard]] const PortRecord* find_owned_port(const GraphSnapshotData& snapshot, VertexId owner,
-                                                PortDirection direction,
-                                                std::string_view name) noexcept {
-  const auto found =
-      std::find_if(snapshot.ports.begin(), snapshot.ports.end(), [&](const auto& port) {
-        return port.owner == owner && port.direction == direction && port.name == name;
-      });
-  return found == snapshot.ports.end() ? nullptr : &*found;
 }
 
 [[nodiscard]] const ParameterFieldPlanRecord* find_parameter_field(
@@ -401,18 +392,27 @@ class Evaluator {
     if (producer == nullptr) {
       return std::nullopt;
     }
-    std::optional<std::uint64_t> producer_bound;
-    const auto derived = candidate_by_output_.find(producer->id.value);
-    if (derived != candidate_by_output_.end()) {
-      producer_bound = evaluate(derived->second, plan_generation);
-      if (!producer_bound) {
+    // A pass-through output may preserve a bound whose upstream expression has not run yet.
+    // Follow only declared Bounds preservation; candidate evaluation retains its existing DFS
+    // cycle check, and a port-count limit also bounds cycles containing only preserving outputs.
+    for (std::size_t hops = 0U; producer != nullptr; ++hops) {
+      if (hops >= snapshot_.ports.size()) {
+        reject_input(kDependencyInvalid, "acyclic producer bounds preservation");
         return std::nullopt;
       }
-      if (dispositions_[derived->second] ==
-          TensorByteSpanDerivationUpdateDisposition::kRecompileRequired) {
-        update_disposition = TensorByteSpanDerivationUpdateDisposition::kRecompileRequired;
+      const auto derived = candidate_by_output_.find(producer->id.value);
+      if (derived != candidate_by_output_.end()) {
+        const auto bound = evaluate(derived->second, plan_generation);
+        if (!bound) {
+          return std::nullopt;
+        }
+        if (dispositions_[derived->second] ==
+            TensorByteSpanDerivationUpdateDisposition::kRecompileRequired) {
+          update_disposition = TensorByteSpanDerivationUpdateDisposition::kRecompileRequired;
+        }
+        return bound;
       }
-    } else {
+      std::optional<std::uint64_t> producer_bound;
       const auto& allocation = producer->graph_override.tensor_allocation
                                    ? producer->graph_override.tensor_allocation
                                    : producer->setup.tensor_allocation;
@@ -436,12 +436,17 @@ class Evaluator {
         producer_bound =
             imported->tensor->max_byte_span;  // NOLINT(bugprone-unchecked-optional-access)
       }
+      if (producer_bound) {
+        return producer_bound;
+      }
+      if (!contains_tensor_facts(static_cast<TensorFact>(producer->setup.preserved_tensor_facts),
+                                 TensorFact::kBounds)) {
+        break;
+      }
+      producer = preserved_tensor_producer(snapshot_, *producer);
     }
-    if (!producer_bound) {
-      reject_input(kInputUnbounded, "finite effective producer byte span");
-      return std::nullopt;
-    }
-    return producer_bound;
+    reject_input(kInputUnbounded, "finite effective producer byte span");
+    return std::nullopt;
   }
 
   [[nodiscard]] std::optional<std::uint64_t> parameter_capacity(
@@ -1042,6 +1047,15 @@ void collect_derivation_candidates(const ExecutableOperatorFactoryRecord& entry,
 
 }  // namespace
 
+bool has_tensor_byte_span_derivations(const GraphSnapshotData& snapshot) noexcept {
+  return std::ranges::any_of(snapshot.ports, [](const auto& port) {
+    return port.setup.tensor_byte_span_expression ||
+           std::ranges::any_of(port.setup.tensor_fields, [](const auto& field) {
+             return field.tensor_byte_span_expression.has_value();
+           });
+  });
+}
+
 TensorByteSpanDerivationLowering lower_tensor_byte_span_derivations(
     const ExecutableFactoryInventory& factories, const GraphSnapshotData& snapshot,
     PlanGenerationId plan_generation, std::span<const ParameterFieldPlanRecord> parameter_fields) {
@@ -1074,6 +1088,41 @@ TensorByteSpanDerivationLowering lower_tensor_byte_span_derivations(
   Evaluator evaluator{snapshot, parameter_fields, std::move(candidates), result};
   evaluator.evaluate_all(plan_generation);
   return result;
+}
+
+void apply_resolved_tensor_byte_spans(GraphSnapshotData& snapshot,
+                                      std::span<const TensorByteSpanDerivationPlanRecord> records) {
+  for (const auto& record : records) {
+    const auto output =
+        std::ranges::find(snapshot.ports, GraphPortId{record.output.value()}, &PortRecord::id);
+    if (output == snapshot.ports.end()) {
+      continue;
+    }
+    const auto apply = [&](std::optional<TensorContractRecord>& contract) {
+      if (!contract) {
+        return;
+      }
+      if (!contract->max_byte_span) {
+        contract->max_byte_span = record.resolved_max_byte_span;
+        contract->origins.max_byte_span = TensorContractValueOrigin::kCompilerDerivedByteSpan;
+      }
+      for (auto& form : contract->alternatives) {
+        if (!form.max_byte_span) {
+          form.max_byte_span = record.resolved_max_byte_span;
+        }
+      }
+    };
+    if (record.field_id) {
+      for (auto& field : output->setup.tensor_fields) {
+        if (field.field_id == record.field_id && field.tensor_index == record.tensor_index) {
+          apply(field.tensor_contract);
+        }
+      }
+    }
+    if (!record.field_id || output->descriptor_tensor_field_count == 1U) {
+      apply(output->setup.tensor_contract);
+    }
+  }
 }
 
 }  // namespace holoscan::detail

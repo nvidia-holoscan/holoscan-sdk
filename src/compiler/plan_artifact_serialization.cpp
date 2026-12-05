@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -18,6 +19,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <holoscan/core/parameter_schema.hpp>
 
@@ -25,23 +27,28 @@
 #include "compiler/cuda_execution_plan_validation.hpp"
 #include "compiler/cuda_graph_execution_lowering.hpp"
 #include "compiler/cuda_graph_region_lowering.hpp"
+#include "compiler/execution_plan_schema.hpp"
 #include "compiler/inline_partition_execution_plan.hpp"
 #include "compiler/optional_input_plan_validation.hpp"
 #include "compiler/partition_authority_validation.hpp"
 #include "compiler/partition_runner_plan.hpp"
+#include "compiler/physical_plan_lowering_internal.hpp"
 #include "compiler/plan_artifact_rate_serialization.hpp"
 #include "compiler/process_local_channel_plan_validation.hpp"
 #include "compiler/support_thread_affinity_contracts.hpp"
 #include "core/canonical_text_encoding.hpp"
+#include "core/condition_internal.hpp"
 #include "core/memory_kind_validation.hpp"
 #include "core/source_id_internal.hpp"
 #include "core/tensor_allocation_record_validation.hpp"
+#include "core/tensor_contract_origins.hpp"
 
 namespace holoscan::detail {
 namespace {
 
 using plan_artifact_serialization_internal::append_array;
 using plan_artifact_serialization_internal::append_bool;
+using plan_artifact_serialization_internal::append_dlpack_dtype;
 using plan_artifact_serialization_internal::append_logical_tensor_requirements;
 using plan_artifact_serialization_internal::append_number;
 using plan_artifact_serialization_internal::append_optional_profile;
@@ -50,18 +57,182 @@ using plan_artifact_serialization_internal::append_optional_tensor_layout;
 using plan_artifact_serialization_internal::append_tensor_allocation_bounds;
 using plan_artifact_serialization_internal::append_tensor_axes;
 
-constexpr std::string_view kPlanSchema = "holoscan.execution_plan.private.v9";
+constexpr std::string_view kPlanSchema = kExecutionPlanSchema;
 
 [[nodiscard]] Error artifact_error(ErrorCode code, std::string_view token) {
   return Error{.code = code, .message = std::string(token)};
 }
 
+[[nodiscard]] bool valid_condition_plan_records(const ExecutionPlanState& state) noexcept {
+  for (const auto& row : state.readiness) {
+    const bool condition_kind = row.kind == ReadinessSourceKind::kCondition;
+    if (condition_kind != row.condition.has_value() ||
+        condition_kind != (row.binding.family == ReadinessBindingFamily::kCondition)) {
+      return false;
+    }
+    if (!row.condition) {
+      continue;
+    }
+    const auto& condition = *row.condition;
+    const auto supply =
+        condition.external_flag ? BindingSupply::kExternalRequired : BindingSupply::kOperator;
+    if (!valid_condition_record(condition) || condition.name != row.name ||
+        row.binding.supply != supply) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool valid_binding_supply(BindingSupply supply) noexcept {
+  return supply == BindingSupply::kExternalRequired || supply == BindingSupply::kOperator ||
+         supply == BindingSupply::kExternalOrOperatorDefault;
+}
+
+[[nodiscard]] bool valid_readiness_binding_shape(const ReadinessPlanRecord& row) noexcept {
+  const auto& binding = row.binding;
+  if (!valid_binding_supply(binding.supply) ||
+      (row.wake_requirement != ReadinessWakeRequirement::kDeploymentSelected &&
+       row.wake_requirement != ReadinessWakeRequirement::kBusyPollRequired) ||
+      (row.kind == ReadinessSourceKind::kSpin &&
+       row.wake_requirement != ReadinessWakeRequirement::kBusyPollRequired) ||
+      (binding.family != ReadinessBindingFamily::kFD &&
+       (binding.fail_on_hangup || binding.fd_nonblocking_operations ||
+        !binding.resource.empty())) ||
+      (binding.family != ReadinessBindingFamily::kRDMA &&
+       binding.rdma_acknowledgement_batch_size != 0U)) {
+    return false;
+  }
+  switch (binding.family) {
+    case ReadinessBindingFamily::kNone:
+      return binding.supply == BindingSupply::kOperator &&
+             (row.kind == ReadinessSourceKind::kReadable ||
+              row.kind == ReadinessSourceKind::kNotification ||
+              row.kind == ReadinessSourceKind::kDoorbell || row.kind == ReadinessSourceKind::kSpin);
+    case ReadinessBindingFamily::kFD:
+      return row.kind == ReadinessSourceKind::kReadable;
+    case ReadinessBindingFamily::kCallback:
+      return row.kind == ReadinessSourceKind::kNotification &&
+             binding.supply == BindingSupply::kOperator;
+    case ReadinessBindingFamily::kRDMA:
+      return row.kind == ReadinessSourceKind::kDoorbell &&
+             binding.supply == BindingSupply::kOperator &&
+             binding.rdma_acknowledgement_batch_size != 0U;
+    case ReadinessBindingFamily::kCondition:
+      // Condition presence, closed shape, name, and supply are checked first by the existing guard.
+      return row.kind == ReadinessSourceKind::kCondition;
+  }
+  return false;
+}
+
+[[nodiscard]] bool valid_resource_declarations(
+    const VertexRecord& vertex,
+    std::span<const ReadinessSourceDeclarationRecord> declarations) noexcept {
+  for (std::size_t index = 0; index < vertex.resources.size(); ++index) {
+    const auto& resource = vertex.resources[index];
+    if (resource.name.empty() || resource.type_name.empty() ||
+        !valid_binding_supply(resource.supply) ||
+        (resource.default_stage && (resource.supply == BindingSupply::kExternalRequired ||
+                                    static_cast<unsigned>(*resource.default_stage) >
+                                        static_cast<unsigned>(LifecycleStage::kArm)))) {
+      return false;
+    }
+    for (std::size_t prior = 0; prior < index; ++prior) {
+      if (vertex.resources[prior].name == resource.name) {
+        return false;
+      }
+    }
+    if (resource.source.empty()) {
+      continue;  // Standalone slots and manually supplied defaults are supported.
+    }
+    // Validate declarations even when a rejected plan did not materialize readiness rows.
+    const auto source = std::ranges::find_if(declarations, [&](const auto& row) {
+      return row.owner == vertex.id && row.name == resource.source;
+    });
+    if (source == declarations.end() || source->kind != ReadinessSourceKind::kReadable ||
+        source->binding.family != ReadinessBindingFamily::kFD ||
+        source->binding.resource != resource.name || source->binding.supply != resource.supply) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool valid_readiness_resource_reference(
+    const ReadinessPlanRecord& row, std::span<const VertexRecord> vertices) noexcept {
+  const auto owner = std::ranges::find(vertices, row.owner, &VertexRecord::id);
+  if (owner != vertices.end()) {
+    for (const auto& resource : owner->resources) {
+      if (!resource.source.empty() && resource.source == row.name &&
+          (row.binding.family != ReadinessBindingFamily::kFD ||
+           row.binding.resource != resource.name || row.binding.supply != resource.supply)) {
+        return false;
+      }
+    }
+  }
+  const bool condition_resource = row.condition && !row.condition->resource.empty();
+  if (row.binding.resource.empty() && !condition_resource) {
+    return true;
+  }
+  if (owner == vertices.end()) {
+    return false;
+  }
+  const auto& name = condition_resource ? row.condition->resource : row.binding.resource;
+  const auto resource = std::ranges::find(owner->resources, name, &ResourceDeclaration::name);
+  if (resource == owner->resources.end()) {
+    return false;
+  }
+  if (condition_resource) {
+    if (resource->type_name != row.condition->resource_type) {
+      return false;
+    }
+  } else if (resource->source != row.name || resource->supply != row.binding.supply) {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool valid_resource_plan_records(const ExecutionPlanState& state) noexcept {
+  const auto vertices = state.graph.vertices();
+  for (const auto& vertex : vertices) {
+    if (!valid_resource_declarations(vertex, state.graph.readiness_sources())) {
+      return false;
+    }
+  }
+  for (const auto& row : state.readiness) {
+    if (!valid_readiness_binding_shape(row) || !valid_readiness_resource_reference(row, vertices)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] expected<void, Error> validate_readiness_and_resource_records(
+    const ExecutionPlanState& state) {
+  if (!valid_condition_plan_records(state)) {
+    return make_unexpected(
+        artifact_error(ErrorCode::kInvalidArgument, "CONDITION_PLAN_RECORD_INVALID"));
+  }
+  if (!valid_resource_plan_records(state)) {
+    return make_unexpected(
+        artifact_error(ErrorCode::kInvalidArgument, "READINESS_BINDING_PLAN_RECORD_INVALID"));
+  }
+  return {};
+}
+
+// A Tensor edge rejected for an incompatible or unproved contract omits its channel service, so
+// the rejected plan's channel records are intentionally incomplete.
 [[nodiscard]] bool has_rejected_tensor_layout(const ExecutionPlanState& state) noexcept {
   return !state.admitted &&
          std::any_of(
              state.diagnostics.begin(), state.diagnostics.end(), [](const auto& diagnostic) {
                return diagnostic.severity == holoscan::DiagnosticSeverity::kError &&
-                      diagnostic.token == "PHYSICAL_TENSOR_LAYOUT_MISMATCH";
+                      (diagnostic.token == holoscan::detail::kTensorLayoutMismatch ||
+                       diagnostic.token == holoscan::detail::kPortContractFieldMismatch ||
+                       diagnostic.token ==
+                           holoscan::detail::kPortContractLifecycleCrossProcessUnsupported ||
+                       diagnostic.token == holoscan::detail::kPortContractUnresolved ||
+                       diagnostic.token == holoscan::detail::kPortContractCheckerLimit);
              });
 }
 
@@ -130,16 +301,22 @@ constexpr std::string_view kPlanSchema = "holoscan.execution_plan.private.v9";
   return true;
 }
 
-[[nodiscard]] auto memory_kind_derivation_key(
-    const TensorMemoryKindDerivationPlanRecord& record) noexcept {
+template <typename Record>
+[[nodiscard]] auto tensor_fact_derivation_key(const Record& record) noexcept {
   return std::tuple{record.output.value(), record.field_id, record.tensor_index};
 }
 
 // Each replay record is validated against identity, schema, and ordering invariants together.
+// `valid_value` admits a resolved or mapped value; `value_of` reads a mapping row's value.
+template <typename Record, typename ValidValue, typename ValueOf, typename Equal>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-[[nodiscard]] bool valid_tensor_memory_kind_derivations(const ExecutionPlanState& state) {
-  for (std::size_t index = 0U; index < state.tensor_memory_kind_derivations.size(); ++index) {
-    const auto& record = state.tensor_memory_kind_derivations[index];
+[[nodiscard]] bool valid_tensor_fact_derivations(const ExecutionPlanState& state,
+                                                 const std::vector<Record>& records,
+                                                 const TensorContractValueOrigin origin,
+                                                 ValidValue valid_value, ValueOf value_of,
+                                                 Equal equal) {
+  for (std::size_t index = 0U; index < records.size(); ++index) {
+    const auto& record = records[index];
     if (!record.output || record.plan_generation != state.plan_generation ||
         record.run_generation != 0U || record.parameter_schema_id.empty() ||
         record.parameter_schema_version == 0U || record.parameter_field == 0U ||
@@ -150,34 +327,30 @@ constexpr std::string_view kPlanSchema = "holoscan.execution_plan.private.v9";
                     record.parameter_member_full_ids.end(),
                     [](const auto& member) { return member == ParamSchemaHash(); }) ||
         record.field_id.has_value() != record.tensor_index.has_value() ||
-        !valid_concrete_memory_kind(record.resolved_memory_kind) ||
-        record.origin != TensorContractValueOrigin::kCompilerDerivedMemoryKind ||
-        (record.update_disposition !=
-             TensorMemoryKindDerivationUpdateDisposition::kFrozenCompileTime &&
-         record.update_disposition !=
-             TensorMemoryKindDerivationUpdateDisposition::kRecompileRequired)) {
+        !valid_value(value_of(record)) || record.origin != origin ||
+        (record.update_disposition != TensorFactDerivationUpdateDisposition::kFrozenCompileTime &&
+         record.update_disposition != TensorFactDerivationUpdateDisposition::kRecompileRequired)) {
       return false;
     }
     if (index != 0U &&
-        !(memory_kind_derivation_key(state.tensor_memory_kind_derivations[index - 1U]) <
-          memory_kind_derivation_key(record))) {
+        !(tensor_fact_derivation_key(records[index - 1U]) < tensor_fact_derivation_key(record))) {
       return false;
     }
-    if (record.form == TensorMemoryKindExpressionForm::kDirect) {
+    if (record.form == TensorFactExpressionForm::kDirect) {
       if (!record.mapping.empty()) {
         return false;
       }
-    } else if (record.form == TensorMemoryKindExpressionForm::kMapped) {
-      if (record.mapping.empty() || record.mapping.size() > kMaximumTensorMemoryKindMappingCases ||
+    } else if (record.form == TensorFactExpressionForm::kMapped) {
+      if (record.mapping.empty() || record.mapping.size() > kMaximumTensorFactMappingCases ||
           std::none_of(record.mapping.begin(), record.mapping.end(), [&](const auto& row) {
-            return row.memory_kind == record.resolved_memory_kind;
+            return equal(value_of(row), value_of(record));
           })) {
         return false;
       }
       for (std::size_t row_index = 0U; row_index < record.mapping.size(); ++row_index) {
         const auto& row = record.mapping[row_index];
         if (row.source.kind == ParamScalarKind::kNone || row.source.bit_width == 0U ||
-            !valid_concrete_memory_kind(row.memory_kind)) {
+            !valid_value(value_of(row))) {
           return false;
         }
         if (row_index != 0U) {
@@ -196,9 +369,45 @@ constexpr std::string_view kPlanSchema = "holoscan.execution_plan.private.v9";
   return true;
 }
 
+[[nodiscard]] bool valid_tensor_memory_kind_derivations(const ExecutionPlanState& state) {
+  struct MemoryKindOf {
+    MemoryKind operator()(const TensorMemoryKindMappingRecord& row) const noexcept {
+      return row.memory_kind;
+    }
+    MemoryKind operator()(const TensorMemoryKindDerivationPlanRecord& record) const noexcept {
+      return record.resolved_memory_kind;
+    }
+  };
+  return valid_tensor_fact_derivations(
+      state,
+      state.tensor_memory_kind_derivations,
+      TensorContractValueOrigin::kCompilerDerivedMemoryKind,
+      [](MemoryKind value) { return valid_concrete_memory_kind(value); },
+      MemoryKindOf{},
+      std::equal_to<>{});
+}
+
+[[nodiscard]] bool valid_tensor_dtype_derivations(const ExecutionPlanState& state) {
+  struct DtypeOf {
+    DLDataType operator()(const TensorDtypeMappingRecord& row) const noexcept { return row.dtype; }
+    DLDataType operator()(const TensorDtypeDerivationPlanRecord& record) const noexcept {
+      return record.resolved_dtype;
+    }
+  };
+  return valid_tensor_fact_derivations(
+      state,
+      state.tensor_dtype_derivations,
+      TensorContractValueOrigin::kCompilerDerivedDtype,
+      [](DLDataType value) { return valid_derived_tensor_dtype(value); },
+      DtypeOf{},
+      [](DLDataType left, DLDataType right) {
+        return left.code == right.code && left.bits == right.bits && left.lanes == right.lanes;
+      });
+}
+
 template <typename Digest>
 [[nodiscard]] Digest digest_bytes(std::string_view bytes) noexcept {
-  // REQ: COMPILE-002 - digest canonical bytes, never C++ object representation.
+  // Digest canonical bytes, never C++ object representation.
   StableHashBuilder hash;
   for (const char byte : bytes) {
     hash.add_byte(static_cast<std::uint8_t>(byte));
@@ -395,6 +604,8 @@ void append_clock_plan_records(std::string& output, std::span<const ClockPlanRec
     append_number(output, record.id.value);
     output += ",\"is_default\":";
     append_bool(output, record.is_default);
+    output += ",\"origin\":";
+    append_number(output, static_cast<std::uint8_t>(record.origin));
     output += ",\"can_read_now\":";
     append_bool(output, record.can_read_now);
     output += ",\"can_wait_until\":";
@@ -488,7 +699,14 @@ void append_optional_tensor_layout_value(std::string& output,
     output += "null";
     return;
   }
-  output += "{\"dtype\":";
+  output.push_back('{');
+  // Omitted when unconstrained so artifacts without an axis layout are unchanged.
+  if (layout->axis_layout) {
+    output += "\"axis_layout\":";
+    append_number(output, static_cast<std::uint32_t>(*layout->axis_layout));
+    output.push_back(',');
+  }
+  output += "\"dtype\":";
   if (layout->dtype) {
     output += "{\"bits\":";
     append_number(output, layout->dtype->bits);
@@ -531,29 +749,6 @@ void append_tensor_axes_value(std::string& output, const std::span<const TensorA
   });
 }
 
-[[nodiscard]] std::string_view tensor_contract_origin_name(
-    const TensorContractValueOrigin origin) noexcept {
-  switch (origin) {
-    case TensorContractValueOrigin::kAbsent:
-      return "absent";
-    case TensorContractValueOrigin::kAuthored:
-      return "authored";
-    case TensorContractValueOrigin::kDerivedExactRank:
-      return "derived_exact_rank";
-    case TensorContractValueOrigin::kDerivedMaxByteSpan:
-      return "derived_max_byte_span";
-    case TensorContractValueOrigin::kDefaultedBoundary:
-      return "defaulted_boundary";
-    case TensorContractValueOrigin::kDerivedShapeBounds:
-      return "derived_shape_bounds";
-    case TensorContractValueOrigin::kCompilerDerivedByteSpan:
-      return "compiler_derived_byte_span";
-    case TensorContractValueOrigin::kCompilerDerivedMemoryKind:
-      return "compiler_derived_memory_kind";
-  }
-  return "absent";
-}
-
 void append_optional_tensor_contract(std::string& output,
                                      const std::optional<TensorContractRecord>& contract,
                                      const bool include_provenance) {
@@ -561,8 +756,60 @@ void append_optional_tensor_contract(std::string& output,
     output += "null";
     return;
   }
-  output += "{\"bounds\":{\"axes\":";
+  output.push_back('{');
+  // Omitted for a single-form contract so its artifact is unchanged.
+  if (!contract->alternatives.empty()) {
+    output += "\"alternatives\":";
+    append_array(
+        output, contract->alternatives, [](std::string& json, const TensorAlternativeRecord& form) {
+          json += "{\"axes\":";
+          append_tensor_axes(json, form.axes);
+          json += ",\"dtypes\":";
+          append_array(json, form.dtypes(), [](std::string& item, const DLDataType dtype) {
+            append_dlpack_dtype(item, dtype);
+          });
+          json += ",\"max_byte_span\":";
+          if (form.max_byte_span) {
+            append_number(json, *form.max_byte_span);
+          } else {
+            json += "null";
+          }
+          json += ",\"max_rank\":";
+          if (form.max_rank) {
+            append_number(json, *form.max_rank);
+          } else {
+            json += "null";
+          }
+          if (form.min_rank != 0U) {
+            json += ",\"min_rank\":";
+            append_number(json, form.min_rank);
+          }
+          json += ",\"rank_mask\":";
+          append_number(json, form.rank_mask);
+          json += ",\"representation\":";
+          append_optional_tensor_layout(json, std::optional{form.representation});
+          json.push_back('}');
+        });
+    output.push_back(',');
+  }
+  output += "\"bounds\":{\"axes\":";
   append_tensor_axes(output, contract->axes);
+  // Omitted when the pool follows the logical bounds so that artifact is unchanged.
+  if (contract->capacity) {
+    output += ",\"capacity\":{\"max_byte_span\":";
+    if (contract->capacity->max_byte_span) {
+      append_number(output, *contract->capacity->max_byte_span);
+    } else {
+      output += "null";
+    }
+    output += ",\"max_rank\":";
+    if (contract->capacity->max_rank) {
+      append_number(output, *contract->capacity->max_rank);
+    } else {
+      output += "null";
+    }
+    output.push_back('}');
+  }
   output += ",\"max_byte_span\":";
   if (contract->max_byte_span) {
     append_number(output, *contract->max_byte_span);
@@ -608,7 +855,13 @@ void append_optional_tensor_contract(std::string& output,
     output += "null";
   }
   if (include_provenance) {
-    output += ",\"origins\":{\"dtype\":";
+    output += ",\"origins\":{";
+    if (contract->origins.axis_layout != TensorContractValueOrigin::kAbsent) {
+      output += "\"axis_layout\":";
+      append_json_string(output, tensor_contract_origin_name(contract->origins.axis_layout));
+      output.push_back(',');
+    }
+    output += "\"dtype\":";
     append_json_string(output, tensor_contract_origin_name(contract->origins.dtype));
     output += ",\"max_byte_span\":";
     append_json_string(output, tensor_contract_origin_name(contract->origins.max_byte_span));
@@ -792,6 +1045,7 @@ void append_optional_time_point(std::string& output, const std::optional<TimePoi
     case TemporalRecordTriggerKind::kNotified:
     case TemporalRecordTriggerKind::kDoorbell:
     case TemporalRecordTriggerKind::kSpin:
+    case TemporalRecordTriggerKind::kCondition:
       return true;
     case TemporalRecordTriggerKind::kAnyInput:
     case TemporalRecordTriggerKind::kEach:
@@ -814,6 +1068,8 @@ void append_optional_time_point(std::string& output, const std::optional<TimePoi
       return ReadinessSourceKind::kDoorbell;
     case TemporalRecordTriggerKind::kSpin:
       return ReadinessSourceKind::kSpin;
+    case TemporalRecordTriggerKind::kCondition:
+      return ReadinessSourceKind::kCondition;
     case TemporalRecordTriggerKind::kClock:
     case TemporalRecordTriggerKind::kAnyInput:
     case TemporalRecordTriggerKind::kEach:
@@ -943,6 +1199,81 @@ template <typename Ports>
       return false;
     }
     previous_owner = record.owner.id;
+  }
+  return true;
+}
+
+// declared_inputs contains explicit selector declarations, not the implicit input
+// trigger pins. Validate the connected physical input owned by this Operator instead.
+[[nodiscard]] bool operator_continuation_input_connected(const ExecutionPlanState& state,
+                                                         const TemporalTriggerPlanRecord& trigger,
+                                                         const VertexId owner) {
+  return std::any_of(state.ports.begin(), state.ports.end(), [&](const auto& port) {
+    return port.owner == owner && port.direction == PortDirection::kInput &&
+           (trigger.kind == TemporalRecordTriggerKind::kAnyInput ||
+            port.id == trigger.trigger_input) &&
+           std::any_of(state.payload_edges.begin(),
+                       state.payload_edges.end(),
+                       [&](const auto& edge) { return edge.target == port.id; });
+  });
+}
+
+[[nodiscard]] bool valid_operator_continuation_plan(const ExecutionPlanState& state) {
+  OperatorInstanceId previous_owner{};
+  for (const auto& policy : state.operator_continuations) {
+    const auto owner_vertex = operator_completion_owner_vertex(state, policy.owner.id);
+    if (!policy.owner.plan_bound() || policy.owner.plan_generation != state.plan_generation ||
+        policy.owner.id <= previous_owner || !owner_vertex ||
+        std::any_of(state.cuda_graph_capture_plans.begin(),
+                    state.cuda_graph_capture_plans.end(),
+                    [&](const auto& capture) {
+                      return std::any_of(
+                          capture.members.begin(), capture.members.end(), [&](const auto& member) {
+                            return member.operator_ref == policy.owner;
+                          });
+                    }) ||
+        std::any_of(state.operator_completion_rules.begin(),
+                    state.operator_completion_rules.end(),
+                    [&](const auto& row) { return row.owner.id == policy.owner.id; })) {
+      return false;
+    }
+    const TemporalTriggerPlanRecord* matched = nullptr;
+    for (const auto& trigger : state.temporal_triggers) {
+      if (trigger.owner.id == policy.owner.id) {
+        if (matched != nullptr) {
+          return false;
+        }
+        matched = &trigger;
+      }
+    }
+    if (matched == nullptr || matched->owner != policy.owner ||
+        matched->origin != TemporalRecordOrigin::kAuthored) {
+      return false;
+    }
+    switch (matched->kind) {
+      case TemporalRecordTriggerKind::kEach:
+      case TemporalRecordTriggerKind::kAnyInput:
+        if (policy.seed_on_run_start ||
+            !operator_continuation_input_connected(state, *matched, *owner_vertex)) {
+          return false;
+        }
+        break;
+      case TemporalRecordTriggerKind::kNotified:
+        if (!matched->declared_inputs.empty() ||
+            std::any_of(state.ports.begin(),
+                        state.ports.end(),
+                        [&](const auto& port) {
+                          return port.owner == *owner_vertex &&
+                                 port.direction == PortDirection::kInput;
+                        }) ||
+            !operator_completion_source_supported(state, *matched, *owner_vertex)) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+    previous_owner = policy.owner.id;
   }
   return true;
 }
@@ -1497,6 +1828,37 @@ void append_temporal_channel_and_diagnostic_sections(std::string& output,
 // from the schema text and make artifact compatibility harder to audit.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void append_graph_and_lifecycle_sections(std::string& output, const ExecutionPlanState& state) {
+  const auto has_resources = [](const VertexRecord& row) { return !row.resources.empty(); };
+  if (std::ranges::any_of(state.graph.vertices(), has_resources)) {
+    output += ",\"native_resources\":";
+    append_filtered_array(
+        output,
+        state.graph.vertices(),
+        has_resources,
+        [](std::string& json, const VertexRecord& vertex) {
+          json += "{\"owner\":";
+          append_number(json, vertex.id.value);
+          json += ",\"slots\":";
+          append_array(
+              json, vertex.resources, [](std::string& slot, const ResourceDeclaration& row) {
+                slot += "{\"name\":";
+                append_json_string(slot, row.name);
+                slot += ",\"type\":";
+                append_json_string(slot, row.type_name);
+                slot += ",\"supply\":";
+                append_number(slot, static_cast<std::uint32_t>(row.supply));
+                slot += ",\"source\":";
+                append_json_string(slot, row.source);
+                if (row.default_stage) {
+                  slot += ",\"default_stage\":";
+                  append_number(slot, static_cast<std::uint32_t>(*row.default_stage));
+                }
+                slot.push_back('}');
+              });
+          json.push_back('}');
+        });
+  }
+
   const auto capture_eligible = [](const VertexRecord& vertex) {
     return vertex.cuda_graph_capture_eligible;
   };
@@ -1711,6 +2073,10 @@ void append_graph_and_lifecycle_sections(std::string& output, const ExecutionPla
                    append_number(json, region.region.value);
                    json += ",\"stream_id\":";
                    append_json_string(json, region.stream_id);
+                   json += ",\"gpu_resident\":";
+                   append_bool(json, region.gpu_resident);
+                   json += ",\"gpu_resident_selection_reason\":";
+                   append_json_string(json, region.gpu_resident_selection_reason);
                    json.push_back('}');
                  });
   }
@@ -2023,6 +2389,16 @@ void append_graph_and_lifecycle_sections(std::string& output, const ExecutionPla
                    json.push_back('}');
                  });
   }
+  if (!state.operator_continuations.empty()) {
+    output += ",\"operator_continuations\":";
+    append_array(output, state.operator_continuations, [](std::string& json, const auto& policy) {
+      json += "{\"owner\":";
+      append_operator_ref(json, policy.owner);
+      json += ",\"seed_on_run_start\":";
+      append_bool(json, policy.seed_on_run_start);
+      json.push_back('}');
+    });
+  }
   output += ",\"operator_hosts\":";
   append_array(output, state.operator_hosts, [](std::string& json, const auto& record) {
     json += "{\"kind\":";
@@ -2249,6 +2625,76 @@ void append_topology_and_predicate_sections(std::string& output, const Execution
     append_number(json, static_cast<std::uint32_t>(record.direction));
     json += ",\"effective_profile\":";
     append_optional_profile(json, record.effective_profile);
+    // Omitted when no field is constrained so existing artifacts are unchanged.
+    if (!record.field_constraints.empty()) {
+      json += ",\"field_constraints\":";
+      append_array(
+          json,
+          record.field_constraints,
+          [include_provenance](std::string& item, const SchemaFieldConstraintRecord& field) {
+            item += "{\"field_id\":";
+            append_number(item, field.field_id);
+            item += ",\"field_name\":";
+            append_json_string(item, field.field_name);
+            if (include_provenance) {
+              item += ",\"origin\":";
+              append_json_string(item, tensor_contract_origin_name(field.origin));
+            }
+            if (field.parameter) {
+              const auto& parameter = *field.parameter;
+              item += ",\"parameter\":{\"schema_id\":";
+              append_json_string(item, parameter.parameter_schema_id);
+              item += ",\"schema_version\":";
+              append_number(item, parameter.parameter_schema_version);
+              item += ",\"field_id\":";
+              append_number(item, parameter.parameter_field);
+              item += ",\"full_id\":\"";
+              append_lowercase_hex(item, parameter.parameter_full_id.value, HexPrefix::kNone);
+              item += "\",\"member_full_ids\":";
+              append_array(
+                  item, parameter.parameter_member_full_ids, [](std::string& json, const auto& id) {
+                    json += '\"';
+                    append_lowercase_hex(json, id.value, HexPrefix::kNone);
+                    json += '\"';
+                  });
+              item += ",\"path\":";
+              append_json_string(item, parameter.parameter_path);
+              if (!field.parameter_fallback_input.empty()) {
+                item += ",\"fallback_input\":";
+                append_json_string(item, field.parameter_fallback_input);
+              }
+              item += ",\"projector\":";
+              append_json_string(item, field.parameter_projector);
+              item += ",\"mapping\":";
+              append_array(item, parameter.mapping, [](std::string& json, const auto& row) {
+                json += "{\"kind\":";
+                append_number(json, static_cast<std::uint32_t>(row.source.kind));
+                json += ",\"bit_width\":";
+                append_number(json, row.source.bit_width);
+                json += ",\"raw_bits\":";
+                append_number(json, row.source.raw_bits);
+                json += ",\"values\":";
+                append_number(json, row.values);
+                json += '}';
+              });
+              item += '}';
+            }
+            item += ",\"values\":[";
+            bool first = true;
+            for (std::uint32_t value = 0U; value <= kMaximumSchemaFieldValue; ++value) {
+              if ((field.values & (std::uint64_t{1U} << value)) == 0U) {
+                continue;
+              }
+              item += first ? "" : ",";
+              first = false;
+              append_json_string(item,
+                                 value < field.value_names.size()
+                                     ? std::string_view{field.value_names[value]}
+                                     : std::string_view{});
+            }
+            item += "]}";
+          });
+    }
     json += ",\"generic_loan_slot_size_bytes\":";
     append_number(json, record.generic_loan_slot_size_bytes);
     json += ",\"generic_loan_supported\":";
@@ -2898,7 +3344,50 @@ void append_profile_and_schedule_sections(std::string& output, const ExecutionPl
   });
   output += ",\"readiness\":";
   append_array(output, state.readiness, [](std::string& json, const ReadinessPlanRecord& record) {
-    json += "{\"capacity\":";
+    json += "{\"binding\":{\"family\":";
+    append_number(json, static_cast<std::uint32_t>(record.binding.family));
+    json += ",\"supply\":";
+    append_number(json, static_cast<std::uint32_t>(record.binding.supply));
+    json += ",\"fail_on_hangup\":";
+    append_bool(json, record.binding.fail_on_hangup);
+    if (record.binding.family == ReadinessBindingFamily::kFD &&
+        record.binding.fd_nonblocking_operations) {
+      json += ",\"fd_nonblocking_operations\":true";
+    }
+    if (record.binding.family == ReadinessBindingFamily::kRDMA) {
+      json += ",\"rdma_acknowledgement_batch_size\":";
+      append_number(json, record.binding.rdma_acknowledgement_batch_size);
+    }
+    if (!record.binding.resource.empty()) {
+      json += ",\"resource\":";
+      append_json_string(json, record.binding.resource);
+    }
+    json += "}";
+    if (record.condition) {
+      const auto& condition = *record.condition;
+      json += ",\"condition\":{\"firing\":";
+      append_number(json, static_cast<std::uint32_t>(condition.firing));
+      json += ",\"resource\":";
+      append_json_string(json, condition.resource);
+      json += ",\"resource_type\":";
+      append_json_string(json, condition.resource_type);
+      json += ",\"external_flag\":";
+      append_bool(json, condition.external_flag);
+      json += ",\"poll_period_ns\":";
+      if (condition.options.poll_period)
+        append_number(json, condition.options.poll_period->count());
+      else
+        json += "null";
+      json += ",\"invocation_budget_ns\":";
+      append_number(json, condition.options.invocation_budget.count());
+      json += ",\"max_consecutive_overruns\":";
+      append_number(json, condition.options.max_consecutive_overruns);
+      if (condition.cuda_kernel) {
+        json += ",\"cuda_kernel\":true";
+      }
+      json += "}";
+    }
+    json += ",\"capacity\":";
     append_number(json, record.accepted_capacity);
     json += ",\"declaration_ordinal\":";
     append_number(json, record.declaration_ordinal);
@@ -3175,9 +3664,12 @@ void append_logical_tensor_requirements(std::string& output,
 // Runtime construction facts are validated above but remain derived, process-local state.
 expected<std::string, Error> plan_artifact_json(const ExecutionPlanState& state,
                                                 bool include_provenance) {
-  // REQ: COMPILE-002 - canonical semantics, not diagnostic build provenance,
+  // Canonical semantics, not diagnostic build provenance,
   // form the digest preimage. The complete artifact retains both.
-  // REQ: COMPILE-009 - serialization reads immutable records and performs no runtime/OS mutation.
+  // Serialization reads immutable records and performs no Runtime or OS mutation.
+  if (auto valid = validate_readiness_and_resource_records(state); !valid) {
+    return make_unexpected(std::move(valid.error()));
+  }
   if (!validate_tensor_field_allocation_order(state.tensor_field_allocations)) {
     return make_unexpected(artifact_error(ErrorCode::kInvalidArgument,
                                           "PHYSICAL_TENSOR_FIELD_ALLOCATION_ORDER_INVALID"));
@@ -3189,6 +3681,10 @@ expected<std::string, Error> plan_artifact_json(const ExecutionPlanState& state,
   if (!valid_tensor_memory_kind_derivations(state)) {
     return make_unexpected(
         artifact_error(ErrorCode::kInvalidArgument, "TENSOR_MEMORY_KIND_DERIVATION_PLAN_INVALID"));
+  }
+  if (!valid_tensor_dtype_derivations(state)) {
+    return make_unexpected(
+        artifact_error(ErrorCode::kInvalidArgument, "TENSOR_DTYPE_DERIVATION_PLAN_INVALID"));
   }
   if (!plan_artifact_rate_serialization_internal::rate_plan_records_valid(state)) {
     return make_unexpected(
@@ -3209,6 +3705,10 @@ expected<std::string, Error> plan_artifact_json(const ExecutionPlanState& state,
   if (!valid_operator_completion_plan(state)) {
     return make_unexpected(
         artifact_error(ErrorCode::kInvalidArgument, "OPERATOR_COMPLETION_PLAN_INVALID"));
+  }
+  if (!valid_operator_continuation_plan(state)) {
+    return make_unexpected(
+        artifact_error(ErrorCode::kInvalidArgument, "OPERATOR_CONTINUATION_PLAN_INVALID"));
   }
   if (!valid_operator_host_plan(state)) {
     return make_unexpected(
@@ -3256,7 +3756,7 @@ expected<std::string, Error> plan_artifact_json(const ExecutionPlanState& state,
   }
   std::string output{"{\"admitted\":"};
   append_bool(output, state.admitted);
-  // REQ: COMPILE-015, COMPILE-016, COMPILE-017 - temporal record families are
+  // Temporal record families are
   // separate canonical arrays whose pointer-free joins contribute to identity.
   append_temporal_channel_and_diagnostic_sections(output, state, include_provenance);
   append_graph_and_lifecycle_sections(output, state);

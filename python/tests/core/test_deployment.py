@@ -127,7 +127,9 @@ def test_deployment_values_and_capability_query_have_public_docstrings():
 
 # REQ: COMPILE-096
 # REQ: COMPILE-099
+# REQ: COMPILE-130
 # REQ: PY-API-006
+# REQ: COMPILE-137
 def test_support_thread_affinity_is_fluent_owned_and_accepts_optional_pump():
     # Key setup: Bind both closed roles with keyword arguments, then release the authored values.
     # This graph needs no process-local Channel pump, so the pump binding is accepted but dormant.
@@ -167,6 +169,8 @@ def test_support_thread_affinity_is_fluent_owned_and_accepts_optional_pump():
 
 
 # REQ: COMPILE-100
+# REQ: COMPILE-125
+# REQ: COMPILE-137
 @pytest.mark.parametrize(
     "role",
     [hs.execution.SupportThreadRole.CONTROLLER, hs.execution.SupportThreadRole.CHANNEL_PUMP],
@@ -205,7 +209,9 @@ def test_support_thread_affinity_outside_caller_mask_is_permitted(role):
 
 # REQ: COMPILE-096
 # REQ: COMPILE-099
+# REQ: COMPILE-130
 # REQ: PY-API-006
+# REQ: COMPILE-137
 def test_support_thread_affinity_rejects_duplicate_empty_and_unavailable_requests():
     # Key setup: Compile one duplicate role, one empty affinity, and one unavailable CPU request.
     cores = effective_cpu_ids()

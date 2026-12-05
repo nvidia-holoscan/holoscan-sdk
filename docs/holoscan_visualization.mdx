@@ -1,31 +1,54 @@
 <Note title="You will learn">
-  - What the Visualization module provides and which part of it is supported API
-  - How `HolovizOp` declares layers, binds them to input ports, and presents frames
-  - How the operator's temporal contract keeps the display running when inputs lag
-  - How to build the module and link it from an installed SDK
+  - Which display operator to use in your pipeline
+  - Which parts of the module are supported API
+  - How `HolovizOp` declares layers, connects them to input ports, and shows frames
+  - What `HolovizOp` does when an input is late
+  - How `DirectDisplayOp`, `WindowDisplayOp`, and `FullscreenWindowDisplayOp` show one video
+    stream
+  - How `ImGuiOp` draws your own Dear ImGui controls over each frame
+  - How `CompositorOp` alpha-blends N images in CUDA without Vulkan
+  - How to build the module and link to it from an installed SDK
 </Note>
 
-Holoscan Visualization is the core module that provides
-`holoscan::visualization::HolovizOp`, a sink operator that composites image,
-geometry, text, and color-lookup-table layers and presents them as frames
-arrive or at a fixed display rate. The rendering backend is **HoloViz**, a CUDA/Vulkan renderer
-written for the Holoscan 5.x frame path: layer resources are allocated once
-from declared maxima, and the per-frame path performs no allocation.
+The Visualization module shows images from your pipeline on a monitor or in a window.
+It has six operators in the `holoscan::visualization` namespace. Five of them use
+**HoloViz**, a rendering hardware interface built with CUDA and Vulkan for Holoscan.
+The sixth, `CompositorOp`, uses only CUDA.
+
+HoloViz allocates the resources for each layer one time, from the maximum sizes that you
+declare. It does not allocate memory for each frame.
+
+If you are porting a Holoscan SDK 4.x application, the
+[Holoviz migration guide](/holoscan/sdk-user-guide/introduction/migrating-holoviz-from-4x) maps
+each 4.x `HolovizOp` feature to these operators.
+
+| Operator | Use it to | Where it shows frames |
+|---|---|---|
+| `HolovizOp` | Combine image, geometry, text, and color lookup table (LUT) layers from one or more inputs. It shows frames as they arrive or at a fixed rate. | A window, an exclusive display, or CUDA device memory |
+| [`DirectDisplayOp`](#directdisplayop) | Show one image stream with no setup | An exclusive display |
+| [`WindowDisplayOp`](#windowdisplayop) | Show one image stream with no setup | A desktop window |
+| [`FullscreenWindowDisplayOp`](#fullscreenwindowdisplayop) | Show one image stream on a whole monitor, including with G-SYNC | A fullscreen window on the desktop |
+| [`ImGuiOp`](#imguiop) | Show one image stream with your own Dear ImGui controls on top | A desktop window |
+| [`CompositorOp`](#cuda-only-compositing-compositorop) | Blend several RGBA8 images into one, without Vulkan | CUDA device memory, for the next operator |
+
+An exclusive display is a monitor that no desktop session uses. Your application controls it
+directly.
 
 <Warning>
-  `HolovizOp` — its parameters, input ports, and the layer and sink descriptor
-  types it accepts — is the only public, supported API of this module in
-  Holoscan SDK 5.0. The HoloViz layer renderer and rendering hardware interface (RHI)
-  beneath the operator are internal: their headers install with the module but
-  carry no source or ABI compatibility promise, and they may change in any
-  release. Write applications against the operator.
+  `HolovizOp`, `DirectDisplayOp`, `WindowDisplayOp`, `FullscreenWindowDisplayOp`, `ImGuiOp`, and
+  `CompositorOp` are the only public, supported API of this module. This includes their
+  parameters, their input ports, and the layer and sink descriptor types that `HolovizOp` accepts.
+  The HoloViz text renderer and the rendering hardware interface (RHI) below the operators are
+  internal. Their headers install with the module. These headers have no source or ABI
+  compatibility promise, and they can change in any release. Write your applications against the
+  operators.
 </Warning>
 
-## The operator
+## HolovizOp
 
-`HolovizOp` is constructed with a fixed `LayerStack`, a `SinkDesc`, and an
-optional `FrameTrigger` and freshness bound (see
-[Temporal contract](#temporal-contract) below):
+You can construct `HolovizOp` with a fixed `LayerStack` and a `SinkDesc`. You can also give a
+`FrameTrigger` and a maximum input age (see [Temporal contract](#temporal-contract)). This
+example shows one image layer and one geometry layer in a window:
 
 ```cpp
 #include <holoscan/visualization/holoviz_op.hpp>
@@ -33,7 +56,7 @@ optional `FrameTrigger` and freshness bound (see
 namespace viz = holoscan::visualization;
 
 viz::LayerStack layers;
-layers.add_image_layer("video", viz::ImageLayerDesc{
+viz::ImageLayerHandle video = layers.add_image_layer("video", viz::ImageLayerDesc{
     .format = viz::ImageFormat::kR8G8B8A8Unorm,
     .max_width = 1920,
     .max_height = 1080,
@@ -41,135 +64,649 @@ layers.add_image_layer("video", viz::ImageLayerDesc{
 layers.add_geometry_layer("overlay", viz::GeometryLayerDesc{
     .topologies = {viz::GeometryTopology::kRectangleList},
     .max_primitives = 64,
+    .color = {0.0f, 1.0f, 0.0f, 1.0f},  // straight RGBA
+    .opacity = 0.5f,
 });
 
 auto holoviz = graph.op<holoscan::visualization::HolovizOp>(
     "holoviz", std::move(layers),
     viz::WindowSinkDesc{.title = "Demo", .width = 1920, .height = 1080});
 // decoder->output is an Output<holoscan::schema::ImageT>; detector->boxes an Output<Tensor>.
-graph.add_flow(decoder->output, holoviz->image_layer_input(0));
-graph.add_flow(detector->boxes, holoviz->tensor_layer_input(1));
+graph.add_flow(decoder->output, holoviz->image_layer_input(video));       // by handle
+graph.add_flow(detector->boxes, holoviz->tensor_layer_input("overlay"));  // by name
 ```
 
-Each call to `add_*_layer` declares one input port named by its first
-argument. Image layers are `Input<holoscan::schema::ImageT>` ports reached
-through `image_layer_input(i)`; geometry, text, and LUT layers are
-`Input<holoscan::Tensor>` ports reached through `tensor_layer_input(i)`. Both
-take the *i*-th declared layer's index, whatever mix of kinds surrounds it. Up
-to `kMaxLayerPorts` (8) layers of any kind mix may be declared per operator
-instance.
+Each `add_*_layer` call declares one layer and one input port. The first argument is the port name.
+The call returns a handle to the layer: an `ImageLayerHandle` for an image
+layer, and a `TensorLayerHandle` for a geometry, text, or LUT layer. You can get the port of a layer
+in three ways. All three give the same port to `add_flow`:
 
-An image producer publishes `schema::ImageT` with
-`Output<schema::ImageT>::emit_tensor(loan, descriptor, options)`: the loan
-carries the pixels and the descriptor the frame's `width`, `height`,
-`encoding`, `color_space`, and, for NV12, the two `plane_layouts` records that
-locate the Y and UV planes. `HolovizOp` checks these against the layer's
-`ImageLayerDesc` and drops a frame that disagrees rather than render it with
-the wrong format, matrix, or transfer function. A `color_space` of
-`UNSPECIFIED` makes no claim and is accepted into any layer.
+- By handle: `image_layer_input(handle)` or `tensor_layer_input(handle)`. The handle type gives the
+  kind of the layer, so passing a handle to the function of the other kind does not compile. A
+  handle is a plain value. It stays valid after you move or copy the stack into `graph.op`, because
+  each copy keeps the identity of each layer. If you copy a stack and then add a different layer to
+  each copy, a handle to one of those new layers is valid only on its own copy.
+- By name: `image_layer_input("video")` or `tensor_layer_input("overlay")`. The function name
+  gives the kind of the layer, because `add_flow` must know the type of the port at compile time.
+  A name alone cannot give that type.
+- By index: `image_layer_input(i)` or `tensor_layer_input(i)`. Here `i` is the index of the
+  layer in the order of declaration. The index counts layers of all kinds. In the example, the
+  image layer is 0 and the geometry layer is 1.
+
+Each layer name must be non-empty and unique in its stack. The `HolovizOp` constructor checks
+this rule, every field of each layer, and the trigger. If a declaration is
+invalid, it throws a `holoscan::RuntimeError` with `ErrorCode::kInvalidArgument`, and the message
+names the layer and the field. Each of the port functions returns a reference for `add_flow`. If you
+give an unknown name, a handle from another `LayerStack`, an index that is out of range, or a
+layer of the other kind, the function logs an error that lists the declared layers, and then
+the program terminates. To look up a layer without that risk, call
+`LayerStack::find_image_layer(name)` or `find_tensor_layer(name)`. Each returns a
+`std::optional` handle. One operator can have up to `kMaxLayerPorts` (8) layers, in any mix of
+kinds.
+
+An image producer sends each frame as a `schema::ImageT` with
+`Output<schema::ImageT>::emit_tensor(loan, descriptor, options)`. The loan holds the pixels.
+The descriptor gives the `width`, `height`, `encoding`, and `color_space` of the frame. For an
+NV12 frame, the descriptor also has two `plane_layouts` records. They give the location of the
+Y plane and the UV plane.
+
+The image port declares encoding, element-type, and rank requirements. An incompatible
+producer declaration is rejected while building or compiling the graph, and a delivered
+tensor that violates the contract can end the session with `kProtocolError`. Frame-content
+checks inside `HolovizOp`, such as color-space and plane-layout validation, can instead drop
+a non-renderable frame. A `color_space` of `UNSPECIFIED` gives no color information, and every
+image layer accepts it.
+
+Each image layer
+also requires, when the graph is compiled, an encoding its format renders or
+`CUSTOM`, so a producer that states another encoding fails before any frame
+(see [Prove image encodings and axis layouts](/holoscan/sdk-user-guide/data-and-payloads/tensors-in-depth#prove-image-encodings-and-axis-layouts)).
 
 ### Layers
 
-Layer descriptors are the declared maxima the renderer sizes its pools to.
-A frame may use any subregion or count up to that maximum without triggering a
-reallocation; exceeding it is rejected as a mis-declaration.
+A layer descriptor sets the maximum size or count for that layer. The renderer uses these
+maximum values to size its memory pools. A frame can use any region or count up to the maximum,
+and the renderer does not allocate more memory. A frame that is larger than the maximum shows an
+error in the declaration, and the operator rejects it.
 
-| Layer | Descriptor | Input tensor | Declares | 5.0 status |
-|---|---|---|---|---|
-| Image | `ImageLayerDesc` | `schema::ImageT` (host or device pixels plus encoding, color space, plane layouts) | Pixel format, maximum width and height, color space, optional view transform | Implemented |
-| Geometry | `GeometryLayerDesc` | Host F32 rank-1 tensor of primitive coordinates | Allowed topologies (lines, crosses, rectangles, ovals), maximum primitive count, default line width | Implemented |
-| Text | `TextLayerDesc` | Host `uint8 {N, 16 + L}` tensor of fixed-width text records (`TextRunHeader` + NUL-padded UTF-8 per row) | Maximum glyph count (UTF-8 bytes per frame); position unit (`normalized_coordinates`: framebuffer pixels by default, fractions of the framebuffer when set) | Implemented |
-| LUT | `LUTLayerDesc` | Device index tensor (for example a segmentation mask) | LUT size, maximum width and height | Declaration only; frame path in a later release |
+| Layer | Descriptor | Input tensor | Declares |
+|---|---|---|---|
+| Image | `ImageLayerDesc` | `schema::ImageT`: pixels in host or device memory, with encoding, color space, and plane layouts | Pixel format, maximum width and height, color space, optional view transform |
+| Geometry | `GeometryLayerDesc` | F32 rank-1 (one-dimensional) tensor in host memory that holds the primitive coordinates | Allowed topologies (lines, crosses, rectangles, ovals), maximum primitive count, default line width, color (straight RGBA, white by default) |
+| Text | `TextLayerDesc` | Host `uint8 {N, 16 + L}` tensor of fixed-width text records. Each row is a `TextRunHeader` and UTF-8 text padded with NUL bytes. | Maximum glyph count (UTF-8 bytes in each frame). Position unit, set by `normalized_coordinates`: framebuffer pixels by default, or fractions of the framebuffer when set. |
+| LUT | `LUTLayerDesc` | `{H, W}` or `{H, W, 1}` index tensor in CUDA device or managed memory, for example a segmentation mask | Color table capacity (`lut_size`), color table (`color_lut`) or color table port (`color_lut_input`), maximum width and height, optional view transform |
 
-Image layers accept the formats in the `ImageLayerDesc` header table: 8- and
-16-bit RGBA/BGRA and single-channel formats, RGB8, and the YUV formats `kNV12`
-and `kYUYV422`, which require `yuv_model` and `yuv_range` in the descriptor.
-sRGB decoding (`ColorSpace::kSRGBNonlinear`) is available for 8-bit RGBA/BGRA.
+Image layers accept the formats in the `ImageLayerDesc` header table:
+
+- 8-bit and 16-bit RGBA, BGRA, and single-channel formats
+- RGB8
+- The YUV formats `kNV12` and `kYUYV422`. These formats also need `yuv_model` and `yuv_range` in
+  the descriptor.
+
+sRGB decoding (`ColorSpace::kSRGBNonlinear`) is available for 8-bit RGBA and BGRA.
+
+Each image layer's port requires the element type and rank its format reads,
+so `compile()` rejects a producer of another element type or rank. Under the
+5.1/5.2 default Warn policy, missing element type or rank is admitted with
+`PORT_CONTRACT_RELAXED` and checked on delivery. Set `MissingEvidencePolicy::kReject`
+to reject missing evidence now; Reject becomes the default in 5.3. See
+[Compile proves every Tensor requirement](/holoscan/sdk-user-guide/data-and-payloads/tensors-in-depth#compile-proves-every-tensor-requirement).
+
+A LUT layer draws each texel of its input as the color at that index in the layer's color
+table. Each entry of the table is one straight RGBA color.
+The input elements can be `uint8`, `uint16`, `uint32`, `int8`, `int16`, `int32`, or `float32`.
+An integer is the index. A `float32` value is rounded down to an index. An index below 0 selects
+the first color, and an index past the end selects the last color. For example, this layer draws
+index 0 as transparent and index 1 as green:
+
+```cpp
+layers.add_lut_layer("mask", viz::LUTLayerDesc{
+    .max_width = 1920,
+    .max_height = 1080,
+    .color_lut = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+});
+```
+
+The color table can come from the declaration, from the graph, or from both:
+
+- `color_lut` declares a table that you know when you construct the operator, as in the example
+  above.
+- `color_lut_input = true` adds an input port named `<port_name>_color_lut`, which
+  `color_lut_input()` returns. Each sample on that port replaces the table. A sample is a
+  contiguous `float32` tensor in host memory of shape `{K, 4}`, with one RGBA color per row.
+  HolovizOp logs and ignores a strided or padded table and keeps the previous one.
+
+`lut_size` is the capacity of the table, from 1 to `kMaxLUTSize` (65536) entries. A table from
+the port can have any number of rows up to the capacity. When `lut_size` is 0, the capacity is
+the size of `color_lut`. For example, this layer takes a table of up to 256 colors from the
+graph:
+
+```cpp
+auto mask = layers.add_lut_layer("mask", viz::LUTLayerDesc{
+    .lut_size = 256,
+    .max_width = 1920,
+    .max_height = 1080,
+    .color_lut_input = true,
+});
+// ...
+graph.add_flow(segmenter->colors, holoviz->color_lut_input(mask));
+graph.add_flow(segmenter->mask, holoviz->tensor_layer_input(mask));
+```
+
+The table port does not start a frame. Pairing happens when a frame is drawn: each activation
+takes the tables that have arrived so far, and the operator draws the mask with the newest of
+them whose capture time is not later than the mask's. When a producer emits a table and a mask
+with the same capture time, the operator draws that mask with that table, whichever sample
+arrives first, provided the table arrives before the frame that draws the mask. A frame that has
+already been emitted keeps its colors. A table captured after the current mask waits for its own
+mask. A table captured before the table in use is ignored, so a late delivery does not restore
+older colors.
+
+These pairing rules apply to masks delivered to the operator. A side-layer mask selected by
+`LatestWithin` needs an admitted capture timestamp. An unstamped side-layer mask is ineligible;
+arrival-order table pairing cannot make it render. A mask that drives `LayerTrigger` is admitted
+by arrival and can omit its capture timestamp.
+
+For a delivered mask, capture times can be compared only when the table and mask both have one,
+from the same clock. Otherwise the operator uses arrival order: the table applies to the next
+mask the operator draws. Thus a stamped side-layer mask uses arrival-order pairing when its
+table has no capture time or uses a different clock.
+
+A mask that is held and redrawn on later frames, for example a side-layer mask under a clock or
+video trigger, is paired again on each redraw. A table that arrives after the mask was first
+drawn can therefore recolor it on a later frame, before the producer sends another mask. When
+label indices change meaning between masks, send each table with the same capture time as its
+mask so that it waits for that mask.
+
+At most four tables wait for their masks on each layer. When a fifth table arrives, the operator
+drops the oldest arrival and logs a warning.
+
+The layer draws nothing until it has a table. Thus a layer that declares only `lut_size`, as in
+HSDK 5.0, consumes its input and stays invisible.
+
+The table port requires host memory, `float32` elements, and rank 2. A producer whose declared
+contract disagrees fails graph compilation. A sample that violates this contract fails the
+session with `kProtocolError` before the operator runs. Within that contract, the operator logs
+and ignores a table with a shape other than `{K, 4}`, a strided or padded layout, more rows than
+the capacity, or a component outside [0, 1]. The previous table stays in use.
+
+In Python, `LutLayer` takes the same `lut_size`, `color_lut`, and `color_lut_input` fields, and
+the port is `visualizer.<port_name>_color_lut`.
+
+If a sample has another element type or shape, is not in CUDA memory, or is larger than the
+declared maximum, the operator logs the reason and skips the layer for that run. The
+`lut_layer_example` in `modules/visualization/examples/operators` colorizes a label mask over an
+image layer.
+
+Every layer descriptor also has an `opacity` in [0, 1]. The default is 1. The renderer
+multiplies the straight alpha of the layer by `opacity`, and then composites the layer over the
+layers below it. A geometry layer is drawn with the alpha `color[3] * opacity`. A text run is
+drawn with the alpha of its record color multiplied by `opacity`. An `opacity` of 0 hides the
+layer, but the operator still consumes its input. In Python, the typed layers and the layer
+dictionaries accept the same `opacity` and `color` fields.
 
 ### Sinks
 
-`SinkDesc` states where rendered frames go. All three kinds have a present
-path:
+A `SinkDesc` tells `HolovizOp` where to send the frames that it renders. There are three kinds:
 
-- `WindowSinkDesc` presents into a compositor-managed window (decorated or
-  fullscreen).
-- `ExclusiveDisplaySinkDesc` scans out directly to a display no display server
-  owns (Linux DRM only). See
-  [Enable exclusive display](/holoscan/sdk-user-guide/setup/additional-setup/exclusive-display)
-  for the display-side prerequisites.
-- `CudaSinkDesc` renders into CUDA device memory instead of a display: every
-  frame is emitted on `HolovizOp::output()` as a `schema::ImageT` whose `data`
-  tensor comes from a runtime tensor pool, so a second operator (for example
-  another `HolovizOp` that drives a window) consumes it without a copy. The
-  frame carries its wire semantics: `width`/`height` are the sink's extent,
-  `encoding`/`color_space` follow the sink `format` (`MONO8`, `RGBA8`,
-  `BGRA8`, `MONO16`, `RGBA16`; the sRGB formats are stamped `SRGB`), and the
-  tensor is the format's native element type in `{H, W}` (single-channel) or
-  `{H, W, 4}` layout — `uint16 {H, W}` for `kR16Unorm`, for instance. The
-  deployment must bind the output port's CUDA device with
-  `CompileOptions::deployment.bind_tensor_output_device`. The
-  `cuda_sink_example` under `modules/visualization/examples/operators` chains
-  two `HolovizOp` instances this way.
+- `WindowSinkDesc` shows frames in a window that the desktop compositor manages. The window has
+  decorations or fills the full screen.
+- `ExclusiveDisplaySinkDesc` sends frames directly to a display that no display server owns.
+  This sink is available on Linux DRM only. For the display setup, see
+  [Enable exclusive display](/holoscan/sdk-user-guide/setup/additional-setup/exclusive-display).
+- `CudaSinkDesc` renders into CUDA device memory and does not use a display. Use it to send
+  frames to another operator with no copy. For example, a second `HolovizOp` can show the
+  frames in a window.
+
+With `CudaSinkDesc`, `HolovizOp` emits each frame on `HolovizOp::output()` as a
+`schema::ImageT`. The frame has these properties:
+
+- The `data` tensor comes from a runtime tensor pool.
+- `width` and `height` are the size of the sink.
+- `encoding` follows the sink `format`: `MONO8`, `RGBA8`, `BGRA8`, `MONO16`, or `RGBA16`. The
+  sRGB formats get the `SRGB` `color_space`.
+- The tensor uses the native element type of the format. Its shape is `{H, W}` for
+  single-channel formats and `{H, W, 4}` for the other formats. For example, `kR16Unorm` gives
+  `uint16 {H, W}`.
+
+The deployment must bind the CUDA device of the output port with
+`CompileOptions::deployment.bind_tensor_output_device`. The `cuda_sink_example` in
+`modules/visualization/examples/operators` connects two `HolovizOp` instances in this way.
 
 ## Temporal contract
 
-By default `HolovizOp` renders one frame per sample admitted on layer 0
-(`LayerTrigger{0}`), so presentation follows the driving producer. Pass a
-`ClockTrigger{.period = ...}` as the third constructor argument to render at a
-fixed cadence instead; a layer-less operator requires it.
+By default, `HolovizOp` renders one frame each time a sample arrives on layer 0
+(`LayerTrigger{0}`). A sample is one message that the operator accepts on an input port. Thus
+the display follows the rate of the producer on layer 0. A `LayerTrigger` also accepts a layer
+name, for example `LayerTrigger{"video"}`, or the handle that `add_*_layer` returned, for
+example `LayerTrigger{video}`. HolovizOp checks a handle against the layers of its own stack, so
+a handle from another stack fails construction. In Python, use
+`LayerTrigger(layer=1)` or `LayerTrigger(layer="video")`. To offer render opportunities at a
+fixed rate, set the trigger to `ClockTrigger{.period = ...}`. Input admission still determines whether an
+opportunity runs `compute()`. An operator with no layers must use `ClockTrigger`.
 
-- `LayerTrigger{n}` lowers to `OnEach` on layer *n*'s port, which carries no
-  selector; `ClockTrigger` lowers to `OnClock` with every layer selected.
-- Every other layer input uses `LatestWithin{.max_age = max_input_age}`
-  (default 100 ms).
-- A missing or stale image layer applies `ReuseLast` for the same bound, so
-  the last frame stays on screen; other layer kinds apply `SafeDefault` and
-  are skipped for that activation.
+The trigger and `max_input_age` are the fields of `HolovizOpOptions`, the optional third
+constructor argument. Name only the fields that you change, for example
+`viz::HolovizOpOptions{.trigger = viz::ClockTrigger{}}`. In Python they are the `trigger`
+and `max_input_age` keyword arguments.
+
+The 5.0 constructor, which takes the trigger and `max_input_age` as the third and fourth
+arguments, is deprecated and will be removed in a future release. A call to it still compiles,
+but the compiler reports a deprecation warning, which fails a build that treats warnings as
+errors. A process that uses it also logs one warning. Use `HolovizOpOptions` in new code. See
+[Moving from 5.0 to 5.1](/holoscan/sdk-user-guide/introduction/migrating-from-50#holovizop) for
+this change and the other HolovizOp changes.
+
+The operator gives each input a temporal policy. A temporal policy tells the runtime which
+samples an input gets and what to do when data is missing:
+
+- `LayerTrigger{n}` becomes `OnEach` on the port of layer *n*. The operator runs one time for
+  each sample on that port. That port has no selector.
+- `ClockTrigger` becomes `OnClock`. Each clock tick is a render opportunity, and all layers
+  have a selector. Missing-input policies can prevent that opportunity from activating.
+- Each other layer input uses `LatestWithin{.max_age = max_input_age}`. The operator gets the
+  newest sample that is not older than `max_input_age`. The default is 100 ms.
+- The runtime gives each sample to one run only. When a layer has no new sample for a run, the
+  operator draws the last sample of that layer again, until that sample is older than
+  `max_input_age`. A side producer that is slower than the trigger therefore stays on the screen
+  in every frame.
+- After that time, an image layer's `ReuseLast` hold is exhausted. Missing-input admission
+  decides whether the activation runs; a lone image layer under `ClockTrigger` then stops
+  activating. Other layer kinds use `SafeDefault`: the operator skips a missing overlay
+  while admitting the activation. See
+  [Temporal contracts](/holoscan/sdk-user-guide/building-operators/temporal-contracts)
+  for the aggregate missing-data rules.
 
 <Tip>
-  When a side producer publishes slower than the trigger layer — a 30 fps
-  overlay under a 60 fps camera — pass a wider `max_input_age` to the
-  constructor; otherwise that layer is missing on most activations. Connect
-  the trigger edge as a depth-1 drop-oldest mailbox so a sink stall costs at
-  most one stale frame. See
+  A side producer can send samples more slowly than the trigger layer. An example is a 30 fps
+  overlay over a 60 fps camera. In this case, set a larger `HolovizOpOptions::max_input_age`.
+  If you do not, that layer is missing on most runs. Connect the trigger input as a mailbox: a
+  queue with depth 1 that drops the oldest sample. Then, if the sink blocks, at most one old
+  frame waits in the queue. See
   [Temporal contracts](/holoscan/sdk-user-guide/building-operators/temporal-contracts)
-  for the selector and missing-data semantics.
+  for selectors and the rules for missing data.
 </Tip>
 
-Graphs require explicit partition membership for the operator, for example
+Side-layer samples need a capture timestamp admitted by the graph's clock domain to be
+eligible for `LatestWithin`. Preserve the source image's acquisition time on derived
+geometry, text, or masks with `EmitOptions::capture_time` (C++) or
+`EmitOptions.capture_time` (Python). A larger age bound does not admit unstamped samples.
+
+Window events are polled during `compute()`. An activation that observes a close event
+requests a cooperative session stop. If the trigger stops or input admission prevents
+activations, the window may stop processing close requests. A clock trigger alone does
+not guarantee event handling through a producer outage; arrange application-owned
+shutdown through the session. See
+[Running and Stopping](/holoscan/sdk-user-guide/getting-started/running-and-stopping).
+
+Your graph must add the operator to a partition explicitly, for example
 `graph.partition("holoviz").add(holoviz)`.
-HoloViz backend errors are translated into the Holoscan error domain at the
-operator lifecycle boundary, so they surface through the same
+
+The operator converts each HoloViz error into a Holoscan error in its lifecycle functions. You
+get these errors through the same
 [errors-as-values](/holoscan/sdk-user-guide/getting-started/errors-as-values)
-path as any other operator failure.
+path as other operator failures.
+
+## DirectDisplayOp
+
+`DirectDisplayOp` shows each frame that it receives full screen on an exclusive display. It does
+this one task with less setup than `HolovizOp`. It has one `Input<holoscan::schema::ImageT>`
+port named `input`. It has no layers and no window. All constructor arguments have default
+values. Thus `graph.op<DirectDisplayOp>("display")` uses the first display that no compositor
+owns, at its largest resolution and its fastest refresh rate:
+
+```cpp
+#include <holoscan/visualization/direct_display_op.hpp>
+
+namespace viz = holoscan::visualization;
+
+// display_name, width, height, refresh_hz, present_mode. Each 0 selects the largest or fastest.
+auto display = graph.op<viz::DirectDisplayOp>("display", "DP-2", 0U, 0U, /*refresh_hz=*/120U,
+                                              viz::PresentMode::kAuto);
+graph.add_flow(camera->frame, display->input,
+               holoscan::ConnectionOptions{.queue_policy = holoscan::QueuePolicy::kDropOldest,
+                                           .queue_depth = 1U});
+graph.partition("display").add(display);
+```
+
+You do not declare the input format. For each frame, the operator reads `encoding`, `width`, and
+`height`. It stretches the frame to fill the display.
+
+The `width`, `height`, and `refresh_hz` arguments select the display mode. Each one that you
+leave at 0 means "largest" for a dimension or "fastest" for the refresh rate. When you set a
+value, the operator uses the supported mode that is closest to it. It compares width first, then
+height, then refresh rate. If no mode matches exactly, the operator logs the modes that the
+display supports. For example, `refresh_hz = 120` alone selects the largest resolution and the
+refresh rate closest to 120 Hz.
+
+| Encoding | Tensor |
+|----------|--------|
+| `MONO8`, `MONO16` | `uint8` or `uint16` `{H, W}` / `{H, W, 1}`, shown as gray |
+| `RGB8` | `uint8 {H, W, 3}` |
+| `RGBA8`, `BGRA8`, `RGBA16` | `uint8` or `uint16` `{H, W, 4}`. The operator ignores alpha. |
+| `YUYV` | `uint8 {H, W, 2}`, even width |
+| `NV12` | `uint8` bytes that two `plane_layouts` records locate (Y, UV), even width and height |
+
+All four single-stream operators declare the backing Tensor forms their shared presenter reads:
+CUDA device or managed uint8 storage, or rank-2/3 uint16 images. NV12 can use flat storage with
+explicit plane layouts. Through SDK 5.2, the default `MissingEvidencePolicy::kWarn`
+admits missing evidence and reports `PORT_CONTRACT_RELAXED`. Explicit `kReject`,
+and the default from SDK 5.3, reject missing evidence. Known incompatibilities
+reject under either policy.
+Dimensions, strides, and plane containment remain per-frame admission checks.
+Their encoding requirements admit only the eight encodings in the table. A contradictory
+producer promise fails compilation. An unstated encoding follows
+`CompileOptions::missing_field_evidence`: Warn with `PORT_CONTRACT_RELAXED` in 5.1,
+or rejection when explicitly set to Reject. NV12's plane-addressed storage prevents a single
+axis-layout requirement from describing all supported images.
+
+The input must also obey these rules:
+
+- A YUV frame uses the color matrix that its `color_space` names: `REC601`, `REC709`, or
+  `REC2020`. Other SDR color spaces decode as BT.709. All YUV frames use limited range.
+- The tensor must be in CUDA device memory on the GPU that drives the display.
+- The operator drops a frame that it cannot show and logs each reason one time. Examples are
+  another encoding, host memory, an HDR color space, or dimensions that do not agree.
+
+The operator creates GPU textures the first time a new combination of encoding, width, and
+height arrives. It keeps the textures until it stops. When a known combination arrives again,
+the operator allocates no memory.
+
+Each sample that arrives makes one frame (`OnEach` on `input`). Connect the input as a mailbox
+with depth 1 that drops the oldest sample, as with `HolovizOp`. Then, if the display blocks, one
+old frame waits, and no queue of frames builds up.
+
+The display requirements are the same as for `ExclusiveDisplaySinkDesc`. See
+[Enable exclusive display](/holoscan/sdk-user-guide/setup/additional-setup/exclusive-display).
+The `image_display_example` in `modules/visualization/examples/operators` shows each encoding
+at two sizes.
+
+## WindowDisplayOp
+
+`WindowDisplayOp` shows each frame that it receives in a desktop window. It opens the window in
+`start()` and stretches each frame to the current size of the window. By default, the window
+keeps its initial size. Set `resizable` to `true` to let the user resize the window. In all other
+ways it works like `DirectDisplayOp`. It has the same `input` port, accepts the same encodings,
+reads the format of each frame, and keeps textures in the same way. All constructor arguments
+have default values:
+
+```cpp
+#include <holoscan/visualization/window_display_op.hpp>
+
+namespace viz = holoscan::visualization;
+
+// title, width, height, resizable, present_mode. A width or height of 0 selects 1280 or 720.
+auto window = graph.op<viz::WindowDisplayOp>("window", "Camera", 0U, 0U, /*resizable=*/false,
+                                             viz::PresentMode::kAuto);
+graph.add_flow(camera->frame, window->input,
+               holoscan::ConnectionOptions{.queue_policy = holoscan::QueuePolicy::kDropOldest,
+                                           .queue_depth = 1U});
+```
+
+The operator processes window events each time a sample arrives. It drops frames while the
+window is minimized. For a resizable window, it also drops frames while the user resizes it.
+When the user closes the window, the operator requests a stop. The run then ends cleanly, the same as when the application stops it. To see
+each encoding in a window, run `image_display_example --window`. The example is in
+`modules/visualization/examples/operators`.
+
+## FullscreenWindowDisplayOp
+
+`FullscreenWindowDisplayOp` shows each frame that it receives on a whole desktop monitor. It
+opens an undecorated window that covers the monitor and stretches each frame to fill it. The
+desktop keeps running, so you do not stop the display manager, as you must for
+`DirectDisplayOp`. In all other ways it works like `WindowDisplayOp`. It has the same `input`
+port, accepts the same encodings, and keeps textures in the same way.
+
+All constructor arguments have default values. The first one names the monitor. Use the window
+system's name for it, for example `DP-2` on X11. With no name, the operator uses the primary
+monitor. If no monitor has that name, the operator logs the names that exist and uses the
+primary monitor.
+
+```cpp
+#include <holoscan/visualization/fullscreen_window_display_op.hpp>
+
+namespace viz = holoscan::visualization;
+
+// display_name, width, height, refresh_hz, present_mode. Zeros keep the monitor's current mode.
+auto display = graph.op<viz::FullscreenWindowDisplayOp>("display", "DP-2");
+graph.add_flow(camera->frame, display->input,
+               holoscan::ConnectionOptions{.queue_policy = holoscan::QueuePolicy::kDropOldest,
+                                           .queue_depth = 1U});
+```
+
+By default, the monitor keeps its current video mode. To change it, set `width` and `height`
+together, `refresh_hz`, or all three. The window system then uses the supported mode that is
+closest to your values. If you set only one of `width` and `height`, `start()` fails with
+`kInvalidArgument`. When the operator stops, the monitor returns to its original mode.
+
+The window has no close button. Press ESC to close it. The operator then requests a stop, and
+the run ends cleanly. The operator drops frames while the window is minimized, for example
+after the user switches to another window.
+
+### G-SYNC
+
+`FullscreenWindowDisplayOp` is the operator to use with G-SYNC or another variable refresh rate
+(VRR) panel on a desktop. With VRR, the panel refreshes when a new frame arrives instead of at a
+fixed rate. The driver can only do this for a window that it flips to the display instead of
+compositing with the desktop. The window is undecorated for this reason. On NVIDIA X11, the
+panel follows the frame rate only when all of these are true:
+
+- The driver flips the window. The driver's G-SYNC indicator then reads `FLIP`, not `BLIT`. On
+  Ubuntu GNOME, the AppIndicator extension's legacy tray prevents this. Turn it off.
+- The G-SYNC panel is the only active output on the X screen.
+- Frames arrive more slowly than the mode's refresh rate and faster than the panel's lowest VRR
+  rate.
+- If the monitor is not the primary output, export `__GL_SYNC_DISPLAY_DEVICE=<monitor>` before
+  the application starts. The driver reads it one time, before the first Vulkan call. The
+  operator does not set it. It logs a reminder when the variable is not set.
+
+See [Enable G-SYNC](/holoscan/sdk-user-guide/setup/additional-setup/gsync) for the driver
+settings. To try it, run `image_display_example --fullscreen <MONITOR> --fps 90` on a 120 Hz or
+faster panel. The example is in `modules/visualization/examples/operators`.
+
+## ImGuiOp
+
+`ImGuiOp` is a `WindowDisplayOp` with a Dear ImGui overlay. Dear ImGui is a library that draws
+simple controls, such as text, buttons, and sliders. You supply a callback that draws the
+overlay as the first constructor argument. The other arguments are `title`, `width`, `height`,
+and `present_mode`, the same as for `WindowDisplayOp`. The `ImGuiOp` window is always
+resizable, so `ImGuiOp` has no `resizable` argument.
+
+The callback gets the frame that the operator shows and calls `ImGui::` functions directly. The
+window sends mouse and keyboard input to ImGui, so the controls respond to the user.
+
+To call ImGui, include `<holoviz/imgui/ui.hpp>` and link `holoscan::visualization::holoviz`.
+The header declares the Dear ImGui API that HoloViz contains, and the library exports that API:
+
+```cpp
+#include <holoviz/imgui/ui.hpp>
+#include <holoscan/visualization/imgui_op.hpp>
+
+namespace viz = holoscan::visualization;
+
+auto window = graph.op<viz::ImGuiOp>(
+    "window",
+    [](const holoscan::schema::ImageT& frame) {
+      ImGui::Begin("Frame");
+      ImGui::Text("%d x %d", frame.width, frame.height);
+      ImGui::End();
+    },
+    "Camera");
+graph.add_flow(camera->frame, window->input,
+               holoscan::ConnectionOptions{.queue_policy = holoscan::QueuePolicy::kDropOldest,
+                                           .queue_depth = 1U});
+```
+
+```cmake
+target_link_libraries(my_app PRIVATE
+    holoscan::core holoscan::visualization::op_imgui holoscan::visualization::holoviz)
+```
+
+The callback obeys these rules:
+
+- It runs one time for each frame that the operator shows. It runs on the thread of the
+  operator, with the ImGui context of the operator current.
+- The operator does not call it for a dropped frame.
+- If it throws an exception, the operator drops the frame and `compute()` fails with
+  `kFailure`.
+- Only one callback runs at a time in the process. The callbacks of all `ImGuiOp` instances and
+  the window event processing run one after the other.
+- It must not wait for another operator or thread. It must not open, close, or poll windows.
+
+`ImGuiOp` is available in C++ only. A callback cannot go through the operator registry, so the
+operator has no Python facade. To see an overlay, run `image_display_example --imgui` from
+`modules/visualization/examples/operators`.
+
+## CUDA-only compositing: CompositorOp
+
+`CompositorOp` blends several RGBA8 images into one image. It does all of the work in CUDA. Its
+library, `holoscan::visualization::op_compositor`, links only Holoscan Core and the CUDA runtime.
+It does not use HoloViz or Vulkan.
+
+Use `CompositorOp` when another CUDA operator uses the blended image, for example an encoder, a
+network stream, or an inference model. Use it also when your pipeline must not load Vulkan. To
+show the result, connect `output` to `WindowDisplayOp` or `DirectDisplayOp`.
+
+```cpp
+#include <holoscan/visualization/compositor_op.hpp>
+
+auto compositor = graph.op<holoscan::visualization::CompositorOp>("compositor", 3);
+// Side layers use depth-1 drop-oldest mailboxes; input_0 stays plain so every frame composites.
+const holoscan::ConnectionOptions mailbox{.queue_policy = holoscan::QueuePolicy::kDropOldest,
+                                          .queue_depth = 1U};
+graph.add_flow(camera->frame, compositor->input(0));            // bottom layer
+graph.add_flow(overlay->frame, compositor->input(1), mailbox);
+graph.add_flow(hud->frame, compositor->input(2), mailbox);      // top layer
+graph.add_flow(compositor->output, encoder->input);
+```
+
+The constructor is `CompositorOp(input_count = 2, max_input_age = 100ms)`. Both arguments have
+default values. `input_count` is the number of layers, from 1 to `CompositorOp::kMaxInputs` (32).
+The operator has one input port for each layer, `input_0` to `input_<N-1>`, and one `output`
+port. Use `input(i)` to get the port for layer `i`. `input_0` is the bottom layer.
+
+### Blending
+
+The operator draws each layer over the layers below it. This is Porter-Duff "over" with straight
+alpha, which means that the color values are not multiplied by alpha. With channel values and
+alpha from 0 to 1, each layer changes the result as follows:
+
+- `A = a_s + A_d (1 - a_s)`
+- `C = (c_s a_s + C_d A_d (1 - a_s)) / A`
+
+The output keeps the blended alpha. Thus, an opaque bottom layer gives an opaque output. One
+CUDA kernel reads each input pixel one time and writes each output pixel one time.
+
+### Inputs and output
+
+Each input must obey these rules:
+
+- It is a `schema::ImageT` with encoding `RGBA8` over a `uint8 {H, W, 4}` tensor.
+- The tensor is in CUDA device memory. All inputs are on the same GPU.
+- All inputs have the same width and height.
+- Rows can have padding at the end. The pixels in a row must be contiguous.
+
+If an input breaks a rule, `compute()` returns `kInvalidArgument`, and the error names the port.
+
+The output is a packed RGBA8 image. It gets its image metadata and its sample provenance from
+`input_0`. The output tensor comes from a runtime pool, so bind its device with
+`CompileOptions::deployment.bind_tensor_output_device`.
+
+### Timing
+
+`input_0` controls when the operator runs, as `LayerTrigger{0}` does for `HolovizOp` (see
+[Temporal contract](#temporal-contract)). Each sample on `input_0` makes one output image
+(`OnEach`). Thus, the output has the same rate and latency as the bottom layer.
+
+The other inputs are side layers. For each side layer, the operator uses the newest sample that
+is not older than `max_input_age`. The age is relative to the `input_0` sample (`LatestWithin`).
+If a side layer has no new sample, the operator uses its last sample again, for the same time
+limit (`ReuseLast`). For example, if a camera is on `input_0` and a slower inference overlay is on
+`input_1`, the operator makes one image for each camera frame. `max_input_age` must be positive.
+
+<Warning>
+  Side layers control whether the operator runs. The runtime does not run `compute()` until each
+  side layer has sent a sample. It also stops running `compute()` when a side layer sends nothing
+  for longer than `max_input_age`. During these times, `input_0` samples pass without an output
+  image. Set `max_input_age` to more than the period of the slowest side producer plus its
+  latency.
+</Warning>
+
+<Tip>
+  Each side producer must set `EmitOptions::capture_time`, or copy the capture time of the
+  `input_0` frame with `sensor_io::derive_from`. The operator never selects a sample without a
+  capture time.
+
+  Connect each side layer as a mailbox: an edge with depth 1 that drops the oldest sample. Only
+  this kind of edge has space for the sample that the operator keeps. On a blocking edge, the kept
+  sample fills the queue, and the next emit of the producer fails with backpressure. A mailbox on
+  `input_0` also limits a stall to one old frame.
+
+  A kept side sample also keeps its tensor slot in the pool of the producer. Make that pool one
+  slot larger.
+</Tip>
+
+### Python
+
+The `holoscan_visualization.operators.CompositorOp` facade takes the same arguments:
+`input_count`, and `max_input_age` as a `timedelta` or `holoscan.time.Duration`. The ports are
+`input_0`, `input_1`, and so on.
+
+The `compositor_example` in `modules/visualization/examples/operators` blends animated layers in
+C++ and Python. It shows the result in `WindowDisplayOp`, or in `DirectDisplayOp` with
+`--display`.
 
 ## Build, test, and consume
 
-`HOLOSCAN_BUILD_VISUALIZATION` defaults to `ON`. Rendering needs a
-CUDA-capable GPU and a Vulkan 1.3 capable driver; headless presentation
-additionally needs `libegl1`. The Vulkan SDK is not a build prerequisite. Build
-and test through the SDK-level runner:
+The `HOLOSCAN_BUILD_VISUALIZATION` option is `ON` by default. Rendering needs:
+
+- A GPU that supports CUDA
+- A driver that supports Vulkan 1.3
+- `libegl1`, for headless presentation (with no display server)
+
+You do not need the Vulkan SDK to build the module. Use the SDK runner to build and test it:
 
 ```bash
 ./run build --config "-DHOLOSCAN_BUILD_VISUALIZATION=ON -DHOLOSCAN_BUILD_TESTS=ON"
 ./run test --options "-L holoviz"
 ```
 
-The module can also be configured as a top-level project against an installed
-SDK (`cmake -S modules/visualization -B build -Dholoscan_ROOT=<install>`), which
-is how module CI exercises it on Linux and Windows.
+You can also configure the module as a top-level project against an installed SDK. The module CI
+uses this method on Linux and Windows:
 
-Installed consumers link the operator target from the main Holoscan package;
-the HoloViz renderer is carried as a private dependency of the operator, while
-`holoscan::sensor_io` (the `schema::ImageT` port type) is a public one that the
-`visualization` component loads for you:
+```bash
+cmake -S modules/visualization -B build -Dholoscan_ROOT=<install>
+```
+
+An installed application links the operator targets from the main Holoscan package. Each
+operator is a separate library:
+
+- `holoscan::visualization::op_holoviz` contains `HolovizOp`.
+- `holoscan::visualization::op_<name>` contains each other operator, for example
+  `op_direct_display` or `op_compositor`.
+- `holoscan::visualization` links all of them.
+
+The operators that use HoloViz link it as a private dependency, and `op_compositor` does not
+link it at all. Each operator links `holoscan::sensor_io`,
+which defines the `schema::ImageT` port type, as a public dependency. The `visualization`
+component loads `holoscan::sensor_io` for you:
 
 ```cmake
 find_package(holoscan 5 COMPONENTS visualization REQUIRED)
 target_link_libraries(my_pipeline PRIVATE holoscan::core holoscan::visualization::op_holoviz)
+# Or, for a pipeline that only uses one single-image operator:
+target_link_libraries(my_display PRIVATE holoscan::core holoscan::visualization::op_direct_display)
+target_link_libraries(my_window PRIVATE holoscan::core holoscan::visualization::op_window_display)
+target_link_libraries(my_monitor PRIVATE
+    holoscan::core holoscan::visualization::op_fullscreen_window_display)
+# ImGuiOp's callback calls ImGui, which libholoviz exports.
+target_link_libraries(my_overlay PRIVATE
+    holoscan::core holoscan::visualization::op_imgui holoscan::visualization::holoviz)
+# CompositorOp alone: no HoloViz or Vulkan in the process.
+target_link_libraries(my_compositor PRIVATE holoscan::core holoscan::visualization::op_compositor)
 ```
 
-Standalone consumers can also load the Visualization module package:
+A standalone application can also load the Visualization module package:
 
 ```cmake
 find_package(holoscan-visualization
@@ -178,45 +715,57 @@ find_package(holoscan-visualization
 target_link_libraries(my_pipeline PRIVATE holoscan::visualization)
 ```
 
-Replace the example path with the SDK's shared package directory. The module
-package config is installed under `lib/cmake/holoscan`, rather than a
-package-named directory, so a bare `find_package(holoscan-visualization)` may
-not find it through the usual package-name search. Set
-`holoscan-visualization_DIR` to the shared directory, or pass it through
-`HINTS` as shown.
+Replace the example path with the shared package directory of the SDK. The module package
+configuration installs in `lib/cmake/holoscan`, and that directory does not have the package
+name. Thus a plain `find_package(holoscan-visualization)` call possibly cannot find it. Set
+`holoscan-visualization_DIR` to the shared directory, or give the directory in `HINTS` as shown.
 
 ## Troubleshooting
 
-HoloViz reports these conditions through the operator's error or the log. The
-messages below are quoted as HoloViz prints them; placeholders are in angle
-brackets.
+HoloViz reports these problems in the operator error or in the log. The table quotes each
+message as HoloViz prints it. Angle brackets show placeholders.
 
 | Symptom | Cause and fix |
 |---|---|
-| `[holoviz] No window system route: DISPLAY, WAYLAND_DISPLAY, WAYLAND_SOCKET and XDG_RUNTIME_DIR are all unset.` | A `WindowSinkDesc` needs an X11 or Wayland session, and the process has none (an SSH shell without forwarding, or a container started without display forwarding). Run from the desktop session, or forward the display into the container; `./run launch` forwards X11 and Wayland automatically when `DISPLAY` or `WAYLAND_DISPLAY` is set on the host. Pipelines without a desktop can use `CudaSinkDesc` or `ExclusiveDisplaySinkDesc` instead. |
-| `Failed to initialize GLFW` | A display variable is set, but the window system refused the connection. In a container this usually means the X11 socket (`/tmp/.X11-unix`) or the X authorization cookie is missing; `./run launch` mounts both. |
-| `[holoviz] No matching CUDA device found for Vulkan adapter: <name>` (warning) | HoloViz renders only on Vulkan adapters that are also CUDA devices, so it skips other GPUs (for example an integrated Intel or AMD GPU, or a software renderer). The warning is harmless when an NVIDIA adapter is also found. |
-| `[holoviz] No suitable Vulkan adapters found.` | No Vulkan adapter matched a CUDA device: the NVIDIA Vulkan driver is not installed or not visible. In a container, the NVIDIA runtime must expose the graphics libraries; the SDK container image sets `NVIDIA_DRIVER_CAPABILITIES=all`. |
-| `[holoviz] No suitable adapter found for surface.` | No CUDA-capable adapter can present to the window, which happens when another GPU drives the display, as on hybrid laptops where the integrated GPU owns the panel. Connect the display to the NVIDIA GPU, or enable [PRIME render offload](https://download.nvidia.com/XFree86/Linux-x86_64/535.54.03/README/primerenderoffload.html) in the NVIDIA driver. |
-| `[holoviz] Display "<name>" not found, using the primary display instead` (warning) | A fullscreen `display_name` must match a window-system monitor name exactly. These are window-system output names such as the X11/RandR `DP-0`, not the DRM connector names used for exclusive display (`DP-2`). Use one of the names in the `Available displays` list that follows the warning. |
-| `[holoviz] No monitor is available for a fullscreen window` | The window system reports no monitor. Connect or enable a monitor, or present to a decorated window (`fullscreen = false`). |
-| `HolovizOp: __GL_SYNC_DISPLAY_DEVICE is unset; ...` (info) | A fullscreen window on a named monitor is paced on the primary output's vblank. If that monitor is not the primary output, export the variable before launching, as the message shows; see [Enable G-SYNC](/holoscan/sdk-user-guide/setup/additional-setup/gsync). |
-| `HolovizOp::compute: activation stream is on CUDA device <n>, but the HoloViz device was created on CUDA device <m>; ...` | On a multi-GPU host, the operator's partition runs on a different GPU than the one HoloViz renders on (the GPU that presents to the window or display). Place the `HolovizOp` partition on that GPU; see [Deployment bindings](/holoscan/sdk-user-guide/configuration/configuring-applications#deployment-bindings-requesting-placement-at-compile-time). |
+| `[holoviz] No window system route: DISPLAY, WAYLAND_DISPLAY, WAYLAND_SOCKET and XDG_RUNTIME_DIR are all unset.` | A `WindowSinkDesc` needs an X11 or Wayland session, and the process has none. Examples are an SSH shell with no display forwarding, or a container started with no display forwarding. Run the application from the desktop session, or forward the display into the container. `./run launch` forwards X11 and Wayland automatically when `DISPLAY` or `WAYLAND_DISPLAY` is set on the host. A pipeline with no desktop can use `CudaSinkDesc` or `ExclusiveDisplaySinkDesc`. |
+| `Failed to initialize GLFW` | A display variable is set, but the window system refused the connection. In a container, the usual cause is a missing X11 socket (`/tmp/.X11-unix`) or X authorization cookie. `./run launch` mounts both. |
+| `[holoviz] No matching CUDA device found for Vulkan adapter: <name>` (warning) | HoloViz renders only on Vulkan adapters that are also CUDA devices. It skips other GPUs, for example an integrated Intel or AMD GPU, or a software renderer. This warning is harmless when HoloViz also finds an NVIDIA adapter. |
+| `[holoviz] No suitable Vulkan adapters found.` | No Vulkan adapter matches a CUDA device. The NVIDIA Vulkan driver is not installed, or the process cannot see it. In a container, the NVIDIA runtime must make the graphics libraries available. The SDK container image sets `NVIDIA_DRIVER_CAPABILITIES=all`. |
+| `[holoviz] No suitable adapter found for surface.` | No CUDA-capable adapter can show frames in the window. This occurs when another GPU drives the display, for example on a hybrid laptop where the integrated GPU controls the panel. Connect the display to the NVIDIA GPU, or enable [PRIME render offload](https://download.nvidia.com/XFree86/Linux-x86_64/535.54.03/README/primerenderoffload.html) in the NVIDIA driver. It also occurs under Xvfb or another X server without the NVIDIA X driver. There, set `__NV_PRIME_RENDER_OFFLOAD=1` and `__VK_LAYER_NV_optimus=NVIDIA_only`; IGX Thor needs both. `./run test` sets them when it starts Xvfb. |
+| `[holoviz] Display "<name>" not found, using the primary display instead` (warning) | A fullscreen `display_name` must match a window-system monitor name exactly. These names are window-system output names, such as the X11/RandR name `DP-0`. Exclusive display uses DRM connector names, such as `DP-2`, which are different. Use a name from the `Available displays` list that follows the warning. |
+| `[holoviz] No monitor is available for a fullscreen window` | The window system reports no monitor. Connect or enable a monitor, or show frames in a decorated window (`fullscreen = false`). |
+| `HolovizOp: __GL_SYNC_DISPLAY_DEVICE is unset; ...` (info) | A fullscreen window on a named monitor is synchronized to the vertical blank (vblank) of the primary output. If that monitor is not the primary output, export the variable before you start the application, as the message shows. See [Enable G-SYNC](/holoscan/sdk-user-guide/setup/additional-setup/gsync). |
+| `HolovizOp::compute: activation stream is on CUDA device <n>, but the HoloViz device was created on CUDA device <m>; ...` | On a host with more than one GPU, the partition of the operator runs on a GPU that HoloViz does not render on. HoloViz renders on the GPU that shows the window or display. Put the `HolovizOp` partition on that GPU. See [Deployment bindings](/holoscan/sdk-user-guide/configuration/configuring-applications#deployment-bindings-requesting-placement-at-compile-time). |
 
-For errors from `ExclusiveDisplaySinkDesc` (display ownership, DRM master,
-display names, and integrated-GPU mode limits), see the troubleshooting table in
+For errors from `ExclusiveDisplaySinkDesc`, see the troubleshooting table in
 [Enable exclusive display](/holoscan/sdk-user-guide/setup/additional-setup/exclusive-display#troubleshooting).
+These errors include display ownership, DRM master, display names, and mode limits on integrated
+GPUs.
 
 ## Recap
 
-- The Visualization module ships `HolovizOp`; the HoloViz renderer and RHI
-  underneath are internal and may change.
-- Layers and the sink are declared once at construction; each layer becomes a
-  typed input port — `schema::ImageT` for image layers via
-  `image_layer_input(i)`, `Tensor` for the rest via `tensor_layer_input(i)`.
-- The operator renders per arriving frame on the trigger layer by default (or
-  on a `ClockTrigger`), reuses the last image when a layer is late, and skips
-  other stale layers.
-- Build with `HOLOSCAN_BUILD_VISUALIZATION`; consume through
-  `holoscan::visualization::op_holoviz` from the installed Holoscan package.
+- The module contains `HolovizOp`, `DirectDisplayOp`, `WindowDisplayOp`,
+  `FullscreenWindowDisplayOp`, `ImGuiOp`, and `CompositorOp`. The HoloViz renderer and RHI below
+  them are internal and can change.
+- You declare the layers and the sink of `HolovizOp` one time, when you construct it. Each layer
+  becomes an input port: a `schema::ImageT` port for an image layer, and a
+  `Tensor` port for the other kinds. You get a port by the handle that `add_*_layer` returns
+  (`image_layer_input(video)`), by name (`image_layer_input("video")`), or by index. Each layer can
+  set an `opacity`, and geometry and LUT layers also set their colors.
+- By default, `HolovizOp` renders one frame for each sample on the trigger layer. A
+  `ClockTrigger` offers periodic render opportunities, subject to input admission. Samples
+  can be reused within `max_input_age`; missing-input policies apply after that bound.
+- `DirectDisplayOp` shows one image input full screen on an exclusive display. It reads the
+  format and size of each frame and keeps its textures. `WindowDisplayOp` does the same in a
+  desktop window, which has a fixed size by default. `FullscreenWindowDisplayOp` covers a whole
+  desktop monitor and is the operator to use with G-SYNC. `ImGuiOp` adds a Dear ImGui overlay
+  that your C++ callback draws.
+- `CompositorOp` alpha-blends N RGBA8 CUDA images in one kernel pass, driven
+  by `input_0` and holding slower side layers, and ships in
+  `holoscan::visualization::op_compositor`, which has no Vulkan
+  dependency.
+- Build with `HOLOSCAN_BUILD_VISUALIZATION`. Link `holoscan::visualization` or one operator
+  library (`op_holoviz`, `op_direct_display`, `op_window_display`,
+  `op_fullscreen_window_display`, `op_imgui`, `op_compositor`) from the installed Holoscan
+  package.
 - Next: [Holoscan Modules](/holoscan/sdk-user-guide/modules).

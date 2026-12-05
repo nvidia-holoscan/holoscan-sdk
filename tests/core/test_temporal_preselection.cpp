@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 
@@ -17,6 +18,7 @@ namespace {
 using namespace std::chrono_literals;
 
 // REQ: CONTRACT-016
+// REQ: CONTRACT-028
 TEST(TemporalPreselection, ReadableIsLevelSensitiveAndRearmsOnlyAfterRetirement) {
   auto state = detail::ReadinessPreselectionState::create(ReadinessSourceKind::kReadable, 1U);
   ASSERT_TRUE(state);
@@ -39,6 +41,7 @@ TEST(TemporalPreselection, ReadableIsLevelSensitiveAndRearmsOnlyAfterRetirement)
 }
 
 // REQ: CONTRACT-016
+// REQ: CONTRACT-028
 TEST(TemporalPreselection, NotificationCountsEveryAcceptedPostAndBackpressuresAtCapacity) {
   auto state = detail::ReadinessPreselectionState::create(ReadinessSourceKind::kNotification, 2U);
   ASSERT_TRUE(state);
@@ -62,6 +65,7 @@ TEST(TemporalPreselection, NotificationCountsEveryAcceptedPostAndBackpressuresAt
 }
 
 // REQ: CONTRACT-016
+// REQ: CONTRACT-028
 TEST(TemporalPreselection, DoorbellCoalescesEqualRejectsLowerAndPreservesRetryOnBackpressure) {
   // Key setup: kDoorbell state with capacity 1; tokens must advance monotonically (no rollback).
   // Key assertion: equal token -> kCoalesced (no new slot consumed); strictly lower ->
@@ -96,37 +100,51 @@ TEST(TemporalPreselection, DoorbellCoalescesEqualRejectsLowerAndPreservesRetryOn
 }
 
 // REQ: CONTRACT-016
-TEST(TemporalPreselection, SpinAcceptsOnlyFalseToTrueEdges) {
+// REQ: CONTRACT-028
+// REQ: CONTRACT-031
+TEST(TemporalPreselection, SpinAcceptsInitialTrueAndRequiresANewEdgeAfterRetirement) {
   auto state = detail::ReadinessPreselectionState::create(ReadinessSourceKind::kSpin, 1U);
   ASSERT_TRUE(state);
-
+  EXPECT_FALSE(detail::ReadinessPreselectionState::create(ReadinessSourceKind::kSpin, 2U));
+  EXPECT_FALSE(state->observe_readable(true));
   auto first = state->observe_spin(true);
   ASSERT_TRUE(first);
+  EXPECT_EQ(first->disposition, detail::ReadinessWitnessDisposition::kAccepted);
   EXPECT_EQ(first->source_sequence, 1U);
-
   auto repeated = state->observe_spin(true);
   ASSERT_TRUE(repeated);
   EXPECT_EQ(repeated->disposition, detail::ReadinessWitnessDisposition::kNoWitness);
-
-  ASSERT_TRUE(state->observe_spin(false));
-  auto full_edge = state->observe_spin(true);
-  ASSERT_FALSE(full_edge);
-  EXPECT_EQ(full_edge.error().code, ErrorCode::kBackpressured);
-
   ASSERT_TRUE(state->retire_one());
-  auto still_true = state->observe_spin(true);
-  ASSERT_TRUE(still_true);
-  EXPECT_EQ(still_true->disposition, detail::ReadinessWitnessDisposition::kNoWitness);
+  repeated = state->observe_spin(true);
+  ASSERT_TRUE(repeated);
+  EXPECT_EQ(repeated->disposition, detail::ReadinessWitnessDisposition::kNoWitness);
   ASSERT_TRUE(state->observe_spin(false));
-  auto next_edge = state->observe_spin(true);
-  ASSERT_TRUE(next_edge);
-  EXPECT_EQ(next_edge->source_sequence, 2U);
+  auto second = state->observe_spin(true);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->source_sequence, 2U);
+
+  // A refused edge is still observed; freeing credit must not invent a new edge.
+  ASSERT_TRUE(state->observe_spin(false));
+  const auto full = state->observe_spin(true);
+  ASSERT_FALSE(full);
+  EXPECT_EQ(full.error().code, ErrorCode::kBackpressured);
+  ASSERT_TRUE(state->retire_one());
+  repeated = state->observe_spin(true);
+  ASSERT_TRUE(repeated);
+  EXPECT_EQ(repeated->disposition, detail::ReadinessWitnessDisposition::kNoWitness);
+  EXPECT_EQ(state->last_source_sequence(), 2U);
+  ASSERT_TRUE(state->observe_spin(false));
+  auto third = state->observe_spin(true);
+  ASSERT_TRUE(third);
+  EXPECT_EQ(third->source_sequence, 3U);
 }
 
 // REQ: CONTRACT-016
+// REQ: CONTRACT-028
+// REQ: CONTRACT-031
 TEST(TemporalPreselection, ValidatesCapacityKindAndRetirementWithoutMutation) {
   EXPECT_FALSE(detail::ReadinessPreselectionState::create(ReadinessSourceKind::kReadable, 2U));
-  EXPECT_FALSE(detail::ReadinessPreselectionState::create(ReadinessSourceKind::kSpin, 0U));
+  EXPECT_FALSE(detail::ReadinessPreselectionState::create(ReadinessSourceKind::kCondition, 0U));
   EXPECT_FALSE(detail::ReadinessPreselectionState::create(
       enum_from_underlying<ReadinessSourceKind>(std::numeric_limits<std::uint8_t>::max()), 1U));
 
@@ -227,6 +245,7 @@ TEST(TemporalPreselection, ClockConversionRoundsTiesToEvenAndChecksOverflow) {
 }
 
 // REQ: CONTRACT-016
+// REQ: CONTRACT-028
 TEST(TemporalPreselection, ExactAffineComparisonPreservesSubNanosecondOrderAndEquality) {
   // Key setup: three affine edges (1/3, 1/2, 2/4) applied to timestamp=1; results are stored as
   //   exact rational coordinates rather than rounded nanoseconds.
@@ -272,6 +291,7 @@ TEST(TemporalPreselection, ExactAffineComparisonPreservesSubNanosecondOrderAndEq
 }
 
 // REQ: CONTRACT-016
+// REQ: CONTRACT-028
 TEST(TemporalPreselection, ExactAffineWindowChecksBoundaryBeforeMaterialization) {
   // Key setup: low = 1*(1/3) ns, exact_boundary = 4*(1/3) ns (= low+1 ns in exact arithmetic),
   //   epsilon_over = 3*(1/2) ns (strictly above the 1 ns boundary).
@@ -305,6 +325,7 @@ TEST(TemporalPreselection, ExactAffineWindowChecksBoundaryBeforeMaterialization)
 }
 
 // REQ: CONTRACT-016
+// REQ: CONTRACT-028
 TEST(TemporalPreselection, ExactAffineCoordinateSupportsExtremaWithoutInventingPaths) {
   // Key setup: scale=2/1 applied to INT64_MAX yields an exact coordinate whose materialized
   //   result overflows int64_t.
@@ -333,6 +354,7 @@ TEST(TemporalPreselection, ExactAffineCoordinateSupportsExtremaWithoutInventingP
 }
 
 // REQ: CONTRACT-016
+// REQ: CONTRACT-028
 TEST(TemporalPreselection, HealthPolicyCannotCreateEligibilityOrMutateAContract) {
   // Key setup: each EndpointHealthAction tested against is_eligible=false (loop), then each
   //   action paired with is_eligible=true and a matching health state.

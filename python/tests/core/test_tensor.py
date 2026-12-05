@@ -3,9 +3,11 @@
 
 """Tensor metadata, array-protocol, ownership, and explicit-copy binding tests."""
 
+import gc
 import re
 import threading
 
+import holoscan_test_support as support
 import pytest
 
 import holoscan as hs
@@ -19,10 +21,6 @@ from holoscan.tensor import (
     is_tensor_like,
 )
 
-# DLDataTypeCode raw value (DLDataType.code stays a plain int field, matching DLPack/4.x).
-_KDLFLOAT = 2
-_KDLUINT = 1
-
 
 def _torch_version_at_least(torch, major: int, minor: int) -> bool:
     match = re.match(r"^(\d+)\.(\d+)", torch.__version__)
@@ -34,6 +32,258 @@ def _torch_version_at_least(torch, major: int, minor: int) -> bool:
 def _skip_without_cuda_devices(cupy, count):
     if cupy.cuda.runtime.getDeviceCount() < count:
         pytest.skip(f"at least {count} CUDA device(s) required")
+
+
+def controlled_dlpack_producer(tensor, mode):
+    """Provide a real exported Tensor with a counted producer-side ownership handoff.
+
+    Representative: test_c_exchange_rejection_releases_only_claimed_exports.
+    """
+
+    class Producer:
+        __dlpack_c_exchange_api__ = support._dlpack_producer_api(mode)
+
+        def __init__(self):
+            self.state = support._DLPackProducerState(tensor, mode)
+
+    return Producer()
+
+
+class CapsuleProducer:
+    """Return a single versioned capsule, exposing only the Python DLPack protocol.
+
+    Representative: test_versioned_python_dlpack_rejection_leaves_ownership_with_capsule.
+    """
+
+    def __init__(self, state):
+        self.capsule = state.export_capsule()
+
+    def __dlpack__(self):
+        return self.capsule
+
+
+# REQ: TENSOR-PY-021
+# REQ: TENSOR-CORE-016
+@pytest.mark.parametrize(
+    ("mode", "error_type", "message", "exports", "deletions"),
+    [
+        ("api_version", RuntimeError, "major version mismatch", 0, 0),
+        ("missing_callback", RuntimeError, "missing required callbacks", 0, 0),
+        ("python_error", ValueError, "controlled producer export failure", 1, 0),
+        ("bare_error", RuntimeError, "managed export failed", 1, 0),
+        ("null_export", RuntimeError, "managed export returned null", 1, 0),
+        ("managed_version", RuntimeError, "unsupported DLPack major version", 1, 1),
+    ],
+)
+def test_c_exchange_rejection_releases_only_claimed_exports(
+    mode, error_type, message, exports, deletions
+):
+    """Release exactly the DLPack exports claimed before each controlled protocol failure."""
+    # Key setup: Wrap real Tensor storage in a counted producer with one selected protocol
+    # fault.
+    np = pytest.importorskip("numpy")
+    producer = controlled_dlpack_producer(Tensor.as_tensor(np.arange(4, dtype=np.int32)), mode)
+    with pytest.raises(error_type, match=message):
+        Tensor.as_tensor(producer)
+    gc.collect()
+    assert producer.state.export_calls == exports
+    # Key assertion: Pre-claim errors leave producer ownership intact and post-claim errors run
+    # one deleter.
+    assert producer.state.deleter_calls == deletions
+
+
+# REQ: TENSOR-PY-021
+# REQ: TENSOR-CORE-016
+def test_c_exchange_export_lives_until_last_imported_tensor_owner():
+    """Retain a C-exchange export until the last imported Tensor alias releases it."""
+    # Key setup: Import one counted producer export and retain a second Tensor alias.
+    np = pytest.importorskip("numpy")
+    expected = np.arange(4, dtype=np.int32)
+    producer = controlled_dlpack_producer(Tensor.as_tensor(expected), "valid")
+    imported = Tensor.as_tensor(producer)
+    alias = Tensor.as_tensor(imported)
+    assert producer.state.export_calls == 1
+    assert producer.state.deleter_calls == 0
+    del imported
+    gc.collect()
+    assert producer.state.deleter_calls == 0
+    np.testing.assert_array_equal(np.asarray(alias), expected)
+    del alias
+    gc.collect()
+    # Key assertion: The alias stays usable after the first drop and the final drop runs exactly
+    # one deleter.
+    assert producer.state.deleter_calls == 1
+
+
+# REQ: TENSOR-PY-021
+# REQ: TENSOR-CORE-016
+def test_c_exchange_stream_negotiation_failure_releases_claimed_cuda_export():
+    """Release claimed CUDA backing when C-exchange stream negotiation fails."""
+    # Key setup: Select the counted CUDA producer mode whose stream callback fails after
+    # exporting.
+    cupy = pytest.importorskip("cupy")
+    _skip_without_cuda_devices(cupy, 1)
+    producer = controlled_dlpack_producer(Tensor.as_tensor(cupy.arange(4)), "stream_error")
+    with pytest.raises(ValueError, match="controlled producer stream failure"):
+        Tensor.as_tensor(producer)
+    gc.collect()
+    assert producer.state.export_calls == 1
+    # Key assertion: The error preserves its detail and releases the already claimed export
+    # exactly once.
+    assert producer.state.deleter_calls == 1
+
+
+# REQ: TENSOR-PY-021
+# REQ: TENSOR-CORE-016
+@pytest.mark.parametrize(
+    ("operation", "error", "message", "deletions"),
+    [
+        ("export_null_output", ValueError, "output pointer", 0),
+        ("export_wrong_object", TypeError, "holoscan.Tensor", 0),
+        ("borrowed_null_output", ValueError, "output tensor", 0),
+        ("borrowed_wrong_object", TypeError, "holoscan.Tensor", 0),
+        ("import_null_tensor", ValueError, "must not be null", 0),
+        ("import_null_output", ValueError, "output pointer", 1),
+        ("import_bad_version", RuntimeError, "unsupported DLPack major version", 1),
+        ("stream_null_output", ValueError, "output pointer", 0),
+    ],
+)
+def test_sdk_c_exchange_callback_rejection_preserves_ownership(
+    operation, error, message, deletions
+):
+    """Keep SDK C-exchange callback errors consistent with their ownership-transfer boundary."""
+    # Key setup: Call real SDK callbacks with null outputs, wrong objects, or unsupported
+    # version metadata.
+    np = pytest.importorskip("numpy")
+    tensor = Tensor.as_tensor(np.arange(4, dtype=np.int32))
+    mode = "managed_version" if operation == "import_bad_version" else "valid"
+    state = support._DLPackProducerState(tensor, mode)
+    with pytest.raises(error, match=message):
+        support._sdk_exchange_guard(tensor, state, operation)
+    gc.collect()
+    # Key assertion: Typed callback errors leave unclaimed state alone and free only consumed
+    # managed exports.
+    assert state.deleter_calls == deletions
+    np.testing.assert_array_equal(np.asarray(tensor), np.arange(4))
+
+
+# REQ: TENSOR-PY-021
+@pytest.mark.parametrize("callback", [False, True])
+def test_sdk_c_exchange_allocation_rejection_is_explicit(callback):
+    """Reject unsupported C-exchange allocation without creating an export or leaking an error."""
+    # Key setup: Call the SDK allocator with and without its optional error-reporting callback.
+    np = pytest.importorskip("numpy")
+    tensor = Tensor.as_tensor(np.arange(4))
+    state = support._DLPackProducerState(tensor, "valid")
+    result = support._sdk_exchange_guard(
+        tensor, state, "allocate" if callback else "allocate_no_callback"
+    )
+    assert result["status"] == -1
+    assert result["kind"] == ("BufferError" if callback else "")
+    assert ("does not support DLPack allocation" in result["message"]) is callback
+    # Key assertion: Both forms return failure with no managed owner, and the callback receives
+    # the diagnosis.
+    assert state.deleter_calls == 0
+
+
+# REQ: TENSOR-PY-020
+@pytest.mark.parametrize(
+    ("shape", "explicit_strides"),
+    [
+        ((), False),
+        ((2, 3), True),
+        ((2, 3), False),
+    ],
+)
+def test_sdk_c_exchange_borrowed_export_of_native_owned_storage(shape, explicit_strides):
+    """Borrow conforming metadata from native scalar, explicit, and contiguous storage."""
+    # Key setup: Copy real array values into writable SDK-owned storage with each layout form.
+    np = pytest.importorskip("numpy")
+    expected = (np.arange(6 if shape else 1, dtype=np.int16) + 17).reshape(shape)
+    tensor = support._owned_host_tensor(Tensor.as_tensor(expected), explicit_strides)
+    assert not tensor.is_read_only
+    # Key assertion: Borrowed arrays survive callback return and repeated calls use stable
+    # metadata, including explicit element strides for an internally implicit native layout.
+    result = support._borrowed_tensor_metadata(tensor)
+    repeated = support._borrowed_tensor_metadata(tensor)
+    assert repeated == result
+    assert (result["strides_address"] != 0) is bool(shape)
+    assert result["data"] == tensor.data
+    assert result["byte_offset"] == 0
+    assert result["shape"] == shape
+    expected_strides = tuple(stride // expected.itemsize for stride in expected.strides)
+    assert result["strides"] == expected_strides
+    assert result["shape_is_null"] is (not shape)
+    assert result["strides_is_null"] is (not shape)
+    assert result["device"] == (int(DLDeviceType.DLCPU), 0)
+    assert result["dtype"] == (int(DLDataTypeCode.DLINT), 16, 1)
+    np.testing.assert_array_equal(np.asarray(tensor), expected)
+
+
+# REQ: TENSOR-PY-021
+# REQ: TENSOR-CORE-016
+# REQ: TENSOR-PY-011
+def test_versioned_python_dlpack_preserves_strides_flags_and_single_use_ownership():
+    """Preserve strided read-only metadata and one-time ownership of a versioned Python capsule."""
+    # Key setup: Import a real counted versioned capsule and keep its original source storage
+    # alive.
+    np = pytest.importorskip("numpy")
+    expected = np.arange(24, dtype=np.int32).reshape(4, 6)[:, ::2]
+    state = support._DLPackProducerState(Tensor.as_tensor(expected), "valid")
+    producer = CapsuleProducer(state)
+    imported = Tensor.from_dlpack(producer)
+    assert imported.shape == expected.shape
+    assert imported.strides == expected.strides
+    assert imported.is_read_only
+    alias = np.asarray(imported)
+    np.testing.assert_array_equal(alias, expected)
+    with pytest.raises(RuntimeError, match="valid DLPack capsule"):
+        Tensor.from_dlpack(producer)
+    assert state.export_calls == 1
+    assert state.deleter_calls == 0
+    del producer, imported
+    gc.collect()
+    # The consumed capsule must not release storage still held by a NumPy view.
+    assert state.deleter_calls == 0
+    np.testing.assert_array_equal(alias, expected)
+    del alias
+    gc.collect()
+    # Key assertion: Layout and flags survive, capsule reuse rejects, and final release invokes
+    # one deleter.
+    assert state.deleter_calls == 1
+
+
+# REQ: TENSOR-PY-021
+# REQ: TENSOR-CORE-016
+def test_versioned_python_dlpack_rejection_leaves_ownership_with_capsule():
+    """Leave an unclaimed versioned capsule responsible for cleanup after import rejection."""
+    # Key setup: Present an unsupported versioned producer capsule with counted backing
+    # ownership.
+    np = pytest.importorskip("numpy")
+    state = support._DLPackProducerState(Tensor.as_tensor(np.arange(4)), "managed_version")
+    producer = CapsuleProducer(state)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="unsupported DLPack major version"):
+            Tensor.from_dlpack(producer)
+        assert state.deleter_calls == 0
+    del producer
+    gc.collect()
+    assert state.deleter_calls == 1
+    # A failed import must not poison later imports in the interpreter.
+    healthy_state = support._DLPackProducerState(Tensor.as_tensor(np.arange(4)), "valid")
+    healthy = CapsuleProducer(healthy_state)
+    imported = Tensor.from_dlpack(healthy)
+    np.testing.assert_array_equal(np.asarray(imported), np.arange(4))
+    del imported, healthy
+    gc.collect()
+    # Key assertion: Rejected import does not double-delete; capsule retirement releases the
+    # unclaimed owner once.
+    assert healthy_state.deleter_calls == 1
+
+
+# DLDataTypeCode raw value (DLDataType.code stays a plain int field, matching DLPack/4.x).
+_KDLFLOAT = 2
+_KDLUINT = 1
 
 
 class TestDLEnums:
@@ -73,6 +323,26 @@ class TestDLEnums:
         # Key assertion: Every Python enum member matches the DLPack ABI value.
         for name, value in expected.items():
             assert int(getattr(DLDataTypeCode, name)) == value
+
+    # REQ: TENSOR-PY-023
+    def test_data_type_code_aliases_are_the_dlpack_members(self):
+        # Key setup: Pair each Pythonic spelling with its DLPack spelling.
+        aliases = {
+            "INT": "DLINT",
+            "UINT": "DLUINT",
+            "FLOAT": "DLFLOAT",
+            "OPAQUE_HANDLE": "DLOPAQUEHANDLE",
+            "BFLOAT": "DLBFLOAT",
+            "COMPLEX": "DLCOMPLEX",
+            "BOOL": "DLBOOL",
+        }
+
+        # Key assertion: An alias is the same member, by attribute and by name lookup, and
+        # iteration still lists each code once.
+        for alias, canonical in aliases.items():
+            assert getattr(DLDataTypeCode, alias) is getattr(DLDataTypeCode, canonical)
+            assert DLDataTypeCode[alias] is getattr(DLDataTypeCode, canonical)
+        assert len(list(DLDataTypeCode)) == 18
 
 
 class TestDLDevice:
@@ -123,10 +393,78 @@ class TestDLDataType:
         assert dtype.bits == 16
 
     def test_repr(self):
-        # Key setup: Construct the canonical scalar float32 DLPack type.
+        # Key setup: Construct a named scalar type and a vector type that has no name.
+        named = DLDataType(_KDLFLOAT, 32, 1)
+        vector = DLDataType(_KDLUINT, 8, 4)
 
-        # Key assertion: repr uses the stable symbolic data-type code.
-        assert repr(DLDataType(_KDLFLOAT, 32, 1)) == "DLDataType(code=DLFLOAT, bits=32, lanes=1)"
+        # Key assertion: A named type reprs as its name; any other keeps the symbolic fields.
+        assert repr(named) == "DLDataType.from_name('float32')"
+        assert repr(vector) == "DLDataType(code=DLUINT, bits=8, lanes=4)"
+
+    # REQ: TENSOR-PY-023
+    def test_keywords_default_lanes_and_accept_code_members(self):
+        # Key setup: Spell a type with keywords and a Pythonic code member, omitting lanes.
+        dtype = DLDataType(code=DLDataTypeCode.UINT, bits=16)
+
+        # Key assertion: Lanes default to one scalar, and the member converts to its code.
+        assert (dtype.code, dtype.bits, dtype.lanes) == (_KDLUINT, 16, 1)
+        assert dtype.name == "uint16"
+
+    # REQ: TENSOR-PY-023
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "bool",
+            "uint8",
+            "int8",
+            "uint16",
+            "int16",
+            "uint32",
+            "int32",
+            "uint64",
+            "int64",
+            "float16",
+            "float32",
+            "float64",
+            "bfloat16",
+            "complex64",
+            "complex128",
+        ],
+    )
+    def test_from_name_round_trips_through_name(self, name):
+        # Key setup: Build each named type and its module constant.
+        dtype = DLDataType.from_name(name)
+        constant = getattr(hs.tensor, "bool_" if name == "bool" else name)
+
+        # Key assertion: The name, the constant, and the factory spell the same type.
+        assert dtype.name == name
+        assert (constant.code, constant.bits, constant.lanes) == (
+            dtype.code,
+            dtype.bits,
+            dtype.lanes,
+        )
+
+    # REQ: TENSOR-PY-023
+    def test_from_name_rejects_an_unknown_name_and_lists_the_known_ones(self):
+        # Key assertion: The error names the bad spelling and the accepted vocabulary.
+        with pytest.raises(ValueError, match=r"'uint7'.*expected one of bool, uint8"):
+            DLDataType.from_name("uint7")
+
+    # REQ: TENSOR-PY-023
+    def test_vector_and_fp8_types_have_no_name(self):
+        # Key assertion: Only the documented scalar spellings have a name.
+        assert DLDataType(_KDLFLOAT, 32, 4).name is None
+        assert DLDataType(int(DLDataTypeCode.DLFLOAT8_E4M3FN), 8).name is None
+
+    # REQ: TENSOR-PY-023
+    def test_constants_spell_tensor_declarations(self):
+        # Key setup: Declare the same output with a constant, a name, and a DLDataType.
+        spellings = [hs.tensor.uint8, "uint8", DLDataType.from_name("uint8")]
+
+        # Key assertion: Every spelling yields the same declared element type.
+        dtypes = [hs.tensor.OutputSpec(dtype=dtype).representation.dtype for dtype in spellings]
+        dtypes += [hs.tensor.TensorRepresentation(dtype=dtype).dtype for dtype in spellings]
+        assert {dtype.name for dtype in dtypes} == {"uint8"}
 
 
 class TestTensorType:

@@ -42,12 +42,29 @@ namespace DLDataType {
 inline constexpr const char* doc = R"doc(
 A DLPack data type: a scalar type ``code``, a ``bits`` width, and a ``lanes`` count.
 
+Most code spells an element type by name instead. Tensor declarations accept a name such as
+``"uint8"``, a constant such as ``holoscan.tensor.uint8``, a NumPy dtype, or a ``DLDataType``;
+``DLDataType.from_name("uint8")`` and ``dtype.name`` convert between the two spellings.
+Treat the module constants as constants: their fields are mutable like any ``DLDataType``.
+
 See the DLPack documentation:
 https://dmlc.github.io/dlpack/latest/c_api.html#_CPPv410DLDataType
 )doc";
 inline constexpr const char* code = R"doc(Scalar type code (int; see ``DLDataTypeCode``).)doc";
 inline constexpr const char* bits = R"doc(Bit width of a single scalar (int).)doc";
 inline constexpr const char* lanes = R"doc(Number of lanes (int; > 1 for vector types).)doc";
+inline constexpr const char* from_name = R"doc(
+Return the element type a NumPy-style name spells, such as ``"uint8"`` or ``"float32"``.
+
+Raises
+------
+ValueError
+    For a name that is not ``bool``, a signed or unsigned 8- to 64-bit integer, ``float16``,
+    ``float32``, ``float64``, ``bfloat16``, ``complex64``, or ``complex128``.
+)doc";
+inline constexpr const char* name = R"doc(
+NumPy-style name of this element type, such as ``"uint8"``, or ``None`` when it has none.
+)doc";
 }  // namespace DLDataType
 
 namespace Tensor {

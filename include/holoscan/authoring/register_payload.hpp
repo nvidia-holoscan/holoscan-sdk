@@ -60,6 +60,13 @@
 
 namespace holoscan::authoring::detail {
 
+// Frontend rejection must invalidate the same candidate as a typed binding failure.
+struct LifecycleTensorBindingAccess {
+  static expected<void, Error> reject(LifecycleContext& context, Error error) noexcept {
+    return context.reject_tensor_binding(std::move(error));
+  }
+};
+
 /// @file
 /// @brief Prototype build-time payload registration and typed Graph thunks.
 
@@ -318,6 +325,19 @@ struct PayloadRegistrationThunks {
       return fields;
     } else {
       return std::array<RegisteredDescriptorTensorField, 0U>{};
+    }
+  }();
+
+  static constexpr auto schema_enum_fields = [] {
+    if constexpr (holoscan::detail::kRuntimeDescriptorTensorSchemaPayload<T>) {
+      using Binding = typename DescriptorTensorSchemaNativeTraits<T>::Binding;
+      if constexpr (requires { Binding::enum_fields; }) {
+        return Binding::enum_fields;
+      } else {
+        return std::array<SchemaEnumFieldDescriptor, 0U>{};
+      }
+    } else {
+      return std::array<SchemaEnumFieldDescriptor, 0U>{};
     }
   }();
 
@@ -1257,6 +1277,258 @@ struct PayloadRegistrationThunks {
 #endif
   }
 
+  // Name the fields a constraint may name, so a misspelled field is easy to correct.
+  [[nodiscard]] static expected<const SchemaEnumFieldDescriptor*, Error> find_enum_field(
+      const std::string_view name, const std::string_view token) {
+    const auto found =
+        std::ranges::find(schema_enum_fields, name, &SchemaEnumFieldDescriptor::name);
+    if (found != schema_enum_fields.end()) {
+      return &*found;
+    }
+    std::string message{token};
+    message += ": no constrainable enum field named '";
+    message.append(name);
+    message += "'; fields:";
+    for (const auto& field : schema_enum_fields) {
+      message += ' ';
+      message.append(field.name);
+    }
+    if (schema_enum_fields.empty()) {
+      message += " none";
+    }
+    return make_unexpected(Error{ErrorCode::kInvalidArgument, std::move(message)});
+  }
+
+  static expected<holoscan::detail::AuthoredSchemaFieldConstraint, Error> author_field_constraint(
+      const std::string_view field, const std::span<const std::uint32_t> values) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+      auto described = find_enum_field(field, "GRAPH_FIELD_CONSTRAINT_INVALID");
+      if (!described) {
+        return make_unexpected(std::move(described).error());
+      }
+      auto result = holoscan::detail::authored_schema_field_constraint(
+          **described, &holoscan::detail::kOperatorSpecLocalTypeToken<T>, values);
+      result.schema_type_info = &typeid(T);
+      return result;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (...) {
+      return make_unexpected(Error{ErrorCode::kResourceExhausted});
+    }
+#endif
+  }
+
+  static expected<holoscan::detail::AuthoredSchemaFieldPreservation, Error>
+  author_field_preservation(const std::string_view field,
+                            const std::span<const SchemaFieldValueMapping> mappings) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+      auto described = find_enum_field(field, "GRAPH_FIELD_PRESERVATION_INVALID");
+      if (!described) {
+        return make_unexpected(std::move(described).error());
+      }
+      return holoscan::detail::authored_schema_field_preservation(
+          **described, &holoscan::detail::kOperatorSpecLocalTypeToken<T>, mappings);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (...) {
+      return make_unexpected(Error{ErrorCode::kResourceExhausted});
+    }
+#endif
+  }
+
+  static expected<void, Error> port_field_constraint(
+      const OpaquePortRef& port,
+      holoscan::detail::AuthoredSchemaFieldConstraint authored) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+      (void)port.resolve(payload_identity(), port.direction_);
+      if (port.authoring_builder_ == nullptr) {
+        return make_unexpected(Error{ErrorCode::kNotReady});
+      }
+      if (port.direction_ == PortDirection::kInput) {
+        static_cast<InputSpecBuilder*>(const_cast<void*>(port.authoring_builder_))
+            ->expects_field(std::move(authored));
+        return {};
+      }
+      // Only a schema output with Tensor fields carries the builder that records field promises.
+      if (!port.tensor_output_builder_) {
+        return make_unexpected(
+            Error{ErrorCode::kInvalidArgument, "GRAPH_FIELD_CONSTRAINT_INVALID"});
+      }
+      static_cast<TensorOutputSpecBuilder*>(const_cast<void*>(port.authoring_builder_))
+          ->produces_field(std::move(authored));
+      return {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (const RuntimeError& error) {
+      return make_unexpected(make_error(error));
+    } catch (...) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+#endif
+  }
+
+  static expected<void, Error> output_preserves_field(
+      const OpaquePortRef& output, const OpaquePortRef& input,
+      holoscan::detail::AuthoredSchemaFieldPreservation preserved) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+      const auto* declaration =
+          static_cast<const Input<T>*>(input.resolve(payload_identity(), PortDirection::kInput));
+      (void)output.resolve(output.payload_identity_, PortDirection::kOutput);
+      if (output.authoring_builder_ == nullptr) {
+        return make_unexpected(Error{ErrorCode::kNotReady});
+      }
+      if (!output.tensor_output_builder_) {
+        return make_unexpected(
+            Error{ErrorCode::kInvalidArgument, "GRAPH_FIELD_PRESERVATION_INVALID"});
+      }
+      static_cast<TensorOutputSpecBuilder*>(const_cast<void*>(output.authoring_builder_))
+          ->preserves_field_input(*declaration, std::move(preserved));
+      return {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (const RuntimeError& error) {
+      return make_unexpected(make_error(error));
+    } catch (...) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+#endif
+  }
+
+  static expected<void, Error> output_preserves_fields(const OpaquePortRef& output,
+                                                       const OpaquePortRef& input) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+      if constexpr (!holoscan::detail::kRuntimeDescriptorTensorSchemaPayload<T>) {
+        return make_unexpected(
+            Error{ErrorCode::kInvalidArgument, "GRAPH_FIELD_PRESERVATION_INVALID"});
+      }
+      const auto* declaration =
+          static_cast<const Input<T>*>(input.resolve(payload_identity(), PortDirection::kInput));
+      (void)output.resolve(output.payload_identity_, PortDirection::kOutput);
+      if (!output.tensor_output_builder_ || output.authoring_builder_ == nullptr) {
+        return make_unexpected(
+            Error{ErrorCode::kInvalidArgument, "GRAPH_FIELD_PRESERVATION_INVALID"});
+      }
+      static_cast<TensorOutputSpecBuilder*>(const_cast<void*>(output.authoring_builder_))
+          ->preserves_fields_input(
+              *declaration, schema_enum_fields, &holoscan::detail::kOperatorSpecLocalTypeToken<T>);
+      return {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (const RuntimeError& error) {
+      return make_unexpected(make_error(error));
+    } catch (...) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+#endif
+  }
+
+  static expected<void, Error> port_lifecycle_tensor_facts(const OpaquePortRef& port,
+                                                           LifecycleStage stage,
+                                                           TensorFact facts) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+      (void)port.resolve(payload_identity(), port.direction_);
+      if (port.authoring_builder_ == nullptr) {
+        return make_unexpected(Error{ErrorCode::kNotReady});
+      }
+      if (port.direction_ == PortDirection::kInput) {
+        static_cast<InputSpecBuilder*>(const_cast<void*>(port.authoring_builder_))
+            ->lifecycle_tensor_requirement(stage, facts);
+        return {};
+      }
+      // Graph validation rejects every output but a bare Tensor one; only Tensor outputs carry
+      // the builder that records the declaration.
+      if (!port.tensor_output_builder_) {
+        return make_unexpected(
+            Error{ErrorCode::kInvalidArgument, "GRAPH_TENSOR_LIFECYCLE_BINDING_INVALID"});
+      }
+      static_cast<TensorOutputSpecBuilder*>(const_cast<void*>(port.authoring_builder_))
+          ->lifecycle_tensor_facts(stage, facts);
+      return {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (const RuntimeError& error) {
+      return make_unexpected(make_error(error));
+    } catch (...) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+#endif
+  }
+
+  static expected<void, Error> bind_lifecycle_tensor_facts(
+      LifecycleContext& context, const OpaquePortRef& port,
+      const TensorRepresentation& representation,
+      const std::optional<TensorBounds>& bounds) noexcept {
+    if constexpr (std::same_as<T, Tensor>) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      try {
+#endif
+        const void* declaration = port.resolve(payload_identity(), port.direction_);
+        if (port.direction_ == PortDirection::kOutput) {
+          return context.bind_tensor_facts(
+              *static_cast<Output<Tensor>*>(const_cast<void*>(declaration)),
+              representation,
+              bounds);
+        }
+        return context.bind_tensor_requirement(
+            *static_cast<Input<Tensor>*>(const_cast<void*>(declaration)), representation, bounds);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      } catch (const RuntimeError& error) {
+        return LifecycleTensorBindingAccess::reject(context, make_error(error));
+      } catch (...) {
+        return LifecycleTensorBindingAccess::reject(context, Error{ErrorCode::kFailure});
+      }
+#endif
+    } else {
+      static_cast<void>(port);
+      static_cast<void>(representation);
+      static_cast<void>(bounds);
+      return LifecycleTensorBindingAccess::reject(
+          context, Error{ErrorCode::kPermissionDenied, "PORT_TENSOR_BIND_NOT_AUTHORIZED"});
+    }
+  }
+
+  static expected<void, Error> output_preserves_input(
+      const OpaquePortRef& output, const OpaquePortRef& input, std::optional<TensorFact> facts,
+      std::span<const TensorAxisLayoutMapping> axis_layouts) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+#endif
+      const PayloadIdentityRecord& expected = payload_identity();
+      const auto* declaration =
+          static_cast<const Input<T>*>(input.resolve(expected, PortDirection::kInput));
+      // The output may have a different payload type. Resolve its own identity only to enforce
+      // output direction and declaration liveness before selecting the erased builder.
+      (void)output.resolve(output.payload_identity_, PortDirection::kOutput);
+      if (output.authoring_builder_ == nullptr) {
+        return make_unexpected(Error{ErrorCode::kNotReady});
+      }
+      // Only a Tensor output carries a contract whose facts can be preserved.
+      if (!output.tensor_output_builder_) {
+        return make_unexpected(
+            Error{ErrorCode::kInvalidArgument, "GRAPH_TENSOR_PRESERVATION_INVALID"});
+      }
+      auto* builder =
+          static_cast<TensorOutputSpecBuilder*>(const_cast<void*>(output.authoring_builder_));
+      if (facts)
+        builder->preserves(*declaration, *facts, axis_layouts);
+      else
+        builder->preserves(*declaration, axis_layouts);
+      return {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (const RuntimeError& error) {
+      return make_unexpected(make_error(error));
+    } catch (...) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+#endif
+  }
+
   static PortRef contract_input_ref(const OpaquePortRef& input) {
     return PortRef{resolve_contract_input(input)};
   }
@@ -1529,6 +1801,34 @@ struct PayloadRegistrationThunks {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
       } catch (const RuntimeError& error) {
         return make_unexpected(make_error(error));
+      } catch (...) {
+        return make_unexpected(Error{ErrorCode::kFailure});
+      }
+#endif
+    }
+  }
+
+  static expected<EmitAttempt, Error> try_emit_scalar(const OpaquePortRef& output,
+                                                      const ParamScalarValue& value,
+                                                      EmitOptions options) noexcept {
+    if constexpr (!holoscan::detail::kFixedParameterScalar<T>) {
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    } else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      try {
+#endif
+        T decoded{};
+        if (!value.try_as(decoded)) {
+          return make_unexpected(
+              Error{ErrorCode::kInvalidArgument, "AUTHORING_PAYLOAD_VALUE_OUT_OF_RANGE"});
+        }
+        const PayloadIdentityRecord& expected = payload_identity();
+        auto* declaration = static_cast<Output<T>*>(
+            const_cast<void*>(output.resolve(expected, PortDirection::kOutput)));
+        return declaration->try_emit(decoded, options);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      } catch (const RuntimeError& error) {
+        return make_unexpected(contained_error(error));
       } catch (...) {
         return make_unexpected(Error{ErrorCode::kFailure});
       }
@@ -1835,6 +2135,34 @@ struct PayloadRegistrationThunks {
     }
   }
 
+  static expected<EmitAttempt, Error> try_emit_object(const OpaquePortRef& output,
+                                                      const ForeignPayloadValue& value,
+                                                      EmitOptions options) noexcept {
+    if constexpr (!holoscan::detail::kPyObjectPayload<T>) {
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    } else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      try {
+#endif
+        const T* decoded = value.template get<T>();
+        if (decoded == nullptr) {
+          return make_unexpected(
+              Error{ErrorCode::kInvalidArgument, "AUTHORING_PAYLOAD_VALUE_TYPE_MISMATCH"});
+        }
+        const PayloadIdentityRecord& expected = payload_identity();
+        auto* declaration = static_cast<Output<T>*>(
+            const_cast<void*>(output.resolve(expected, PortDirection::kOutput)));
+        return declaration->try_emit(*decoded, options);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      } catch (const RuntimeError& error) {
+        return make_unexpected(contained_error(error));
+      } catch (...) {
+        return make_unexpected(Error{ErrorCode::kFailure});
+      }
+#endif
+    }
+  }
+
   static expected<ForeignSchemaSample, Error> receive_schema(const OpaquePortRef& input) noexcept {
     if constexpr (!HasPythonSchemaNativeTraits<T>) {
       return make_unexpected(Error{ErrorCode::kNotSupported});
@@ -2035,6 +2363,44 @@ struct PayloadRegistrationThunks {
     }
   }
 
+  static expected<void, Error> schema_tensor_input_expects(const OpaquePortRef& input,
+                                                           std::string_view field_name,
+                                                           const TensorInputSpec& spec) noexcept {
+    if constexpr (!holoscan::detail::kRuntimeDescriptorTensorSchemaPayload<T>) {
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    } else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      try {
+#endif
+        const PayloadIdentityRecord& expected = payload_identity();
+        (void)input.resolve(expected, PortDirection::kInput);
+        auto* builder = static_cast<InputSpecBuilder*>(const_cast<void*>(input.authoring_builder_));
+        if (builder == nullptr) {
+          return make_unexpected(Error{ErrorCode::kNotReady});
+        }
+        const auto field =
+            std::ranges::find_if(descriptor_tensor_fields,
+                                 [field_name](const RegisteredDescriptorTensorField& candidate) {
+                                   return candidate.name == field_name;
+                                 });
+        if (field == descriptor_tensor_fields.end()) {
+          return make_unexpected(
+              Error{ErrorCode::kNotFound, "AUTHORING_DESCRIPTOR_TENSOR_FIELD_UNKNOWN"});
+        }
+        builder
+            ->tensor_field(
+                TensorFieldSelector<T>{.field_id = field->field_id, .tensor_index = field->ordinal})
+            .expects_tensor(spec);
+        return {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      } catch (const RuntimeError& error) {
+        return make_unexpected(make_error(error));
+      } catch (...) {
+        return make_unexpected(Error{ErrorCode::kFailure});
+      }
+#endif
+    }
+  }
   static expected<void, Error> schema_tensor_output_produces(
       const OpaquePortRef& output, std::string_view field_name, TensorOutputSpec spec,
       TensorByteSpanExpression byte_span) noexcept {
@@ -2333,6 +2699,29 @@ struct PayloadRegistrationThunks {
     }
   }
 
+  static expected<EmitAttempt, Error> try_emit_tensor(const OpaquePortRef& output,
+                                                      const Tensor& value,
+                                                      EmitOptions options) noexcept {
+    if constexpr (!std::same_as<T, Tensor>) {
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    } else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      try {
+#endif
+        const PayloadIdentityRecord& expected = payload_identity();
+        auto* declaration = static_cast<Output<Tensor>*>(
+            const_cast<void*>(output.resolve(expected, PortDirection::kOutput)));
+        return declaration->try_emit(value, options);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      } catch (const RuntimeError& error) {
+        return make_unexpected(contained_error(error));
+      } catch (...) {
+        return make_unexpected(Error{ErrorCode::kFailure});
+      }
+#endif
+    }
+  }
+
   static expected<TensorOutputLoan, Error> allocate_tensor(const OpaquePortRef& output,
                                                            TensorLoanRequest request) noexcept {
     if constexpr (!std::same_as<T, Tensor>) {
@@ -2611,6 +3000,14 @@ template <holoscan::detail::ExternalTopicPayload T>
       .tensor_input_accepts_projection = &Thunks::tensor_input_accepts_projection,
       .output_nominal_rate = &Thunks::output_nominal_rate,
       .output_follows_input = &Thunks::output_follows_input,
+      .output_preserves_input = &Thunks::output_preserves_input,
+      .author_field_constraint = &Thunks::author_field_constraint,
+      .author_field_preservation = &Thunks::author_field_preservation,
+      .port_field_constraint = &Thunks::port_field_constraint,
+      .output_preserves_field = &Thunks::output_preserves_field,
+      .output_preserves_fields = &Thunks::output_preserves_fields,
+      .port_lifecycle_tensor_facts = &Thunks::port_lifecycle_tensor_facts,
+      .bind_lifecycle_tensor_facts = &Thunks::bind_lifecycle_tensor_facts,
       .contract_input_ref = &Thunks::contract_input_ref,
       .contract_input_exact = &Thunks::contract_input_exact,
       .contract_input_latest_within = &Thunks::contract_input_latest_within,
@@ -2624,6 +3021,7 @@ template <holoscan::detail::ExternalTopicPayload T>
       .selected_scalar_batch_item = &Thunks::selected_scalar_batch_item,
       .receive_scalar_data = &Thunks::receive_scalar_data,
       .emit_scalar = &Thunks::emit_scalar,
+      .try_emit_scalar = &Thunks::try_emit_scalar,
       .receive_pod = &Thunks::receive_pod,
       .selected_pod_data = &Thunks::selected_pod_data,
       .selected_pod_batch_item = &Thunks::selected_pod_batch_item,
@@ -2635,6 +3033,7 @@ template <holoscan::detail::ExternalTopicPayload T>
       .selected_object_batch_item = &Thunks::selected_object_batch_item,
       .receive_object_data = &Thunks::receive_object_data,
       .emit_object = &Thunks::emit_object,
+      .try_emit_object = &Thunks::try_emit_object,
       .receive_schema = &Thunks::receive_schema,
       .selected_schema_data = &Thunks::selected_schema_data,
       .selected_schema_batch_item = &Thunks::selected_schema_batch_item,
@@ -2653,6 +3052,7 @@ template <holoscan::detail::ExternalTopicPayload T>
             }
           }(),
       .schema_tensor_output_produces = &Thunks::schema_tensor_output_produces,
+      .schema_tensor_input_expects = &Thunks::schema_tensor_input_expects,
       .allocate_schema_tensors = &Thunks::allocate_schema_tensors,
       .emit_schema_tensors = &Thunks::emit_schema_tensors,
       .receive_tensor = &Thunks::receive_tensor,
@@ -2660,6 +3060,7 @@ template <holoscan::detail::ExternalTopicPayload T>
       .selected_tensor_batch_item = &Thunks::selected_tensor_batch_item,
       .receive_tensor_data = &Thunks::receive_tensor_data,
       .emit_tensor = &Thunks::emit_tensor,
+      .try_emit_tensor = &Thunks::try_emit_tensor,
       .allocate_tensor = &Thunks::allocate_tensor,
       .emit_tensor_loan = &Thunks::emit_tensor_loan,
       .tensor_output_produces = &Thunks::tensor_output_produces,
@@ -2675,6 +3076,7 @@ template <holoscan::detail::ExternalTopicPayload T>
       .import_descriptor_topic = &Thunks::import_descriptor_topic,
       .export_descriptor_topic = &Thunks::export_descriptor_topic,
       .descriptor_tensor_fields = Thunks::descriptor_tensor_fields,
+      .schema_enum_fields = Thunks::schema_enum_fields,
       .make_interface_ports = &Thunks::make_interface_ports,
       .forward_selected_schema = &Thunks::forward_selected_schema,
   };

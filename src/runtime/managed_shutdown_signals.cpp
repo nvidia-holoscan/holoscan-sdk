@@ -20,6 +20,7 @@
 
 #include "managed_shutdown_signals.hpp"
 #include "managed_shutdown_signals_test_control.hpp"
+#include "shutdown_signal_ownership.hpp"
 
 #if defined(__linux__)
 #include <dirent.h>
@@ -41,6 +42,7 @@ namespace {
 
 enum class ManagedSignalRegistryPhase : std::uint8_t {
   kUnowned,
+  kLateOwned,
   kEstablishing,
   kAvailable,
   kBound,
@@ -1904,6 +1906,53 @@ void best_effort_destroy_managed_signal_domain(const std::shared_ptr<void>& eras
 }
 
 #endif  // defined(__linux__)
+
+/// @brief Atomically reserve the shared registry for late signal handling.
+/// @return Success only from the unowned phase; otherwise an ownership or platform error.
+expected<void, Error> claim_late_shutdown_signals() {
+#if defined(__linux__)
+  if (inherited_managed_signal_registry()) {
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  }
+  auto& registry = managed_signal_registry();
+  const std::lock_guard lock(registry.mutex);
+  if (registry.phase != ManagedSignalRegistryPhase::kUnowned) {
+    return make_unexpected(Error{ErrorCode::kResourceExhausted});
+  }
+  registry.phase = ManagedSignalRegistryPhase::kLateOwned;
+  return {};
+#else
+  return make_unexpected(Error{ErrorCode::kNotSupported});
+#endif
+}
+
+/// @brief Return a fully restored late reservation to the unowned phase.
+/// @pre The caller owns the late reservation and all signal restoration has succeeded.
+/// @note Skip inherited registries to avoid locking a mutex copied across fork.
+void release_late_shutdown_signals() noexcept {
+#if defined(__linux__)
+  if (inherited_managed_signal_registry()) {
+    return;
+  }
+  auto& registry = managed_signal_registry();
+  const std::lock_guard lock(registry.mutex);
+  registry.phase = ManagedSignalRegistryPhase::kUnowned;
+#endif
+}
+
+/// @brief Retain a failed late reservation as permanently unavailable to all signal owners.
+/// @pre The caller owns the late reservation.
+/// @note No signal restoration occurs here; skip inherited registries to avoid forked mutexes.
+void poison_late_shutdown_signals() noexcept {
+#if defined(__linux__)
+  if (inherited_managed_signal_registry()) {
+    return;
+  }
+  auto& registry = managed_signal_registry();
+  const std::lock_guard lock(registry.mutex);
+  registry.phase = ManagedSignalRegistryPhase::kPoisoned;
+#endif
+}
 
 }  // namespace holoscan::detail
 

@@ -80,6 +80,9 @@ struct DispatchSelection {
  * Static blockers (any one forces kStandard):
  *  - `!input_on_cuda`: the fast paths (do_inference_on_stream) do not stage host<->device
  *    input buffers.
+ *  - `!output_on_cuda` with more than one model: the multi-model fast paths
+ *    (do_inference_on_stream) do not stage device outputs into the host output buffers. The
+ *    single-model fast paths dispatch through the backend's ordinary path, which does.
  *  - chained models: any tensor produced by one model (output_map value) consumed as
  *    another model's input (input_map value) — see has_chained_models().
  *
@@ -89,6 +92,7 @@ struct DispatchSelection {
  * @param backend Scalar backend string (used when backend_map is empty).
  * @param backend_map Optional per-model backend override map.
  * @param input_on_cuda Whether input tensors are device-resident.
+ * @param output_on_cuda Whether the models' output buffers are device-resident.
  * @param dynamic_input_dims Whether input dimensions may change between compute() calls.
  * @param parallel_inference Whether multi-model configurations should run in parallel.
  * @return The selected DispatchKind and, for single-model fast paths, the cached model name.
@@ -97,13 +101,15 @@ inline DispatchSelection select_dispatch_kind(
     const std::map<std::string, std::string>& model_path_map,
     const std::map<std::string, std::vector<std::string>>& input_map,
     const std::map<std::string, std::vector<std::string>>& output_map, const std::string& backend,
-    const std::map<std::string, std::string>& backend_map, bool input_on_cuda,
+    const std::map<std::string, std::string>& backend_map, bool input_on_cuda, bool output_on_cuda,
     bool dynamic_input_dims, bool parallel_inference) {
   DispatchSelection sel;
 
+  const size_t n_models = model_path_map.size();
   const bool needs_host_input = !input_on_cuda;
+  const bool needs_host_output_staging = !output_on_cuda && n_models > 1U;
   const bool has_chained = has_chained_models(input_map, output_map);
-  const bool static_blockers = needs_host_input || has_chained;
+  const bool static_blockers = needs_host_input || needs_host_output_staging || has_chained;
 
   bool all_trt = false;
   if (!backend_map.empty()) {
@@ -118,7 +124,6 @@ inline DispatchSelection select_dispatch_kind(
     all_trt = (backend == "trt");
   }
 
-  const size_t n_models = model_path_map.size();
   const bool eligible = all_trt && !static_blockers && n_models >= 1;
 
   if (!eligible) {

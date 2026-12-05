@@ -29,6 +29,8 @@ namespace nb = nanobind;
 
 // Marker base used to recognize Python-defined operator classes at Graph.op() dispatch.
 class PyNativeOperatorBase {};
+class PythonCallbackOwners;
+class PythonObjectState;
 
 // Guards a callback-scoped Core object shared with Python and rejects use after invalidation.
 template <typename Value>
@@ -99,6 +101,7 @@ class GilSafeObject {
 
   ~GilSafeObject() { reset(); }
 
+  [[nodiscard]] PyObject* ptr() const noexcept { return value_; }
   [[nodiscard]] explicit operator bool() const noexcept { return value_ != nullptr; }
   [[nodiscard]] nb::object borrow() const {
     return value_ == nullptr ? nb::none() : nb::borrow<nb::object>(nb::handle{value_});
@@ -107,16 +110,35 @@ class GilSafeObject {
  private:
   void swap(GilSafeObject& other) noexcept { std::swap(value_, other.value_); }
   void reset() noexcept {
-    if (value_ != nullptr && nb::is_alive()) {
+    PyObject* released = std::exchange(value_, nullptr);
+    if (released != nullptr && nb::is_alive()) {
       const nb::gil_scoped_acquire gil;
       if (gil.is_valid()) {
-        Py_DECREF(value_);
+        Py_DECREF(released);
       }
     }
-    value_ = nullptr;
   }
 
   PyObject* value_{};
+};
+
+// Runtime/probe contexts own references normally. Only an explicitly identified authored
+// prototype transfers its actual ownership into the Graph's GC-visible object states.
+class PyHostedObject {
+ public:
+  PyHostedObject() = default;
+  explicit PyHostedObject(nb::handle value) : owned_(value) {}
+  explicit PyHostedObject(std::shared_ptr<PythonObjectState> state) : state_(std::move(state)) {}
+  [[nodiscard]] explicit operator bool() const noexcept { return owned_ || state_; }
+  [[nodiscard]] nb::object borrow() const;
+  // Caller reserves capacity and retains the callback context across atomic Graph rollback.
+  [[nodiscard]] std::shared_ptr<PythonObjectState> prepare_transfer(
+      PythonCallbackOwners& owners) const;
+  void commit_transfer(std::shared_ptr<PythonObjectState> state) noexcept;
+
+ private:
+  GilSafeObject owned_;
+  std::shared_ptr<PythonObjectState> state_;
 };
 
 // Stores the Python lifecycle methods selected while configuring one hosted operator.
@@ -125,17 +147,19 @@ class PyLifecycleHookBindings {
   explicit PyLifecycleHookBindings(nb::handle instance);
 
   void reset() noexcept;
+  static constexpr std::size_t kObjectCount = 9U;
+  [[nodiscard]] std::array<PyHostedObject*, kObjectCount> objects() noexcept;
   void bind(LifecycleStage stage, std::string_view method, bool required);
   [[nodiscard]] bool has(LifecycleStage stage) const noexcept;
   [[nodiscard]] bool required(LifecycleStage stage) const noexcept;
-  [[nodiscard]] const GilSafeObject& callback(LifecycleStage stage) const noexcept;
+  [[nodiscard]] const PyHostedObject& callback(LifecycleStage stage) const noexcept;
 
  private:
   static constexpr std::size_t kStageCount =
       static_cast<std::size_t>(LifecycleStage::kRelease) + 1U;
 
-  GilSafeObject instance_;
-  std::array<GilSafeObject, kStageCount> callbacks_;
+  PyHostedObject instance_;
+  std::array<PyHostedObject, kStageCount> callbacks_;
   std::array<bool, kStageCount> required_{};
 };
 
@@ -143,6 +167,8 @@ class PyLifecycleHookBindings {
 // fallible Python work (class inspection, parameter validation, value copies) cannot follow a
 // committed declaration.
 struct PreparedNativeOperator {
+  // Six ordinary refs plus lifecycle instance and eight stage slots.
+  static constexpr std::size_t kMaximumPrototypeObjects = 15U;
   // Type-erased `const PyStateCapture` (private to native_operator.cpp): the validated Python
   // class, value snapshot, and port and parameter definitions that the hosted operator's factory
   // captures. Only prepare_native_operator() creates it and only add_native_operator() casts it
@@ -151,6 +177,8 @@ struct PreparedNativeOperator {
   std::string type_name;
   HostedParameterSnapshot parameters;
   nb::dict values;
+  std::shared_ptr<PythonCallbackOwners> providers;
+  std::vector<std::pair<std::string, std::string>> port_aliases;
 };
 
 // Return the prepared declaration for a hosted operator class, or nullopt for any other type.
@@ -159,12 +187,14 @@ struct PreparedNativeOperator {
 
 // Declare a prepared hosted operator and harvest its ports as one atomic Graph mutation.
 [[nodiscard]] authoring::RegisteredOperatorAddition add_native_operator(
-    Graph& graph, std::string_view instance_name, const PreparedNativeOperator& prepared);
+    Graph& graph, std::string_view instance_name, const PreparedNativeOperator& prepared,
+    PythonCallbackOwners& destination);
 
 // Marks the start of interpreter exit, after the session drain. From then on, a hosted callback on
 // a Runtime thread fails instead of entering the interpreter, and a Runtime thread that exits
 // leaves its retained Python thread state to interpreter finalization.
 void mark_python_exit_started() noexcept;
+[[nodiscard]] bool python_exit_has_started() noexcept;
 
 void init_native_operator(nb::module_& module);
 

@@ -30,6 +30,7 @@
 #include <holoviz/expected.hpp>
 #include <holoviz/image.hpp>
 #include <holoviz/pipeline.hpp>
+#include "holoviz_op/backends/cuda_surface.hpp"
 #include "holoviz_op/backends/frame_data.hpp"
 #include "holoviz_op/types.hpp"
 
@@ -39,18 +40,7 @@ struct HolovizImageLayerState {
   ImageLayerDesc desc;
   size_t slot_bytes = 0;
 
-  struct Surface {
-    CUsurfObject handle = 0;
-    Surface() = default;
-    Surface(Surface&& other) noexcept : handle(std::exchange(other.handle, 0)) {}
-    Surface(const Surface&) = delete;
-    Surface& operator=(const Surface&) = delete;
-    ~Surface() {
-      if (handle != 0) {
-        cuSurfObjectDestroy(handle);
-      }
-    }
-  };
+  using Surface = CudaSurface;
 
   struct Slot {
     holoviz::Image texture;   ///< kExported | kSampled, declared max extent

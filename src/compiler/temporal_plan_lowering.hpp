@@ -26,6 +26,7 @@ using TemporalPlanDiagnostic = PlanLoweringDiagnostic;
 /// @brief Hold the complete pointer-free temporal projection for one plan.
 struct TemporalPlanLoweringResult {
   std::vector<OperatorCompletionPlanRecord> operator_completion_rules;
+  std::vector<OperatorContinuationPlanRecord> operator_continuations;
   std::vector<TemporalTriggerPlanRecord> triggers;
   std::vector<AlignedTriggerPlanRecord> aligned_triggers;
   std::vector<ClockTriggerPlanRecord> clock_triggers;

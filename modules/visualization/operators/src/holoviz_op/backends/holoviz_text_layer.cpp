@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <holoviz/text/monospace_text_renderer.hpp>
+#include "holoviz_op/backends/layer_blend.hpp"
 #include "holoviz_op/types.hpp"
 
 namespace holoscan::visualization::backends {
@@ -40,6 +41,10 @@ expected<HolovizTextLayerState> allocate_holoviz_text_layer(holoviz::Device& dev
     return make_unexpected(
         Error{.code = ErrorCode::kInvalidArgument,
               .message = "[holoviz] TextLayerDesc::max_glyphs must be nonzero."});
+  }
+  if (!is_unit_interval(desc.opacity)) {
+    return make_unexpected(Error{.code = ErrorCode::kInvalidArgument,
+                                 .message = "[holoviz] TextLayerDesc::opacity must be in [0, 1]."});
   }
   VIZ_UNWRAP(
       text::TextRenderer,
@@ -90,7 +95,7 @@ expected<void> record_holoviz_text_layer(HolovizTextLayerState& state, holoviz::
         text::TextDesc{
             .position = {run.x * position_scale_x, run.y * position_scale_y},
             .size_px = run.size_px,
-            .color = run.color,
+            .color = scale_packed_alpha(run.color, state.desc.opacity),
         },
         run.utf8_text));
   }

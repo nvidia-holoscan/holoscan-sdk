@@ -67,13 +67,13 @@ class DescriptorTensorRelay final : public holoscan::Operator<> {
   }
 
   [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
-      holoscan::ExecutionContext& context) override {
+      holoscan::ExecutionContext&) override {
     auto sample = input.receive();
     if (!sample) {
       return holoscan::make_unexpected(std::move(sample).error());
     }
     if (sample->data.sequence == descriptor_tensor_external_topic::kAckSequence) {
-      context.request_stop();
+      // Let the client's input EOS close the required export before the session completes.
       return {};
     }
     if (sample->data.sequence != descriptor_tensor_external_topic::kDataSequence ||

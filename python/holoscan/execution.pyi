@@ -4,7 +4,9 @@
 
 """Execution planning and deployment support values."""
 
+from holoscan.lifecycle import LifecycleStage as _lifecycle_LifecycleStage
 from holoscan.operators import OperatorHandle as _operators_OperatorHandle
+from holoscan.tensor import DLDataType as _tensor_DLDataType
 from holoscan.tensor import MemoryKind as _tensor_MemoryKind
 from holoscan.topics import ProbeFailurePolicy as ProbeFailurePolicy
 
@@ -14,6 +16,475 @@ from collections.abc import Iterator
 
 import holoscan
 
+
+class ClockOrigin(enum.Enum):
+    """Clock provenance in an experimental defaults inspection report."""
+
+    AUTHORED = 0
+
+    CORE_SYNTHESIZED = 1
+
+class OperatorCompletionProgressRecord:
+    """Experimental completion progress; fields may change between releases.
+
+    Resolve operator_id against inspect_resolved_defaults(plan).operators using
+    each row's operator_id and path. IDs belong to that plan generation.
+    """
+    @property
+    def plan_generation(self) -> int: ...
+
+    @property
+    def run_generation(self) -> int: ...
+
+    @property
+    def operator_id(self) -> int: ...
+
+    @property
+    def kind(self) -> OperatorCompletionRuleKind: ...
+
+    @property
+    def configured_limit(self) -> int: ...
+
+    @property
+    def successful_compute_calls(self) -> int: ...
+
+    @property
+    def limit_reached(self) -> bool: ...
+
+class QueueDepthOrigin(enum.Enum):
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    GRAPH_EDGE_OVERRIDE = 0
+
+    ADD_FLOW_OPTION = 1
+
+    GRAPH_INPUT_OVERRIDE = 2
+
+    OPERATOR_SETUP = 3
+
+    RATE_AND_CONTRACT_DERIVED = 4
+
+    CONTRACT_DERIVED = 5
+
+    FRAMEWORK_FALLBACK = 6
+
+class TemporalRecordTriggerKind(enum.Enum):
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    ANY_INPUT = 0
+
+    EACH = 1
+
+    CLOCK = 2
+
+    READABLE = 3
+
+    NOTIFIED = 4
+
+    DOORBELL = 5
+
+    SPIN = 6
+
+    ALIGNED = 7
+
+    WINDOW = 8
+
+    PREDICATE = 9
+
+class TemporalRecordOrigin(enum.Enum):
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    AUTHORED = 0
+
+    CORE_SYNTHESIZED = 1
+
+class OperatorCompletionRuleKind(enum.Enum):
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    COMPUTE_CALLS = 0
+
+class ShadowedQueueDepth:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def origin(self) -> QueueDepthOrigin: ...
+
+    @property
+    def depth(self) -> int: ...
+
+class ResolvedQueueDefaults:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def source(self) -> str: ...
+
+    @property
+    def target(self) -> str: ...
+
+    @property
+    def depth(self) -> int: ...
+
+    @property
+    def policy(self) -> holoscan.QueuePolicy: ...
+
+    @property
+    def origin(self) -> QueueDepthOrigin: ...
+
+    @property
+    def shadowed(self) -> list[ShadowedQueueDepth]: ...
+
+    @property
+    def edge(self) -> int: ...
+
+class ResolvedOperatorDefaults:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def plan_generation(self) -> int: ...
+
+    @property
+    def run_generation(self) -> int: ...
+
+    @property
+    def path(self) -> str: ...
+
+    @property
+    def trigger(self) -> TemporalTriggerPlanRecord | None: ...
+
+    @property
+    def completion(self) -> OperatorCompletionPlanRecord | None: ...
+
+    @property
+    def operator_id(self) -> int: ...
+
+    @property
+    def input(self) -> str | None: ...
+
+    @property
+    def reference_clock(self) -> str | None: ...
+
+class OperatorCompletionPlanRecord:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def operator_id(self) -> int: ...
+    @property
+    def plan_generation(self) -> int: ...
+
+    @property
+    def run_generation(self) -> int: ...
+
+    @property
+    def kind(self) -> OperatorCompletionRuleKind: ...
+
+    @property
+    def limit(self) -> int: ...
+
+class TemporalTriggerPlanRecord:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def plan_generation(self) -> int: ...
+
+    @property
+    def run_generation(self) -> int: ...
+
+    @property
+    def operator_id(self) -> int: ...
+
+    @property
+    def kind(self) -> TemporalRecordTriggerKind: ...
+
+    @property
+    def origin(self) -> TemporalRecordOrigin: ...
+
+    @property
+    def period_ns(self) -> int: ...
+
+    @property
+    def bounded_state_capacity(self) -> int: ...
+
+    @property
+    def input(self) -> int: ...
+
+    @property
+    def reference_clock(self) -> int: ...
+
+    @property
+    def trigger_clock(self) -> int: ...
+
+    @property
+    def declared_inputs(self) -> list[int]: ...
+
+class ClockPlanRecord:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def origin(self) -> ClockOrigin: ...
+
+    @property
+    def graph(self) -> int: ...
+
+    @property
+    def is_default(self) -> bool: ...
+
+    @property
+    def shared(self) -> bool: ...
+
+    @property
+    def can_read_now(self) -> bool: ...
+
+    @property
+    def can_wait_until(self) -> bool: ...
+
+    @property
+    def steady(self) -> bool: ...
+
+    @property
+    def independent_progress(self) -> bool: ...
+
+    @property
+    def finite_deadline(self) -> bool: ...
+
+    @property
+    def capability_evidence_id(self) -> str: ...
+
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def name(self) -> str: ...
+
+class PoolCapacityContributorRecord:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def pool_id(self) -> str: ...
+
+    @property
+    def contributor_id(self) -> str: ...
+
+    @property
+    def maximum_distinct_slots(self) -> int: ...
+
+    @property
+    def reasons(self) -> list[str]: ...
+
+class ResolvedTensorPoolDefaults:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def pool_id(self) -> str: ...
+
+    @property
+    def family(self) -> str: ...
+
+    @property
+    def max_slot_bytes(self) -> int | None: ...
+
+    @property
+    def entries(self) -> int: ...
+
+    @property
+    def logical_payload_bytes(self) -> int: ...
+
+    @property
+    def physical_reserved_bytes(self) -> int | None: ...
+
+    @property
+    def logical_max_byte_span(self) -> int | None: ...
+
+    @property
+    def contributors(self) -> list[PoolCapacityContributorRecord]: ...
+
+class ConnectionContractStatus(enum.Enum):
+    """
+    Experimental defaults inspection value; fields may change between releases.
+    """
+
+    PROVED = 0
+
+    RELAXED = 1
+
+    AWAITING_LIFECYCLE = 2
+
+class TensorContractValueOrigin(enum.Enum):
+    """Authority that supplied one promised Tensor fact."""
+
+    ABSENT = 0
+
+    AUTHORED = 1
+
+    DERIVED_EXACT_RANK = 2
+
+    DERIVED_MAX_BYTE_SPAN = 3
+
+    DEFAULTED_BOUNDARY = 4
+
+    DERIVED_SHAPE_BOUNDS = 5
+
+    COMPILER_DERIVED_BYTE_SPAN = 6
+
+    COMPILER_DERIVED_MEMORY_KIND = 7
+
+    PROPAGATED_FROM_INPUT = 8
+
+    APPLICATION_ASSERTION = 9
+
+    COMPILER_DERIVED_DTYPE = 10
+
+    DERIVED_AXIS_LAYOUT = 11
+
+    DERIVED_FROM_PARAMETER = 12
+
+class ResolvedConnectionContract:
+    """
+    Experimental defaults inspection value; fields may change between releases.
+    """
+
+    @property
+    def source(self) -> str: ...
+
+    @property
+    def target(self) -> str: ...
+
+    @property
+    def status(self) -> ConnectionContractStatus: ...
+
+    @property
+    def stage(self) -> _lifecycle_LifecycleStage | None: ...
+
+    @property
+    def facts(self) -> list[str]: ...
+
+class ResolvedOutputFact:
+    """
+    Experimental defaults inspection value; fields may change between releases.
+    """
+
+    @property
+    def port(self) -> str: ...
+
+    @property
+    def field_id(self) -> int | None: ...
+
+    @property
+    def form(self) -> int | None: ...
+
+    @property
+    def fact(self) -> str: ...
+
+    @property
+    def value(self) -> str: ...
+
+    @property
+    def origin(self) -> TensorContractValueOrigin: ...
+
+class NotReportedFamily:
+    """A family of facts the defaults report leaves out, and why; never missing configuration."""
+
+    @property
+    def family(self) -> str: ...
+
+    @property
+    def reason(self) -> str: ...
+
+class ResolvedDefaultsReport:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def accepted(self) -> bool: ...
+
+    @property
+    def diagnostics(self) -> list[str]: ...
+
+    @property
+    def operators(self) -> list[ResolvedOperatorDefaults]: ...
+
+    @property
+    def queues(self) -> list[ResolvedQueueDefaults]: ...
+
+    @property
+    def clocks(self) -> list[ClockPlanRecord]: ...
+
+    @property
+    def tensor_pools(self) -> list[ResolvedTensorPoolDefaults]: ...
+
+    @property
+    def not_reported(self) -> list[NotReportedFamily]: ...
+
+    @property
+    def connections(self) -> list[ResolvedConnectionContract]: ...
+
+    @property
+    def output_facts(self) -> list[ResolvedOutputFact]: ...
+
+    @property
+    def tensor_transfers(self) -> list[ResolvedTensorTransferDefaults]: ...
+
+    @property
+    def digest(self) -> bytes: ...
+
+    def format(self) -> str: ...
+
+class ResolvedTensorTransferDefaults:
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    @property
+    def topic(self) -> str: ...
+
+    @property
+    def source_class(self) -> TensorSourceClass: ...
+
+    @property
+    def realization(self) -> TensorTransferRealization | None: ...
+
+    @property
+    def field_id(self) -> int | None: ...
+
+    @property
+    def tensor_index(self) -> int | None: ...
+
+    @property
+    def evidence_id(self) -> str: ...
+
+    @property
+    def min_logical_bytes(self) -> int: ...
+
+    @property
+    def max_logical_bytes(self) -> int: ...
+
+    @property
+    def requires_inline_record(self) -> bool: ...
+
+    @property
+    def requires_exportable_copy_pool(self) -> bool: ...
+
+class TensorTransferRealization(enum.Enum):
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    INLINE = 0
+
+    COPIED_TO_EXPORTABLE_POOL = 1
+
+    ZERO_COPY_EXPORTABLE = 2
+
+class TensorSourceClass(enum.Enum):
+    """Experimental defaults inspection value; fields may change between releases."""
+
+    ORDINARY_HOST_CONTIGUOUS = 0
+
+    ORDINARY_HOST_STRIDED = 1
+
+    PINNED_HOST = 2
+
+    CUDA_DEVICE = 3
+
+    CUDA_MANAGED = 4
+
+    IMPORTED_DESCRIPTOR = 5
+
+    ALREADY_EXPORTABLE = 6
 
 class AutomaticQueueSizingOptions:
     """Options controlling automatic logical queue sizing."""
@@ -352,6 +823,38 @@ class TensorByteSpanDerivationUpdateDisposition(enum.Enum):
 
     RECOMPILE_REQUIRED = 1
 
+class TensorDtypeDerivation:
+    """Immutable compiler evidence for one Parameter-derived Tensor output element type."""
+
+    @property
+    def output(self) -> int: ...
+
+    @property
+    def field_id(self) -> int | None: ...
+
+    @property
+    def tensor_index(self) -> int | None: ...
+
+    @property
+    def parameter_schema_id(self) -> str: ...
+
+    @property
+    def parameter_path(self) -> str: ...
+
+    @property
+    def resolved_dtype(self) -> _tensor_DLDataType: ...
+
+    @property
+    def update_disposition(self) -> TensorFactDerivationUpdateDisposition: ...
+
+class TensorFactDerivationUpdateDisposition(enum.Enum):
+    FROZEN_COMPILE_TIME = 0
+
+    RECOMPILE_REQUIRED = 1
+
+# Shipped 5.0 name for the same enum.
+TensorMemoryKindDerivationUpdateDisposition = TensorFactDerivationUpdateDisposition
+
 class TensorMemoryKindDerivation:
     """Immutable compiler evidence for one Parameter-derived Tensor output memory kind."""
 
@@ -374,12 +877,7 @@ class TensorMemoryKindDerivation:
     def resolved_memory_kind(self) -> _tensor_MemoryKind: ...
 
     @property
-    def update_disposition(self) -> TensorMemoryKindDerivationUpdateDisposition: ...
-
-class TensorMemoryKindDerivationUpdateDisposition(enum.Enum):
-    FROZEN_COMPILE_TIME = 0
-
-    RECOMPILE_REQUIRED = 1
+    def update_disposition(self) -> TensorFactDerivationUpdateDisposition: ...
 
 class ThreadPlacement:
     """
@@ -469,4 +967,4 @@ def query_cuda_green_context_capability(device: DeviceId) -> CudaGreenContextCap
     Query CUDA Green Context partitioning evidence for one explicit device.
     """
 
-__all__: list[str] = ['AutomaticQueueSizingOptions', 'CPUAffinity', 'CudaComputeStreamPolicy', 'CudaExecutionCompileOptions', 'CudaGreenContextCapability', 'CudaGreenContextPlacement', 'DeadlineScheduling', 'DeploymentBinding', 'DeviceId', 'ExecutionPartition', 'ExecutionPartitionOrigin', 'ExecutionPartitions', 'IRQIsolation', 'PartitionHandle', 'PartitioningMode', 'ProbeFailurePolicy', 'Profile', 'RateRatio', 'RegionConstraint', 'RegionConstraintKind', 'RegionHandle', 'SchedulingPolicy', 'SerializationDomainSplitPolicy', 'SupportThreadRole', 'TensorByteSpanDerivation', 'TensorByteSpanDerivationUpdateDisposition', 'TensorMemoryKindDerivation', 'TensorMemoryKindDerivationUpdateDisposition', 'ThreadPlacement', 'ThreadScheduling', 'WakeMode', 'query_cuda_green_context_capability']
+__all__: list[str] = ['OperatorCompletionProgressRecord', 'QueueDepthOrigin', 'TemporalRecordTriggerKind', 'TemporalRecordOrigin', 'OperatorCompletionRuleKind', 'ShadowedQueueDepth', 'ResolvedQueueDefaults', 'ResolvedOperatorDefaults', 'OperatorCompletionPlanRecord', 'TemporalTriggerPlanRecord', 'ClockPlanRecord', 'PoolCapacityContributorRecord', 'ResolvedTensorPoolDefaults', 'ConnectionContractStatus', 'TensorContractValueOrigin', 'ResolvedConnectionContract', 'ResolvedOutputFact', 'NotReportedFamily', 'ResolvedDefaultsReport', 'ResolvedTensorTransferDefaults', 'TensorTransferRealization', 'TensorSourceClass', 'AutomaticQueueSizingOptions', 'CPUAffinity', 'CudaComputeStreamPolicy', 'CudaExecutionCompileOptions', 'CudaGreenContextCapability', 'CudaGreenContextPlacement', 'DeadlineScheduling', 'DeploymentBinding', 'DeviceId', 'ExecutionPartition', 'ExecutionPartitionOrigin', 'ExecutionPartitions', 'IRQIsolation', 'PartitionHandle', 'PartitioningMode', 'ProbeFailurePolicy', 'Profile', 'RateRatio', 'RegionConstraint', 'RegionConstraintKind', 'RegionHandle', 'SchedulingPolicy', 'SerializationDomainSplitPolicy', 'SupportThreadRole', 'TensorByteSpanDerivation', 'TensorByteSpanDerivationUpdateDisposition', 'TensorMemoryKindDerivation', 'ThreadPlacement', 'ThreadScheduling', 'WakeMode', 'query_cuda_green_context_capability', 'TensorDtypeDerivation', 'TensorFactDerivationUpdateDisposition', 'TensorMemoryKindDerivationUpdateDisposition', 'ClockOrigin']

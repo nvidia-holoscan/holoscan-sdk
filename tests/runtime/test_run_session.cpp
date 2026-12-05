@@ -27,6 +27,7 @@
 
 #include <gtest/gtest.h>
 
+#include <holoscan/core/condition.hpp>
 #include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/managed_shutdown_signals.hpp>
 #include <holoscan/logger/logger.hpp>
@@ -119,13 +120,18 @@ struct RuntimeRateProbeState {
 class RuntimeFixedRateQueryProbe final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.output(output, "output").nominal_rate(Rate::hz(60U));
   }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_}).complete_after(ComputeCalls{.limit = 1U});
+    result
+        .trigger(OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_})
+        .complete_after(ComputeCalls{.limit = 1U});
     return result;
   }
 
@@ -142,7 +148,9 @@ class RuntimeFixedRateQueryProbe final : public Operator<> {
   Output<RuntimeCompletionFencePayload> output;
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 class RuntimeFixedRateQuerySink final : public Operator<> {
@@ -169,7 +177,10 @@ class RuntimeFixedRateQuerySink final : public Operator<> {
 class RuntimeLifecycleRateQueryProbe final : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {
-    spec.spin_source(spin_, "activation").capacity(1U);
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
     spec.output(output, "output")
         .lifecycle_nominal_rate(LifecycleStage::kDiscover)
         .max_nominal_rate(Rate::hz(120U));
@@ -180,7 +191,9 @@ class RuntimeLifecycleRateQueryProbe final : public Operator<> {
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_}).complete_after(ComputeCalls{.limit = 1U});
+    result
+        .trigger(OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_})
+        .complete_after(ComputeCalls{.limit = 1U});
     return result;
   }
 
@@ -222,7 +235,9 @@ class RuntimeLifecycleRateQueryProbe final : public Operator<> {
   Output<std::uint32_t> output;
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 struct RuntimeLifecycleRateQueueProbeState {
@@ -619,7 +634,8 @@ class OrdinaryPollStatusBinding final : public detail::PortBinding {
     };
   }
 
-  [[nodiscard]] expected<void, Error> poll(TimePoint observed_at) noexcept override {
+  [[nodiscard]] expected<void, Error> poll(TimePoint observed_at,
+                                           detail::ReadinessErrorOrigin*) noexcept override {
     if (!observed_at.valid() || observed_at.clock_id != request_.reference_clock) {
       return make_unexpected(Error{ErrorCode::kInvalidArgument});
     }
@@ -645,7 +661,8 @@ class OrdinaryPollStatusBinding final : public detail::PortBinding {
   [[nodiscard]] SourceId source() const noexcept override { return request_.source; }
 
   [[nodiscard]] expected<std::size_t, Error> drain(
-      std::span<detail::RuntimeEvent> destination) noexcept override {
+      std::span<detail::RuntimeEvent> destination,
+      detail::ReadinessErrorOrigin*) noexcept override {
     if (!pending_ || destination.empty()) {
       return 0U;
     }
@@ -1029,6 +1046,7 @@ TEST(RunSessionDeathTest, DestructorFromLifecycleCallbackTerminatesUnderExternal
 // REQ: RUNTIME-004
 // REQ: RUNTIME-007
 // REQ: RUNTIME-041
+// REQ: RUNTIME-102
 TEST(RunSessionTest, RunsAfterSourceGraphIsDestroyedAndPreservesPartitionLocalOrder) {
   test::RuntimeProbeState::reset();
   const ExecutionPlan plan = test::enable_direct_runtime(test::make_runtime_test_plan(true));
@@ -1337,6 +1355,7 @@ TEST(RunSessionTest, DiscoverRateMaterializesGenericQueueBeforeUserAllocate) {
 // An OnEach driver without an authored selector is pinned separately from a lifecycle-expanded
 // DrainAll batch. The batch exceeds the cold placeholder, exercising both backing-ceiling scratch
 // reservation and stable trigger-pin storage through the complete RunSession/Channel path.
+// REQ: RUNTIME-102
 TEST(RunSessionTest, LifecycleDrainAllExpansionPreservesSeparateOnEachTriggerPin) {
   RuntimeLifecycleDrainAllScratchProbeState::reset();
   Graph graph{"runtime-lifecycle-drain-all-selection-scratch"};
@@ -1375,6 +1394,7 @@ TEST(RunSessionTest, LifecycleDrainAllExpansionPreservesSeparateOnEachTriggerPin
 
 // REQ: RUNTIME-002
 // REQ: RUNTIME-007
+// REQ: RUNTIME-102
 TEST(RunSessionTest, FreezesActivationTimeAfterEveryStartCallbackCompletes) {
   test::RuntimeProbeState::reset();
   const ExecutionPlan plan = test::enable_direct_runtime(test::make_runtime_test_plan());
@@ -1648,6 +1668,7 @@ TEST(RunSessionTest, SourceFailureBeforeAStopFailsTheRunWhileAPeerStaysOpen) {
 // the idle round skips the late drain, and the post's wake starts the next round, which finds it.
 // REQ: RUNTIME-012
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RunSessionTest, NotificationDuringASkippedLateDrainReachesCompute) {
   test::RuntimeNotificationProbeState::reset();
   const auto counters = std::make_shared<detail::RuntimePhaseCounters>();
@@ -1815,6 +1836,7 @@ TEST(RunSessionTest, OperatorCompletionRequestDoesNotWaitForParameterControlMute
 // sender only during Arm and preserve capacity through complete callback retirement.
 // REQ: LIFECYCLE-005
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RunSessionTest, NotificationSenderIsLifecycleBoundCapacityLimitedAndClosedAtStop) {
   // Key setup: compile and run an OnNotified graph without an injected PortBinding factory.
   test::RuntimeNotificationProbeState::reset();
@@ -1906,6 +1928,7 @@ void expect_clock_predicate_snapshot(
 
 // REQ: RUNTIME-007
 // REQ: RUNTIME-012
+// REQ: RUNTIME-102
 TEST(RunSessionTest, ClockPredicateCommitsFalseAndRetiresNoFireBeforeNextTrue) {
   test::RuntimeProbeState::reset();
   test::RuntimeClockPredicateProbeState::reset();
@@ -1948,6 +1971,7 @@ TEST(RunSessionTest, ClockPredicateCommitsFalseAndRetiresNoFireBeforeNextTrue) {
 
 // REQ: RUNTIME-007
 // REQ: RUNTIME-012
+// REQ: RUNTIME-102
 TEST(RunSessionTest, ClockPredicateEveryTrueEvaluationFiresWithExactSnapshot) {
   test::RuntimeProbeState::reset();
   test::RuntimeClockPredicateProbeState::reset();

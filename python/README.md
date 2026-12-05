@@ -159,7 +159,9 @@ requires `patchelf`; merely finding the SDK does not discover it or Python.
 exposes the module's provider package as `holoscan.<module>`; wheels generate
 the same entry point from their `pyproject.toml`. It also writes that metadata
 next to the provider package in the build tree, so build-tree imports and tests
-resolve `holoscan.<module>` the same way.
+resolve `holoscan.<module>` the same way. The metadata joins the
+`holoscan-<module>-python_libs` component unless `COMPONENT` names the
+component that installs the provider package.
 
 For a module added alongside the SDK source build, include `holoscan_core_python`
 in `EXTENSION_TARGETS` when generating stubs imports Core. The helpers read

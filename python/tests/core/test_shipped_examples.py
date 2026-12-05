@@ -263,3 +263,96 @@ def test_derived_tensor_pool_capacity_example_rejects_unbounded_input():
     # Key assertion: Input-derived sizing fails closed with the stable diagnostic.
     assert not plan.ok
     assert "PHYSICAL_TENSOR_BYTE_SPAN_INPUT_UNBOUNDED" in plan.json()
+
+
+# REQ: PY-API-019
+@pytest.mark.parametrize(("limit", "queue_depth"), [(0, None), (10, None), (10, 4)])
+def test_first_pipeline_natural_completion_drains_every_value(limit, queue_depth):
+    # A finite clock source closes its outputs; the one-to-one chain must drain
+    # the final value before natural completion, with default or explicitly pinned queues.
+    module = load_shipped_example("first_pipeline")
+    received = []
+
+    class RecordingSink(module.PrintSink):
+        def compute(self, context):
+            received.append(self.samples.receive_data())
+
+    graph = hs.Graph("first-pipeline-test", default_clock=hs.RealtimeClock)
+    source = graph.op(module.CounterSource, "source", limit=limit)
+    doubler = graph.op(module.DoubleIt, "doubler")
+    sink = graph.op(RecordingSink, "sink")
+    graph.add_flow(source.out, doubler.samples, queue_depth=queue_depth)
+    graph.add_flow(doubler.out, sink.samples, queue_depth=queue_depth)
+    plan = hs.compile(graph)
+    assert plan, plan.summary()
+    session = hs.run(plan)
+    assert session.termination is hs.RunTermination.COMPLETED, session.diagnostics
+    assert not session.diagnostics
+    assert received == list(range(2, 2 * limit + 1, 2))
+
+
+# REQ: PY-API-019
+# REQ: SYSTEM-025
+@pytest.mark.parametrize("limit", [0, 3, 10])
+def test_first_pipeline_shipped_programs_print_every_value(capsys, limit):
+    module = load_shipped_example("first_pipeline")
+    module.main(limit)
+    expected = [f"tick {value}" for value in range(2, 2 * limit + 1, 2)] + ["termination=completed"]
+    output = capsys.readouterr().out
+    assert output.startswith("Resolved defaults: accepted\n")
+    assert [
+        line for line in output.splitlines() if line.startswith(("tick ", "termination="))
+    ] == expected
+    result = subprocess.run(
+        [os.environ["HOLOSCAN_CPP_FIRST_PIPELINE"], "--limit", str(limit)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=EXAMPLE_PROCESS_TIMEOUT_SECONDS,
+    )
+    assert result.stdout.startswith("Resolved defaults: accepted\n")
+    assert [
+        line for line in result.stdout.splitlines() if line.startswith(("tick ", "termination="))
+    ] == expected
+
+
+# REQ: PY-API-019
+@pytest.mark.parametrize("limit", [-1, -7])
+def test_first_pipeline_negative_limit_omits_completion_and_can_be_stopped(limit):
+    # The shipped source stays active without a completion rule; a control event stops it.
+    module = load_shipped_example("first_pipeline")
+    received = []
+
+    class StoppingSink(module.PrintSink):
+        def compute(self, context):
+            received.append(self.samples.receive_data())
+            if len(received) == 3:
+                context.request_stop()
+
+    graph = hs.Graph("first-pipeline-unbounded", default_clock=hs.RealtimeClock)
+    source = graph.op(module.CounterSource, "source", limit=limit)
+    doubler = graph.op(module.DoubleIt, "doubler")
+    sink = graph.op(StoppingSink, "sink")
+    graph.add_flow(source.out, doubler.samples)
+    graph.add_flow(doubler.out, sink.samples)
+    plan = hs.compile(graph)
+    assert plan, plan.summary()
+    assert json.loads(plan.json()).get("operator_completion_rules", []) == []
+    session = hs.run(plan)
+    assert session.termination is hs.RunTermination.STOPPED, session.diagnostics
+    assert not session.diagnostics
+    assert received == [2, 4, 6]
+
+
+# REQ: SYSTEM-025
+@pytest.mark.parametrize("value", ["bad", "3extra", "9223372036854775808"])
+def test_first_pipeline_cpp_rejects_invalid_limit(value):
+    result = subprocess.run(
+        [os.environ["HOLOSCAN_CPP_FIRST_PIPELINE"], "--limit", value],
+        capture_output=True,
+        text=True,
+        timeout=EXAMPLE_PROCESS_TIMEOUT_SECONDS,
+    )
+    assert result.returncode == 1
+    assert "--limit requires a signed 64-bit integer" in result.stderr
+    assert "tick " not in result.stdout

@@ -11,6 +11,8 @@
 
 #include <holoscan/core/execution_plan.hpp>
 
+#include "core/dl_data_type.hpp"
+
 namespace holoscan::detail {
 
 /// Return the stable enumerator name for a Tensor memory kind.
@@ -28,11 +30,6 @@ namespace holoscan::detail {
       return "kCudaManaged";
   }
   return "invalid";
-}
-
-/// Return whether two DLPack data types have identical code, width, and lane count.
-[[nodiscard]] inline bool dl_data_type_exactly_equal(DLDataType left, DLDataType right) noexcept {
-  return left.code == right.code && left.bits == right.bits && left.lanes == right.lanes;
 }
 
 /// Return whether two optional DLPack data types are both absent or exactly equal.

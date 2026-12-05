@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include <holoscan/vision/holoscan_vision_export.h>
@@ -102,6 +103,11 @@ HOLOSCAN_PARAM_SCHEMA(
 /// claims. Color space is preserved.
 class HOLOSCAN_VISION_EXPORT CopyMakeBorderOp final : public Operator<CopyMakeBorderOpParams> {
  public:
+  /// @brief Return the provider-owned identity for this exact concrete Operator.
+  /// @return Process-lifetime token while the Vision provider remains loaded.
+  [[nodiscard]] static const void* graph_operator_type_token(
+      std::type_identity<CopyMakeBorderOp>) noexcept;
+
   /// @brief Construct an operator whose output capacity is derived from its Parameters.
   CopyMakeBorderOp();
 

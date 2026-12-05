@@ -1,5 +1,5 @@
 <Note title="You will learn">
-  - Why Holoscan 5.0 redesigned the API instead of extending 4.x
+  - Why Holoscan 5 uses a redesigned API instead of extending 4.x
   - The six ideas behind the new API: readable timing, typed everything,
     bounded memory, zero-copy movement, an inspectable compile step, and
     agent-friendly surfaces
@@ -9,7 +9,7 @@
     provenance lives
 </Note>
 
-Holoscan 5.0 changes the API this much for one reason: in earlier releases,
+Holoscan 5 uses a redesigned API for one reason: in earlier releases,
 the properties that matter most in a sensor pipeline — timing, types, memory,
 and failure behavior — were *emergent*. You could not read an application and
 know whether it ran at 1 Hz or 10 kHz, because timing was synchronized to
@@ -20,7 +20,7 @@ which meant correct behavior by coincidence rather than by specification.
 And because source operators needed real hardware attached, end-to-end
 verification required hardware in the loop.
 
-Holoscan 5.0 inverts this: everything that determines how your pipeline
+Holoscan 5 inverts this: everything that determines how your pipeline
 behaves is **declared in code, checked before anything runs, and inspectable
 as data**. The result is a smaller, stricter, statically typed C++ API that
 trades 4.x's flexibility for properties you can verify — by reading the
@@ -28,7 +28,7 @@ source, by compiling the graph, and by unit-testing temporal behavior on any
 machine, with no sensors attached.
 
 <Warning title="API maturity">
-  Holoscan 5.0 provides a Stable source API core for basic in-process
+  Holoscan SDK provides a Stable source API core for basic in-process
   graph/operator authoring, scalar ports, explicit Python port names, and
   structured errors. Inferred defaults, temporal policies, Tensor APIs, and
   plan inspection retain their own evolving classifications. See
@@ -40,9 +40,11 @@ machine, with no sensors attached.
 
 One example tells most of the story. Below, the same camera source is
 sketched in the 4.x style and as an illustrative condensation using current
-5.x APIs. The complete shipping `camera_imu_control` implementation also
+SDK APIs. The complete shipping `camera_imu_control` implementation also
 declares Tensor layout and allocation bounds and uses the asynchronous
 reference harness.
+
+<Anchor id="holoscan-50" />
 
 <Tabs>
   <Tab title="Holoscan 4.x style (generic pseudocode)">
@@ -62,7 +64,7 @@ reference harness.
                 // runtime error or a silent stall — often only on real hardware
     ```
   </Tab>
-  <Tab title="Holoscan 5.0">
+  <Tab title="Holoscan 5.x">
     ```cpp
     class CameraSource final : public holoscan::Operator<> {
      public:
@@ -183,10 +185,11 @@ unbounded allocation path. See
 
 ## Zero-copy data movement
 
-Samples move between operators without copies — in-process and
-cross-process use the same typed emit/receive surface over shared memory,
-so splitting a pipeline across processes does not change your operator
-code. Device tensors travel as descriptors into preallocated pools, and
+Tensor payloads move between operators without copying their bytes —
+in-process and cross-process use the same typed emit/receive surface over
+shared memory, so splitting a pipeline across processes does not change your
+operator code. POD payloads are copied inline through the queue; only Tensor
+bytes bypass it. Device tensors travel as descriptors into preallocated pools, and
 CUDA stream ordering is automatic: committing a write records readiness,
 and a received `Tensor` is already ordered on your compute stream.
 
@@ -197,13 +200,13 @@ and a received `Tensor` is already ordered on your compute stream.
 </Warning>
 
 <Note title="Controlled x86_64 transport results">
-  In one controlled interprocess 1:1 run, HoloMQ moved 64-byte inline values
-  at 1.323 million messages/s with 0.718 µs p50 latency, while typed Channel
-  POD delivery reached 1.183 million messages/s with 1.451 µs p50 latency.
-  Intraprocess Channel POD delivery reached 1.124 million messages/s with
-  1.496 µs p50 latency. A device `Tensor` through interprocess Channel
-  reached 700,028 messages/s with 2.280 µs p50 latency. Running-Graph
-  measurements include wake-up, controller, channel-pump, and
+  In one controlled interprocess 1:1 run, HoloMQ delivered 64-byte inline
+  values at 1.095 million messages/s with 0.804 µs p50 latency, while typed
+  Channel `BenchmarkPod64` delivered 0.982 million messages/s with 1.656 µs
+  p50 latency. Intraprocess Channel `BenchmarkPod64` delivered 0.964 million
+  messages/s with 1.701 µs p50 latency. A 1 MiB device `Tensor` through
+  interprocess Channel reached 549,331 messages/s with 3.133 µs p50 latency.
+  Running-Graph measurements include wake-up, controller, channel-pump, and
   operator-activation work, and therefore cost more. These figures are
   evidence from one machine, not performance guarantees.
 </Note>
@@ -219,11 +222,12 @@ the cross-process programming model is covered in
 
 Failure has three deliberately different styles, one per phase. During
 **compose**, authoring mistakes throw immediately — a mis-wired port fails
-at the line that wired it. **`compile()` never throws**: it returns an
-`ExecutionPlan`, and a rejected plan is a value — check `plan.ok()`, read
-`plan.json()`, store it, and diff it against yesterday's plan to see exactly
-which check failed and why. At **run** time the pipeline fails closed:
-`run()` refuses to limp along in a degraded mode you did not declare.
+at the line that wired it. During **compile**, admission failures return a
+rejected `ExecutionPlan`. Check `plan.ok()`, read `plan.json()`, store it,
+and diff it against yesterday's plan to see which check failed and why.
+`compile()` can still throw when no plan result can be constructed.
+At **run** time the pipeline fails closed: `run()` refuses to proceed in a
+degraded mode you did not declare.
 
 Because the plan is data, it is also an artifact: you can emit it with a
 content digest and track plan changes in review alongside code changes. See
@@ -248,7 +252,7 @@ development is covered in
 
 ## Recap
 
-- Holoscan 5.0 replaces emergent behavior with declared behavior: timing,
+- Holoscan 5 replaces emergent behavior with declared behavior: timing,
   types, memory bounds, and failure semantics are written in code and
   checked before the pipeline runs — no hardware in the loop needed.
 - An operator is three declarations: `setup()` = structure, `contract()` =
@@ -263,4 +267,4 @@ development is covered in
 - The compile step is inspectable: authoring throws, `compile()` returns
   plans you can read and diff, and run fails closed.
 
-Next: [Relevant technologies](/holoscan/sdk-user-guide/introduction/relevant-technologies).
+Next: [Architecture and technologies](/holoscan/sdk-user-guide/introduction/relevant-technologies).

@@ -39,6 +39,12 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME INSTALLED_CONSUMERS.dependency_layout
         COMMAND "${Python3_EXECUTABLE}" -m pytest -q
             "${CMAKE_CURRENT_LIST_DIR}/cmake/test_installed_dependency_layout.py")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND HOLOSCAN_BUILD_PYTHON)
+        # REQ: SYSTEM-012
+        add_test(NAME INSTALLED_CONSUMERS.readiness_nanobind_discovery
+            COMMAND "${Python3_EXECUTABLE}" -m pytest -q
+                "${CMAKE_CURRENT_LIST_DIR}/cmake/test_readiness_nanobind_discovery.py")
+    endif()
 endif()
 
 option(HOLOSCAN_TEST_PRECOMPILED_HEADERS
@@ -58,6 +64,7 @@ function(holoscan_test_precompile_headers target_name)
     target_precompile_headers(${target_name} PRIVATE ${_holoscan_pch_headers})
 endfunction()
 
+add_subdirectory(support)
 add_subdirectory(core)
 add_subdirectory(authoring)
 add_subdirectory(config)

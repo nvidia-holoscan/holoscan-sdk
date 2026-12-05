@@ -29,8 +29,9 @@ holoscan::RuntimeError expect_runtime_error(Fn&& fn) {
 }
 
 TEST(HolovizOpSinks, UnknownExclusiveDisplayNameIsNotFound) {
-  HolovizOp op{
-      LayerStack{}, ExclusiveDisplaySinkDesc{.display_name = "no-such-display"}, ClockTrigger{}};
+  HolovizOp op{LayerStack{},
+               ExclusiveDisplaySinkDesc{.display_name = "no-such-display"},
+               HolovizOpOptions{.trigger = ClockTrigger{}}};
   const auto error = expect_runtime_error([&] { op.start(); });
   EXPECT_EQ(error.code(), holoscan::ErrorCode::kNotFound);
   EXPECT_NE(std::string(error.what()).find("no display matches \"no-such-display\""),
@@ -40,7 +41,9 @@ TEST(HolovizOpSinks, UnknownExclusiveDisplayNameIsNotFound) {
 
 // The CUDA sink validates its declaration before any GPU resource exists, so these run headless.
 TEST(HolovizOpSinks, CudaSinkRejectsZeroExtent) {
-  HolovizOp op{LayerStack{}, CudaSinkDesc{.width = 64, .height = 0}, ClockTrigger{}};
+  HolovizOp op{LayerStack{},
+               CudaSinkDesc{.width = 64, .height = 0},
+               HolovizOpOptions{.trigger = ClockTrigger{}}};
   const auto error = expect_runtime_error([&] { op.start(); });
   EXPECT_EQ(error.code(), holoscan::ErrorCode::kInvalidArgument);
   EXPECT_NE(std::string(error.what()).find("nonzero width and height"), std::string::npos)
@@ -50,7 +53,7 @@ TEST(HolovizOpSinks, CudaSinkRejectsZeroExtent) {
 TEST(HolovizOpSinks, CudaSinkRejectsPlanarFormat) {
   HolovizOp op{LayerStack{},
                CudaSinkDesc{.width = 64, .height = 64, .format = ImageFormat::kNV12},
-               ClockTrigger{}};
+               HolovizOpOptions{.trigger = ClockTrigger{}}};
   const auto error = expect_runtime_error([&] { op.start(); });
   EXPECT_EQ(error.code(), holoscan::ErrorCode::kInvalidArgument);
   EXPECT_NE(std::string(error.what()).find("single-plane ImageFormat"), std::string::npos)
@@ -62,7 +65,7 @@ TEST(HolovizOpSinks, CudaSinkRejectsPlanarFormat) {
 TEST(HolovizOpSinks, CudaSinkRejectsRgb8Format) {
   HolovizOp op{LayerStack{},
                CudaSinkDesc{.width = 64, .height = 64, .format = ImageFormat::kR8G8B8Unorm},
-               ClockTrigger{}};
+               HolovizOpOptions{.trigger = ClockTrigger{}}};
   const auto error = expect_runtime_error([&] { op.start(); });
   EXPECT_EQ(error.code(), holoscan::ErrorCode::kInvalidArgument);
 }
@@ -70,7 +73,7 @@ TEST(HolovizOpSinks, CudaSinkRejectsRgb8Format) {
 TEST(HolovizOpSinks, CudaSinkRejectsUnknownFormat) {
   HolovizOp op{LayerStack{},
                CudaSinkDesc{.width = 64, .height = 64, .format = ImageFormat::kUnknown},
-               ClockTrigger{}};
+               HolovizOpOptions{.trigger = ClockTrigger{}}};
   const auto error = expect_runtime_error([&] { op.start(); });
   EXPECT_EQ(error.code(), holoscan::ErrorCode::kInvalidArgument);
 }

@@ -46,6 +46,8 @@ USAGE = (
 MAX_FPS = 1000
 MAX_SECONDS = (2**64 - 1) // MAX_FPS
 UINT32_MAX = 2**32 - 1
+SKIP_EXIT_CODE = 77
+NO_WINDOW_ROUTE = "[holoviz] No window system route"
 
 
 class GrayScaleSource(hs.Operator):
@@ -64,7 +66,9 @@ class GrayScaleSource(hs.Operator):
     seconds = hs.Param(0, range=(0, MAX_SECONDS))
 
     def setup(self, spec: hs.OperatorSpec) -> None:
-        """Declare the pooled frame output."""
+        """Declare the pooled frame output and its MONO16 encoding."""
+        # The encoding declaration is the compile-time evidence HolovizOp's R16_UNORM layer
+        # requires, matching produces_field() in ../cpp/gray_scale_source.cu.
         spec.output(self.frame).produces_tensor(
             hs.tensor.OutputSpec(
                 storage="runtime_pool",
@@ -77,7 +81,7 @@ class GrayScaleSource(hs.Operator):
             ),
             hs.tensor.byte_span(WIDTH * HEIGHT * 2),
             field="data",
-        )
+        ).produces_field("encoding", [ImageEncoding.MONO16])
 
     def contract(self) -> hs.Contract:
         """Tick at the configured frame rate and, with --seconds, complete after its frames."""
@@ -268,6 +272,30 @@ def build_graph(arguments: Arguments) -> hs.Graph:
     return graph
 
 
+def display_unavailable(session) -> bool:
+    """Recognize only visualizer startup failures caused by an absent window route."""
+    if not session.diagnostics:
+        return False
+    for diagnostic in session.diagnostics:
+        if diagnostic.token != "RUNTIME_LIFECYCLE_CALLBACK_FAILED":
+            return False
+        detail = diagnostic.detail
+        if (
+            detail is None
+            or detail.stage is not hs.lifecycle.LifecycleStage.START
+            or detail.operator_path != "holoviz"
+        ):
+            return False
+        error = detail.error
+        if (
+            error is None
+            or error.code is not hs.errors.ErrorCode.NOT_FOUND
+            or NO_WINDOW_ROUTE not in error.message
+        ):
+            return False
+    return True
+
+
 def _raise_interrupt(_signum: int, _frame: object) -> None:
     raise KeyboardInterrupt
 
@@ -300,6 +328,10 @@ def main(argv: list[str]) -> int:
         except KeyboardInterrupt:
             session.request_stop()
         session.wait()
+
+    if session.diagnostics and display_unavailable(session):
+        print("no display available; skipping")
+        return SKIP_EXIT_CODE
 
     for diagnostic in session.diagnostics:
         print(f"diagnostic: {diagnostic.token} vertex={diagnostic.source.vertex}", file=sys.stderr)

@@ -6,7 +6,7 @@
 #include "buffer_pool/device/vmm_exported_pool.hpp"
 
 #include <holomq/logger.hpp>
-#include "buffer_pool/splitmix64_id.hpp"
+#include "buffer_pool/csprng_id.hpp"
 #include "context_impl.hpp"
 #include "cuda/mem.hpp"
 
@@ -110,7 +110,7 @@ auto VmmExportedPool::create(const DeviceBufferAllocator& allocator,
     return std::nullopt;
   }
   pool.exported_fd_ = std::move(*exported_fd_or);
-  pool.pool_cookie_ = detail::next_splitmix64_nonzero_id();
+  pool.pool_cookie_ = detail::next_csprng_nonzero_id();
   return pool;
 }
 

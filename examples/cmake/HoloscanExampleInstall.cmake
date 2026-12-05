@@ -1,6 +1,74 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Inspect only the selected prefix. A build-time package-directory setting does not mean that a
+# native-only component install contains its Python payload, and host imports cannot fill that gap.
+function(_holoscan_example_python_payload result package_directory module_name)
+    set(available OFF)
+    if(holoscan_PYTHON_PACKAGE_DIR
+            AND EXISTS "${holoscan_PYTHON_PACKAGE_DIR}/${package_directory}/__init__.py")
+        file(GLOB modules LIST_DIRECTORIES FALSE
+            "${holoscan_PYTHON_PACKAGE_DIR}/${package_directory}/${module_name}*.so"
+            "${holoscan_PYTHON_PACKAGE_DIR}/${package_directory}/${module_name}*.pyd"
+            "${holoscan_PYTHON_PACKAGE_DIR}/${package_directory}/${module_name}*.dylib")
+        foreach(module IN LISTS modules)
+            if(EXISTS "${module}")
+                set(available ON)
+            endif()
+        endforeach()
+    endif()
+    set(${result} "${available}" PARENT_SCOPE)
+endfunction()
+
+# Called once by an installed-source entry point, before Python/nanobind discovery. Automatic
+# choices are normal variables so the next configure can distinguish them from an explicit cache
+# override, even if that override has the same Boolean value as the previous automatic choice.
+function(holoscan_configure_python_examples)
+    cmake_parse_arguments(HCPE "READINESS_ONLY" "" "" ${ARGN})
+    if(HCPE_UNPARSED_ARGUMENTS)
+        message(FATAL_ERROR
+            "holoscan_configure_python_examples received unknown arguments: ${HCPE_UNPARSED_ARGUMENTS}")
+    endif()
+    _holoscan_example_python_payload(core_available holoscan _core)
+    _holoscan_example_python_payload(readiness_available holoscan/readiness _readiness)
+    set(readiness_selected OFF)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(HCPE_READINESS_ONLY OR TARGET holoscan::essential)
+            set(readiness_selected ON)
+        endif()
+    endif()
+
+    set(explicit_override OFF)
+    if(DEFINED HOLOSCAN_BUILD_PYTHON_EXAMPLES)
+        set(explicit_override ON)
+    else()
+        set(HOLOSCAN_BUILD_PYTHON_EXAMPLES "${core_available}")
+        if(HCPE_READINESS_ONLY AND NOT readiness_available)
+            set(HOLOSCAN_BUILD_PYTHON_EXAMPLES OFF)
+        endif()
+    endif()
+    if(HOLOSCAN_BUILD_PYTHON_EXAMPLES AND explicit_override)
+        if(NOT core_available)
+            message(FATAL_ERROR
+                "HOLOSCAN_BUILD_PYTHON_EXAMPLES=ON requires the selected SDK's Core Python "
+                "facade and extension in ${holoscan_PYTHON_PACKAGE_DIR}")
+        endif()
+        if(readiness_selected AND NOT readiness_available)
+            message(FATAL_ERROR
+                "HOLOSCAN_BUILD_PYTHON_EXAMPLES=ON requires the selected SDK's readiness "
+                "Python facade and extension in ${holoscan_PYTHON_PACKAGE_DIR}")
+        endif()
+    endif()
+    set(readiness_enabled OFF)
+    if(HOLOSCAN_BUILD_PYTHON_EXAMPLES AND core_available AND readiness_available
+            AND readiness_selected)
+        set(readiness_enabled ON)
+    endif()
+    set(HOLOSCAN_BUILD_PYTHON_EXAMPLES "${HOLOSCAN_BUILD_PYTHON_EXAMPLES}" PARENT_SCOPE)
+    set(_holoscan_python_examples_explicit "${explicit_override}" PARENT_SCOPE)
+    set(_holoscan_readiness_python_examples "${readiness_enabled}" PARENT_SCOPE)
+endfunction()
+
 function(holoscan_configure_example_install target)
     set(one_value_args RUNTIME_DESTINATION)
     cmake_parse_arguments(HCEI "" "${one_value_args}" "" ${ARGN})
@@ -125,4 +193,18 @@ function(holoscan_add_python_example)
             DESTINATION "${HPE_INSTALL_DESTINATION}"
             COMPONENT ${HPE_INSTALL_COMPONENT})
     endif()
+endfunction()
+
+# Tutorial compiles use application defaults; their tests require complete evidence.
+function(holoscan_require_example_contract_evidence)
+    if(NOT BUILD_TESTING)
+        return()
+    endif()
+    get_property(contract_tests DIRECTORY PROPERTY TESTS)
+    if(NOT contract_tests)
+        message(FATAL_ERROR
+            "holoscan_require_example_contract_evidence requires registered tests in ${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    set_property(TEST ${contract_tests} APPEND PROPERTY
+        FAIL_REGULAR_EXPRESSION "PORT_CONTRACT_RELAXED")
 endfunction()

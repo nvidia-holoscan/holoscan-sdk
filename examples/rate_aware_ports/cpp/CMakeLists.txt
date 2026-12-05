@@ -56,3 +56,5 @@ install(TARGETS rate_aware_ports
     RUNTIME DESTINATION "${HOLOSCAN_EXAMPLES_INSTALL_DIR}/rate_aware_ports/cpp"
     COMPONENT holoscan-core-examples
 )
+
+holoscan_require_example_contract_evidence()

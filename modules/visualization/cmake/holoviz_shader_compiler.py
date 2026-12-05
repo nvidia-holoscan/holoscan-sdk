@@ -53,7 +53,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -154,14 +153,47 @@ def _common_slangc_args(input_path: str, include_dirs: list[str]) -> list[str]:
 def _read_depfile_sources(depfile_path: str) -> list[str]:
     """Return the prerequisites of the single make rule slangc wrote with -depfile.
 
-    slangc emits ``<output>: <dep> <dep...>`` on one logical line; paths with
-    spaces are backslash-escaped the way make expects.
+    Slang escapes Windows drive colons, backslashes and spaces using Make syntax.
+    Return logical paths so the combined depfile can escape each path once.
     """
     text = Path(depfile_path).read_text(encoding="utf-8").replace("\\\n", " ")
-    _, sep, prerequisites = text.partition(":")
-    if not sep:
+    escaped = False
+    for index, character in enumerate(text):
+        if escaped:
+            escaped = False
+        elif character == "\\":
+            escaped = True
+        elif character == ":":
+            prerequisites = text[index + 1 :]
+            break
+    else:
         raise ShaderCompilerError(f"slangc wrote a depfile without a rule: {depfile_path}")
-    return [p.replace("\\ ", " ") for p in re.split(r"(?<!\\) +", prerequisites.strip()) if p]
+
+    paths: list[str] = []
+    path: list[str] = []
+    index = 0
+    while index < len(prerequisites):
+        character = prerequisites[index]
+        index += 1
+        if character == "\\":
+            if index == len(prerequisites):
+                raise ShaderCompilerError(
+                    f"slangc wrote an unterminated escape in depfile: {depfile_path}"
+                )
+            path.append(prerequisites[index])
+            index += 1
+        elif character == "$" and prerequisites[index : index + 1] == "$":
+            path.append("$")
+            index += 1
+        elif character in " \t\r\n":
+            if path:
+                paths.append("".join(path))
+                path.clear()
+        else:
+            path.append(character)
+    if path:
+        paths.append("".join(path))
+    return paths
 
 
 def compile_stage_spirv(
@@ -667,7 +699,14 @@ def _format_depfile(target: str, sources: set[str]) -> str:
     """One make rule naming every file slangc read, for add_custom_command(DEPFILE)."""
 
     def escape(path: str) -> str:
-        return path.replace(" ", "\\ ")
+        return (
+            path.replace("\\", "\\\\")
+            .replace("$", "$$")
+            .replace("#", "\\#")
+            .replace(":", "\\:")
+            .replace(" ", "\\ ")
+            .replace("\t", "\\\t")
+        )
 
     prerequisites = " ".join(escape(p) for p in sorted(sources))
     return f"{escape(target)}: {prerequisites}\n"

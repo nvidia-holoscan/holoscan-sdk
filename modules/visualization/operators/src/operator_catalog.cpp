@@ -28,6 +28,8 @@
 #include <holoscan/authoring/register_operator.hpp>
 #include <holoscan/visualization/holoviz_op.hpp>
 
+#include "holoviz_op/desc_check.hpp"
+
 namespace holoscan::visualization {
 namespace {
 
@@ -181,11 +183,14 @@ template <typename Integer>
   parameter_error("VISUALIZATION_OPERATOR_PARAMETER_TYPE_MISMATCH", path);
 }
 
-[[nodiscard]] float float_value(const ParameterValue& value, std::string_view path) {
+// Returns the supplied scalar widened to double, after checking that it is representable as a
+// finite float. Callers with a narrower domain check it here, before narrowing can round an
+// out-of-domain value onto an accepted one.
+[[nodiscard]] double checked_float_source(const ParameterValue& value, std::string_view path) {
   if (value.kind != ParameterValueKind::kScalar) {
     parameter_error("VISUALIZATION_OPERATOR_PARAMETER_TYPE_MISMATCH", path);
   }
-  const auto convert = [&]<typename Source>() -> std::optional<float> {
+  const auto convert = [&]<typename Source>() -> std::optional<double> {
     Source source{};
     if (!value.scalar.try_as(source)) {
       return std::nullopt;
@@ -197,7 +202,7 @@ template <typename Integer>
                       path,
                       fmt::format("value={} accepted=finite-float32", source));
     }
-    return static_cast<float>(source);
+    return widened;
   };
   if (const auto result = convert.template operator()<double>())
     return *result;
@@ -208,6 +213,10 @@ template <typename Integer>
   if (const auto result = convert.template operator()<std::uint64_t>())
     return *result;
   parameter_error("VISUALIZATION_OPERATOR_PARAMETER_TYPE_MISMATCH", path);
+}
+
+[[nodiscard]] float float_value(const ParameterValue& value, std::string_view path) {
+  return static_cast<float>(checked_float_source(value, path));
 }
 
 template <typename Enum>
@@ -375,6 +384,71 @@ void require_positive(Value value, std::string_view path) {
   }
 }
 
+[[nodiscard]] float unit_interval_value(const ParameterValue& value, std::string_view path) {
+  const double supplied = checked_float_source(value, path);
+  if (!(supplied >= 0.0 && supplied <= 1.0)) {
+    parameter_error("VISUALIZATION_OPERATOR_PARAMETER_VALUE_INVALID",
+                    path,
+                    fmt::format("value={} accepted=[0,1]", supplied));
+  }
+  return static_cast<float>(supplied);
+}
+
+[[nodiscard]] float parse_opacity(const AssignmentView& layer) {
+  const ParameterValue* value = layer.find("opacity");
+  return value == nullptr ? 1.0f : unit_interval_value(*value, layer.field_path("opacity"));
+}
+
+// One straight RGBA color: a sequence of exactly 4 numbers in [0, 1]. \p path names the value.
+[[nodiscard]] std::array<float, 4> rgba_value(const ParameterValue& value,
+                                              const std::string& path) {
+  if (value.kind != ParameterValueKind::kSequence) {
+    parameter_error("VISUALIZATION_OPERATOR_PARAMETER_TYPE_MISMATCH", path);
+  }
+  if (value.sequence_size != 4U) {
+    parameter_error("VISUALIZATION_OPERATOR_PARAMETER_VALUE_INVALID",
+                    path,
+                    fmt::format("length={} accepted=rgba-sequence-of-4", value.sequence_size));
+  }
+  std::array<float, 4> color{};
+  for (std::size_t index = 0U; index < color.size(); ++index) {
+    color[index] =
+        unit_interval_value(value.sequence_values()[index], fmt::format("{}[{}]", path, index));
+  }
+  return color;
+}
+
+[[nodiscard]] std::array<float, 4> parse_color(const AssignmentView& layer,
+                                               std::array<float, 4> fallback) {
+  const ParameterValue* value = layer.find("color");
+  return value == nullptr ? fallback : rgba_value(*value, layer.field_path("color"));
+}
+
+// The initial color table of a LUT layer: a sequence of up to kMaxLUTSize RGBA colors, or
+// empty when the mapping has none.
+[[nodiscard]] std::vector<std::array<float, 4>> parse_color_lut(const AssignmentView& layer) {
+  const ParameterValue* value = layer.find("color_lut");
+  if (value == nullptr || value->kind == ParameterValueKind::kNone) {
+    return {};  // no initial table: the layer declares lut_size instead
+  }
+  if (value->kind != ParameterValueKind::kSequence) {
+    parameter_error("VISUALIZATION_OPERATOR_PARAMETER_TYPE_MISMATCH",
+                    layer.field_path("color_lut"));
+  }
+  if (value->sequence_size > kMaxLUTSize) {
+    parameter_error("VISUALIZATION_OPERATOR_PARAMETER_VALUE_INVALID",
+                    layer.field_path("color_lut"),
+                    fmt::format("length={} accepted=[0,{}]", value->sequence_size, kMaxLUTSize));
+  }
+  std::vector<std::array<float, 4>> palette;
+  palette.reserve(value->sequence_size);
+  for (std::size_t index = 0U; index < value->sequence_size; ++index) {
+    palette.push_back(rgba_value(value->sequence_values()[index],
+                                 fmt::format("{}[{}]", layer.field_path("color_lut"), index)));
+  }
+  return palette;
+}
+
 [[nodiscard]] std::optional<ViewTransform> parse_view(const AssignmentView& values) {
   const ParameterValue* value = values.find("view");
   if (value == nullptr || value->kind == ParameterValueKind::kNone) {
@@ -417,6 +491,7 @@ void add_image_layer(LayerStack& stack, const AssignmentView& layer, const std::
                     "accepted=yuv-fields-omitted");
   }
   desc.view = parse_view(layer);
+  desc.opacity = parse_opacity(layer);
   layer.reject_unknown();
   stack.add_image_layer(port_name, std::move(desc));
 }
@@ -474,6 +549,8 @@ void add_layer(LayerStack& stack, std::set<std::string, std::less<>>& port_names
       desc.default_line_width = float_value(*field, layer.field_path("default_line_width"));
     }
     require_positive(desc.default_line_width, layer.field_path("default_line_width"));
+    desc.color = parse_color(layer, desc.color);
+    desc.opacity = parse_opacity(layer);
     layer.reject_unknown();
     stack.add_geometry_layer(port_name, std::move(desc));
     return;
@@ -486,19 +563,32 @@ void add_layer(LayerStack& stack, std::set<std::string, std::less<>>& port_names
       desc.normalized_coordinates =
           boolean_value(*field, layer.field_path("normalized_coordinates"));
     }
+    desc.opacity = parse_opacity(layer);
     layer.reject_unknown();
     stack.add_text_layer(port_name, std::move(desc));
     return;
   }
   if (kind == "lut") {
     LUTLayerDesc desc;
-    desc.lut_size = integer_or<std::uint32_t>(layer, "lut_size", desc.lut_size);
     desc.max_width = integer_or<std::uint32_t>(layer, "max_width", desc.max_width);
     desc.max_height = integer_or<std::uint32_t>(layer, "max_height", desc.max_height);
-    require_positive(desc.lut_size, layer.field_path("lut_size"));
     require_positive(desc.max_width, layer.field_path("max_width"));
     require_positive(desc.max_height, layer.field_path("max_height"));
+    desc.opacity = parse_opacity(layer);
+    // lut_size is the capacity of the color table; 0 or absent uses the size of color_lut.
+    desc.lut_size = integer_or<std::uint32_t>(layer, "lut_size", desc.lut_size);
+    desc.color_lut = parse_color_lut(layer);
+    if (const auto* field = layer.find("color_lut_input")) {
+      desc.color_lut_input = boolean_value(*field, layer.field_path("color_lut_input"));
+    }
+    desc.view = parse_view(layer);
     layer.reject_unknown();
+    // The capacity rules span lut_size and color_lut; report them against the field at fault.
+    if (const auto problem = detail::check_layer_desc(LayerDesc{desc})) {
+      parameter_error("VISUALIZATION_OPERATOR_PARAMETER_VALUE_INVALID",
+                      layer.field_path(problem->field),
+                      problem->detail);
+    }
     stack.add_lut_layer(port_name, std::move(desc));
     return;
   }
@@ -523,8 +613,8 @@ void add_layer(LayerStack& stack, std::set<std::string, std::less<>>& port_names
 }
 
 // Materialize either FrameTrigger alternative before constructing the operator. HolovizOp
-// terminates for an out-of-range layer or a non-positive period, so reject both at the authoring
-// boundary instead.
+// rejects an undeclared layer or a non-positive period itself; checking here reports the
+// offending mapping field instead.
 [[nodiscard]] FrameTrigger parse_trigger(const AssignmentView& values, const LayerStack& layers) {
   const ParameterValue* value = values.find("trigger");
   if (value == nullptr || value->kind == ParameterValueKind::kNone) {
@@ -538,15 +628,29 @@ void add_layer(LayerStack& stack, std::set<std::string, std::less<>>& port_names
   const AssignmentView trigger = nested(*value, "trigger");
   const std::string kind = string_value(trigger.require("kind"), trigger.field_path("kind"));
   if (kind == "layer") {
-    LayerTrigger desc;
-    desc.layer = integer_or<std::size_t>(trigger, "layer", desc.layer);
-    if (desc.layer >= layers.layers().size()) {
+    // The driving layer is a declared index or a layer name; index 0 when omitted.
+    const ParameterValue* field = trigger.find("layer");
+    if (field != nullptr && field->kind == ParameterValueKind::kString) {
+      std::string layer_name = string_value(*field, trigger.field_path("layer"));
+      const auto& declared = layers.layers();
+      const bool known = std::ranges::any_of(
+          declared, [&](const LayerDecl& layer) { return layer.port_name == layer_name; });
+      if (!known) {
+        parameter_error("VISUALIZATION_OPERATOR_TRIGGER_LAYER_UNKNOWN",
+                        trigger.field_path("layer"),
+                        fmt::format("value='{}' accepted=declared-layer-port_name", layer_name));
+      }
+      trigger.reject_unknown();
+      return LayerTrigger{std::move(layer_name)};
+    }
+    const auto index = integer_or<std::size_t>(trigger, "layer", std::size_t{0});
+    if (index >= layers.layers().size()) {
       parameter_error("VISUALIZATION_OPERATOR_TRIGGER_LAYER_OUT_OF_RANGE",
                       trigger.field_path("layer"),
-                      fmt::format("value={} accepted=<{}", desc.layer, layers.layers().size()));
+                      fmt::format("value={} accepted=<{}", index, layers.layers().size()));
     }
     trigger.reject_unknown();
-    return desc;
+    return LayerTrigger{index};
   }
   if (kind == "clock") {
     ClockTrigger desc;
@@ -626,8 +730,29 @@ void add_layer(LayerStack& stack, std::set<std::string, std::less<>>& port_names
                   fmt::format("value='{}' accepted=window,exclusive_display,cuda", kind));
 }
 
+// The color table port of a LUT layer is named after the layer, which no other layer may reuse.
+void validate_color_lut_ports(const LayerStack& layers) {
+  const auto& declared = layers.layers();
+  for (const LayerDecl& layer : declared) {
+    const auto* lut = std::get_if<LUTLayerDesc>(&layer.desc);
+    if (lut == nullptr || !lut->color_lut_input) {
+      continue;
+    }
+    const std::string reserved = layer.port_name + "_color_lut";
+    for (std::size_t index = 0U; index < declared.size(); ++index) {
+      if (declared[index].port_name == reserved) {
+        parameter_error(
+            "VISUALIZATION_OPERATOR_PORT_NAME_RESERVED",
+            fmt::format("layers[{}].port_name", index),
+            fmt::format(
+                "value='{}' reserved-by=color_lut_input-of-'{}'", reserved, layer.port_name));
+      }
+    }
+  }
+}
+
 // Check invariants that depend on more than one independently parsed structural descriptor before
-// invoking the native constructor, whose corresponding programming preconditions terminate.
+// invoking the native constructor, so the diagnostic names the mapping field.
 void validate_layer_sink_compatibility(const LayerStack& layers, const SinkDesc& sink) {
   if (!std::holds_alternative<CudaSinkDesc>(sink)) {
     return;
@@ -646,12 +771,12 @@ struct HolovizRegistrationThunks final : authoring::ManualOperatorRegistrationTh
   static OpaqueOperatorRef add(Graph& graph, std::string_view name, LayerStack layers,
                                SinkDesc sink, FrameTrigger trigger,
                                std::optional<std::chrono::nanoseconds> max_input_age) {
+    HolovizOpOptions options{.trigger = std::move(trigger)};
+    if (max_input_age) {
+      options.max_input_age = *max_input_age;
+    }
     return make_operator_ref(
-        graph.op<HolovizOp>(name,
-                            std::move(layers),
-                            std::move(sink),
-                            trigger,
-                            max_input_age.value_or(std::chrono::milliseconds{100})));
+        graph.op<HolovizOp>(name, std::move(layers), std::move(sink), std::move(options)));
   }
 
   static OpaqueOperatorRef add_to_graph(Graph& graph, std::string_view name,
@@ -697,6 +822,7 @@ expected<OpaqueOperatorRef, Error> add_from_assignments(
                         fmt::format("value={} accepted=>0", max_input_age->count()));
       }
     }
+    validate_color_lut_ports(layers);
     values.reject_unknown();
     return HolovizRegistrationThunks::add(
         graph, name, std::move(layers), std::move(sink), trigger, max_input_age);

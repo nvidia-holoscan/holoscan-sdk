@@ -45,7 +45,10 @@ struct BindingServices {
   const char* sdk_version;
   const char* compatibility_id;
   authoring::OpaqueOperatorRef (*add_operator)(Graph&, nanobind::handle, std::string_view,
-                                               const nanobind::dict&);
+                                               const nanobind::dict&, nanobind::handle);
+  nanobind::object (*make_owner_carrier)(nanobind::handle, nanobind::handle);
+  std::shared_ptr<void> (*pin_owner_carrier)(nanobind::handle);
+  void (*adopt_owner_carrier)(nanobind::handle, nanobind::handle);
   ParamScalarValue (*scalar_from_python)(nanobind::handle, ScalarIdentityKind);
   nanobind::object (*scalar_to_python)(ParamScalarValue);
   authoring::ForeignPayloadValue (*object_from_python)(nanobind::handle);
@@ -71,7 +74,7 @@ struct BindingServices {
 };
 
 // Keep the numeric prefix and capsule name on one version source.
-#define HOLOSCAN_PYTHON_BINDING_SERVICES_ABI 3
+#define HOLOSCAN_PYTHON_BINDING_SERVICES_ABI 4
 #define HOLOSCAN_PYTHON_STRINGIFY_IMPL(value) #value
 #define HOLOSCAN_PYTHON_STRINGIFY(value) HOLOSCAN_PYTHON_STRINGIFY_IMPL(value)
 inline constexpr std::uint32_t kBindingServicesAbi = HOLOSCAN_PYTHON_BINDING_SERVICES_ABI;

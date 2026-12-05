@@ -36,10 +36,15 @@ class HOLOSCAN_CORE_EXPORT TensorStreamLifetimeConsumer {
       const std::shared_ptr<const holomq::cuda::StreamLifetime>& lifetime) noexcept = 0;
 };
 
-/// @brief Identify a live native or Python callback whose stream can still be fenced.
-/// Lifecycle callbacks have no assigned stream and require conservative retirement.
+/// @brief Private Core context for native/Python callbacks and transport retirement.
+/// User lifecycle callbacks have no assigned stream and require conservative retirement.
+/// Retirement-only work preserves recorded dependencies without introducing new Tensor use.
 class HOLOSCAN_CORE_EXPORT TensorConsumerScope {
  public:
+  /// Private Core callback classification; this is not an installed application interface.
+  enum class Mode : std::uint8_t { kUserCallback, kRetirementOnly };
+  /// @brief Enter streamless work with the given private Core retirement semantics.
+  explicit TensorConsumerScope(Mode mode) noexcept;
   /// @brief Enter a callback on this thread.
   /// @param stream Live callback stream, or no stream for lifecycle callbacks.
   explicit TensorConsumerScope(
@@ -54,6 +59,8 @@ class HOLOSCAN_CORE_EXPORT TensorConsumerScope {
   [[nodiscard]] static std::optional<cudaStream_t> stream() noexcept;
   /// @brief Return whether this thread is executing a scoped callback.
   [[nodiscard]] static bool active() noexcept;
+  /// @brief Whether the innermost scope can submit untracked application work.
+  [[nodiscard]] static bool may_introduce_untracked_use() noexcept;
   [[nodiscard]] static bool capturing() noexcept;
   [[nodiscard]] static const std::shared_ptr<const holomq::cuda::StreamLifetime>& lifetime(
       cudaStream_t stream) noexcept;
@@ -63,6 +70,7 @@ class HOLOSCAN_CORE_EXPORT TensorConsumerScope {
   std::optional<cudaStream_t> stream_;
   const std::shared_ptr<const holomq::cuda::StreamLifetime>* lifetime_{};
   bool capturing_{};
+  Mode mode_{Mode::kUserCallback};
 };
 
 /// Initial mutation authority assigned by trusted Tensor construction paths.

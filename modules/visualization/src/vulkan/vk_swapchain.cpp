@@ -524,8 +524,9 @@ expected<void> VulkanSwapchain::init(const VulkanDevice& device, const Swapchain
   std::vector<SurfaceFormatPair> available;
   available.reserve(surface_formats.size());
   for (const VkSurfaceFormatKHR& surface_format : surface_formats) {
-    available.push_back(SurfaceFormatPair{.format = surface_format.format,
-                                          .color_space = surface_format.colorSpace});
+    available.push_back(
+        SurfaceFormatPair{.format = static_cast<uint64_t>(surface_format.format),
+                          .color_space = static_cast<uint64_t>(surface_format.colorSpace)});
   }
   // Preference-ordered substitutes when the requested format is not offered at all; every
   // Vulkan WSI in practice offers at least one of the 8-bit pairs.
@@ -677,7 +678,11 @@ expected<void> VulkanSwapchain::recreate(Extent2D desired_extent) {
     // report an empty list.
     compatible_present_modes_.push_back(present_mode_);
   }
-  const VkSurfaceCapabilitiesKHR& vk_surface_caps = surface_caps2.surfaceCapabilities;
+  VkSurfaceCapabilitiesKHR vk_surface_caps = surface_caps2.surfaceCapabilities;
+  if (fault_injection_.force_unknown_surface_extent) {
+    // Test-only: a surface that does not dictate its size (Wayland).
+    vk_surface_caps.currentExtent = {0xFFFFFFFFU, 0xFFFFFFFFU};
+  }
 
   uint32_t clamped_image_count = clamp_image_count(
       requested_image_count_, vk_surface_caps.minImageCount, vk_surface_caps.maxImageCount);
@@ -1419,6 +1424,13 @@ expected<void> VulkanSwapchain::drain_and_recreate(Extent2D new_extent,
 }
 
 expected<void> VulkanSwapchain::auto_resize(std::chrono::nanoseconds timeout) {
+  if (fault_injection_.backpressure_next_auto_resize != 0) {
+    // Test-only: the recovery drain timed out before anything changed.
+    --fault_injection_.backpressure_next_auto_resize;
+    return make_unexpected(Error{.code = ErrorCode::kBackpressured,
+                                 .message = "[holoviz] injected: automatic swapchain recovery "
+                                            "timed out"});
+  }
   expected<void> resized = drain_and_recreate({0, 0}, timeout);
   if (!resized) {
     if (resized.error().code == ErrorCode::kBackpressured) {
@@ -1508,6 +1520,13 @@ void VulkanSwapchain::invalidate_current_generation() {
 
 expected<void> VulkanSwapchain::wait_all_present_fences(std::chrono::nanoseconds timeout,
                                                         const char* action) {
+  if (fault_injection_.backpressure_present_fence_waits) {
+    return make_unexpected(
+        Error{.code = ErrorCode::kBackpressured,
+              .message = std::format("[holoviz] Injected: the presentation engine has not "
+                                     "released this swapchain's presents; retry {}.",
+                                     action)});
+  }
   std::vector<VkFence> outstanding_fences = pending_present_fences_;
   for (const auto& retired : retired_) {
     outstanding_fences.insert(
@@ -1897,13 +1916,20 @@ expected<AcquireSyncToken> VulkanSwapchain::acquire(std::chrono::nanoseconds tim
     // surface that invalidates every recreation cannot livelock the frame loop). A recreation
     // clears the frame slots, so no slot re-wait is needed on the retry.
     for (int attempt = 0;; ++attempt) {
-      const VkResult result = device_->fn()->vkAcquireNextImageKHR(
-          device_->vk_device(),
-          swapchain_,
-          static_cast<uint64_t>(timeout.count()),
-          image_available_semaphores_[current_frame_ % frame_count_],
-          VK_NULL_HANDLE,
-          &current_image_);
+      VkResult result = VK_SUCCESS;
+      if (fault_injection_.skip_next_acquire_with_result != 0) {
+        // Test-only: the acquire never happens, so nothing it would touch is touched.
+        result = static_cast<VkResult>(fault_injection_.skip_next_acquire_with_result);
+        fault_injection_.skip_next_acquire_with_result = 0;
+      } else {
+        result = device_->fn()->vkAcquireNextImageKHR(
+            device_->vk_device(),
+            swapchain_,
+            static_cast<uint64_t>(timeout.count()),
+            image_available_semaphores_[current_frame_ % frame_count_],
+            VK_NULL_HANDLE,
+            &current_image_);
+      }
 
       if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) {
         if (!resizable_) {

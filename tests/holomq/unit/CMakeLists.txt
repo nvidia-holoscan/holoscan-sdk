@@ -18,8 +18,10 @@ set(holomq_core_unit_test_sources
     test_fd_pass.cpp
     test_fd_pass_sockaddr.cpp
     test_host_backing_segment_cache.cpp
+    test_host_utils.cpp
     test_iox2_loan_error.cpp
     test_iox2_receive_error.cpp
+    test_iox2_reusable_wake.cpp
     test_iox2_send_error.cpp
     test_iox2_setup_error.cpp
     test_local_buffer_descriptor.cpp
@@ -30,6 +32,7 @@ set(holomq_core_unit_test_sources
     test_publisher_sample_release_registry.cpp
     test_readiness_portability.cpp
     test_scoped_file_descriptor.cpp
+    test_shared_memory.cpp
     test_shm_ref_count.cpp
     test_slot_region.cpp
     test_stream_lifetime.cpp
@@ -70,6 +73,11 @@ endfunction()
 
 function(holomq_core_gtest_filter source_file out_var)
     get_filename_component(stem "${source_file}" NAME_WE)
+    if(stem STREQUAL "test_iox2_loan_error")
+        # This suite preserves the IOX2 acronym and a value-parameter instantiation prefix.
+        set(${out_var} "IOX2LoanErrorTest.*:*/IOX2LoanErrorTest.*" PARENT_SCOPE)
+        return()
+    endif()
     string(REGEX REPLACE "^test_" "" test_suffix "${stem}")
     string(REPLACE "_" ";" parts "${test_suffix}")
     set(pascal "")
@@ -86,7 +94,14 @@ function(holomq_core_gtest_filter source_file out_var)
             set(pascal "${pascal}${first}${rest}")
         endif()
     endforeach()
-    set(${out_var} "${pascal}Test.*" PARENT_SCOPE)
+    # Value-parameterized suites add an instantiation prefix before the suite name.
+    set(filter "${pascal}Test.*:*/${pascal}Test.*")
+    if(stem STREQUAL "test_errors")
+        string(APPEND filter ":ExpectedTest.*")
+    elseif(stem STREQUAL "test_fd_pass_sockaddr")
+        string(APPEND filter ":FdPassProtocolTest.*")
+    endif()
+    set(${out_var} "${filter}" PARENT_SCOPE)
 endfunction()
 
 function(holomq_core_ctest_name source_file out_var)
@@ -144,6 +159,7 @@ if(NOT cuda_test_sources STREQUAL "")
         TIMEOUT 10 SKIP_RETURN_CODE 77)
     set(CUDA_PROJECT_NAME holomq_cuda_unittests)
     holomq_add_unittest_target(${CUDA_PROJECT_NAME} "${cuda_test_sources}")
+    target_link_libraries(${CUDA_PROJECT_NAME} PRIVATE holoscan_subprocess_test_support)
     target_sources(${CUDA_PROJECT_NAME} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../../common/allocation_counter.cpp")
 
@@ -152,7 +168,8 @@ if(NOT cuda_test_sources STREQUAL "")
     set_target_properties(holomq_cuda_host_import_child PROPERTIES CXX_CLANG_TIDY "")
     target_include_directories(holomq_cuda_host_import_child PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}/../../../src/holomq")
-    target_link_libraries(holomq_cuda_host_import_child PRIVATE ${HOLOMQ_TEST_LIBRARY})
+    target_link_libraries(holomq_cuda_host_import_child PRIVATE
+        ${HOLOMQ_TEST_LIBRARY} holoscan_subprocess_test_support)
     target_compile_definitions(${CUDA_PROJECT_NAME} PRIVATE
         HOLOMQ_CUDA_HOST_IMPORT_CHILD_EXE="$<TARGET_FILE:holomq_cuda_host_import_child>")
     add_dependencies(${CUDA_PROJECT_NAME} holomq_cuda_host_import_child)

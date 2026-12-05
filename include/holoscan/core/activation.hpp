@@ -96,6 +96,15 @@ struct InputSelection {
       SelectionReason::kNeverSeen};  ///< Exact selection or missing-policy reason.
 };
 
+/// @brief Identify the turn of one active cooperative work item.
+/// @note This is independent of ActivationReason, which reports activation status/violations.
+enum class WorkActivationReason : std::uint8_t {
+  kInput = 0,         ///< Initial work admitted from a real input selection.
+  kNotification = 1,  ///< Initial work admitted from a real notification.
+  kRunStartSeed = 2,  ///< Initial work admitted after this RunSession's local startup.
+  kContinuation = 3,  ///< Fresh callback for the same work, with no new input selection.
+};
+
 /// @brief Explain why an admitted operator callback is executing.
 enum class ActivationReason : std::uint8_t {
   kNominal = 0,                ///< Candidate entered at or before its final latest-start bound.

@@ -17,7 +17,7 @@
 //   HOLOSCAN_IPR_SMOKE_RESULT_FD     — write-end fd: child writes phase and result bytes
 //   HOLOSCAN_IPR_SMOKE_START_FD      — read-end fd: child receives start and observation signals
 
-#include <unistd.h>
+#include "support/subprocess.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -41,13 +41,14 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
   return (value != nullptr && value[0] != '\0') ? value : nullptr;
 }
 
-[[nodiscard]] bool write_code(const int fd, const std::uint8_t code) {
-  return ::write(fd, &code, sizeof(code)) == static_cast<ssize_t>(sizeof(code));
+[[nodiscard]] bool write_code(const holoscan::test::subprocess::PipeHandle fd,
+                              const std::uint8_t code) {
+  return holoscan::test::subprocess::write_exact(fd, &code, sizeof(code));
 }
 
-[[nodiscard]] bool wait_for_start(const int fd) {
+[[nodiscard]] bool wait_for_start(const holoscan::test::subprocess::PipeHandle fd) {
   std::uint8_t token = 0U;
-  return ::read(fd, &token, sizeof(token)) == static_cast<ssize_t>(sizeof(token));
+  return holoscan::test::subprocess::read_exact(fd, &token, sizeof(token));
 }
 
 [[nodiscard]] int wait_for_publisher_subscriber(
@@ -95,7 +96,8 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
 // then emits uint32_t values 41–43 with monotone capture timestamps.
 [[nodiscard]] int run_publisher(holoscan::ChannelRuntime& runtime,
                                 const holoscan::ChannelEndpointCatalog& catalog,
-                                const std::string& endpoint_name, const int result_fd) {
+                                const std::string& endpoint_name,
+                                const holoscan::test::subprocess::PipeHandle result_fd) {
   auto publisher = runtime.create_publisher<std::uint32_t>(catalog, endpoint_name);
   if (!publisher) {
     return 10;
@@ -121,7 +123,8 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
 // metadata sequence number.
 [[nodiscard]] int run_subscriber(holoscan::ChannelRuntime& runtime,
                                  const holoscan::ChannelEndpointCatalog& catalog,
-                                 const std::string& endpoint_name, const int result_fd) {
+                                 const std::string& endpoint_name,
+                                 const holoscan::test::subprocess::PipeHandle result_fd) {
   auto subscriber = runtime.create_subscriber<std::uint32_t>(catalog, endpoint_name);
   if (!subscriber) {
     return 20;
@@ -166,7 +169,8 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
 // health-gate transition sequence.
 [[nodiscard]] int run_monitored_publisher(holoscan::ChannelRuntime& runtime,
                                           const holoscan::ChannelEndpointCatalog& catalog,
-                                          const std::string& endpoint_name, const int result_fd) {
+                                          const std::string& endpoint_name,
+                                          const holoscan::test::subprocess::PipeHandle result_fd) {
   auto publisher = runtime.create_publisher<std::uint32_t>(catalog, endpoint_name);
   if (!publisher) {
     return 30;
@@ -226,7 +230,8 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
 // resource claims within a finite bound rather than hanging.
 [[nodiscard]] int run_abrupt_publisher(holoscan::ChannelRuntime& runtime,
                                        const holoscan::ChannelEndpointCatalog& catalog,
-                                       const std::string& endpoint_name, const int result_fd) {
+                                       const std::string& endpoint_name,
+                                       const holoscan::test::subprocess::PipeHandle result_fd) {
   auto publisher = runtime.create_publisher<std::uint32_t>(catalog, endpoint_name);
   if (!publisher) {
     return 40;
@@ -264,7 +269,7 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
   static_cast<void>(write_code(result_fd, 0U));
   // Abandon every endpoint and the runtime without any teardown: the parent
   // graph must reclaim the peer's claims within a finite bound.
-  ::_exit(0);
+  std::_Exit(0);
 }
 
 [[nodiscard]] bool wait_for_subscriber(holoscan::ChannelPublisher<std::uint32_t>& publisher) {
@@ -296,8 +301,9 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
   }
 }
 
-[[nodiscard]] int wait_for_parent_observation(const int result_fd, const int start_fd,
-                                              const int error_code) {
+[[nodiscard]] int wait_for_parent_observation(
+    const holoscan::test::subprocess::PipeHandle result_fd,
+    const holoscan::test::subprocess::PipeHandle start_fd, const int error_code) {
   if (!write_code(result_fd, kPublicationsComplete) || !wait_for_start(start_fd)) {
     return error_code;
   }
@@ -307,11 +313,11 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
 // temporal-drain-publisher role: publishes values {1,2,3} at t={10,20,30} on the
 // values endpoint, then a single driver sample at t=40 on the driver endpoint,
 // giving the receiving Runtime enough evidence to drain the matched temporal batch.
-[[nodiscard]] int run_temporal_drain_publisher(holoscan::ChannelRuntime& runtime,
-                                               const holoscan::ChannelEndpointCatalog& catalog,
-                                               const std::string& values_endpoint,
-                                               const std::string& driver_endpoint,
-                                               const int result_fd, const int start_fd) {
+[[nodiscard]] int run_temporal_drain_publisher(
+    holoscan::ChannelRuntime& runtime, const holoscan::ChannelEndpointCatalog& catalog,
+    const std::string& values_endpoint, const std::string& driver_endpoint,
+    const holoscan::test::subprocess::PipeHandle result_fd,
+    const holoscan::test::subprocess::PipeHandle start_fd) {
   auto values = runtime.create_publisher<std::uint32_t>(catalog, values_endpoint);
   auto driver = runtime.create_publisher<std::uint32_t>(catalog, driver_endpoint);
   if (!values || !driver) {
@@ -337,11 +343,11 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
 // temporal-window-publisher role: sends anchor and window samples in an interleaved
 // order so the parent Runtime can close the bracketed window defined by the second
 // anchor [10, 11] once the strict successor at t=15 arrives.
-[[nodiscard]] int run_temporal_window_publisher(holoscan::ChannelRuntime& runtime,
-                                                const holoscan::ChannelEndpointCatalog& catalog,
-                                                const std::string& anchor_endpoint,
-                                                const std::string& window_endpoint,
-                                                const int result_fd, const int start_fd) {
+[[nodiscard]] int run_temporal_window_publisher(
+    holoscan::ChannelRuntime& runtime, const holoscan::ChannelEndpointCatalog& catalog,
+    const std::string& anchor_endpoint, const std::string& window_endpoint,
+    const holoscan::test::subprocess::PipeHandle result_fd,
+    const holoscan::test::subprocess::PipeHandle start_fd) {
   auto anchor = runtime.create_publisher<std::uint32_t>(catalog, anchor_endpoint);
   auto window = runtime.create_publisher<std::uint32_t>(catalog, window_endpoint);
   if (!anchor || !window) {
@@ -366,11 +372,11 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
 // temporal-predicate-publisher role: emits the additional input before the driver
 // witness so the parent Runtime observes ordered input presence when evaluating
 // the OnPredicate trigger across the process boundary.
-[[nodiscard]] int run_temporal_predicate_publisher(holoscan::ChannelRuntime& runtime,
-                                                   const holoscan::ChannelEndpointCatalog& catalog,
-                                                   const std::string& driver_endpoint,
-                                                   const std::string& additional_endpoint,
-                                                   const int result_fd, const int start_fd) {
+[[nodiscard]] int run_temporal_predicate_publisher(
+    holoscan::ChannelRuntime& runtime, const holoscan::ChannelEndpointCatalog& catalog,
+    const std::string& driver_endpoint, const std::string& additional_endpoint,
+    const holoscan::test::subprocess::PipeHandle result_fd,
+    const holoscan::test::subprocess::PipeHandle start_fd) {
   auto driver = runtime.create_publisher<std::uint32_t>(catalog, driver_endpoint);
   auto additional = runtime.create_publisher<std::uint32_t>(catalog, additional_endpoint);
   if (!driver || !additional) {
@@ -401,7 +407,7 @@ constexpr std::uint8_t kPublicationsComplete = 2U;
 //   Parent process                         Child process (this binary)
 //   ─────────────────────────────────────  ─────────────────────────────────────────────
 //   serialize catalog → temp file          read HOLOSCAN_IPR_SMOKE_* env vars
-//   fork() + set env vars                    missing/empty var       → exit 2
+//   spawn with child-only env              missing/empty var       → exit 2
 //   build runtime + graph endpoint           load catalog from path  → exit 3 on error
 //   open START_FD / RESULT_FD pipes          create ChannelRuntime   → exit 4 on error
 //   write start token on START_FD ────────>  wait_for_start()        → exit 5 on error
@@ -424,8 +430,15 @@ int main() {
       result_fd_text == nullptr || start_fd_text == nullptr) {
     return 2;  // exit 2: required env var absent or empty
   }
-  const int result_fd = std::atoi(result_fd_text);
-  const int start_fd = std::atoi(start_fd_text);
+  const holoscan::test::subprocess::PipeHandle result_fd =
+      holoscan::test::subprocess::pipe_from_environment("HOLOSCAN_IPR_SMOKE_RESULT_FD");
+  const holoscan::test::subprocess::PipeHandle start_fd =
+      holoscan::test::subprocess::pipe_from_environment("HOLOSCAN_IPR_SMOKE_START_FD");
+
+  if (!holoscan::test::subprocess::valid_pipe(result_fd) ||
+      !holoscan::test::subprocess::valid_pipe(start_fd)) {
+    return 2;
+  }
 
   // The child loads the parent's exact serialized catalog: no C++ object,
   // compile state, or transport handle crosses the process boundary.

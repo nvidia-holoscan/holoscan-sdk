@@ -1,12 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <holoscan/core/domain/dlpack.hpp>
@@ -15,6 +21,7 @@
 #include <nvcv/TensorData.hpp>
 
 #include "common/allocation_counter.hpp"
+#include "detail/image_field_preservation.hpp"
 #include "detail/image_payload.hpp"
 
 namespace holoscan::vision::detail {
@@ -167,12 +174,16 @@ TEST(VisionImageMetadata, ImageAdapterBorrowsTheOriginalPitchedBatchedTensor) {
 
 // REQ: VISION-004
 TEST(VisionImageMetadata, RGB16AndRGBA16RequireInterleavedUnsigned16BitComponents) {
-  for (const auto encoding : {schema::ImageEncoding_RGB16, schema::ImageEncoding_RGBA16}) {
+  for (const auto encoding : {schema::ImageEncoding_RGB16,
+                              schema::ImageEncoding_BGR16,
+                              schema::ImageEncoding_RGBA16,
+                              schema::ImageEncoding_BGRA16}) {
     SCOPED_TRACE(schema::EnumNameImageEncoding(encoding));
     auto image = rgb_image();
     image.encoding = encoding;
     image.significant_bits = 12;
-    const std::int64_t channels = encoding == schema::ImageEncoding_RGB16 ? 3 : 4;
+    const std::int64_t channels =
+        encoding == schema::ImageEncoding_RGB16 || encoding == schema::ImageEncoding_BGR16 ? 3 : 4;
     const auto view = scalar_image_view(channels, {kDLUInt, 16, 1});
     ASSERT_TRUE(validate_image_payload(image, view));
     ASSERT_TRUE(update_image_metadata(image, view, view));
@@ -197,6 +208,7 @@ TEST(VisionImageMetadata, RGB16AndRGBA16RequireInterleavedUnsigned16BitComponent
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, NoOpGeometryPreservesPrecisionWithUnusedInterpolationOrBorder) {
   for (const auto operation : {ImageGeometryChange::kResize, ImageGeometryChange::kPad}) {
     auto image = rgb_image();
@@ -207,6 +219,7 @@ TEST(VisionImageMetadata, NoOpGeometryPreservesPrecisionWithUnusedInterpolationO
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, ValuePreservingTransformsRetainSourcePrecision) {
   auto output = rgb_view();
   output.shape = {2, 6, 3, 0};
@@ -226,6 +239,7 @@ TEST(VisionImageMetadata, ValuePreservingTransformsRetainSourcePrecision) {
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, LosslessCastsRetainPrecisionAndLossyCastsReportUnknown) {
   struct CastCase {
     DLDataType input_type;
@@ -264,6 +278,7 @@ TEST(VisionImageMetadata, LosslessCastsRetainPrecisionAndLossyCastsReportUnknown
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, TenBitMonoCastToFloatPreservesPrecisionWithoutScaling) {
   auto image = rgb_image();
   image.encoding = schema::ImageEncoding_MONO16;
@@ -276,6 +291,7 @@ TEST(VisionImageMetadata, TenBitMonoCastToFloatPreservesPrecisionWithoutScaling)
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, ValueChangingTransformsReportUnknownPrecision) {
   for (const auto geometry :
        {ImageGeometryChange::kResize, ImageGeometryChange::kWarp, ImageGeometryChange::kPad}) {
@@ -299,6 +315,7 @@ TEST(VisionImageMetadata, ValueChangingTransformsReportUnknownPrecision) {
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, IdentityConversionPreservesDeclaredHdrRepresentation) {
   auto image = rgb_image();
   image.encoding = schema::ImageEncoding_MONO16;
@@ -434,6 +451,7 @@ TEST(VisionImageMetadata, ReformatRoundTripRebuildsPlanesAndEncoding) {
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, ConversionUpdatesEncodingAndPrecisionWithoutInventingFormats) {
   auto image = rgb_image();
   const auto float_output = scalar_image_view(3, {kDLFloat, 32, 1});
@@ -613,6 +631,7 @@ TEST(VisionImageMetadata, PaddingAdjustsRepresentableSensorOriginsAndResetsOther
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, MonoReformatRetainsSinglePlaneEncodingAndPrecision) {
   auto image = rgb_image();
   image.encoding = schema::ImageEncoding_MONO16;
@@ -633,6 +652,7 @@ TEST(VisionImageMetadata, MonoReformatRetainsSinglePlaneEncodingAndPrecision) {
 }
 
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, ReformatUsesCustomForPlanarFormatsWithoutSchemaEncodings) {
   struct FormatCase {
     std::int64_t channels;
@@ -643,9 +663,13 @@ TEST(VisionImageMetadata, ReformatUsesCustomForPlanarFormatsWithoutSchemaEncodin
       {2, {kDLUInt, 8, 1}, schema::ImageEncoding_CUSTOM},
       {4, {kDLUInt, 8, 1}, schema::ImageEncoding_RGBA8},
       {3, {kDLUInt, 16, 1}, schema::ImageEncoding_RGB16},
+      {3, {kDLUInt, 16, 1}, schema::ImageEncoding_BGR16},
       {4, {kDLUInt, 16, 1}, schema::ImageEncoding_RGBA16},
+      {4, {kDLUInt, 16, 1}, schema::ImageEncoding_BGRA16},
       {3, {kDLFloat, 32, 1}, schema::ImageEncoding_RGB32F},
+      {3, {kDLFloat, 32, 1}, schema::ImageEncoding_BGR32F},
       {4, {kDLFloat, 32, 1}, schema::ImageEncoding_RGBA32F},
+      {4, {kDLFloat, 32, 1}, schema::ImageEncoding_BGRA32F},
   });
   for (const auto& test : cases) {
     SCOPED_TRACE(test.encoding);
@@ -668,7 +692,33 @@ TEST(VisionImageMetadata, ReformatUsesCustomForPlanarFormatsWithoutSchemaEncodin
   }
 }
 
+// REQ: VISION-005
+TEST(VisionImageMetadata, NumericConversionKeepsBgrStorageFamiliesNamed) {
+  constexpr std::array<DLDataType, 3> types{{{kDLUInt, 8, 1}, {kDLUInt, 16, 1}, {kDLFloat, 32, 1}}};
+  constexpr std::array<std::array<schema::ImageEncoding, 3>, 2> families{{
+      {schema::ImageEncoding_BGR8, schema::ImageEncoding_BGR16, schema::ImageEncoding_BGR32F},
+      {schema::ImageEncoding_BGRA8, schema::ImageEncoding_BGRA16, schema::ImageEncoding_BGRA32F},
+  }};
+  for (std::size_t family = 0; family < families.size(); ++family) {
+    for (std::size_t source = 0; source < types.size(); ++source) {
+      for (std::size_t destination = 0; destination < types.size(); ++destination) {
+        SCOPED_TRACE(::testing::Message() << "family=" << family << " source=" << source
+                                          << " destination=" << destination);
+        auto image = rgb_image();
+        image.encoding = families[family][source];
+        const auto input = scalar_image_view(3 + family, types[source]);
+        const auto output = scalar_image_view(3 + family, types[destination]);
+        ASSERT_TRUE(validate_image_payload(image, input));
+        ASSERT_TRUE(update_image_metadata(image, input, output));
+        EXPECT_EQ(image.encoding, families[family][destination]);
+        EXPECT_TRUE(validate_image_payload(image, output));
+      }
+    }
+  }
+}
+
 // REQ: VISION-006
+// REQ: VISION-012
 TEST(VisionImageMetadata, NumericConversionMapsNamedMonoAndRgbStorageEncodings) {
   struct CastCase {
     schema::ImageEncoding input_encoding;
@@ -830,4 +880,295 @@ TEST(VisionImageMetadata, PitchedNCHWBatchDescribesTheFirstFramePlanes) {
 }
 
 }  // namespace
+// REQ: VISION-019
+TEST(VisionImageMetadata, ReformatRejectsLayoutsOutsideTheConfiguredDirection) {
+  EXPECT_EQ(reformat_axis_layout(true, TensorAxisLayout::kHWC), TensorAxisLayout::kCHW);
+  EXPECT_EQ(reformat_axis_layout(true, TensorAxisLayout::kNHWC), TensorAxisLayout::kNCHW);
+  EXPECT_EQ(reformat_axis_layout(false, TensorAxisLayout::kCHW), TensorAxisLayout::kHWC);
+  EXPECT_EQ(reformat_axis_layout(false, TensorAxisLayout::kNCHW), TensorAxisLayout::kNHWC);
+  EXPECT_FALSE(reformat_axis_layout(true, TensorAxisLayout::kCHW));
+  EXPECT_FALSE(reformat_axis_layout(true, TensorAxisLayout::kNCHW));
+  EXPECT_FALSE(reformat_axis_layout(false, TensorAxisLayout::kHWC));
+  EXPECT_FALSE(reformat_axis_layout(false, TensorAxisLayout::kNHWC));
+  EXPECT_FALSE(reformat_axis_layout(true, TensorAxisLayout::kHW));
+}
+
+// REQ: VISION-019
+TEST(VisionImageMetadata, ReformatValidatesThePayloadLayoutAgainstItsMode) {
+  for (const bool batched : {false, true}) {
+    alignas(16) std::array<std::byte, 54U> storage{};
+    auto context = std::make_shared<DLManagedTensorContext>();
+    context->dl_shape =
+        batched ? std::vector<std::int64_t>{2, 3, 3, 3} : std::vector<std::int64_t>{3, 3, 3};
+    context->dl_strides =
+        batched ? std::vector<std::int64_t>{27, 9, 3, 1} : std::vector<std::int64_t>{9, 3, 1};
+    context->tensor.dl_tensor = DLTensor{.data = storage.data(),
+                                         .device = {kDLCUDA, 0},
+                                         .ndim = batched ? 4 : 3,
+                                         .dtype = {kDLUInt, 8U, 1U},
+                                         .shape = context->dl_shape.data(),
+                                         .strides = context->dl_strides.data(),
+                                         .byte_offset = 0U};
+    auto image = rgb_image();
+    image.height = image.width = 3U;
+    image.encoding = schema::ImageEncoding_CUSTOM;
+    image.data = std::make_shared<Tensor>(context);
+    EXPECT_FALSE(describe_reformat_image_payload(image, true, 2U));
+    EXPECT_FALSE(describe_reformat_image_payload(image, false, 2U));
+    for (const auto operation : {TensorOperation::kResize,
+                                 TensorOperation::kCustomCrop,
+                                 TensorOperation::kCopyMakeBorder,
+                                 TensorOperation::kRemap,
+                                 TensorOperation::kNormalize,
+                                 TensorOperation::kConvertTo}) {
+      const auto described = describe_image_payload(image, operation, 2U);
+      ASSERT_FALSE(described);
+      EXPECT_EQ(described.error().code, ErrorCode::kInvalidArgument);
+    }
+
+    image.plane_layouts.emplace_back(0U, 9U, 27U);
+    EXPECT_TRUE(describe_reformat_image_payload(image, true, 2U));
+    EXPECT_FALSE(describe_reformat_image_payload(image, false, 2U));
+
+    image.plane_layouts.clear();
+    for (const auto offset : {0U, 9U, 18U}) {
+      image.plane_layouts.emplace_back(offset, 3U, 9U);
+    }
+    EXPECT_FALSE(describe_reformat_image_payload(image, true, 2U));
+    EXPECT_TRUE(describe_reformat_image_payload(image, false, 2U));
+  }
+}
+
+// REQ: VISION-019
+TEST(VisionImageMetadata, CustomCubePlaneMetadataSurvivesTransformRoundTrips) {
+  alignas(16) std::array<std::byte, 128> storage{};
+  const auto image = [&](bool batched, bool cube) {
+    auto context = std::make_shared<DLManagedTensorContext>();
+    const std::int64_t height = cube ? 3 : 2;
+    const std::int64_t width = cube ? 3 : 4;
+    const std::int64_t row = cube ? 12 : 14;
+    context->dl_shape = batched ? std::vector<std::int64_t>{2, height, width, 3}
+                                : std::vector<std::int64_t>{height, width, 3};
+    context->dl_strides = batched ? std::vector<std::int64_t>{row * height, row, 3, 1}
+                                  : std::vector<std::int64_t>{row, 3, 1};
+    context->tensor.dl_tensor = DLTensor{.data = storage.data(),
+                                         .device = {kDLCUDA, 0},
+                                         .ndim = batched ? 4 : 3,
+                                         .dtype = {kDLUInt, 8U, 1U},
+                                         .shape = context->dl_shape.data(),
+                                         .strides = context->dl_strides.data(),
+                                         .byte_offset = 0U};
+    auto result = rgb_image();
+    result.width = static_cast<std::int32_t>(width);
+    result.height = static_cast<std::int32_t>(height);
+    result.encoding = schema::ImageEncoding_CUSTOM;
+    result.data = std::make_shared<Tensor>(context);
+    if (cube)
+      result.plane_layouts.emplace_back(0U, static_cast<std::uint32_t>(row), 33U);
+    return result;
+  };
+  for (const bool batched : {false, true}) {
+    for (const bool starts_as_cube : {false, true}) {
+      auto value = image(batched, starts_as_cube);
+      auto input = describe_image_payload(value, TensorOperation::kResize, 2U);
+      ASSERT_TRUE(input);
+      auto cube = image(batched, true);
+      auto output = describe_image_payload(cube, TensorOperation::kResize, 2U);
+      ASSERT_TRUE(output);
+      value.data = cube.data;
+      ASSERT_TRUE(update_image_metadata(
+          value, *input, *output, {.geometry = ImageGeometryChange::kResize}));
+      ASSERT_EQ(value.plane_layouts.size(), 1U);
+      EXPECT_EQ(value.plane_layouts[0].offset_bytes(), 0U);
+      EXPECT_EQ(value.plane_layouts[0].row_stride_bytes(), 12U);
+      EXPECT_EQ(value.plane_layouts[0].size_bytes(), 33U);
+      auto next = describe_image_payload(value, TensorOperation::kNormalize, 2U);
+      ASSERT_TRUE(next);
+      ASSERT_TRUE(update_image_metadata(value, *next, *next, {}));
+      EXPECT_TRUE(describe_image_payload(value, TensorOperation::kResize, 2U));
+      value.plane_layouts.clear();
+      EXPECT_FALSE(describe_image_payload(value, TensorOperation::kResize, 2U));
+    }
+  }
+}
+
+namespace {
+
+// Records the encoding changes preserve_image_encoding() declares, keyed by received value.
+struct EncodingChangeRecorder {
+  std::map<int, std::vector<schema::ImageEncoding>> changes;
+
+  template <typename InputT, typename Selector>
+  EncodingChangeRecorder& preserves_field(
+      const Input<InputT>&, const Selector&,
+      std::initializer_list<SchemaEnumValueMapping<schema::ImageEncoding>> mappings = {}) {
+    for (const auto& mapping : mappings) {
+      changes[mapping.from] = std::vector<schema::ImageEncoding>(mapping.to);
+    }
+    return *this;
+  }
+};
+
+[[nodiscard]] std::map<int, std::vector<schema::ImageEncoding>> declared_encoding_changes(
+    ImageFieldChange change) {
+  const Input<schema::ImageT> input{"input"};
+  EncodingChangeRecorder recorder;
+  preserve_image_encoding(recorder, input, change);
+  return std::move(recorder.changes);
+}
+
+}  // namespace
+
+// A declared mapping promises every encoding it does not name unchanged, so ConvertTo and
+// Reformat must name each encoding their metadata update can change. Representative test: an
+// encoding added to the Image schema fails here until both mappings cover it.
+// REQ: VISION-019
+TEST(VisionImageMetadata, DeclaredEncodingChangesNameEveryChangeableEncoding) {
+  const auto converted = declared_encoding_changes(ImageFieldChange::kConvert);
+  const auto reformatted = declared_encoding_changes(ImageFieldChange::kReformat);
+  for (int value = schema::ImageEncoding_MIN; value <= schema::ImageEncoding_MAX; ++value) {
+    const auto encoding = static_cast<schema::ImageEncoding>(value);
+    SCOPED_TRACE(schema::EnumNameImageEncoding(encoding));
+    // Bayer mosaics and CUSTOM keep their value through a cast; single-channel encodings also
+    // keep it through Reformat, which only moves channels.
+    const bool kept_by_cast = encoding == schema::ImageEncoding_CUSTOM ||
+                              encoding == schema::ImageEncoding_BAYER_RGGB ||
+                              encoding == schema::ImageEncoding_BAYER_BGGR ||
+                              encoding == schema::ImageEncoding_BAYER_GRBG ||
+                              encoding == schema::ImageEncoding_BAYER_GBRG;
+    const bool single_channel =
+        encoding == schema::ImageEncoding_MONO8 || encoding == schema::ImageEncoding_MONO16 ||
+        encoding == schema::ImageEncoding_MONO32 || encoding == schema::ImageEncoding_MONO32F;
+    EXPECT_EQ(converted.contains(value), !kept_by_cast);
+    EXPECT_EQ(reformatted.contains(value), !kept_by_cast && !single_channel);
+  }
+}
+
+// ConvertTo's per-frame encoding stays within what its output declares for each element type.
+// REQ: VISION-019
+TEST(VisionImageMetadata, CastEncodingsStayWithinTheDeclaredConversion) {
+  const auto converted = declared_encoding_changes(ImageFieldChange::kConvert);
+  struct Family {
+    std::int64_t channels;
+    std::array<schema::ImageEncoding, 3> encodings;  // U8, U16, F32.
+  };
+  const auto families = std::to_array<Family>({
+      {1,
+       {schema::ImageEncoding_MONO8, schema::ImageEncoding_MONO16, schema::ImageEncoding_MONO32F}},
+      {3, {schema::ImageEncoding_RGB8, schema::ImageEncoding_RGB16, schema::ImageEncoding_RGB32F}},
+      {4,
+       {schema::ImageEncoding_RGBA8, schema::ImageEncoding_RGBA16, schema::ImageEncoding_RGBA32F}},
+      {3, {schema::ImageEncoding_BGR8, schema::ImageEncoding_BGR16, schema::ImageEncoding_BGR32F}},
+      {4,
+       {schema::ImageEncoding_BGRA8, schema::ImageEncoding_BGRA16, schema::ImageEncoding_BGRA32F}},
+  });
+  constexpr std::array<DLDataType, 3> sources{
+      {{kDLUInt, 8, 1}, {kDLUInt, 16, 1}, {kDLFloat, 32, 1}}};
+  // Every element type ConvertToOp's output_type selects.
+  constexpr std::array<DLDataType, 7> destinations{{{kDLUInt, 8, 1},
+                                                    {kDLInt, 8, 1},
+                                                    {kDLUInt, 16, 1},
+                                                    {kDLInt, 16, 1},
+                                                    {kDLInt, 32, 1},
+                                                    {kDLFloat, 32, 1},
+                                                    {kDLFloat, 64, 1}}};
+  for (const auto& family : families) {
+    for (std::size_t source = 0; source < sources.size(); ++source) {
+      const auto declared = converted.find(family.encodings[source]);
+      ASSERT_NE(declared, converted.end()) << family.encodings[source];
+      for (const auto& destination : destinations) {
+        SCOPED_TRACE(::testing::Message()
+                     << schema::EnumNameImageEncoding(family.encodings[source]) << " to code "
+                     << int{destination.code} << " bits " << int{destination.bits});
+        auto image = rgb_image();
+        image.encoding = family.encodings[source];
+        image.significant_bits = 0;
+        const auto input = scalar_image_view(family.channels, sources[source]);
+        ASSERT_TRUE(
+            update_image_metadata(image, input, scalar_image_view(family.channels, destination)));
+        EXPECT_NE(std::ranges::find(declared->second, image.encoding), declared->second.end())
+            << schema::EnumNameImageEncoding(image.encoding);
+      }
+    }
+  }
+}
+
+// Geometry-only metadata changes must stay inside the output's encoding promise for every
+// encoding the scalar-pixel path can emit, including Bayer phase and no-op geometry cases.
+// REQ: VISION-019
+TEST(VisionImageMetadata, GeometryEncodingsStayWithinTheDeclaredMaps) {
+  using enum ImageGeometryChange;
+  const auto unsupported =
+      std::to_array<schema::ImageEncoding>({schema::ImageEncoding_YUYV,
+                                            schema::ImageEncoding_UYVY,
+                                            schema::ImageEncoding_NV12,
+                                            schema::ImageEncoding_I420,
+                                            schema::ImageEncoding_P010,
+                                            schema::ImageEncoding_RGBA1010102});
+  constexpr std::array dtypes{dtype::kUInt8, dtype::kUInt16, dtype::kUInt32, dtype::kFloat32};
+  for (int value = schema::ImageEncoding_MIN; value <= schema::ImageEncoding_MAX; ++value) {
+    const auto encoding = static_cast<schema::ImageEncoding>(value);
+    SCOPED_TRACE(schema::EnumNameImageEncoding(encoding));
+    // Find a valid scalar view using the production validator. Packed/chroma encodings have
+    // no scalar view and are rejected before any of these operators can emit them.
+    std::optional<std::pair<schema::ImageT, ImageTensorView>> source;
+    for (const auto dtype : dtypes) {
+      for (const auto channels : {1, 3, 4}) {
+        for (const auto layout : {ImageTensorLayout::kInterleaved, ImageTensorLayout::kPlanar}) {
+          auto image = rgb_image();
+          image.encoding = encoding;
+          const auto view = scalar_image_view(channels, dtype, layout);
+          if (update_image_metadata(image, view, view)) {
+            source.emplace(std::move(image), view);
+            break;
+          }
+        }
+        if (source)
+          break;
+      }
+      if (source)
+        break;
+    }
+    if (!source) {
+      EXPECT_NE(std::ranges::find(unsupported, encoding), unsupported.end());
+      continue;
+    }
+    for (const auto geometry : {kResize, kPad, kWarp, kCrop}) {
+      SCOPED_TRACE(static_cast<int>(geometry));
+      const auto change = geometry == kCrop   ? ImageFieldChange::kCrop
+                          : geometry == kWarp ? ImageFieldChange::kWarp
+                                              : ImageFieldChange::kResize;
+      const auto mappings = declared_encoding_changes(change);
+      const auto declared = mappings.find(encoding);
+      const std::vector admitted =
+          declared == mappings.end() ? std::vector{encoding} : declared->second;
+      for (const bool resized : {false, true}) {
+        for (const auto x : {0, 1}) {
+          for (const auto y : {0, 1}) {
+            auto image = source->first;
+            auto output = source->second;
+            if (resized) {
+              output.width = 2;
+              output.height = 1;
+              const auto bytes = output.dtype.bits / 8;
+              if (output.image_layout == ImageTensorLayout::kPlanar) {
+                output.shape = {output.channels, 1, 2, 0};
+                output.byte_strides = {2 * bytes, 2 * bytes, bytes, 0};
+              } else {
+                output.shape = {1, 2, output.channels, 0};
+                output.byte_strides = {
+                    2 * output.channels * bytes, output.channels * bytes, bytes, 0};
+              }
+            }
+            ASSERT_TRUE(update_image_metadata(
+                image, source->second, output, {.geometry = geometry, .x = x, .y = y}));
+            EXPECT_NE(std::ranges::find(admitted, image.encoding), admitted.end())
+                << schema::EnumNameImageEncoding(image.encoding);
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace holoscan::vision::detail

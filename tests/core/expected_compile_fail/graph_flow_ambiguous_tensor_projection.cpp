@@ -43,6 +43,8 @@ struct DescriptorTensorSchemaNativeTraits<AmbiguousProjectionSchema> {
 }  // namespace holoscan
 
 // REQ: GRAPH-045
+// REQ: GRAPH-048
+// REQ: GRAPH-051
 int main() {
   holoscan::Graph graph;
   holoscan::Output<holoscan::AmbiguousProjectionSchema> output{"output"};

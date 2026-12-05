@@ -20,8 +20,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -188,12 +192,17 @@ struct FrameStats {
   std::atomic<std::size_t> metadata_mismatches{0};  ///< ImageT wire fields off the contract
   std::atomic<std::size_t> shape_mismatches{0};     ///< data Tensor dtype/shape/residency
   std::atomic<std::size_t> pixel_mismatches{0};
+  /// kLutHalvesOrClear: clear frames after the layer was drawn, and drawn frames after a gap.
+  std::atomic<std::size_t> layer_gaps{0};
+  std::atomic<std::size_t> layer_recoveries{0};
 
   void reset() {
     frames = 0;
     metadata_mismatches = 0;
     shape_mismatches = 0;
     pixel_mismatches = 0;
+    layer_gaps = 0;
+    layer_recoveries = 0;
   }
 };
 
@@ -202,7 +211,24 @@ struct FrameStats {
 FrameStats g_stats;
 
 /// What a checker expects in every frame.
-enum class Expectation : std::uint8_t { kClearColor, kGradient };
+enum class Expectation : std::uint8_t {
+  kClearColor,
+  kGradient,
+  kHalfRedOutline,
+  kLutHalves,
+  kAllClear,  ///< every pixel is the clear color
+  /// Each frame shows either the kLutHalves colors or the clear color; counts gaps and
+  /// recoveries in \ref FrameStats.
+  kLutHalvesOrClear,
+};
+
+/// Rectangle drawn by \ref RectangleSource, in normalized framebuffer coordinates.
+constexpr std::array<float, 4> kOutlineRect{0.25F, 0.25F, 0.75F, 0.75F};
+/// Opaque red at layer opacity 0.5 over the opaque black clear.
+constexpr std::array<std::uint8_t, 4> kHalfRedRgba{128, 0, 0, 255};
+/// LUT palette entries 1 (green) and 2 (blue) at layer opacity 0.5 over the opaque black clear.
+constexpr std::array<std::uint8_t, 4> kHalfGreenRgba{0, 128, 0, 255};
+constexpr std::array<std::uint8_t, 4> kHalfBlueRgba{0, 0, 128, 255};
 
 /// Sink operator for the captured frames: validates the ImageT's wire fields against the sink
 /// format's contract, the data Tensor's dtype/shape/residency, and, once the first non-clear
@@ -275,6 +301,71 @@ class FrameChecker final : public holoscan::Operator<> {
           ++mismatches;
         }
       }
+    } else if (expectation_ == Expectation::kLutHalvesOrClear) {
+      const std::size_t row = kHeight / 2;
+      const std::uint8_t* left = &host[(row * kWidth + kWidth / 4) * kBytesPerPixel];
+      const std::uint8_t* right = &host[(row * kWidth + 3 * kWidth / 4) * kBytesPerPixel];
+      const auto near = [](const std::uint8_t* pixel, const std::array<std::uint8_t, 4>& want) {
+        for (std::size_t c = 0; c < kBytesPerPixel; ++c) {
+          if (pixel[c] + 3 < want[c] || pixel[c] > want[c] + 3) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const bool clear = matches(left, kClearRgba) && matches(right, kClearRgba);
+      const bool halves = near(left, kHalfGreenRgba) && near(right, kHalfBlueRgba);
+      if (!clear && !halves) {
+        ++mismatches;
+      } else if (clear && seen_layer_ && !in_gap_) {
+        in_gap_ = true;
+        g_stats.layer_gaps.fetch_add(1, std::memory_order_relaxed);
+      } else if (halves) {
+        if (in_gap_) {
+          g_stats.layer_recoveries.fetch_add(1, std::memory_order_relaxed);
+        }
+        in_gap_ = false;
+        seen_layer_ = true;
+      }
+    } else if (expectation_ == Expectation::kLutHalves) {
+      // MaskSource fills the left half with index 1 and the right half with index 2.
+      const std::size_t row = kHeight / 2;
+      const std::uint8_t* left = &host[(row * kWidth + kWidth / 4) * kBytesPerPixel];
+      const std::uint8_t* right = &host[(row * kWidth + 3 * kWidth / 4) * kBytesPerPixel];
+      if (matches(left, kClearRgba) && !seen_layer_) {
+        return {};
+      }
+      seen_layer_ = true;
+      for (const auto& [pixel, want] :
+           {std::pair{left, kHalfGreenRgba}, std::pair{right, kHalfBlueRgba}}) {
+        for (std::size_t c = 0; c < kBytesPerPixel; ++c) {
+          if (pixel[c] + 3 < want[c] || pixel[c] > want[c] + 3) {
+            ++mismatches;
+          }
+        }
+      }
+    } else if (expectation_ == Expectation::kAllClear) {
+      for (std::size_t pixel = 0; pixel < static_cast<std::size_t>(kWidth) * kHeight; ++pixel) {
+        if (!matches(&host[pixel * kBytesPerPixel], kClearRgba)) {
+          ++mismatches;
+          break;
+        }
+      }
+    } else if (expectation_ == Expectation::kHalfRedOutline) {
+      // Probe the middle of the rectangle's top edge. A frame rendered before the first
+      // geometry sample arrived shows only the clear colour there.
+      const auto x = static_cast<std::size_t>(kWidth / 2);
+      const auto y = static_cast<std::size_t>(kOutlineRect[1] * static_cast<float>(kHeight));
+      const std::uint8_t* pixel = &host[(y * kWidth + x) * kBytesPerPixel];
+      if (matches(pixel, kClearRgba) && !seen_layer_) {
+        return {};
+      }
+      seen_layer_ = true;
+      for (std::size_t c = 0; c < kBytesPerPixel; ++c) {
+        if (pixel[c] + 3 < kHalfRedRgba[c] || pixel[c] > kHalfRedRgba[c] + 3) {
+          ++mismatches;
+        }
+      }
     } else {
       // The gradient is black at (0, 0) like the clear colour; probe the centre pixel instead
       // to tell "the layer has not reached the operator yet" from a real mismatch.
@@ -311,6 +402,7 @@ class FrameChecker final : public holoscan::Operator<> {
   Expectation expectation_;
   viz::ImageFormat format_;
   bool seen_layer_ = false;
+  bool in_gap_ = false;
 };
 
 /// Consumer for the shared-stream recycling test: takes a blocking host copy of each frame as
@@ -533,6 +625,241 @@ class GradientSource final : public holoscan::Operator<> {
   std::size_t frame_index_ = 0;
 };
 
+/// Clock-driven source of one rectangle, `{4}` float32 on the host, for a geometry layer.
+class RectangleSource final : public holoscan::Operator<> {
+ public:
+  /// Emit at most \p limit rectangles, then stop emitting. With \p complete_at_limit the source
+  /// completes after \p limit compute calls (complete_after) instead of staying live.
+  explicit RectangleSource(std::uint64_t limit = std::numeric_limits<std::uint64_t>::max(),
+                           bool complete_at_limit = false)
+      : limit_(limit), complete_at_limit_(complete_at_limit) {}
+
+  void setup(holoscan::OperatorSpec& spec) override {
+    spec.output(rects, "rects")
+        .produces_tensor(holoscan::TensorOutputSpec{
+            .representation = {.memory_kind = holoscan::MemoryKind::kHost,
+                               .dtype = DLDataType{kDLFloat, 32U, 1U},
+                               .rank = 1U},
+            .bounds = holoscan::tensor_bounds(sizeof(kOutlineRect)),
+            .storage = holoscan::TensorOutputStorage::kRuntimePool,
+        });
+  }
+
+  [[nodiscard]] holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnClock{.period = 8ms});
+    if (complete_at_limit_) {
+      result.complete_after(holoscan::ComputeCalls{.limit = limit_});
+    }
+    return result;
+  }
+
+  [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
+      holoscan::ExecutionContext& context) override {
+    if (emitted_ >= limit_) {
+      return {};
+    }
+    ++emitted_;
+    const std::array<std::int64_t, 1> shape{static_cast<std::int64_t>(kOutlineRect.size())};
+    auto loan = rects.allocate_tensor(
+        holoscan::TensorLoanRequest{.shape = shape, .dtype = DLDataType{kDLFloat, 32U, 1U}});
+    if (!loan) {
+      return holoscan::make_unexpected(std::move(loan).error());
+    }
+    auto committed = loan->write_host_and_commit([](const holoscan::TensorOutputWriteGuard& writer)
+                                                     -> holoscan::expected<void, holoscan::Error> {
+      auto* dst = writer.data_as<float>();
+      if (dst == nullptr || writer.byte_size() < sizeof(kOutlineRect)) {
+        return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kInvalidArgument});
+      }
+      std::copy(kOutlineRect.begin(), kOutlineRect.end(), dst);
+      return {};
+    });
+    if (!committed) {
+      return holoscan::make_unexpected(std::move(committed).error());
+    }
+    return rects.emit(std::move(*loan),
+                      holoscan::EmitOptions{.capture_time = context.activation_time()});
+  }
+
+  holoscan::Output<holoscan::Tensor> rects;
+
+ private:
+  std::uint64_t limit_;
+  bool complete_at_limit_;
+  std::uint64_t emitted_ = 0;
+};
+
+/// What a \ref MaskSource emits besides its masks.
+enum class MaskMode : std::uint8_t {
+  /// Masks only.
+  kPlain,
+  /// A color table before each mask. The indices of the two halves and the table entries 1 and
+  /// 2 are exchanged on every other frame, so a frame shows a green left half and a blue right
+  /// half only when the operator colors each mask with the table that was emitted with it.
+  kTables,
+  /// A valid table before the first mask, then tables that exchange entries 1 and 2 but have a
+  /// component outside [0, 1]. The masks never exchange their indices, so a frame keeps its
+  /// green and blue halves only when the operator ignores every later table.
+  kRejectedTables,
+  /// Masks only, but every other mask is `{H / 2, 2 W}`: wider than the layer's declared
+  /// maximum, so the operator rejects it and draws a frame without the layer.
+  kAlternatingOversizeMasks,
+  /// One color table and one mask whose rows are padded by MaskSource::kRowPadding elements,
+  /// then nothing: the source stays live but publishes no more samples, so every later frame
+  /// that shows the layer was redrawn from the operator's held copy.
+  kSinglePaddedMask,
+};
+
+/// Clock-driven source of a `uint16 {H, W}` index mask in CUDA device memory for a LUT layer:
+/// index 1 in the left half and index 2 in the right half. \p mode selects the color tables and
+/// rejected samples it also emits; see \ref MaskMode.
+class MaskSource final : public holoscan::Operator<> {
+ public:
+  /// Padding, in elements, after each row of a mask emitted with padded rows.
+  static constexpr std::int64_t kRowPadding = 16;
+
+  /// With \p frame_limit the source completes after that many compute calls (complete_after).
+  explicit MaskSource(MaskMode mode = MaskMode::kPlain,
+                      std::optional<std::uint64_t> frame_limit = std::nullopt)
+      : with_tables_(mode == MaskMode::kTables || mode == MaskMode::kRejectedTables ||
+                     mode == MaskMode::kSinglePaddedMask),
+        mode_(mode),
+        frame_limit_(frame_limit),
+        padded_rows_(mode == MaskMode::kSinglePaddedMask) {}
+
+  void setup(holoscan::OperatorSpec& spec) override {
+    if (with_tables_) {
+      spec.output(colors, "colors")
+          .produces_tensor(holoscan::TensorOutputSpec{
+              .representation = {.memory_kind = holoscan::MemoryKind::kHost,
+                                 .dtype = DLDataType{kDLFloat, 32U, 1U},
+                                 .rank = 2U},
+              .bounds = holoscan::tensor_bounds(kTableEntries * 4U * sizeof(float)),
+              .storage = holoscan::TensorOutputStorage::kRuntimePool,
+          });
+    }
+    spec.output(mask, "mask")
+        .produces_tensor(holoscan::TensorOutputSpec{
+            .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice,
+                               .dtype = DLDataType{kDLUInt, 16U, 1U},
+                               .rank = 2U},
+            .bounds = holoscan::tensor_bounds(static_cast<std::uint64_t>(kWidth + kRowPadding) *
+                                              kHeight * 2U),
+            .storage = holoscan::TensorOutputStorage::kRuntimePool,
+        });
+  }
+
+  [[nodiscard]] holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnClock{.period = 8ms});
+    if (frame_limit_) {
+      result.complete_after(holoscan::ComputeCalls{.limit = *frame_limit_});
+    }
+    return result;
+  }
+
+  [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
+      holoscan::ExecutionContext& context) override {
+    const std::uint64_t frame = frame_++;
+    if (mode_ == MaskMode::kSinglePaddedMask && frame != 0U) {
+      return {};
+    }
+    const bool odd = (frame % 2U) == 1U;
+    // kRejectedTables exchanges only the table entries, and only in the rejected tables.
+    const bool exchanged_table =
+        (mode_ == MaskMode::kTables && odd) || (mode_ == MaskMode::kRejectedTables && frame > 0U);
+    const bool exchanged = mode_ == MaskMode::kTables && odd;
+    const bool invalid_table = mode_ == MaskMode::kRejectedTables && frame > 0U;
+    const std::uint16_t left_index = exchanged ? 2U : 1U;
+    const std::uint16_t right_index = exchanged ? 1U : 2U;
+    if (with_tables_) {
+      const std::array<std::int64_t, 2> table_shape{kTableEntries, 4};
+      auto table = colors.allocate_tensor(holoscan::TensorLoanRequest{
+          .shape = table_shape, .dtype = DLDataType{kDLFloat, 32U, 1U}});
+      if (!table) {
+        return holoscan::make_unexpected(std::move(table).error());
+      }
+      auto committed = table->write_host_and_commit(
+          [exchanged_table, invalid_table](const holoscan::TensorOutputWriteGuard& writer)
+              -> holoscan::expected<void, holoscan::Error> {
+            constexpr std::array<float, 4> kGreen{0.0F, 1.0F, 0.0F, 1.0F};
+            constexpr std::array<float, 4> kBlue{0.0F, 0.0F, 1.0F, 1.0F};
+            std::array<float, kTableEntries * 4U> values{};  // entry 0 is transparent
+            std::ranges::copy(exchanged_table ? kBlue : kGreen, values.begin() + 4);
+            std::ranges::copy(exchanged_table ? kGreen : kBlue, values.begin() + 8);
+            if (invalid_table) {
+              values[3] = 2.0F;  // entry 0 alpha outside [0, 1]
+            }
+            if (writer.data() == nullptr || writer.byte_size() < sizeof(values)) {
+              return holoscan::make_unexpected(
+                  holoscan::Error{holoscan::ErrorCode::kInvalidArgument});
+            }
+            std::memcpy(writer.data(), values.data(), sizeof(values));
+            return {};
+          });
+      if (!committed) {
+        return holoscan::make_unexpected(std::move(committed).error());
+      }
+      if (auto emitted = colors.emit(
+              std::move(*table), holoscan::EmitOptions{.capture_time = context.activation_time()});
+          !emitted) {
+        return emitted;
+      }
+    }
+    const bool oversize = mode_ == MaskMode::kAlternatingOversizeMasks && odd;
+    const std::array<std::int64_t, 2> shape =
+        oversize ? std::array<std::int64_t, 2>{kHeight / 2, kWidth * 2}
+                 : std::array<std::int64_t, 2>{kHeight, kWidth};
+    const std::size_t pitch =
+        static_cast<std::size_t>(kWidth + (padded_rows_ ? kRowPadding : 0)) * 2U;
+    const std::array<std::int64_t, 2> padded_strides{static_cast<std::int64_t>(pitch), 2};
+    auto loan = mask.allocate_tensor(holoscan::TensorLoanRequest{
+        .shape = shape,
+        .dtype = DLDataType{kDLUInt, 16U, 1U},
+        .byte_strides =
+            padded_rows_ && !oversize
+                ? holoscan::TensorByteStridesView{holoscan::TensorByteStridesSpan{padded_strides}}
+                : holoscan::TensorByteStridesView{std::nullopt}});
+    if (!loan) {
+      return holoscan::make_unexpected(std::move(loan).error());
+    }
+    {
+      auto writer = loan->write(context.cuda_stream());
+      if (!writer) {
+        return holoscan::make_unexpected(std::move(writer).error());
+      }
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+      const auto dst = static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(writer->data()));
+      const CUstream stream = context.cuda_stream().get();
+      const CUdeviceptr right_half = dst + static_cast<CUdeviceptr>(kWidth / 2) * 2U;
+      if (cuMemsetD2D16Async(dst, pitch, left_index, kWidth / 2, kHeight, stream) != CUDA_SUCCESS ||
+          cuMemsetD2D16Async(right_half, pitch, right_index, kWidth / 2, kHeight, stream) !=
+              CUDA_SUCCESS) {
+        return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
+      }
+      auto committed = std::move(*writer).commit();
+      if (!committed) {
+        return holoscan::make_unexpected(std::move(committed).error());
+      }
+    }
+    return mask.emit(std::move(*loan),
+                     holoscan::EmitOptions{.capture_time = context.activation_time()});
+  }
+
+  holoscan::Output<holoscan::Tensor> mask;
+  /// Color table of each mask; bound only with \p with_tables.
+  holoscan::Output<holoscan::Tensor> colors;
+
+ private:
+  static constexpr std::size_t kTableEntries = 3;
+  bool with_tables_;
+  MaskMode mode_;
+  std::optional<std::uint64_t> frame_limit_;
+  bool padded_rows_;
+  std::uint64_t frame_ = 0;
+};
+
 viz::CudaSinkDesc cuda_sink(viz::ImageFormat format = viz::ImageFormat::kR8G8B8A8Unorm) {
   return viz::CudaSinkDesc{.width = kWidth, .height = kHeight, .format = format};
 }
@@ -580,8 +907,11 @@ TEST_P(HolovizOpCudaSinkFormat, PublishesClearColorFramesOnTheOutputPort) {
   const SinkCase& c = GetParam();
 
   holoscan::Graph graph{"holoviz-cuda-sink"};
-  const auto viz_op = graph.op<viz::HolovizOp>(
-      "holoviz", viz::LayerStack{}, cuda_sink(c.format), viz::ClockTrigger{.period = 4ms});
+  const auto viz_op =
+      graph.op<viz::HolovizOp>("holoviz",
+                               viz::LayerStack{},
+                               cuda_sink(c.format),
+                               viz::HolovizOpOptions{.trigger = viz::ClockTrigger{.period = 4ms}});
   const auto checker = graph.op<FrameChecker>("checker", Expectation::kClearColor, c.format);
   graph.add_flow(viz_op->output(), checker->frames, kMailbox);
   graph.partition("render").add(viz_op);
@@ -613,11 +943,11 @@ TEST_P(HolovizOpCudaSinkGradient, PreservesLayerPixels) {
 
   holoscan::Graph graph{"holoviz-cuda-sink-gradient"};
   const auto source = graph.op<GradientSource>("gradient");
-  const auto viz_op = graph.op<viz::HolovizOp>("holoviz",
-                                               rgba_layer("gradient"),
-                                               cuda_sink(format),
-                                               viz::LayerTrigger{},
-                                               std::chrono::nanoseconds{500ms});
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      rgba_layer("gradient"),
+      cuda_sink(format),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{}, .max_input_age = 500ms});
   const auto checker = graph.op<FrameChecker>("checker", Expectation::kGradient, format);
   graph.add_flow(source->frame, viz_op->image_layer_input(0), kMailbox);
   graph.add_flow(viz_op->output(), checker->frames, kMailbox);
@@ -637,6 +967,243 @@ INSTANTIATE_TEST_SUITE_P(Formats, HolovizOpCudaSinkGradient,
                                                                                  : "Rgba8";
                          });
 
+// The geometry layer's declared color and opacity reach the rendered pixels: an opaque red outline
+// at layer opacity 0.5 composes to half red over the black clear.
+TEST(HolovizOpCudaSink, GeometryLayerColorAndOpacityReachThePixels) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  stack.add_geometry_layer("overlay",
+                           viz::GeometryLayerDesc{
+                               .topologies = {viz::GeometryTopology::kRectangleList},
+                               .max_primitives = 1,
+                               .default_line_width = 4.0F,
+                               .color = {1.0F, 0.0F, 0.0F, 1.0F},
+                               .opacity = 0.5F,
+                           });
+
+  holoscan::Graph graph{"holoviz-cuda-sink-geometry-color"};
+  const auto source = graph.op<RectangleSource>("rects");
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{}, .max_input_age = 500ms});
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kHalfRedOutline);
+  graph.add_flow(source->rects, viz_op->tensor_layer_input(0), kMailbox);
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  run_and_check(graph, std::move(options));
+}
+
+// A LUT layer colorizes a device uint16 index mask through its declared palette at its declared
+// opacity: index 1 (green) and index 2 (blue) at opacity 0.5 compose to half green and half blue
+// over the black clear.
+TEST(HolovizOpCudaSink, LutLayerColorizesADeviceIndexMask) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle lut =
+      stack.add_lut_layer("mask",
+                          viz::LUTLayerDesc{
+                              .max_width = kWidth,
+                              .max_height = kHeight,
+                              .color_lut = {{0.0F, 0.0F, 0.0F, 0.0F},
+                                            {0.0F, 1.0F, 0.0F, 1.0F},
+                                            {0.0F, 0.0F, 1.0F, 1.0F}},
+                              .opacity = 0.5F,
+                          });
+
+  holoscan::Graph graph{"holoviz-cuda-sink-lut"};
+  const auto source = graph.op<MaskSource>("masks");
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{lut}, .max_input_age = 500ms});
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kLutHalves);
+  graph.add_flow(source->mask, viz_op->tensor_layer_input(lut), kMailbox);
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  run_and_check(graph, std::move(options));
+}
+
+// A LUT layer that declares only a capacity takes its color table from the graph. The source
+// changes the table and the mask together on every frame, so the halves keep their colors only
+// when each mask is drawn with the table that was emitted with it. The table has fewer entries
+// than the capacity.
+TEST(HolovizOpCudaSink, LutLayerTakesAColorTablePerFrame) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle lut = stack.add_lut_layer("mask",
+                                                         viz::LUTLayerDesc{
+                                                             .lut_size = 16,
+                                                             .max_width = kWidth,
+                                                             .max_height = kHeight,
+                                                             .color_lut_input = true,
+                                                             .opacity = 0.5F,
+                                                         });
+
+  holoscan::Graph graph{"holoviz-cuda-sink-lut-per-frame"};
+  const auto source = graph.op<MaskSource>("masks", MaskMode::kTables);
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{lut}, .max_input_age = 500ms});
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kLutHalves);
+  graph.add_flow(source->colors, viz_op->color_lut_input(lut));
+  graph.add_flow(source->mask, viz_op->tensor_layer_input(lut));
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  run_and_check(graph, std::move(options));
+}
+
+// A table with a component outside [0, 1] is ignored and the previous table stays in use. Every
+// table after the first is invalid and would exchange the colors of the halves if it were used.
+TEST(HolovizOpCudaSink, LutLayerKeepsItsTableWhenALaterTableIsRejected) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle lut = stack.add_lut_layer("mask",
+                                                         viz::LUTLayerDesc{
+                                                             .lut_size = 16,
+                                                             .max_width = kWidth,
+                                                             .max_height = kHeight,
+                                                             .color_lut_input = true,
+                                                             .opacity = 0.5F,
+                                                         });
+
+  holoscan::Graph graph{"holoviz-cuda-sink-lut-rejected-table"};
+  const auto source = graph.op<MaskSource>("masks", MaskMode::kRejectedTables);
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{lut}, .max_input_age = 500ms});
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kLutHalves);
+  graph.add_flow(source->colors, viz_op->color_lut_input(lut));
+  graph.add_flow(source->mask, viz_op->tensor_layer_input(lut));
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  run_and_check(graph, std::move(options));
+}
+
+// A rejected mask drops the layer for that frame only: the next valid mask draws again.
+TEST(HolovizOpCudaSink, LutLayerDrawsAgainAfterARejectedMask) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle lut =
+      stack.add_lut_layer("mask",
+                          viz::LUTLayerDesc{
+                              .max_width = kWidth,
+                              .max_height = kHeight,
+                              .color_lut = {{0.0F, 0.0F, 0.0F, 0.0F},
+                                            {0.0F, 1.0F, 0.0F, 1.0F},
+                                            {0.0F, 0.0F, 1.0F, 1.0F}},
+                              .opacity = 0.5F,
+                          });
+
+  holoscan::Graph graph{"holoviz-cuda-sink-lut-rejected-mask"};
+  const auto source = graph.op<MaskSource>("masks", MaskMode::kAlternatingOversizeMasks);
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{lut}, .max_input_age = 500ms});
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kLutHalvesOrClear);
+  graph.add_flow(source->mask, viz_op->tensor_layer_input(lut));
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  run_and_check(graph, std::move(options));
+  EXPECT_GE(g_stats.layer_gaps.load(), 1U);
+  EXPECT_GE(g_stats.layer_recoveries.load(), 1U);
+}
+
+// The HSDK 5.0 declaration of a LUT layer, a size and no table: the layer consumes its masks
+// and draws nothing, as it did in 5.0.
+TEST(HolovizOpCudaSink, LutLayerWithoutATableDrawsNothing) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  stack.add_lut_layer(
+      "mask", viz::LUTLayerDesc{.lut_size = 256, .max_width = kWidth, .max_height = kHeight});
+
+  holoscan::Graph graph{"holoviz-cuda-sink-lut-v50"};
+  const auto source = graph.op<MaskSource>("masks");
+  // The 5.0 constructor, deprecated in 5.1, on purpose.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz", std::move(stack), cuda_sink(), viz::LayerTrigger{0}, 500ms);
+#pragma GCC diagnostic pop
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kAllClear);
+  graph.add_flow(source->mask, viz_op->tensor_layer_input(0), kMailbox);
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  run_and_check(graph, std::move(options));
+}
+
 // Two chained HolovizOps: the first captures the gradient, the second consumes that ImageT's
 // CUDA tensor as its own image layer (the direct device-pointer path, no copy; the wire RGBA8
 // encoding matches the layer's declared format) and captures it again. The
@@ -650,16 +1217,16 @@ TEST(HolovizOpCudaSink, ChainsIntoASecondHolovizOp) {
 
   holoscan::Graph graph{"holoviz-cuda-sink-chain"};
   const auto source = graph.op<GradientSource>("gradient");
-  const auto first = graph.op<viz::HolovizOp>("first",
-                                              rgba_layer("gradient"),
-                                              cuda_sink(),
-                                              viz::LayerTrigger{},
-                                              std::chrono::nanoseconds{500ms});
-  const auto second = graph.op<viz::HolovizOp>("second",
-                                               rgba_layer("captured"),
-                                               cuda_sink(),
-                                               viz::LayerTrigger{},
-                                               std::chrono::nanoseconds{500ms});
+  const auto first = graph.op<viz::HolovizOp>(
+      "first",
+      rgba_layer("gradient"),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{}, .max_input_age = 500ms});
+  const auto second = graph.op<viz::HolovizOp>(
+      "second",
+      rgba_layer("captured"),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{}, .max_input_age = 500ms});
   const auto checker = graph.op<FrameChecker>("checker", Expectation::kGradient);
   graph.add_flow(source->frame, first->image_layer_input(0), kMailbox);
   graph.add_flow(first->output(), second->image_layer_input(0), kMailbox);
@@ -690,11 +1257,11 @@ TEST(HolovizOpCudaSink, SharedStreamConsumerReadsItsOwnFrame) {
 
   holoscan::Graph graph{"holoviz-cuda-sink-shared-stream"};
   const auto source = graph.op<GradientSource>("gradient", /*animate=*/true);
-  const auto viz_op = graph.op<viz::HolovizOp>("holoviz",
-                                               rgba_layer("gradient"),
-                                               cuda_sink(),
-                                               viz::LayerTrigger{},
-                                               std::chrono::nanoseconds{500ms});
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      rgba_layer("gradient"),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{}, .max_input_age = 500ms});
   const auto checker = graph.op<DelayedReadChecker>("checker");
   graph.add_flow(source->frame, viz_op->image_layer_input(0), kMailbox);
   graph.add_flow(viz_op->output(), checker->frames, kMailbox);
@@ -715,6 +1282,354 @@ TEST(HolovizOpCudaSink, SharedStreamConsumerReadsItsOwnFrame) {
   EXPECT_GE(g_stats.frames.load(), 12U);
   EXPECT_EQ(g_stats.shape_mismatches.load(), 0U);
   EXPECT_EQ(g_stats.pixel_mismatches.load(), 0U);
+}
+
+// ---- Side tensor layers: hold between samples ---------------------------------------------
+
+// A geometry layer whose producer is slower than the trigger stays on every frame: the operator
+// redraws its last sample until max_input_age, instead of drawing it only on the activation that
+// selected it. kHalfRedOutline counts a frame without the outline, after the first one with it, as
+// a mismatch.
+TEST(HolovizOpCudaSink, SlowerGeometryLayerIsDrawnOnEveryFrame) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle overlay =
+      stack.add_geometry_layer("overlay",
+                               viz::GeometryLayerDesc{
+                                   .topologies = {viz::GeometryTopology::kRectangleList},
+                                   .max_primitives = 1,
+                                   .default_line_width = 4.0F,
+                                   .color = {1.0F, 0.0F, 0.0F, 1.0F},
+                                   .opacity = 0.5F,
+                               });
+
+  holoscan::Graph graph{"holoviz-cuda-sink-geometry-hold"};
+  const auto source = graph.op<RectangleSource>("rects");  // one sample every 8 ms
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::ClockTrigger{.period = 1ms}, .max_input_age = 500ms});
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kHalfRedOutline);
+  graph.add_flow(source->rects, viz_op->tensor_layer_input(overlay));
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  run_and_check(graph, std::move(options));
+}
+
+// A LUT side layer under a faster trigger draws each mask with the table its producer emitted
+// with it. MaskSource exchanges both the mask halves and the table entries on every other
+// frame, so a mask drawn with its neighbor's table shows exchanged colors, and a frame without
+// the layer shows the clear color; kLutHalves counts both as mismatches.
+TEST(HolovizOpCudaSink, LutSideLayerDrawsEachMaskWithItsTable) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle lut = stack.add_lut_layer("mask",
+                                                         viz::LUTLayerDesc{
+                                                             .lut_size = 16,
+                                                             .max_width = kWidth,
+                                                             .max_height = kHeight,
+                                                             .color_lut_input = true,
+                                                             .opacity = 0.5F,
+                                                         });
+
+  holoscan::Graph graph{"holoviz-cuda-sink-lut-side-layer"};
+  const auto source = graph.op<MaskSource>("masks", MaskMode::kTables);
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::ClockTrigger{.period = 2ms}, .max_input_age = 500ms});
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kLutHalves);
+  graph.add_flow(source->colors, viz_op->color_lut_input(lut));
+  graph.add_flow(source->mask, viz_op->tensor_layer_input(lut));
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  run_and_check(graph, std::move(options));
+}
+
+// A LUT side layer whose mask rows are padded is redrawn like a packed one. The layer admits a
+// row pitch larger than the row, and its redraw copy must keep that sample. The source publishes
+// one mask and then stays silent, so the checker's frames after the first are all redraws from
+// the held copy; kLutHalves counts a frame without the layer as a mismatch. max_input_age
+// matches the run timeout, so expiry cannot end the redraws first.
+TEST(HolovizOpCudaSink, LutSideLayerRedrawsAPaddedMask) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_stats.reset();
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle lut = stack.add_lut_layer("mask",
+                                                         viz::LUTLayerDesc{
+                                                             .lut_size = 16,
+                                                             .max_width = kWidth,
+                                                             .max_height = kHeight,
+                                                             .color_lut_input = true,
+                                                             .opacity = 0.5F,
+                                                         });
+
+  holoscan::Graph graph{"holoviz-cuda-sink-lut-padded-side-layer"};
+  const auto source = graph.op<MaskSource>("masks", MaskMode::kSinglePaddedMask);
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::ClockTrigger{.period = 2ms}, .max_input_age = 15s});
+  const auto checker = graph.op<FrameChecker>("checker", Expectation::kLutHalves);
+  graph.add_flow(source->colors, viz_op->color_lut_input(lut));
+  graph.add_flow(source->mask, viz_op->tensor_layer_input(lut));
+  graph.add_flow(viz_op->output(), checker->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  run_and_check(graph, std::move(options));
+}
+
+/// Frames with and without the outline that \ref RectangleSource draws, and frames that show the
+/// \ref MaskSource LUT halves outside it.
+struct OutlineCounts {
+  std::atomic<std::size_t> frames{0};
+  std::atomic<std::size_t> with_mask{0};
+  std::atomic<std::size_t> with_outline{0};
+  std::atomic<std::size_t> without_outline_after{0};  ///< after the first frame with it
+};
+OutlineCounts g_outline;
+
+/// Count frames with and without the red outline over any background, and stop after
+/// \p target frames.
+class OutlineCounter final : public holoscan::Operator<> {
+ public:
+  explicit OutlineCounter(std::uint64_t target) : target_(target) {}
+
+  void setup(holoscan::OperatorSpec& spec) override {
+    spec.input(frames, "frames").queue_depth(4U);
+  }
+
+  [[nodiscard]] holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnEach{frames});
+    return result;
+  }
+
+  [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
+      holoscan::ExecutionContext& context) override {
+    auto image = frames.receive_data();
+    if (!image || !image->data) {
+      return {};
+    }
+    std::vector<std::uint8_t> host(static_cast<std::size_t>(kWidth) * kHeight * kBytesPerPixel);
+    auto copied = image->data->copy_to_host(host.data(), host.size(), context.cuda_stream());
+    if (!copied) {
+      return holoscan::make_unexpected(std::move(copied).error());
+    }
+    const auto x = static_cast<std::size_t>(kWidth / 2);
+    const auto y = static_cast<std::size_t>(kOutlineRect[1] * static_cast<float>(kHeight));
+    // Probe the two LUT halves outside the outline: green on the left, blue on the right.
+    const std::size_t middle = static_cast<std::size_t>(kHeight / 2) * kWidth;
+    const std::uint8_t* left = &host[(middle + kWidth / 8) * kBytesPerPixel];
+    const std::uint8_t* right = &host[(middle + 7 * kWidth / 8) * kBytesPerPixel];
+    if (left[1] >= 100U && right[2] >= 100U) {
+      g_outline.with_mask.fetch_add(1, std::memory_order_relaxed);
+    }
+    // The outline is opaque red; the LUT colors below it have no red.
+    if (host[(y * kWidth + x) * kBytesPerPixel] >= 100U) {
+      g_outline.with_outline.fetch_add(1, std::memory_order_relaxed);
+    } else if (g_outline.with_outline.load(std::memory_order_relaxed) > 0U) {
+      g_outline.without_outline_after.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (g_outline.frames.fetch_add(1, std::memory_order_relaxed) + 1 >= target_) {
+      context.request_stop();
+    }
+    return {};
+  }
+
+  holoscan::Input<holoscan::schema::ImageT> frames;
+
+ private:
+  std::uint64_t target_;
+};
+
+// A side layer whose producer stops disappears after max_input_age, and the frames driven by the
+// trigger layer keep coming. The outline producer emits 10 samples, 8 ms apart, while the LUT
+// layer drives 120 frames at the same rate.
+TEST(HolovizOpCudaSink, StoppedSideProducerDoesNotStopTheDisplay) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_outline.frames = 0;
+  g_outline.with_mask = 0;
+  g_outline.with_outline = 0;
+  g_outline.without_outline_after = 0;
+  constexpr std::uint64_t kFrames = 120;
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle lut =
+      stack.add_lut_layer("mask",
+                          viz::LUTLayerDesc{
+                              .max_width = kWidth,
+                              .max_height = kHeight,
+                              .color_lut = {{0.0F, 0.0F, 0.0F, 0.0F},
+                                            {0.0F, 1.0F, 0.0F, 1.0F},
+                                            {0.0F, 0.0F, 1.0F, 1.0F}},
+                              .opacity = 0.5F,
+                          });
+  const viz::TensorLayerHandle overlay = stack.add_geometry_layer(
+      "overlay",
+      viz::GeometryLayerDesc{.topologies = {viz::GeometryTopology::kRectangleList},
+                             .max_primitives = 1,
+                             .default_line_width = 4.0F,
+                             .color = {1.0F, 0.0F, 0.0F, 1.0F}});
+
+  holoscan::Graph graph{"holoviz-cuda-sink-stopped-side-producer"};
+  const auto masks = graph.op<MaskSource>("masks");
+  const auto rects = graph.op<RectangleSource>("rects", std::uint64_t{10});
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{lut}, .max_input_age = 100ms});
+  const auto counter = graph.op<OutlineCounter>("counter", kFrames);
+  graph.add_flow(masks->mask, viz_op->tensor_layer_input(lut));
+  graph.add_flow(rects->rects, viz_op->tensor_layer_input(overlay));
+  graph.add_flow(viz_op->output(), counter->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  const holoscan::ExecutionPlan plan = holoscan::compile(graph, std::move(options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  holoscan::RunSession session = holoscan::run_async(plan);
+  run_until_done(session, 15s);
+  expect_clean_stop(session);
+  EXPECT_EQ(g_outline.frames.load(), kFrames);
+  // The outline shows while samples arrive and for up to max_input_age after the last one.
+  EXPECT_GE(g_outline.with_outline.load(), 5U);
+  EXPECT_GT(g_outline.without_outline_after.load(), 0U);
+}
+
+// ---- Finite sources complete naturally through tensor layers ---------------------------------
+
+/// Draw a LUT layer and a geometry layer whose sources both complete after kFrames samples,
+/// with \p lut_triggers choosing which layer drives the frames, and require natural completion.
+/// The side layer's redraw cache must not keep the producer's pool Tensor: one held past
+/// end-of-stream blocks the terminal drain, so the run would never complete.
+void expect_finite_tensor_layers_complete(bool lut_triggers) {
+  const int cuda_device = holoviz_cuda_device();
+  if (cuda_device < 0) {
+    GTEST_SKIP() << "[holoviz-skip] no CUDA device";
+  }
+  g_outline.frames = 0;
+  g_outline.with_mask = 0;
+  g_outline.with_outline = 0;
+  g_outline.without_outline_after = 0;
+  constexpr std::uint64_t kFrames = 30;
+
+  viz::LayerStack stack;
+  const viz::TensorLayerHandle lut =
+      stack.add_lut_layer("mask",
+                          viz::LUTLayerDesc{
+                              .max_width = kWidth,
+                              .max_height = kHeight,
+                              .color_lut = {{0.0F, 0.0F, 0.0F, 0.0F},
+                                            {0.0F, 1.0F, 0.0F, 1.0F},
+                                            {0.0F, 0.0F, 1.0F, 1.0F}},
+                              .opacity = 0.5F,
+                          });
+  const viz::TensorLayerHandle overlay = stack.add_geometry_layer(
+      "overlay",
+      viz::GeometryLayerDesc{.topologies = {viz::GeometryTopology::kRectangleList},
+                             .max_primitives = 1,
+                             .default_line_width = 4.0F,
+                             .color = {1.0F, 0.0F, 0.0F, 1.0F}});
+
+  holoscan::Graph graph{lut_triggers ? "holoviz-cuda-sink-finite-lut-trigger"
+                                     : "holoviz-cuda-sink-finite-lut-side"};
+  const auto masks = graph.op<MaskSource>("masks", MaskMode::kPlain, kFrames);
+  const auto rects = graph.op<RectangleSource>("rects", kFrames, true);
+  const auto viz_op = graph.op<viz::HolovizOp>(
+      "holoviz",
+      std::move(stack),
+      cuda_sink(),
+      viz::HolovizOpOptions{.trigger = viz::LayerTrigger{lut_triggers ? lut : overlay}});
+  // Never requests a stop: the run must end on its own.
+  const auto counter =
+      graph.op<OutlineCounter>("counter", std::numeric_limits<std::uint64_t>::max());
+  graph.add_flow(masks->mask, viz_op->tensor_layer_input(lut));
+  graph.add_flow(rects->rects, viz_op->tensor_layer_input(overlay));
+  graph.add_flow(viz_op->output(), counter->frames, kMailbox);
+  graph.partition("render").add(viz_op);
+  graph.auto_partition_remaining();
+
+  holoscan::CompileOptions options;
+  bind_output_device(options, "holoviz", cuda_device);
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "masks", .output_port = "mask", .device = holoscan::DeviceId{cuda_device}});
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  const holoscan::ExecutionPlan plan = holoscan::compile(graph, std::move(options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  holoscan::RunSession session = holoscan::run_async(plan);
+  const bool finished = session.wait_for(15s);
+  if (!finished) {
+    session.request_stop();
+  }
+  session.wait();
+  EXPECT_TRUE(finished) << "the run did not complete on its own after its sources completed";
+  for (const auto& diagnostic : session.diagnostics()) {
+    ADD_FAILURE() << "diagnostic: " << diagnostic.token
+                  << " vertex=" << diagnostic.source.vertex.value;
+  }
+  EXPECT_EQ(session.termination(), holoscan::RunTermination::kCompleted);
+  EXPECT_GT(g_outline.frames.load(), 0U);
+  // The trigger alone satisfies the checks above; require the side layer to have been drawn, so
+  // the run exercised the side-layer cache whose retention used to block completion.
+  if (lut_triggers) {
+    EXPECT_GT(g_outline.with_outline.load(), 0U) << "the geometry side layer was never drawn";
+  } else {
+    EXPECT_GT(g_outline.with_mask.load(), 0U) << "the LUT side layer was never drawn";
+  }
+}
+
+// The LUT layer drives the frames and the geometry layer is a held side layer (host copy).
+// REQ: RUNTIME-077
+TEST(HolovizOpCudaSink, FiniteSourcesCompleteWithGeometrySideLayer) {
+  expect_finite_tensor_layers_complete(true);
+}
+
+// The geometry layer drives the frames and the LUT layer is a held side layer (device copy).
+// REQ: RUNTIME-077
+TEST(HolovizOpCudaSink, FiniteSourcesCompleteWithLutSideLayer) {
+  expect_finite_tensor_layers_complete(false);
 }
 
 }  // namespace

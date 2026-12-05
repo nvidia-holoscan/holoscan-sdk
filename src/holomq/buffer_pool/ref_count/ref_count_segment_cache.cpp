@@ -11,17 +11,8 @@
 
 namespace holomq {
 
-auto RefCountSegmentCache::map(const BufferHandle& handle) noexcept
+auto RefCountSegmentCache::map(const RefCountKey& key, const std::uint32_t slot_index) noexcept
     -> std::optional<ShmRefCountMappingPtr> {
-  const auto key_or = ref_count_key(handle);
-  if (!key_or.has_value()) {
-    HOLOMQ_LOG_ERROR("ref-count segment cache: invalid buffer handle");
-    return std::nullopt;
-  }
-  const RefCountKey& key = key_or.value();
-
-  const std::uint32_t slot_index = detail::BufferHandleWireAccess::slot_index(handle);
-
   const std::lock_guard<std::mutex> lock(mutex_);
 
   const auto found = entries_.find(Key{key});

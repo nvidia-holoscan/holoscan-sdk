@@ -129,6 +129,19 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
                 WORKING_DIRECTORY "${holoscan_SOURCE_DIR}"
                 LABELS "python;vision;unit")
     endif()
+
+    add_test(NAME python-vision.installed_component
+        COMMAND "${CMAKE_COMMAND}"
+            "-DHOLOSCAN_BUILD_DIR=${holoscan_BINARY_DIR}"
+            "-DHOLOSCAN_INSTALL_PREFIX=${CMAKE_CURRENT_BINARY_DIR}/installed-component"
+            "-DHOLOSCAN_INSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}"
+            "-DHOLOSCAN_PYTHON_EXECUTABLE=${Python3_EXECUTABLE}"
+            "-DHOLOSCAN_PYTHON_VERSION=${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}"
+            "-DHOLOSCAN_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+            "-DHOLOSCAN_BUILD_PYTHON_STUBS=${HOLOSCAN_BUILD_PYTHON_STUBS}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_installed_component.cmake")
+    set_tests_properties(python-vision.installed_component PROPERTIES
+        LABELS "python;vision;installed-package;package-boundary")
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/wheel.cmake")

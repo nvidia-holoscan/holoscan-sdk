@@ -242,12 +242,13 @@ class ChannelBenchmarkFixtureT {
       if (poll_before_drain || attempt != 0U) {
         ++readiness_poll_count_;
         auto polled = binding.poll(
-            holoscan::TimePoint{static_cast<std::int64_t>(generation), holoscan::ClockId{1U}});
+            holoscan::TimePoint{static_cast<std::int64_t>(generation), holoscan::ClockId{1U}},
+            nullptr);
         if (!polled) {
           return failure(std::move(polled).error(), "poll_readiness");
         }
       }
-      auto drained = binding.drain(std::span<holoscan::detail::RuntimeEvent>{&event, 1U});
+      auto drained = binding.drain(std::span<holoscan::detail::RuntimeEvent>{&event, 1U}, nullptr);
       if (!drained) {
         return failure(std::move(drained).error(), "drain_readiness");
       }
@@ -348,7 +349,7 @@ class ChannelBenchmarkFixtureT {
   [[nodiscard]] holoscan::expected<void, holoscan::Error> retire_burst(
       holoscan::detail::PortBinding& binding,
       std::span<holoscan::detail::RuntimeEvent> events) noexcept {
-    auto drained = binding.drain(events);
+    auto drained = binding.drain(events, nullptr);
     if (!drained) {
       return holoscan::make_unexpected(std::move(drained).error());
     }
@@ -743,7 +744,7 @@ void run_controlled_callback_work(std::chrono::nanoseconds duration) noexcept {
 [[nodiscard]] holoscan::expected<void, holoscan::Error> invoke_readiness_poll(
     void* opaque) noexcept {
   auto& invocation = *static_cast<ReadinessPollInvocation*>(opaque);
-  return invocation.binding->poll(invocation.observed_at);
+  return invocation.binding->poll(invocation.observed_at, nullptr);
 }
 
 [[nodiscard]] holoscan::expected<void, holoscan::Error> invoke_direct_retained_consume(
@@ -871,7 +872,8 @@ class DirectRetainedContinuationProbe {
       }
       if (state == State::kPollPending) {
         auto polled = binding_.poll(
-            holoscan::TimePoint{static_cast<std::int64_t>(generation_), holoscan::ClockId{1U}});
+            holoscan::TimePoint{static_cast<std::int64_t>(generation_), holoscan::ClockId{1U}},
+            nullptr);
         if (!polled) {
           error_ = std::move(polled).error();
         }
@@ -1464,7 +1466,7 @@ void BM_ChannelReadinessBurst(benchmark::State& state) {
       return;
     }
 
-    auto polled = (*binding)->poll(holoscan::TimePoint{1, holoscan::ClockId{1U}});
+    auto polled = (*binding)->poll(holoscan::TimePoint{1, holoscan::ClockId{1U}}, nullptr);
     benchmark::DoNotOptimize(polled);
     state.PauseTiming();
     if (!polled) {
@@ -1915,7 +1917,7 @@ void run_direct_retained_readiness_poll_benchmark(benchmark::State& state, bool 
               .callback_context = holoscan::detail::RuntimeCallbackContext::kDispatcher,
           });
     } else {
-      polled = context->binding->poll(invocation.observed_at);
+      polled = context->binding->poll(invocation.observed_at, nullptr);
     }
     benchmark::DoNotOptimize(polled);
 
@@ -2208,13 +2210,13 @@ void BM_ChannelLastWitnessRetirementByGraphInputs(benchmark::State& state) {
       skip_with_error(state, "failed to inject Channel retirement sample", injected.error());
       return;
     }
-    auto polled = (*binding)->poll(holoscan::TimePoint{1, holoscan::ClockId{1U}});
+    auto polled = (*binding)->poll(holoscan::TimePoint{1, holoscan::ClockId{1U}}, nullptr);
     if (!polled) {
       state.ResumeTiming();
       skip_with_error(state, "failed to poll Channel retirement sample", polled.error());
       return;
     }
-    auto drained = (*binding)->drain(events);
+    auto drained = (*binding)->drain(events, nullptr);
     if (!drained || *drained != 1U) {
       state.ResumeTiming();
       state.SkipWithError("failed to drain Channel retirement witness");

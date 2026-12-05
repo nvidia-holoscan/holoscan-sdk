@@ -8,6 +8,7 @@
 #include "busy_wait_pause.hpp"
 
 #include "runtime_phase_counters.hpp"
+#include "source_wait.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -46,6 +48,16 @@ void count_phase(RuntimePhaseCounters* counters, RuntimePhaseCounter counter) no
     ~ExitCounter() { count_phase(counters, RuntimePhaseCounter::kLaneCallbacksExited); }
   } const exit_counter{counters};
   return task.invoke(task.context);
+}
+
+// Error text is optional when memory is exhausted; failure propagation must remain noexcept.
+[[nodiscard]] Error copy_lane_error(const Error& error) noexcept {
+  Error copy{error.code};
+  try {
+    copy.message = error.message;
+  } catch (...) {
+  }
+  return copy;
 }
 
 [[nodiscard]] unexpected<Error> lane_error(ErrorCode code, std::string message) {
@@ -232,9 +244,13 @@ struct ExecutionLaneSet::Impl {
     bool task_running{};
     bool task_complete{};
     std::atomic<bool> busy_stop_requested{false};
+    std::atomic_bool gpu_resident_idle_parking{};
+    RuntimeWakeState gpu_resident_idle_wake;
     std::atomic<BusyTaskState> busy_task_state{BusyTaskState::kIdle};
     ExecutionLaneTask task;
     std::optional<Error> task_error;
+    std::optional<Error> gpu_worker_failure;
+    bool gpu_worker_failure_reported{};
     std::mutex owner_task_mutex;
     std::condition_variable owner_task_cv;
     std::atomic<OwnerTaskState> owner_task_state{OwnerTaskState::kUnassigned};
@@ -469,6 +485,20 @@ struct ExecutionLaneSet::Impl {
     return true;
   }
 
+  std::shared_ptr<ExecutionLaneDispatchTestControl> dispatch_test_control;
+
+  void complete_busy_task(Lane& lane) {
+    if (lane.gpu_resident_idle_parking.load(std::memory_order_acquire)) {
+      {
+        const std::lock_guard lock{lane.mutex};
+        lane.busy_task_state.store(BusyTaskState::kComplete, std::memory_order_release);
+      }
+      lane.cv.notify_all();
+    } else {
+      lane.busy_task_state.store(BusyTaskState::kComplete, std::memory_order_release);
+    }
+  }
+
   void handle_lane_exception(std::size_t index, Error error) noexcept {
     if (publish_startup(index,
                         make_failure(index,
@@ -483,14 +513,32 @@ struct ExecutionLaneSet::Impl {
     // caller blocked on that lane instead of republishing startup evidence or
     // leaving a dispatch waiting for a worker that has exited.
     Lane& lane = *lanes[index];
-    if (lane.plan.accepted_placement.wake_mode == WakeMode::kBusyPoll) {
+    if (lane.plan.accepted_placement.wake_mode == WakeMode::kBusyPoll &&
+        lane.gpu_resident_idle_parking.load(std::memory_order_acquire)) {
+      lane.busy_stop_requested.store(true, std::memory_order_release);
+      {
+        const std::lock_guard lock{lane.mutex};
+        lane.gpu_worker_failure = std::move(error);
+        const auto task_state = lane.busy_task_state.load(std::memory_order_acquire);
+        if (task_state == BusyTaskState::kPending || task_state == BusyTaskState::kRunning) {
+          // Dispatch may have selected spinning before its task enabled parking. Publish the
+          // result for that caller as well; kPreparing still belongs exclusively to the producer.
+          lane.task_error = copy_lane_error(*lane.gpu_worker_failure);
+          lane.task.context = nullptr;
+          lane.task.invoke = nullptr;
+          lane.gpu_worker_failure_reported = true;
+          lane.busy_task_state.store(BusyTaskState::kComplete, std::memory_order_release);
+        }
+      }
+      lane.cv.notify_all();
+    } else if (lane.plan.accepted_placement.wake_mode == WakeMode::kBusyPoll) {
       lane.busy_stop_requested.store(true, std::memory_order_release);
       const BusyTaskState task_state = lane.busy_task_state.load(std::memory_order_acquire);
       if (task_state == BusyTaskState::kPending || task_state == BusyTaskState::kRunning) {
         lane.task_error = std::move(error);
         lane.task.context = nullptr;
         lane.task.invoke = nullptr;
-        lane.busy_task_state.store(BusyTaskState::kComplete, std::memory_order_release);
+        complete_busy_task(lane);
       }
     } else {
       const std::lock_guard lane_lock(lane.mutex);
@@ -511,6 +559,9 @@ struct ExecutionLaneSet::Impl {
       barrier_open.store(false, std::memory_order_release);
     }
     stop_lanes();
+    if (dispatch_test_control && dispatch_test_control->worker_failed) {
+      dispatch_test_control->worker_failed(dispatch_test_control->state);
+    }
   }
 
   void complete_owner_task(Lane& lane, std::optional<Error> error) noexcept {
@@ -566,8 +617,8 @@ struct ExecutionLaneSet::Impl {
   }
 
   void busy_lane_loop(Lane& lane) {
-    // The task-state release/acquire handoff owns the borrowed task and result while this
-    // accepted busy-poll lane spins. Sleeping lanes retain the mutex/condition-variable path.
+    // The task-state release/acquire handoff owns the borrowed task and result. Ordinary busy
+    // lanes spin; actually selected GPU-resident lanes park between tasks.
     for (;;) {
       if (lane.owner_task_state.load(std::memory_order_acquire) == OwnerTaskState::kPending) {
         if (lane.busy_stop_requested.load(std::memory_order_acquire)) {
@@ -590,7 +641,23 @@ struct ExecutionLaneSet::Impl {
             return;
           }
         }
-        busy_wait_pause();
+        if (lane.gpu_resident_idle_parking.load(std::memory_order_acquire)) {
+          if (dispatch_test_control && dispatch_test_control->observe_idle_wake) {
+            dispatch_test_control->observe_idle_wake(dispatch_test_control->state,
+                                                     &lane.gpu_resident_idle_wake);
+          }
+          if (dispatch_test_control && dispatch_test_control->before_idle_wait) {
+            dispatch_test_control->before_idle_wait(dispatch_test_control->state);
+          }
+          count_phase(phase_counters, RuntimePhaseCounter::kGPUResidentLaneIdleParks);
+          static_cast<void>(lane.gpu_resident_idle_wake.wait_until_blocking(
+              std::chrono::steady_clock::time_point::max()));
+          if (lane.gpu_resident_idle_wake.failed()) {
+            throw std::runtime_error{"RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED"};
+          }
+        } else {
+          busy_wait_pause();
+        }
         continue;
       }
 
@@ -598,7 +665,7 @@ struct ExecutionLaneSet::Impl {
         lane.task.context = nullptr;
         lane.task.invoke = nullptr;
         lane.task_error = Error{ErrorCode::kInterrupted, "RUNTIME_LANE_TASK_CANCELLED"};
-        lane.busy_task_state.store(BusyTaskState::kComplete, std::memory_order_release);
+        complete_busy_task(lane);
         continue;
       }
 
@@ -614,7 +681,7 @@ struct ExecutionLaneSet::Impl {
       lane.task.invoke = nullptr;
       lane.task_error =
           result ? std::optional<Error>{} : std::optional<Error>{std::move(result).error()};
-      lane.busy_task_state.store(BusyTaskState::kComplete, std::memory_order_release);
+      complete_busy_task(lane);
     }
   }
 
@@ -733,6 +800,7 @@ struct ExecutionLaneSet::Impl {
       }
       if (lane.plan.accepted_placement.wake_mode == WakeMode::kBusyPoll) {
         lane.busy_stop_requested.store(true, std::memory_order_release);
+        lane.gpu_resident_idle_wake.signal();
         {
           const std::lock_guard lane_lock(lane.mutex);
           lane.stop_requested = true;
@@ -855,9 +923,12 @@ ExecutionLaneSet::~ExecutionLaneSet() {
   if (impl_) {
     request_stop();
     if (!join()) {
-      // Reclaiming lane state after a failed or self-referential join would leave an active
-      // callback or worker with dangling storage. Destruction cannot report that error safely.
-      std::terminate();
+      // A retained worker execution error is safe after physical join and callback drain.
+      // An incomplete/self-referential join still prevents reclamation of borrowed state.
+      const std::lock_guard lock{impl_->state_mutex};
+      if (impl_->state != Impl::State::kJoined) {
+        std::terminate();
+      }
     }
   }
 }
@@ -1199,6 +1270,10 @@ expected<void, Error> ExecutionLaneSet::dispatch(std::uint32_t execution_lane,
                                                       std::memory_order_acquire)) {
       return lane_error(ErrorCode::kClosed, "RUNTIME_LANE_STOPPED");
     }
+    const bool gpu_parking = lane.gpu_resident_idle_parking.load(std::memory_order_acquire);
+    if (gpu_parking && impl_->dispatch_test_control && impl_->dispatch_test_control->preparing) {
+      impl_->dispatch_test_control->preparing(impl_->dispatch_test_control->state);
+    }
     lane.task = task;
     lane.task_error.reset();
     // kPreparing prevents a concurrent stop from retiring the worker while this borrowed task is
@@ -1207,13 +1282,48 @@ expected<void, Error> ExecutionLaneSet::dispatch(std::uint32_t execution_lane,
     impl_->count_dispatch_context(task);
     count_phase(impl_->phase_counters, RuntimePhaseCounter::kLaneBusyTaskPublications);
     lane.busy_task_state.store(Impl::BusyTaskState::kPending, std::memory_order_release);
-    while (lane.busy_task_state.load(std::memory_order_acquire) != Impl::BusyTaskState::kComplete) {
-      busy_wait_pause();
+    // Counted publication orders this new lane state even when a previous token is pending.
+    if (gpu_parking) {
+      lane.gpu_resident_idle_wake.signal();
+      if (impl_->dispatch_test_control && impl_->dispatch_test_control->after_task_handoff) {
+        impl_->dispatch_test_control->after_task_handoff(impl_->dispatch_test_control->state);
+      }
+    }
+    if (gpu_parking) {
+      std::unique_lock lock{lane.mutex};
+      lane.cv.wait(lock, [&] {
+        return lane.gpu_worker_failure || lane.busy_task_state.load(std::memory_order_acquire) ==
+                                              Impl::BusyTaskState::kComplete;
+      });
+      if (lane.gpu_worker_failure) {
+        // The worker exited. The producer still owns kPreparing storage until publication,
+        // so only this thread clears the borrowed payload after observing the failure latch.
+        auto error = copy_lane_error(*lane.gpu_worker_failure);
+        lane.gpu_worker_failure_reported = true;
+        lane.task.context = nullptr;
+        lane.task.invoke = nullptr;
+        lane.task_error.reset();
+        lane.busy_task_state.store(Impl::BusyTaskState::kStopped, std::memory_order_release);
+        return make_unexpected(std::move(error));
+      }
+    } else {
+      while (lane.busy_task_state.load(std::memory_order_acquire) !=
+             Impl::BusyTaskState::kComplete) {
+        busy_wait_pause();
+      }
     }
     std::optional<Error> task_error = std::move(lane.task_error);
     count_phase(impl_->phase_counters, RuntimePhaseCounter::kLaneCompletionsObserved);
+    if (impl_->dispatch_test_control && impl_->dispatch_test_control->before_task_retirement) {
+      impl_->dispatch_test_control->before_task_retirement(impl_->dispatch_test_control->state);
+    }
     lane.task_error.reset();
     lane.busy_task_state.store(Impl::BusyTaskState::kIdle, std::memory_order_release);
+    // The task can enable parking during this dispatch. Publish the idle handoff using the
+    // current mode so a worker that consumed stop's wake at kComplete can finish stopping.
+    if (lane.gpu_resident_idle_parking.load(std::memory_order_acquire)) {
+      lane.gpu_resident_idle_wake.signal();
+    }
     if (task_error) {
       return make_unexpected(std::move(*task_error));
     }
@@ -1294,6 +1404,9 @@ expected<void, Error> ExecutionLaneSet::launch_owner_tasks(
   }
   for (const auto& lane : impl_->lanes) {
     lane->cv.notify_one();
+    if (lane->gpu_resident_idle_parking.load(std::memory_order_acquire)) {
+      lane->gpu_resident_idle_wake.signal();
+    }
   }
   return {};
 }
@@ -1342,6 +1455,28 @@ expected<void, Error> ExecutionLaneSet::wait_owner_tasks() noexcept {
   return {};
 }
 
+expected<void, Error> ExecutionLaneSet::park_gpu_resident_idle_lane(std::uint32_t execution_lane) {
+  const auto lane = std::ranges::find_if(impl_->lanes, [&](const auto& value) {
+    return value->plan.execution_lane == execution_lane;
+  });
+  if (lane == impl_->lanes.end()) {
+    return lane_error(ErrorCode::kInvalidArgument, "RUNTIME_EXECUTION_LANE_PLAN_INVALID");
+  }
+  (*lane)->gpu_resident_idle_parking.store(true, std::memory_order_release);
+  return {};
+}
+
+RuntimeWakeState* ExecutionLaneSetTestAccess::idle_wake(ExecutionLaneSet& set, std::uint32_t id) {
+  const auto found = std::ranges::find_if(
+      set.impl_->lanes, [&](const auto& lane) { return lane->plan.execution_lane == id; });
+  return found == set.impl_->lanes.end() ? nullptr : &(*found)->gpu_resident_idle_wake;
+}
+
+void ExecutionLaneSetTestAccess::set_dispatch_control(
+    ExecutionLaneSet& set, std::shared_ptr<ExecutionLaneDispatchTestControl> control) {
+  set.impl_->dispatch_test_control = std::move(control);
+}
+
 void ExecutionLaneSet::request_stop() noexcept {
   {
     const std::lock_guard state_lock(impl_->state_mutex);
@@ -1362,10 +1497,19 @@ expected<void, Error> ExecutionLaneSet::join() noexcept {
     return lane_error(ErrorCode::kInvalidArgument, "RUNTIME_LANE_SELF_JOIN_FORBIDDEN");
   }
   const std::lock_guard join_lock(impl_->join_mutex);
+  const auto worker_failure = [&]() -> expected<void, Error> {
+    for (const auto& lane : impl_->lanes) {
+      const std::lock_guard lock{lane->mutex};
+      if (lane->gpu_worker_failure) {
+        return make_unexpected(copy_lane_error(*lane->gpu_worker_failure));
+      }
+    }
+    return {};
+  };
   {
     const std::lock_guard state_lock(impl_->state_mutex);
     if (impl_->state == Impl::State::kJoined) {
-      return {};
+      return worker_failure();
     }
   }
   request_stop();
@@ -1379,7 +1523,26 @@ expected<void, Error> ExecutionLaneSet::join() noexcept {
   const std::lock_guard dispatch_lock(impl_->dispatch_serial_mutex);
   const std::lock_guard state_lock(impl_->state_mutex);
   impl_->state = Impl::State::kJoined;
-  return {};
+  return worker_failure();
+}
+
+bool ExecutionLaneSet::join_completed() const noexcept {
+  const std::lock_guard lock{impl_->state_mutex};
+  return impl_->state == Impl::State::kJoined;
+}
+
+std::optional<Error> ExecutionLaneSet::take_unreported_worker_failure() noexcept {
+  if (!join_completed()) {
+    return std::nullopt;
+  }
+  for (const auto& lane : impl_->lanes) {
+    const std::lock_guard lock{lane->mutex};
+    if (lane->gpu_worker_failure && !lane->gpu_worker_failure_reported) {
+      lane->gpu_worker_failure_reported = true;
+      return copy_lane_error(*lane->gpu_worker_failure);
+    }
+  }
+  return std::nullopt;
 }
 
 bool ExecutionLaneSet::ready() const noexcept {

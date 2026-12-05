@@ -199,6 +199,184 @@ class SnapshotAttachedRebindChildGraph final : public Graph {
   }
 };
 
+// Distinguish correct alias resolution from swapped fields and partial application.
+// Representative test: MultipleAliasesRejectAmbiguityAtomicallyAndResolveInEitherOrder.
+struct AliasPairParams {
+  std::int32_t gain{};
+  std::int32_t offset{};
+};
+HOLOSCAN_PARAM_SCHEMA(AliasPairParams, param_schema("holoscan.test.AliasPairParams", 1),
+                      field<&AliasPairParams::gain>("gain"),
+                      field<&AliasPairParams::offset>("offset"));
+// Retain two observable parameter fields across rejected and accepted alias transactions.
+// Representative test: MultipleAliasesRejectAmbiguityAtomicallyAndResolveInEitherOrder.
+class AliasPairOperator final : public Operator<AliasPairParams> {
+ public:
+  void setup(OperatorSpec&) override {}
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+// REQ: PARAM-046
+TEST(ParameterTools, MultipleAliasesRejectAmbiguityAtomicallyAndResolveInEitherOrder) {
+  // Key setup: Two operators each expose two fields, allowing source and target collisions.
+  const auto* schema = param_schema_descriptor<AliasPairParams>();
+  ASSERT_NE(schema, nullptr);
+  const auto gain =
+      std::ranges::find(schema->fields, "gain", &ParamFieldDescriptor::canonical_name);
+  const auto offset =
+      std::ranges::find(schema->fields, "offset", &ParamFieldDescriptor::canonical_name);
+  ASSERT_NE(gain, schema->fields.end());
+  ASSERT_NE(offset, schema->fields.end());
+  const auto source = two_operator_rebind_snapshot(true);
+  std::vector<ParamSnapshotOperatorRecord> records{source.operators().begin(),
+                                                   source.operators().end()};
+  ASSERT_EQ(records.size(), 2U);
+  for (std::size_t index = 0U; index < records.size(); ++index) {
+    auto& record = records[index];
+    record.schema_id = schema->stable_id;
+    record.schema_version = schema->version;
+    record.structural_hash = schema->structural_hash;
+    record.contract_hash = schema->contract_hash;
+    record.metadata_hash = schema->metadata_hash;
+    record.schema_coverage = schema->coverage;
+    record.schema_proof = schema->proof;
+    record.fields.clear();
+    for (std::size_t field_index = 0U; field_index < 2U; ++field_index) {
+      auto field =
+          rebind_field("required", static_cast<std::int32_t>(42U + index * 42U + field_index));
+      field.address.field = 9001U + field_index;
+      field.full_id = {};
+      field.path = *ParamPath::parse(field_index == 0U ? "legacy_gain" : "legacy_offset");
+      record.fields.push_back(std::move(field));
+    }
+  }
+  const auto snapshot = holoscan::detail::ParamSnapshotArchiveAccess::snapshot(
+      {},
+      {},
+      {},
+      {},
+      ParamReadView::kPublished,
+      ParamCaptureConsistency::kRequireStopped,
+      ParamSnapshotScope::root(),
+      ParamUpdateSequence{1U},
+      ParamUpdateSequence{1U},
+      std::move(records));
+  const std::array operator_aliases{ParamOperatorAlias{.from_path = *OperatorPath::parse("other"),
+                                                       .from_schema_version = schema->version,
+                                                       .to_path = *OperatorPath::parse("right"),
+                                                       .to_schema_version = schema->version},
+                                    ParamOperatorAlias{.from_path = *OperatorPath::parse("op"),
+                                                       .from_schema_version = schema->version,
+                                                       .to_path = *OperatorPath::parse("left"),
+                                                       .to_schema_version = schema->version}};
+  const std::array field_aliases{ParamFieldAlias{.from_schema_id = std::string{schema->stable_id},
+                                                 .from_schema_version = schema->version,
+                                                 .from_field_id = 9002U,
+                                                 .to_schema_id = std::string{schema->stable_id},
+                                                 .to_schema_version = schema->version,
+                                                 .to_field_id = offset->id},
+                                 ParamFieldAlias{.from_schema_id = std::string{schema->stable_id},
+                                                 .from_schema_version = schema->version,
+                                                 .from_field_id = 9001U,
+                                                 .to_schema_id = std::string{schema->stable_id},
+                                                 .to_schema_version = schema->version,
+                                                 .to_field_id = gain->id}};
+  const auto expect_values =
+      [](const ExecutionPlan& plan, std::array<AliasPairParams, 2U> expected) {
+        ASSERT_TRUE(plan.ok()) << plan.json();
+        const auto* state = holoscan::detail::ExecutionPlanAccess::state(plan);
+        ASSERT_NE(state, nullptr);
+        ASSERT_EQ(state->executable_factories.operators.size(), 2U);
+        for (std::size_t index = 0U; index < 2U; ++index) {
+          const auto* value = static_cast<const AliasPairParams*>(
+              state->executable_factories.operators[index].factory->initial_parameter_value());
+          ASSERT_NE(value, nullptr);
+          EXPECT_EQ(value->gain, expected[index].gain);
+          EXPECT_EQ(value->offset, expected[index].offset);
+        }
+      };
+  for (std::size_t conflict = 0U; conflict < 7U; ++conflict) {
+    SCOPED_TRACE(conflict);
+    Graph graph{"multi-alias"};
+    auto left = graph.op<AliasPairOperator>("left");
+    auto right = graph.op<AliasPairOperator>("right");
+    left.set_params(AliasPairParams{10, 11});
+    right.set_params(AliasPairParams{20, 21});
+    auto bad_operators = operator_aliases;
+    auto bad_fields = field_aliases;
+    if (conflict == 0U)
+      bad_operators[0].from_path = bad_operators[1].from_path;
+    if (conflict == 1U)
+      bad_operators[0].to_path = bad_operators[1].to_path;
+    if (conflict == 2U)
+      bad_fields[0].from_field_id = bad_fields[1].from_field_id;
+    if (conflict == 3U)
+      bad_fields[0].to_field_id = bad_fields[1].to_field_id;
+    if (conflict == 4U)
+      bad_operators[0].from_schema_version = 0U;
+    if (conflict == 5U)
+      bad_fields[0].to_field_id = 0U;
+    if (conflict == 6U) {
+      auto oversized_path = OperatorPath::parse(std::string(600U, 'x'));
+      ASSERT_TRUE(oversized_path);
+      bad_operators[0].to_path = std::move(*oversized_path);
+    }
+    const bool operator_stage = conflict < 2U || conflict == 4U || conflict == 6U;
+    auto rejected = set_params(graph,
+                               snapshot,
+                               ParamRebindTargetScope::whole_graph(),
+                               {.operator_aliases = bad_operators, .field_aliases = bad_fields});
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code(), ParamRebindErrorCode::kAliasConflict);
+    EXPECT_EQ(rejected.error().stage(),
+              operator_stage ? ParamRebindStage::kOperatorAlias : ParamRebindStage::kFieldAlias);
+    EXPECT_EQ(rejected.error().detail().code(), ParamToolErrorCode::kInvalidArgument);
+    EXPECT_EQ(rejected.error().detail().token(),
+              conflict == 4U || conflict == 6U ? "PARAM_REBIND_OPERATOR_ALIAS_INVALID"
+              : conflict == 5U                 ? "PARAM_REBIND_FIELD_ALIAS_INVALID"
+              : operator_stage                 ? "PARAM_REBIND_OPERATOR_ALIAS_CONFLICT"
+                                               : "PARAM_REBIND_FIELD_ALIAS_CONFLICT");
+    if (operator_stage) {
+      EXPECT_EQ(rejected.error().source_path(), conflict == 0U ? "op" : "other");
+      if (conflict == 6U) {
+        EXPECT_TRUE(rejected.error().context_truncated());
+        EXPECT_LE(rejected.error().target_path().size(), ParamRebindError::kPathCapacity);
+        EXPECT_EQ(rejected.error().target_path(),
+                  std::string(ParamRebindError::kPathCapacity, 'x'));
+      } else {
+        EXPECT_EQ(rejected.error().target_path(), conflict == 1U ? "left" : "right");
+        EXPECT_FALSE(rejected.error().context_truncated());
+      }
+    }
+    if (!operator_stage) {
+      EXPECT_EQ(rejected.error().source_schema_id(), bad_fields[0].from_schema_id);
+      EXPECT_EQ(rejected.error().target_schema_id(), bad_fields[0].to_schema_id);
+      EXPECT_EQ(rejected.error().source_field(), bad_fields[0].from_field_id);
+      EXPECT_EQ(rejected.error().target_field(), bad_fields[0].to_field_id);
+    }
+    // Key assertion: Invalid/ambiguous aliases change neither operator; valid retry updates both.
+    expect_values(compile(graph), {{{10, 11}, {20, 21}}});
+    auto ordered_operators = operator_aliases;
+    auto ordered_fields = field_aliases;
+    if (conflict % 2U != 0U) {
+      std::ranges::reverse(ordered_operators);
+      std::ranges::reverse(ordered_fields);
+    }
+    auto recovered =
+        set_params(graph,
+                   snapshot,
+                   ParamRebindTargetScope::whole_graph(),
+                   {.operator_aliases = ordered_operators, .field_aliases = ordered_fields});
+    ASSERT_TRUE(recovered) << recovered.error().detail().token();
+    EXPECT_EQ(recovered->operator_aliases.size(), 2U);
+    EXPECT_EQ(recovered->field_aliases.size(), 2U);
+    ASSERT_EQ(recovered->fields.size(), 4U);
+    for (const auto& field : recovered->fields)
+      EXPECT_EQ(field.origin, ParamFieldRebindOrigin::kAlias);
+    expect_values(compile(graph), {{{42, 43}, {84, 85}}});
+  }
+}
+
 // REQ: PARAM-024
 TEST(ParameterTools, PreservesTypedCoreCause) {
   const auto error =

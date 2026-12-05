@@ -8,8 +8,10 @@
 #include <atomic>
 #include <concepts>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include <holoscan/holoscan_core_export.h>
 #include <holoscan/core/errors.hpp>
@@ -18,19 +20,29 @@
 #include <holoscan/core/operator_ref.hpp>
 #include <holoscan/core/parameter.hpp>
 #include <holoscan/core/rate.hpp>
+#include <holoscan/core/readiness_binding.hpp>
 #include <holoscan/core/readiness_source.hpp>
+#include <holoscan/core/resource.hpp>
 #include <holoscan/core/sample.hpp>
+#include <holoscan/core/tensor_contract_types.hpp>
 #include <holoscan/time/clock_registry.hpp>
 
 namespace holoscan {
 
 class ForeignOperatorCore;
+struct HostedParameterSnapshot;
 class OperatorPath;
 template <PublishedPayload T>
 class Output;
 
+namespace authoring::detail {
+struct LifecycleTensorBindingAccess;
+}  // namespace authoring::detail
+
 namespace detail {
 struct LifecycleContextState;
+struct ReadinessLifecycleAccess;
+struct HostedResourceFactoryAccess;
 class LifecycleContextTestAccess;
 class LifecycleContextRuntimeAccess;
 
@@ -134,14 +146,24 @@ class HOLOSCAN_CORE_EXPORT LifecycleContext {
   void report_error(const Error& error) noexcept { report_error(error.code, error.message); }
 
   /// @brief Resolve a declared clock for this lifecycle generation.
+  ///
+  /// Call from a forward stage, \c kConfigure through \c kStart, for example to bind a capture
+  /// clock in \c kArm, and retain the returned reference for the generation. The key is resolved
+  /// in the Graph that owns the calling Operator.
   /// @param key Owned cold clock identity; the omitted key requests the admitted default.
   /// @return Generation-scoped reference or a typed binding/capability error.
+  /// @retval ErrorCode::kLifecycleInvalidCallingContext The call is made from \c kStop or
+  /// \c kRelease, or the context is not bound to a running lifecycle callback.
+  /// @retval ErrorCode::kNotFound The owning Graph declares no clock for \p key.
   /// @note Resolution is cold-only and installs no compute-time lookup.
   [[nodiscard]] expected<ClockRef, Error> resolve_clock(ClockKey key) const noexcept;
 
   /// @brief Return the current generation's bounded notification capability.
   /// @param source Declared notification source owned by the callback's Operator.
   /// @return Generation-bound sender or a typed ownership/stage/binding error.
+  /// @note Acquisition is limited to forward Arm. Initial posting waits for the run's complete
+  /// startup barrier; candidate authority waits for restart publication. Replacing manual authority
+  /// requires an Arm restart and spare admitted capacity while retaining old authorities.
   [[nodiscard]] expected<NotificationSender, Error> notification_sender(
       NotificationSource& source) const noexcept;
 
@@ -178,6 +200,61 @@ class HOLOSCAN_CORE_EXPORT LifecycleContext {
   template <PublishedPayload T>
   [[nodiscard]] expected<void, Error> bind_nominal_rate(Output<T>& output, Rate value) noexcept {
     return bind_nominal_rate_port(static_cast<const void*>(&output), value);
+  }
+
+  /// @brief Bind the Tensor facts this output declared for the current lifecycle stage.
+  ///
+  /// The output declares `lifecycle_tensor_facts(stage, facts)` during `setup()`, and its setup
+  /// contract is the envelope this binding refines. Supply exactly the declared facts: an element
+  /// type for TensorFact::kDtype, a rank (or an axis layout, which fixes it) for TensorFact::kRank,
+  /// an axis layout for TensorFact::kAxisLayout, and \p bounds for TensorFact::kBounds. Any other
+  /// representation fact you supply must equal the envelope's. Each bound fact takes one value;
+  /// when the envelope is a family of forms, the forms that agree with it remain, each with its
+  /// other facts, so binding the element type keeps every rank or layout the family admits.
+  /// @tparam T Exact published payload type; must be holoscan::Tensor.
+  /// @param output Output owned by the callback's Operator.
+  /// @param representation The bound facts.
+  /// @param bounds Bound per-Tensor limits, required exactly when TensorFact::kBounds is declared.
+  /// Borrowed views are copied before the call returns.
+  /// @return Success, including an identical repeat, or a typed error.
+  /// @retval ErrorCode::kInvalidArgument A declared fact is missing, an undeclared fact differs
+  /// from the envelope, or the bound contract falls outside it (`PORT_TENSOR_BINDING_INVALID`).
+  /// @retval ErrorCode::kIncompatible This candidate already bound different facts, or a restart
+  /// binds facts other than those published at startup (`PORT_TENSOR_BINDING_CONFLICT`).
+  /// @retval ErrorCode::kPermissionDenied The port declares no facts for this stage, or belongs to
+  /// another Operator (`PORT_TENSOR_BIND_NOT_AUTHORIZED`).
+  /// @retval ErrorCode::kLifecycleInvalidCallingContext The context is inert or the call is not
+  /// made during a startup or restart forward phase. This case does not reject a candidate. While
+  /// a failed restart restores the old generation, restating the published facts succeeds without
+  /// effect, so a callback can bind the same way in every phase.
+  /// @note A restart that re-runs the binding stage must bind the facts published at startup.
+  /// @warning Any other failure permanently rejects the private candidate: later calls in it return
+  /// the original failure and startup or the restart fails at the stage's barrier. Return a
+  /// lifecycle failure status instead of retrying with other facts.
+  template <PublishedPayload T>
+    requires std::same_as<T, Tensor>
+  [[nodiscard]] expected<void, Error> bind_tensor_facts(
+      Output<T>& output, const TensorRepresentation& representation,
+      const std::optional<TensorBounds>& bounds = std::nullopt) noexcept {
+    return bind_tensor_facts_port(static_cast<const void*>(&output), true, representation, bounds);
+  }
+
+  /// @brief Bind the Tensor requirement this input declared for the current lifecycle stage.
+  ///
+  /// The input declares `lifecycle_tensor_requirement(stage, facts)` during `setup()`, and its
+  /// setup requirement, or any Tensor when it declares none, is the envelope this binding narrows.
+  /// The rules and errors match bind_tensor_facts().
+  /// @tparam T Exact published payload type; must be holoscan::Tensor.
+  /// @param input Input owned by the callback's Operator.
+  /// @param representation The bound requirement.
+  /// @param bounds Bound per-Tensor limits, required exactly when TensorFact::kBounds is declared.
+  /// @return Success, including an identical repeat, or a typed error.
+  template <PublishedPayload T>
+    requires std::same_as<T, Tensor>
+  [[nodiscard]] expected<void, Error> bind_tensor_requirement(
+      Input<T>& input, const TensorRepresentation& representation,
+      const std::optional<TensorBounds>& bounds = std::nullopt) noexcept {
+    return bind_tensor_facts_port(static_cast<const void*>(&input), false, representation, bounds);
   }
 
   /// @brief Return the phase-visible rate view for one owned input.
@@ -220,13 +297,68 @@ class HOLOSCAN_CORE_EXPORT LifecycleContext {
     return rate_port(static_cast<const void*>(&output), true);
   }
 
+  /// @brief Inspect the selected origin of a declared FD, callback, or RDMA adapter.
+  /// @note Call only from the owning Operator's active lifecycle callback. A bare notification
+  /// sender has no adapter origin. Conditions and resource ownership are not binding origins.
+  /// @tparam Kind Logical source kind carried by the reference.
+  /// @param source Same-plan source owned by this callback's Operator.
+  /// @return The immutable external/default selection, or an ownership/context error.
+  template <ReadinessSourceKind Kind>
+  [[nodiscard]] expected<BindingOrigin, Error> binding_origin(
+      BasicSourceRef<Kind> source) const noexcept {
+    return binding_origin_source(source.id_, Kind, source.plan_provenance_);
+  }
+
+  /// @brief Inspect the adapter origin through a ReadableSource declaration.
+  /// @param source Same-plan declaration owned by this callback's Operator.
+  /// @return The selected origin, or the same ownership/context error as the reference overload.
+  [[nodiscard]] expected<BindingOrigin, Error> binding_origin(
+      const ReadableSource& source) const noexcept {
+    return binding_origin(ReadableSourceRef{source});
+  }
+
+  /// @brief Inspect the adapter origin through a NotificationSource declaration.
+  /// @param source Same-plan declaration owned by this callback's Operator.
+  /// @return The selected origin, or the same ownership/context error as the reference overload.
+  [[nodiscard]] expected<BindingOrigin, Error> binding_origin(
+      const NotificationSource& source) const noexcept {
+    return binding_origin(NotificationSourceRef{source});
+  }
+
+  /// @brief Inspect the adapter origin through a DoorbellSource declaration.
+  /// @param source Same-plan declaration owned by this callback's Operator.
+  /// @return The selected origin, or the same ownership/context error as the reference overload.
+  [[nodiscard]] expected<BindingOrigin, Error> binding_origin(
+      const DoorbellSource& source) const noexcept {
+    return binding_origin(DoorbellSourceRef{source});
+  }
+
+  /// @brief Retrieve the authoritative external or materialized native default owner.
+  /// @note Valid only in the exact owning Operator's active lifecycle callback.
+  /// An empty owner denotes the manual default path or a declared factory stage not yet reached.
+  template <RegisteredNativeResource T>
+  [[nodiscard]] expected<std::shared_ptr<T>, Error> resource(ResourceSlot<T>& slot) const noexcept {
+    auto owner = resource_slot(&slot, typeid(T));
+    if (!owner)
+      return make_unexpected(std::move(owner.error()));
+    return std::dynamic_pointer_cast<T>(std::move(*owner));
+  }
+
  private:
+  [[nodiscard]] expected<std::shared_ptr<NativeResource>, Error> resource_slot(
+      const void*, const std::type_info&) const noexcept;
+  [[nodiscard]] expected<BindingOrigin, Error> binding_origin_source(
+      SourceId source, ReadinessSourceKind kind, std::uint64_t provenance) const noexcept;
   explicit LifecycleContext(detail::LifecycleContextState* state) noexcept : state_(state) {}
   [[nodiscard]] const void* parameter_address(const void* exact_type) const noexcept;
   [[nodiscard]] expected<void, Error> bind_nominal_rate_port(const void* output,
                                                              Rate value) noexcept;
   [[nodiscard]] expected<PortRateView, Error> rate_port(const void* declaration,
                                                         bool output) const noexcept;
+  [[nodiscard]] expected<void, Error> bind_tensor_facts_port(
+      const void* declaration, bool output, const TensorRepresentation& representation,
+      const std::optional<TensorBounds>& bounds) noexcept;
+  [[nodiscard]] expected<void, Error> reject_tensor_binding(Error error) noexcept;
   void record_callback_failure(Error error) noexcept;
 
   detail::LifecycleContextState* state_{};
@@ -234,6 +366,9 @@ class HOLOSCAN_CORE_EXPORT LifecycleContext {
   friend class detail::LifecycleContextTestAccess;
   friend class detail::LifecycleContextRuntimeAccess;
   friend class ForeignOperatorCore;
+  friend struct authoring::detail::LifecycleTensorBindingAccess;
+  friend struct detail::ReadinessLifecycleAccess;
+  friend struct detail::HostedResourceFactoryAccess;
 };
 
 static_assert(std::is_standard_layout_v<LifecycleRestartReceipt>);
@@ -243,3 +378,13 @@ static_assert(std::is_trivially_copyable_v<LifecycleRollbackRecord>);
 static_assert(sizeof(LifecycleContext) == sizeof(void*));
 
 }  // namespace holoscan
+
+namespace holoscan::detail {
+/// @cond INTERNAL_GRAPH_BRIDGES
+// Narrow checked access for native factories hosted by a language binding. No generic reflection.
+struct HostedResourceFactoryAccess {
+  [[nodiscard]] static HOLOSCAN_CORE_EXPORT expected<const HostedParameterSnapshot*, Error> params(
+      const LifecycleContext&) noexcept;
+};
+/// @endcond
+}  // namespace holoscan::detail

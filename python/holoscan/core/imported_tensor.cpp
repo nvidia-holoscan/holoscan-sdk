@@ -471,9 +471,10 @@ class ReleaseWorker {
       wake();
       return;
     }
-    // Apply bounded backpressure only when the worker is saturated or already shut down.
-    // Avoid acquiring the GIL for known native callback threads.
-    if (!nb::is_alive()) {
+    // Apply bounded backpressure only when the worker is saturated. Once interpreter shutdown has
+    // stopped the worker, a thread that Python did not create cannot safely attach to the
+    // interpreter, so keep the owner as when nanobind is gone.
+    if (!nb::is_alive() || stopped_.load(std::memory_order_acquire)) {
       retain_release_record(std::move(record));
       return;
     }
@@ -507,6 +508,11 @@ class ReleaseWorker {
     } while (!outcomes_.compare_exchange_weak(
         head, record, std::memory_order_release, std::memory_order_relaxed));
     wake();
+  }
+
+  std::pair<std::size_t, std::size_t> counts() {
+    const std::lock_guard lock{mutex_};
+    return {pending_, outcome_pending_.load(std::memory_order_acquire)};
   }
 
   bool drain(double timeout) {
@@ -710,8 +716,8 @@ class PyImportedMemoryReference final : public TensorMemoryReference,
       } catch (...) {
         record_->failed = true;
       }
-    } else if (detail::TensorConsumerScope::active() && device_.device_type != kDLCPU &&
-               !readiness_failed_) {
+    } else if (detail::TensorConsumerScope::may_introduce_untracked_use() &&
+               device_.device_type != kDLCPU && !readiness_failed_) {
       // start()/stop() have no assigned compute stream. Their library stream use is untracked.
       try {
         track_untracked_export();
@@ -1031,6 +1037,10 @@ void track_python_tensor_untracked_export(const Tensor& tensor) {
       reference->track_untracked_export();
     }
   }
+}
+
+std::pair<std::size_t, std::size_t> python_tensor_release_counts() {
+  return release_worker().counts();
 }
 
 void drain_python_tensor_releases(double timeout) {

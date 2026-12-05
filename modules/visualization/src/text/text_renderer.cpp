@@ -72,8 +72,9 @@ class ImGuiTextRendererImpl final : public TextRendererImpl {
       });
     }
     VIZ_FORWARD_ERROR(backend_.begin_frame(renderer_slot, slot_last_use));
-    // new_frame() switches the process-global current ImGui context; restore the
-    // caller's on every exit path.
+    // new_frame() switches the process-global current ImGui context; hold the process-wide
+    // ImGui boundary and restore the caller's context on every exit path.
+    const imgui::detail::ContextLock context_lock;
     const imgui::detail::ContextGuard context_guard;
     if (expected<void> begun = backend_.impl().new_frame(framebuffer_extent); !begun) {
       // The backend frame opened but the ImGui frame did not; roll the backend back so
@@ -96,6 +97,7 @@ class ImGuiTextRendererImpl final : public TextRendererImpl {
       return {};  // nothing to draw
     }
     VIZ_UNWRAP(ImGuiContext*, context, backend_.context());
+    const imgui::detail::ContextLock context_lock;
     const imgui::detail::ContextGuard context_guard;
     ImGui::SetCurrentContext(context);
     ImFont* font = ImGui::GetFont();
@@ -125,10 +127,16 @@ class ImGuiTextRendererImpl final : public TextRendererImpl {
     }
     frame_open_ = false;
     VIZ_UNWRAP(ImGuiContext*, context, backend_.context());
-    const imgui::detail::ContextGuard context_guard;
-    ImGui::SetCurrentContext(context);
-    ImGui::Render();
-    VIZ_UNWRAP(imgui::FrameSync, sync, backend_.upload_draw_data(ImGui::GetDrawData()));
+    // The upload only reads the finished draw data, so it runs outside the ImGui boundary.
+    const ImDrawData* draw_data = nullptr;
+    {
+      const imgui::detail::ContextLock context_lock;
+      const imgui::detail::ContextGuard context_guard;
+      ImGui::SetCurrentContext(context);
+      ImGui::Render();
+      draw_data = ImGui::GetDrawData();
+    }
+    VIZ_UNWRAP(imgui::FrameSync, sync, backend_.upload_draw_data(draw_data));
     return sync.upload_done;
   }
 
@@ -142,6 +150,7 @@ class ImGuiTextRendererImpl final : public TextRendererImpl {
     }
     frame_open_ = false;
     VIZ_UNWRAP(ImGuiContext*, context, backend_.context());
+    const imgui::detail::ContextLock context_lock;
     const imgui::detail::ContextGuard context_guard;
     ImGui::SetCurrentContext(context);
     // Close the NewFrame() begin_frame ran, without Render()/upload. The stream-side

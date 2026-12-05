@@ -79,6 +79,14 @@ void hash_payload_identity(HashBuilder& hash, const PayloadIdentityRecord& ident
   }
 }
 
+// Hash nothing for an unconstrained axis layout so existing identities are unchanged.
+void hash_axis_layout(HashBuilder& hash, const std::optional<TensorAxisLayout>& layout) {
+  if (layout) {
+    hash.add(std::uint8_t{1U});
+    hash.add(*layout);
+  }
+}
+
 void hash_tensor_layout(HashBuilder& hash, const std::optional<TensorRepresentation>& layout) {
   hash.add(layout.has_value());
   if (!layout)
@@ -92,6 +100,7 @@ void hash_tensor_layout(HashBuilder& hash, const std::optional<TensorRepresentat
   }
   hash_optional(hash, layout->rank);
   hash_optional(hash, layout->strides);
+  hash_axis_layout(hash, layout->axis_layout);
 }
 
 void hash_tensor_contract(HashBuilder& hash, const std::optional<TensorContractRecord>& contract) {
@@ -109,6 +118,7 @@ void hash_tensor_contract(HashBuilder& hash, const std::optional<TensorContractR
   }
   hash_optional(hash, contract->representation.rank);
   hash_optional(hash, contract->representation.strides);
+  hash_axis_layout(hash, contract->representation.axis_layout);
   hash_optional(hash, contract->max_rank);
   hash_optional(hash, contract->max_byte_span);
   hash.add(static_cast<std::uint64_t>(contract->axes.size()));
@@ -124,6 +134,37 @@ void hash_tensor_contract(HashBuilder& hash, const std::optional<TensorContractR
   }
   hash_optional(hash, contract->memory_conversion);
   hash.add(contract->storage);
+  // Hash nothing for an absent capacity or a single-form contract so existing identities are
+  // unchanged.
+  if (contract->capacity) {
+    hash.add(std::uint8_t{1U});
+    hash_optional(hash, contract->capacity->max_rank);
+    hash_optional(hash, contract->capacity->max_byte_span);
+  }
+  if (!contract->alternatives.empty()) {
+    hash.add(static_cast<std::uint64_t>(contract->alternatives.size()));
+  }
+  for (const auto& alternative : contract->alternatives) {
+    hash_tensor_layout(hash, alternative.representation);
+    hash.add(alternative.rank_mask);
+    hash.add(static_cast<std::uint64_t>(alternative.dtype_count));
+    for (const auto& dtype : alternative.dtypes()) {
+      hash.add(dtype.code);
+      hash.add(dtype.bits);
+      hash.add(dtype.lanes);
+    }
+    if (alternative.min_rank != 0U) {
+      hash.add("tensor-rank-lower-bound-v1");
+      hash.add(alternative.min_rank);
+    }
+    hash_optional(hash, alternative.max_rank);
+    hash_optional(hash, alternative.max_byte_span);
+    hash.add(static_cast<std::uint64_t>(alternative.axes.size()));
+    for (const auto& axis : alternative.axes) {
+      hash.add(axis.max_extent);
+      hash.add(axis.max_abs_stride_bytes);
+    }
+  }
 }
 
 void hash_tensor_boundary_contract(HashBuilder& hash,
@@ -167,12 +208,16 @@ void hash_payload_options(HashBuilder& hash, const std::optional<PayloadOptionsR
   hash.add(options->interface_tensor_emit_policy);
 }
 
-void hash_tensor_memory_kind_expression(
-    HashBuilder& hash, const std::optional<TensorMemoryKindExpressionRecord>& expression) {
+// Hashes one Parameter-derived fact expression. An absent expression adds nothing, so Graphs that
+// do not derive the fact keep their identity.
+template <typename Mapping, typename HashTarget>
+void hash_tensor_fact_expression(
+    HashBuilder& hash, std::string_view tag,
+    const std::optional<TensorFactExpressionRecord<Mapping>>& expression, HashTarget hash_target) {
   if (!expression) {
     return;
   }
-  hash.add(std::string_view{"tensor-memory-kind-expression-v2"});
+  hash.add(tag);
   hash.add(expression->form);
   hash.add(expression->parameter_field);
   for (const std::byte byte : expression->parameter_full_id.value) {
@@ -192,8 +237,22 @@ void hash_tensor_memory_kind_expression(
     hash.add(item.source.kind);
     hash.add(item.source.bit_width);
     hash.add(item.source.raw_bits);
-    hash.add(item.memory_kind);
+    hash_target(item);
   }
+}
+
+void hash_tensor_fact_expressions(
+    HashBuilder& hash, const std::optional<TensorMemoryKindExpressionRecord>& memory_kind,
+    const std::optional<TensorDtypeExpressionRecord>& dtype) {
+  hash_tensor_fact_expression(
+      hash, "tensor-memory-kind-expression-v2", memory_kind, [&](const auto& item) {
+        hash.add(item.memory_kind);
+      });
+  hash_tensor_fact_expression(hash, "tensor-dtype-expression-v1", dtype, [&](const auto& item) {
+    hash.add(item.dtype.code);
+    hash.add(item.dtype.bits);
+    hash.add(item.dtype.lanes);
+  });
 }
 
 void hash_tensor_byte_span_node(HashBuilder& hash, const TensorByteSpanExpressionNodeRecord& node) {
@@ -261,7 +320,8 @@ void hash_tensor_fields(HashBuilder& hash,
         hash_tensor_byte_span_node(hash, node);
       }
     }
-    hash_tensor_memory_kind_expression(hash, field.tensor_memory_kind_expression);
+    hash_tensor_fact_expressions(
+        hash, field.tensor_memory_kind_expression, field.tensor_dtype_expression);
   }
 }
 
@@ -279,6 +339,20 @@ void hash_port_configuration(HashBuilder& hash, const PortConfigurationRecord& c
   if (config.declared_expected_rate) {
     hash.add(config.declared_expected_rate->numerator_hz);
     hash.add(config.declared_expected_rate->denominator_hz);
+  }
+  // Hash nothing for an output that preserves no facts so existing identities are unchanged.
+  if (config.preserved_tensor_facts != 0U || config.preserve_unstated_tensor_facts) {
+    if (config.preserve_unstated_tensor_facts)
+      hash.add("preserves-unstated-tensor-facts-v1");
+    hash.add(config.preserved_tensor_facts);
+    hash.add(config.preserves_input);
+    if (!config.preserved_axis_layouts.empty()) {
+      hash.add(static_cast<std::uint64_t>(config.preserved_axis_layouts.size()));
+    }
+    for (const auto& mapping : config.preserved_axis_layouts) {
+      hash.add(mapping.from);
+      hash.add(mapping.to);
+    }
   }
   hash.add(config.follows_input.has_value());
   if (config.follows_input) {
@@ -316,11 +390,56 @@ void hash_port_configuration(HashBuilder& hash, const PortConfigurationRecord& c
       hash_tensor_byte_span_node(hash, node);
     }
   }
-  hash_tensor_memory_kind_expression(hash, config.tensor_memory_kind_expression);
+  hash_tensor_fact_expressions(
+      hash, config.tensor_memory_kind_expression, config.tensor_dtype_expression);
   hash_payload_options(hash, config.payload_options);
   hash_tensor_fields(hash, config.tensor_fields);
   if (config.accepts_projected_tensor) {
     hash.add(std::string_view{"accepts-projected-tensor-v1"});
+  }
+  if (config.lifecycle_tensor_facts != 0U) {
+    hash.add(std::string_view{"lifecycle-tensor-facts-v1"});
+    hash_optional(hash, config.lifecycle_tensor_stage);
+    hash.add(config.lifecycle_tensor_facts);
+  }
+  // Names are diagnostic only; ids, values, provenance and maps carry the meaning.
+  if (!config.field_constraints.empty()) {
+    hash.add(std::string_view{"field-constraints-v1"});
+    hash.add(static_cast<std::uint64_t>(config.field_constraints.size()));
+    for (const auto& constraint : config.field_constraints) {
+      hash.add(constraint.field_id);
+      hash.add(constraint.values);
+      hash.add(constraint.origin);
+      hash_tensor_fact_expression(
+          hash, "schema-field-parameter-v1", constraint.parameter, [&](const auto& row) {
+            hash.add(row.values);
+          });
+      if (!constraint.parameter_fallback_input.empty()) {
+        hash.add(std::string_view{"schema-field-fallback-input-v1"});
+        hash.add(constraint.parameter_fallback_input);
+      }
+      if (!constraint.parameter_projector.empty())
+        hash.add(constraint.parameter_projector);
+    }
+  }
+  if (config.preserve_unstated_fields) {
+    hash.add(std::string_view{"preserve-unstated-fields-v1"});
+    hash.add(config.preserves_input);
+  }
+  if (!config.preserved_fields.empty()) {
+    hash.add(std::string_view{"preserved-fields-v1"});
+    hash.add(config.preserves_input);
+    hash.add(static_cast<std::uint64_t>(config.preserved_fields.size()));
+    for (const auto& preserved : config.preserved_fields) {
+      hash.add(preserved.field_id);
+      if (preserved.only_if_unstated)
+        hash.add(std::string_view{"field-preservation-fallback-v1"});
+      hash.add(static_cast<std::uint64_t>(preserved.mappings.size()));
+      for (const auto& mapping : preserved.mappings) {
+        hash.add(mapping.from);
+        hash.add(mapping.to);
+      }
+    }
   }
 }
 
@@ -377,6 +496,20 @@ GraphAuthoringHash compute_graph_hash(  // NOLINT(readability-function-cognitive
     hash.add(vertex.name);
     hash.add(vertex.operator_host);
     hash.add(vertex.serialization_domain);
+    if (!vertex.resources.empty()) {
+      hash.add("native_resources");
+      hash.add(static_cast<std::uint64_t>(vertex.resources.size()));
+      for (const auto& resource : vertex.resources) {
+        hash.add(resource.name);
+        hash.add(resource.type_name);
+        hash.add(resource.supply);
+        hash.add(resource.source);
+        if (resource.default_stage) {
+          hash.add("native_resource_default_stage");
+          hash.add(*resource.default_stage);
+        }
+      }
+    }
     // Keep hashes of graphs without the new opt-in byte-for-byte stable relative to host metadata.
     if (vertex.cuda_graph_capture_eligible) {
       hash.add("cuda_graph_capture_eligible");
@@ -496,6 +629,18 @@ GraphAuthoringHash compute_graph_hash(  // NOLINT(readability-function-cognitive
     hash_clock_key(hash, source.requested_clock);
     hash.add(source.wake_requirement);
     hash.add(source.referenced);
+    if (source.binding.family != ReadinessBindingFamily::kNone) {
+      hash.add(source.binding.family);
+      hash.add(source.binding.supply);
+      hash.add(source.binding.fail_on_hangup);
+      hash.add(source.binding.rdma_acknowledgement_batch_size);
+      if (source.binding.fd_nonblocking_operations) {
+        hash.add("fd_nonblocking_operations");
+        hash.add(true);
+      }
+      if (!source.binding.resource.empty())
+        hash.add(source.binding.resource);
+    }
   }
   hash.add(static_cast<std::uint64_t>(snapshot.regions.size()));
   for (const auto& region : snapshot.regions) {

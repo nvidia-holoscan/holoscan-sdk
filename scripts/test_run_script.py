@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Integration tests for the run script."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -85,6 +86,7 @@ exit 99
             }
         )
         environment.pop("SCCACHE_MEMCACHED_ENDPOINT", None)
+        environment.pop("SCCACHE_RECACHE", None)
         for name, value in (environment_overrides or {}).items():
             if value is None:
                 environment.pop(name, None)
@@ -108,6 +110,132 @@ exit 99
             capture_output=True,
             text=True,
         )
+
+
+def run_build_install_selection(
+    components: set[str], *, python_enabled: bool
+) -> tuple[list[str], str]:
+    """Execute the CLI's generated build script with recorded CMake operations."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        build = root / "build"
+        build.mkdir()
+        (build / "build.ninja").touch()
+        (build / "cmake_install.cmake").write_text(
+            "".join(
+                f'if(CMAKE_INSTALL_COMPONENT STREQUAL "{component}")\nendif()\n'
+                for component in sorted(components)
+            )
+        )
+        prefix = root / "fresh-install"
+        docker_arguments = root / "docker.json"
+        cmake_arguments = root / "cmake.jsonl"
+        docker = root / "docker"
+        docker.write_text(
+            """#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+expected = [
+    "run", "--rm", "--net=host", "--ulimit", "memlock=-1",
+    "--ulimit", "stack=67108864", "--interactive", "--entrypoint=bash",
+    "--runtime=runc", "--platform", "linux/amd64", "-u", f"{os.getuid()}:{os.getgid()}",
+    "-v", os.environ["BUILD_TEST_SOURCE"] + ":/workspace/holoscan-sdk",
+    "-w", "/workspace/holoscan-sdk",
+    "-e", "CARGO_HOME=/workspace/holoscan-sdk/.cache/cargo",
+]
+if (len(args) != len(expected) + 3 or args[:-3] != expected or args[-2] != "-c"
+        or not args[-3].startswith("holoscan-sdk-build-x86_64:")
+        or not args[-1].startswith("set -e\\n")):
+    raise SystemExit("Unexpected Docker invocation: " + repr(args))
+with Path(os.environ["BUILD_TEST_DOCKER_ARGS"]).open("x") as stream:
+    json.dump(args, stream)
+"""
+        )
+        docker.chmod(0o755)
+        cmake = root / "cmake"
+        cmake.write_text(
+            """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+build = os.environ["BUILD_TEST_BUILD"]
+prefix = os.environ["BUILD_TEST_PREFIX"]
+allowed = json.loads(os.environ["BUILD_TEST_COMPONENTS"])
+is_build = args == ["--build", build, "-j", "2"]
+is_install = (len(args) == 6 and args[:2] == ["--install", build]
+              and args[2:5] == ["--prefix", prefix, "--component"]
+              and args[5] in allowed)
+if not (is_build or is_install):
+    raise SystemExit("Unexpected CMake invocation: " + repr(args))
+with open(os.environ["BUILD_TEST_CMAKE_ARGS"], "a") as stream:
+    stream.write(json.dumps(args) + "\\n")
+"""
+        )
+        cmake.chmod(0o755)
+        environment = git_environment()
+        environment.update(
+            {
+                "HOLOSCAN_BUILD_ARCH": "x86_64",
+                "HOLOSCAN_BUILD_PYTHON": "ON" if python_enabled else "OFF",
+                "HOLOSCAN_DOCKER_EXE": str(docker),
+                "HOLOSCAN_USE_SCCACHE": "OFF",
+                "CMAKE_CUDA_ARCHITECTURES": "86",
+                "BUILD_TEST_DOCKER_ARGS": str(docker_arguments),
+                "BUILD_TEST_CMAKE_ARGS": str(cmake_arguments),
+                "BUILD_TEST_BUILD": str(build),
+                "BUILD_TEST_SOURCE": str(PUBLIC_ROOT),
+                "BUILD_TEST_PREFIX": str(prefix),
+                "BUILD_TEST_COMPONENTS": json.dumps(
+                    sorted(
+                        components
+                        | {"holoscan", "holoscan-core", "holoscan-holomq", "holoscan-sensor-io"}
+                    )
+                ),
+                "PATH": f"{root}{os.pathsep}{environment['PATH']}",
+            }
+        )
+        result = subprocess.run(
+            [
+                "bash",
+                str(RUN_SCRIPT),
+                "build",
+                "--standalone",
+                "--buildpath",
+                str(build),
+                "--installprefix",
+                str(prefix),
+                "--parallel",
+                "2",
+            ],
+            cwd=PUBLIC_ROOT,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        arguments = json.loads(docker_arguments.read_text())
+        executed = subprocess.run(
+            ["bash", "-c", arguments[-1]],
+            cwd=root,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert executed.returncode == 0, executed.stdout + executed.stderr
+        commands = [json.loads(line) for line in cmake_arguments.read_text().splitlines()]
+        assert commands[0] == ["--build", str(build), "-j", "2"]
+        assert all(command[0] == "--install" for command in commands[1:])
+        return [command[-1] for command in commands[1:]], executed.stdout
 
 
 class RunScriptIntegrationTestCase(unittest.TestCase):
@@ -282,29 +410,84 @@ launch_dev --run-cmd true
         assert output.count("development-image-prerequisite") == 1
         assert output.index("development-image-prerequisite") < output.index("docker run")
 
-    def test_dev_dockerfile_uses_usr_contract_without_hololink(self) -> None:
+    def test_dev_dockerfile_uses_usr_contract_with_optional_sensor_bridge(self) -> None:
         dockerfile = DEV_DOCKERFILE.read_text()
 
         assert "ARG INSTALL_PATH=/usr\n" in dockerfile
         assert "ARG SAMPLE_DATA_PATH=/usr/share/holoscan/data\n" in dockerfile
         assert "WORKDIR ${WORKSPACE_PATH}" in dockerfile
-        assert "FROM release-with-holoscan-sdk AS release\n" in dockerfile
+        assert "ARG DEV_CONTAINER_SENSOR_BRIDGE=off\n" in dockerfile
+        assert "ARG HOLOLINK_INSTALL_PATH=/opt/nvidia/hololink\n" in dockerfile
+        assert "FROM deps-common AS deps-sensor-bridge-off\n" in dockerfile
+        assert "FROM release-with-holoscan-sdk AS sdk-sensor-bridge-off\n" in dockerfile
+        assert "FROM sdk-feature AS release\n" in dockerfile
         assert "release-with-hololink" not in dockerfile
-        assert "HOLOLINK_INSTALL_PATH" not in dockerfile
 
-    def test_build_dev_image_rejects_removed_features(self) -> None:
+    def test_build_dev_image_selects_sensor_bridge_feature(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            top = Path(temporary_directory)
+            result = source_run_script(
+                RUN_SCRIPT,
+                f"""
+ARCH=x86_64
+DO_DRY_RUN=true
+TOP={top}
+build() {{ printf 'sdk-build %s\\n' "$*"; }}
+build_dev_image --feature sensor-bridge
+""",
+            )
+        output = result.stdout + result.stderr
+
+        assert result.returncode == 0, output
+        assert "sdk-build --config -DHOLOSCAN_BUILD_SENSOR_BRIDGE:BOOL=ON" in output
+        assert "--build-arg DEV_CONTAINER_SENSOR_BRIDGE=on" in output
+        assert "--build-arg HOST_HOLOLINK_INSTALL_DIR=install-hololink-x86_64" in output
+
+    def test_build_dev_image_selects_camera_feature(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            top = Path(temporary_directory)
+            result = source_run_script(
+                RUN_SCRIPT,
+                f"""
+ARCH=x86_64
+DO_DRY_RUN=true
+TOP={top}
+build() {{ printf 'sdk-build %s\\n' "$*"; }}
+build_dev_image --feature sensor-bridge --feature camera
+""",
+            )
+        output = result.stdout + result.stderr
+
+        assert result.returncode == 0, output
+        assert (
+            "sdk-build --config -DHOLOSCAN_BUILD_SENSOR_BRIDGE:BOOL=ON "
+            "--config -DHOLOSCAN_BUILD_CAMERA:BOOL=ON"
+        ) in output
+        assert "--build-arg DEV_CONTAINER_SENSOR_BRIDGE=on" in output
+        assert "--build-arg DEV_CONTAINER_CAMERA=on" in output
+
+    def test_build_dev_image_defaults_to_no_feature(self) -> None:
+        result = run_dryrun_command("build_dev_image", "--standalone")
+        output = result.stdout + result.stderr
+
+        assert result.returncode == 0, output
+        assert "DEV_CONTAINER_SENSOR_BRIDGE" not in output
+        assert "DEV_CONTAINER_CAMERA" not in output
+        assert "HOST_HOLOLINK_INSTALL_DIR" not in output
+
+    def test_build_dev_image_rejects_unknown_features(self) -> None:
         result = run_dryrun_command("build_dev_image", "--feature", "hololink")
         output = result.stdout + result.stderr
 
         assert result.returncode != 0
-        assert "Development-container features are not supported" in output
+        assert "Unsupported development-container feature 'hololink'" in output
 
-    def test_launch_dev_rejects_removed_features(self) -> None:
+    def test_launch_dev_rejects_unknown_features(self) -> None:
         result = run_dryrun_command("launch_dev", "--feature", "hololink")
         output = result.stdout + result.stderr
 
         assert result.returncode != 0
-        assert "Development-container features are not supported" in output
+        assert "Unsupported development-container feature 'hololink'" in output
 
     def test_build_dryrun(self) -> None:
         self.assert_dryrun_command(
@@ -313,6 +496,53 @@ launch_dev --run-cmd true
             "cmake --build build-x86_64 -j 2",
             "holoscan-sdk-build-x86_64:",
         )
+
+    def test_build_initializes_cache_before_parallel_compilation(self) -> None:
+        for mode, has_launcher, startup_status, expected in (
+            ("ON", True, 0, ["--zero-stats", "build", "--show-stats"]),
+            ("ON", True, 1, ["--zero-stats"]),
+            ("OFF", True, 0, ["build"]),
+            ("ON", False, 0, ["build"]),
+        ):
+            with self.subTest(mode=mode, launcher=has_launcher, startup=startup_status):
+                result = run_dryrun_command(
+                    "build", environment_overrides={"HOLOSCAN_USE_SCCACHE": mode}
+                )
+                assert result.returncode == 0, result.stderr
+                # Execute the emitted build phase without Docker, CMake configuration, or install.
+                output = result.stdout + result.stderr
+                start = output.index(f"            if [ '{mode}' = 'ON' ] &&")
+                end = output.index("            # Install Holoscan SDK", start)
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    build = root / "build-x86_64"
+                    build.mkdir()
+                    log = root / "commands.log"
+                    cmake = root / "cmake"
+                    cmake.write_text('#!/bin/sh\nprintf "build\\n" >> "$BUILD_TEST_LOG"\n')
+                    cmake.chmod(0o755)
+                    if has_launcher:
+                        launcher = build / "launch_sccache_c"
+                        launcher.write_text(
+                            '#!/bin/sh\nprintf "%s\\n" "$1" >> "$BUILD_TEST_LOG"\n'
+                            f'if [ "$1" = --zero-stats ]; then exit {startup_status}; fi\n'
+                        )
+                        launcher.chmod(0o755)
+                    environment = git_environment()
+                    environment.update(
+                        PATH=f"{root}{os.pathsep}{environment['PATH']}",
+                        BUILD_TEST_LOG=str(log),
+                    )
+                    executed = subprocess.run(
+                        ["bash", "-ec", output[start:end]],
+                        cwd=root,
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    assert executed.returncode == startup_status, executed.stderr
+                    assert log.read_text().splitlines() == expected
 
     def test_build_test_and_launch_share_compiler_cache_storage(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -342,12 +572,29 @@ launch_dev --run-cmd true
                 assert result.returncode == 0, output
                 assert f"-v {Path.home()}/.cache/sccache:/.cache/sccache" in output
 
+    def test_recache_is_forwarded_only_when_requested_and_cache_enabled(self) -> None:
+        for command in ("build", "test", "launch"):
+            for mode in ("ON", "OFF"):
+                for recache in (None, "", "0", "1"):
+                    with self.subTest(command=command, mode=mode, recache=recache):
+                        result = run_dryrun_command(
+                            command,
+                            environment_overrides={
+                                "HOLOSCAN_USE_SCCACHE": mode,
+                                "SCCACHE_RECACHE": recache,
+                            },
+                        )
+                        output = result.stdout + result.stderr
+                        assert result.returncode == 0, output
+                        assert ("-e SCCACHE_RECACHE" in output) == (mode == "ON" and bool(recache))
+
     def test_cache_mount_preserves_argument_boundaries(self) -> None:
         with mock.patch.dict(
             os.environ,
             {
                 "SCCACHE_DIR": "/tmp/cache with spaces/$literal",
                 "SCCACHE_MEMCACHED_ENDPOINT": "",
+                "SCCACHE_RECACHE": "",
             },
         ):
             result = source_run_script(
@@ -451,6 +698,64 @@ printf '%s\\0' "${{cache_options[@]}}"
             component = "install_component_if_present holoscan-testing-python_libs"
             assert component in python_branch
             assert output.count(component) == 1
+
+    def test_build_installs_generated_readiness_components(self) -> None:
+        readiness = {
+            "holoscan-essential",
+            "holoscan-rdma-readiness",
+            "holoscan-essential-examples",
+            "holoscan-rdma-readiness-examples",
+            "holoscan-essential-python_libs",
+            "holoscan-rdma-readiness-python_libs",
+        }
+        selected, _ = run_build_install_selection(
+            readiness | {"holoscan-visualization-python_libs", "holoscan-graph-artifacts"},
+            python_enabled=True,
+        )
+        for component in sorted(readiness):
+            assert selected.count(component) == 1, component
+        assert selected.count("holoscan-visualization-python_libs") == 1
+        assert "holoscan-graph-artifacts" not in selected
+
+    def test_build_skips_absent_readiness_components(self) -> None:
+        present = {
+            "holoscan-essential",
+            "holoscan-rdma-readiness",
+            "holoscan-essential-python_libs",
+        }
+        selected, output = run_build_install_selection(present, python_enabled=True)
+        for component in sorted(present):
+            assert selected.count(component) == 1, component
+        for component in (
+            "holoscan-essential-examples",
+            "holoscan-rdma-readiness-examples",
+            "holoscan-rdma-readiness-python_libs",
+            "holoscan-vision",
+        ):
+            assert component not in selected
+            assert f"Skipping install component {component};" in output
+
+    def test_build_python_off_skips_generated_python_components(self) -> None:
+        native = {
+            "holoscan-essential",
+            "holoscan-rdma-readiness",
+            "holoscan-essential-examples",
+            "holoscan-rdma-readiness-examples",
+        }
+        python_components = {
+            "holoscan-python_libs",
+            "holoscan-testing-python_libs",
+            "holoscan-visualization-python_libs",
+            "holoscan-inference-python_libs",
+            "holoscan-vision-python_libs",
+            "holoscan-sensor-io-python_libs",
+            "holoscan-essential-python_libs",
+            "holoscan-rdma-readiness-python_libs",
+        }
+        selected, _ = run_build_install_selection(native | python_components, python_enabled=False)
+        for component in sorted(native):
+            assert selected.count(component) == 1, component
+        assert not any(component.endswith("-python_libs") for component in selected)
 
     def test_test_dryrun(self) -> None:
         self.assert_dryrun_command(

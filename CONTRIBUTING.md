@@ -7,25 +7,24 @@ contributing you agree to follow our [code of conduct](./CODE_OF_CONDUCT.md).
 
 ## Reporting Feedback
 
-Community feedback helps us improve the Holoscan SDK platform to better meet user needs. We use GitHub [Issues](https://github.com/nvidia-holoscan/holoscan-sdk/issues) to track feedback and problems over time, as well as to provide
-limited support to Holoscan SDK users.
+Use the [Holoscan NVIDIA Developer Forum](https://forums.developer.nvidia.com/c/robotics-edge-computing/holoscan/757)
+for questions about using the SDK, troubleshooting, and community discussions.
+Use [GitHub Issues](https://github.com/nvidia-holoscan/holoscan-sdk/issues) to report
+reproducible SDK problems or propose features. Search existing topics and issues first.
+If a forum discussion leads to an SDK issue, include a link to that discussion.
 
-Consider reviewing existing issues or opening a new issue if you:
+When reporting a problem, include:
 
-- Have a question about using a Holoscan SDK feature
-- Notice errors or unexpected behavior coming from Holoscan SDK
-- Have an idea for a change that might benefit other users
+- A summary, the observed behavior, and the expected behavior
+- A minimal reproducer, the exact command, and any required configuration
+- The SDK version or source commit, installation method, and relevant module versions
+- The hardware, architecture (x86_64 or arm64), GPU, operating system, driver, and CUDA version;
+  on Jetson, include the JetPack and Jetson Linux versions
+- Relevant logs or images and whether the problem is repeatable or intermittent
 
-When reporting an error, please include relevant details that will help our team investigate the issue. Details might include:
-
-- A summary of the problem
-- The behavior you have observed
-- The behavior you expected
-- Details about your PC, including the architecture (x86_64 or arm64) and GPU
-- The version of Holoscan SDK where you observed the problem
-- Any relevant logs or images to help investigate the issue
-
-You can also refer to the Holoscan SDK [NVIDIA Developer Forums](https://forums.developer.nvidia.com/c/robotics-edge-computing/holoscan/757) for support questions and community discussions.
+For migration questions, include the source and target SDK versions and the behavior you
+need to preserve. For potential security vulnerabilities, follow the private reporting
+channels in [SECURITY.md](./SECURITY.md).
 
 ## Suggesting Changes
 
@@ -51,14 +50,18 @@ The rest of the SDK continues to welcome community contributions as described in
 You might contribute to Holoscan to help us address fixes earlier in our development cycle, or to suggest improvements to Holoscan SDK that you believe would broadly benefit the Holoscan community.
 
 Holoscan SDK follows a monthly release process that includes internal quality assurance. To add a fix or feature,
-we request that you [fork](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo) Holoscan SDK, develop in a branch, and submit your change as a [pull request](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request) against the latest Holoscan SDK release commit. If we accept your submission after external discussion, we will integrate those changes within our internal development and credit you in Git commit history. Any changes that we accept from community contributions will undergo quality assurance testing before they are included in the next Holoscan SDK release.
+we request that you [fork](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo)
+Holoscan SDK, create a branch from the latest Holoscan SDK release commit, and submit your
+change as a [pull request](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request).
+Identify the SDK release or commit used to develop and test the change. If we accept your submission after external discussion, we will integrate those changes within our internal development and credit you in Git commit history. Any changes that we accept from community contributions will undergo quality assurance testing before they are included in the next Holoscan SDK release.
 
 **Note**:  We recommend that new GitHub users read GitHub's [Getting Started](https://docs.github.com/en/get-started/start-your-journey) guide before opening their first pull request.
 
 ### Before you open a pull request
 
-Run the local checklist from the SDK source root. The recommended path uses Docker and needs
-GPU access through the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html):
+Run checks appropriate to your change from the SDK source root. For code changes, the
+recommended build and test path uses Docker and GPU access through the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html):
 
 ```bash
 ./run build
@@ -66,16 +69,17 @@ GPU access through the [NVIDIA Container Toolkit](https://docs.nvidia.com/datace
 ./run lint
 ```
 
-Enable pre-commit hooks in the host shell where you commit (not only inside Docker):
+Documentation-only changes do not need a GPU; follow
+[Building the User Guide](./DEVELOP.md#building-the-user-guide) for validation.
 
-```bash
-uvx pre-commit install
-```
+Enable [pre-commit hooks](./DEVELOP.md#pre-commit-hooks) so repository checks run
+when you commit. See [Linting](./DEVELOP.md#linting) for manual checks and file selection.
 
-Every commit in the pull request must include a DCO sign-off (`git commit -s`). See
+See the [build instructions](./DEVELOP.md#building-the-sdk-from-source) and
+[testing guidance](./DEVELOP.md#testing) for prerequisites and options.
+
+Include a DCO sign-off on every commit, as described in
 [Signing Off Your Work](#signing-off-your-work).
-
-See [DEVELOP.md](./DEVELOP.md) for full build, test, and lint options, the ABI/export policy, and the pre-commit hook table.
 
 ## Signing Off Your Work
 

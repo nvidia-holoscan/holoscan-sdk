@@ -238,6 +238,17 @@ int main(int argc, char** argv) {
     return 14;
   }
 
+  // Keep the required output peer alive until the graph publishes its terminal record.
+  auto terminal = receive_result(*subscriber);
+  if (terminal || terminal.error().code != holoscan::ErrorCode::kClosed) {
+    std::cerr << "expected output end-of-stream after acknowledgment";
+    if (!terminal) {
+      std::cerr << ": " << holoscan::runtime_error_message(terminal.error());
+    }
+    std::cerr << '\n';
+    return 15;
+  }
+
   auto subscriber_closed = subscriber->close();
   auto readiness_after_close = subscriber->has_samples();
   auto receive_after_close = subscriber->receive_tensors();
@@ -249,7 +260,7 @@ int main(int argc, char** argv) {
       repeated_subscriber_close.error().code != holoscan::ErrorCode::kClosed ||
       !descriptor_tensor_external_topic::tensors_match(received->tensors)) {
     std::cerr << "failed to retire output subscriber locally\n";
-    return 15;
+    return 16;
   }
 
   std::cout << "descriptor Tensor external-topic client complete\n";

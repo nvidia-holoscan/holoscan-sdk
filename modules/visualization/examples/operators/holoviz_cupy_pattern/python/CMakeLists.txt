@@ -18,5 +18,6 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
         PROPERTIES ENVIRONMENT "PYTHONPATH=${HOLOSCAN_PYTHON_MODULE_ROOT}"
             LABELS "examples;visualization;python;gpu" TIMEOUT 120)
     set_tests_properties(EXAMPLE_HOLOVIZ_CUPY_PATTERN.window PROPERTIES SKIP_RETURN_CODE 77)
+    holoscan_require_example_contract_evidence()
 endif()
 unset(_pattern_script)

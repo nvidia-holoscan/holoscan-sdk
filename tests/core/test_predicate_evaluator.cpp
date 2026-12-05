@@ -5,6 +5,8 @@
 
 #include <array>
 #include <cstdint>
+#include <exception>
+#include <initializer_list>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -92,7 +94,7 @@ TEST(PredicateEvaluator, PreservesSnapshotAndCommitsStateTruthTransactionally) {
                                     }
                                     return state.count == 1U || state.count == 3U;
                                   });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
   detail::PredicateEvaluatorEngine<2, 2> engine{
       std::move(*storage), true, 0U, PredicateFiring::kOnFalseToTrue, 1U};
@@ -149,6 +151,65 @@ TEST(PredicateEvaluator, PreservesSnapshotAndCommitsStateTruthTransactionally) {
 }
 
 // REQ: CONTRACT-011
+TEST(PredicateEvaluator, StatefulStandardExceptionPreservesCommittedStateAndFutureFiring) {
+  // Key setup: Throw before and after modifying candidate state while prior committed truth is
+  // retained.
+  struct State {
+    std::uint32_t count{10U};
+  };
+  struct EvaluationFailure : std::exception {};
+  auto binding = predicate<State>(
+      "throwing-transaction", [](const PredicateEvaluationContext& context, State& state) {
+        ++state.count;
+        if (context.tag().sequence == 2U || context.tag().sequence == 4U) {
+          throw EvaluationFailure{};
+        }
+        return state.count == 11U || state.count == 13U;
+      });
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
+  ASSERT_TRUE(storage);
+  detail::PredicateEvaluatorEngine<1, 1> engine{
+      std::move(*storage), false, 0U, PredicateFiring::kOnFalseToTrue, 1U};
+
+  auto first = engine.evaluate(source(1));
+  ASSERT_TRUE(first);
+  EXPECT_TRUE(first->firing_accepted);
+  EXPECT_TRUE(engine.previous_truth());
+
+  // Fail once while remembered truth is true and once after a successful false evaluation.
+  for (const auto sequence : {2U, 4U}) {
+    const bool prior_truth = engine.previous_truth();
+    auto failure = engine.evaluate(source(sequence));
+    ASSERT_TRUE(failure);
+    EXPECT_TRUE(failure->evaluator_called);
+    EXPECT_EQ(failure->disposition, detail::PredicateCandidateDisposition::kEvaluatorError);
+    EXPECT_EQ(failure->evaluator_error.code, ErrorCode::kFailure);
+    EXPECT_TRUE(failure->evaluator_error.message.empty());
+    EXPECT_FALSE(failure->firing_accepted);
+    // Key assertion: Evaluator failure cannot commit candidate state or alter the next valid
+    // firing.
+    EXPECT_EQ(engine.previous_truth(), prior_truth);
+
+    // A leaked increment would invert this result and either lose or invent a firing.
+    auto recovered = engine.evaluate(source(sequence + 1U));
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->value, !prior_truth);
+    EXPECT_EQ(recovered->firing_accepted, !prior_truth);
+    EXPECT_EQ(engine.previous_truth(), !prior_truth);
+  }
+
+  engine.reset(detail::PredicateResetReason::kOperatorRestart, 2U);
+  auto restarted = engine.evaluate(source(1, 2U));
+  ASSERT_TRUE(restarted);
+  EXPECT_TRUE(restarted->value);
+  EXPECT_TRUE(restarted->firing_accepted);
+  auto restarted_false = engine.evaluate(source(3, 2U));
+  ASSERT_TRUE(restarted_false);
+  EXPECT_FALSE(restarted_false->value);
+  EXPECT_FALSE(restarted_false->firing_accepted);
+}
+
+// REQ: CONTRACT-011
 TEST(PredicateEvaluator, ComputeOnlySuppressionPreservesCandidateStateAndTruth) {
   struct State {
     std::uint32_t count{};
@@ -164,7 +225,7 @@ TEST(PredicateEvaluator, ComputeOnlySuppressionPreservesCandidateStateAndTruth) 
   //     must propagate that error and preserve previous_truth.
   //   Scenario B — missing input: kAbsent selection suppresses firing without calling the
   //     evaluator, leaving the engine primed to fire on the next kSelected call.
-  auto error_storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto error_storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(error_storage);
   detail::PredicateEvaluatorEngine<1, 1> error_engine{
       std::move(*error_storage), false, 0U, PredicateFiring::kOnFalseToTrue, 1U};
@@ -190,7 +251,7 @@ TEST(PredicateEvaluator, ComputeOnlySuppressionPreservesCandidateStateAndTruth) 
   EXPECT_EQ(error_next_true->disposition, detail::PredicateCandidateDisposition::kNominalCompute);
   EXPECT_TRUE(error_engine.previous_truth());
 
-  auto missing_storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto missing_storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(missing_storage);
   detail::PredicateEvaluatorEngine<1, 1> missing_engine{
       std::move(*missing_storage), false, 0U, PredicateFiring::kOnFalseToTrue, 1U};
@@ -224,7 +285,7 @@ TEST(PredicateEvaluator, AppliesMissingPrecedenceBeforeEvaluatorAndComputeOnlySe
   auto binding = predicate("missing",
                            [](const PredicateEvaluationContext&,
                               const PredicateInputView<std::uint32_t>&) noexcept { return true; });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
   detail::PredicateEvaluatorEngine<3, 3> engine{
       std::move(*storage), true, 0U, PredicateFiring::kOnFalseToTrue, 1U};
@@ -282,7 +343,7 @@ TEST(PredicateEvaluator, AppliesMissingPrecedenceBeforeEvaluatorAndComputeOnlySe
 TEST(PredicateEvaluator, ResetStartsFreshStateTruthAndGeneration) {
   auto binding =
       predicate("clock", [](const PredicateEvaluationContext&) noexcept { return true; });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
   detail::PredicateEvaluatorEngine<1, 1> engine{
       std::move(*storage), false, 0U, PredicateFiring::kOnFalseToTrue, 1U};
@@ -317,7 +378,7 @@ TEST(PredicateEvaluator, ResetStartsFreshStateTruthAndGeneration) {
 TEST(PredicateEvaluator, RejectsNotSelectedReturnedByComputeSelection) {
   auto binding =
       predicate("compute-pairing", [](const PredicateEvaluationContext&) noexcept { return true; });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
   detail::PredicateEvaluatorEngine<1, 1> engine{
       std::move(*storage), false, 0U, PredicateFiring::kOnEveryTrueEvaluation, 1U};
@@ -333,7 +394,7 @@ TEST(PredicateEvaluator, RejectsNotSelectedReturnedByComputeSelection) {
 TEST(PredicateEvaluator, WarmedEvaluationDoesNotAllocate) {
   auto binding =
       predicate("allocation", [](const PredicateEvaluationContext&) noexcept { return true; });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
   detail::PredicateEvaluatorEngine<1, 1> engine{
       std::move(*storage), false, 0U, PredicateFiring::kOnEveryTrueEvaluation, 1U};
@@ -357,7 +418,7 @@ TEST(PredicateEvaluator, WarmedCodeOnlyExpectedFailureDoesNotAllocate) {
                            [](const PredicateEvaluationContext&) noexcept -> expected<bool, Error> {
                              return make_unexpected(Error{ErrorCode::kFailure});
                            });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
   detail::PredicateEvaluatorEngine<1, 1> engine{
       std::move(*storage), false, 0U, PredicateFiring::kOnEveryTrueEvaluation, 1U};
@@ -381,7 +442,7 @@ TEST(PredicateEvaluator, WarmedCodeOnlyExpectedFailureDoesNotAllocate) {
 // REQ: CONTRACT-014
 TEST(PredicateEvaluator, CoreAddsNoAllocationWhenCatchingAnEvaluatorException) {
   auto binding = predicate("throwing", [](const PredicateEvaluationContext&) -> bool { throw 7; });
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
   detail::PredicateEvaluatorEngine<1, 1> engine{
       std::move(*storage), false, 0U, PredicateFiring::kOnEveryTrueEvaluation, 1U};
@@ -408,7 +469,7 @@ TEST(PredicateEvaluator, BoundMemberRequiresMatchingRuntimeReceiverType) {
   const auto& authoring_op = op;
   auto binding =
       predicate("bound", bind_predicate(authoring_op, &BoundPredicateOperator::evaluate));
-  auto storage = detail::ContractTestAccess::clone_predicate_storage(binding);
+  auto storage = detail::TemporalContractAccess::clone_predicate_storage(binding);
   ASSERT_TRUE(storage);
   EXPECT_EQ((*storage)->receiver_type_token(),
             &detail::kPredicateReceiverLocalTypeToken<BoundPredicateOperator>);

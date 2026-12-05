@@ -1,4 +1,4 @@
-Holoscan SDK 5.0 provides a Stable source API for basic in-process graph and
+Holoscan SDK provides a Stable source API for basic in-process graph and
 operator authoring, scalar-port communication, and structured error handling.
 Other capabilities remain Beta or Prototype; Raw POD is an Experimental
 expert-level path, and HoloMQ's direct backend API and ABI are described as
@@ -131,7 +131,7 @@ installed in public headers and used by Python bindings. Stable Python
 
 The scope above applies to the current release. Additional entry points or
 capabilities receive their own classifications when delivered; their mention
-in another discussion grants no additional 5.0 Stable scope.
+in another discussion grants no additional Stable scope.
 
 ## Source, binary, and protocol compatibility
 
@@ -213,6 +213,12 @@ boundary above; broader capabilities retain the stage shown in their own row.
 | Reusable subgraphs | Beta |
 | Lifecycle callbacks (`start()`/`stop()` overrides and staged callbacks) | Beta |
 | Lifecycle restart control | Beta |
+| Cooperative continuation (`Contract.allow_continuation`, run-start seeds, work actions and source EOS) and matching Python APIs | Prototype |
+| Nonconsuming publication (`Output::try_emit`, `EmitAttempt`, capacity wait tokens) and matching Python APIs | Prototype |
+| Restart drain-admission options, receipts, inspect/withdraw extensions and matching Python APIs | Prototype |
+| Core external-readiness authoring: typed sources/selectors, `RunBindings`, binding-aware runs, native `Condition`/`ConditionFlag`, `ResourceSlot`, and resource factories; matching Python application APIs | Beta |
+| Essential FD, managed callback, and optional RDMA bindings and their matching Python application APIs | Beta |
+| Native resource/callback/RDMA provider registration and extension adapters, including Python provider bridges | Prototype |
 | Parameter schemas, runtime updates, snapshots, and persistence | Beta |
 | Startup parameter decoding and graph-owned parameter transactions | Beta |
 | Maximum start delay | Beta |
@@ -250,4 +256,11 @@ boundary above; broader capabilities retain the stage shown in their own row.
 - Pin your SDK version, scan release notes per stage, and keep Prototype
   usage behind your own interfaces.
 
-Next: [Migrating from 4.x](/holoscan/sdk-user-guide/introduction/migrating-from-4x)
+For format and binary compatibility details, see
+[Schema and artifact versions](/holoscan/sdk-user-guide/introduction/schema-and-artifact-versions)
+and [HoloMQ ABI and exports](/holoscan/sdk-user-guide/introduction/holomq-abi-and-exports).
+
+When migrating an existing 4.x application, start with the
+[shared concept migration map](/holoscan/sdk-user-guide/introduction/migrating-from-4x).
+Use the [Python migration guide](/holoscan/sdk-user-guide/introduction/migrating-python-from-4x)
+for Python-specific steps.

@@ -67,6 +67,8 @@
 #include <holoscan/schema/sdk_schemas.hpp>  // NOLINT(misc-include-cleaner)
 #include <holoscan/time/realtime_clock.hpp>
 
+#include "close_matrix_publisher.hpp"
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -655,10 +657,7 @@ template <typename T>
               << holoscan::runtime_error_message(emitted.error()) << '\n';
     return false;
   }
-  const auto closed = publisher->close();
-  const auto closed_twice = publisher->close();
-  if (!closed || closed_twice || closed_twice.error().code != holoscan::ErrorCode::kClosed) {
-    std::cerr << "matrix producer close validation failed for " << import_name << '\n';
+  if (!holoscan::test::close_matrix_publisher(*publisher, import_name)) {
     return false;
   }
   auto sample = receive_until(*subscriber);
@@ -684,12 +683,18 @@ template <typename T>
 // Creates external publisher and subscriber for a Tensor payload, loans a
 // write buffer, fills it with bytes 1..8, commits and emits it, then closes the
 // producer and validates descriptor data before remote EOS.
+// REQ: EXTERNAL-013
 [[nodiscard]] bool run_tensor_clients(
     holoscan::ChannelRuntime& runtime, const holoscan::ChannelEndpointCatalog& catalog,
     std::string_view import_name, std::string_view export_name, NormalizedObservation& observation,
     std::optional<holoscan::ChannelSubscriber<holoscan::Tensor>>& retained_subscriber) {
   auto publisher = runtime.create_publisher<holoscan::Tensor>(catalog, import_name);
-  auto subscriber = runtime.create_subscriber<holoscan::Tensor>(catalog, export_name);
+  // Independent receiver context: no producer or first-hop mapping can satisfy its import.
+  auto receiver_runtime = holoscan::ChannelRuntime::create();
+  if (!receiver_runtime) {
+    return false;
+  }
+  auto subscriber = receiver_runtime->create_subscriber<holoscan::Tensor>(catalog, export_name);
   if (!publisher || !subscriber) {
     std::cerr << "matrix Tensor client creation failed for " << import_name << ": publisher="
               << (publisher ? "ok" : holoscan::runtime_error_message(publisher.error()))
@@ -730,12 +735,30 @@ template <typename T>
               << holoscan::runtime_error_message(emitted.error()) << '\n';
     return false;
   }
-  const auto producer_closed = publisher->close();
-  if (!producer_closed) {
-    std::cerr << "matrix Tensor producer close failed for " << import_name << ": "
-              << holoscan::runtime_error_message(producer_closed.error()) << '\n';
+  if (!holoscan::test::close_matrix_publisher(*publisher, import_name)) {
     return false;
   }
+  // Model an external client that reads more slowly than the graph forwards. Readiness probes
+  // leave the descriptor queued and do not materialize its Tensor backing. Give closed-source
+  // reclamation several polling intervals before the fresh receiver opens that backing.
+  const auto ready_deadline = std::chrono::steady_clock::now() + 10s;
+  bool queued = false;
+  while (std::chrono::steady_clock::now() < ready_deadline) {
+    auto ready = subscriber->has_samples();
+    if (!ready) {
+      return false;
+    }
+    if (*ready) {
+      queued = true;
+      break;
+    }
+    std::this_thread::sleep_for(2ms);
+  }
+  if (!queued) {
+    std::cerr << "matrix forwarded Tensor was not queued before the receive deadline\n";
+    return false;
+  }
+  std::this_thread::sleep_for(250ms);
   {
     auto sample = receive_until(*subscriber);
     if (!sample) {

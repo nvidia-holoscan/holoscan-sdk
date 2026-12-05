@@ -203,6 +203,8 @@ TEST(CompileCompleteness, M1HeroIsByteDeterministicAndRejectedPlansRemainInspect
 // REQ: COMPILE-007
 // REQ: COMPILE-015
 // REQ: COMPILE-060
+// REQ: COMPILE-134
+// REQ: COMPILE-132
 // REQ: COMPILE-019
 // REQ: COMPILE-040
 TEST(CompileCompleteness, M1HeroTraversesEveryCompileOwnedPipelineFamily) {

@@ -18,6 +18,7 @@ This document aims to guide users with recommended and advanced workflows to bui
   - [(Advanced) Docker + CMake](#advanced-docker--cmake)
   - [(Advanced) Local environment + CMake](#advanced-local-environment--cmake)
   - [Build Variants and Configuration](#build-variants-and-configuration)
+  - [Choosing an iceoryx2 dependency](#choosing-an-iceoryx2-dependency)
 - [Building the development-container artifact](#building-the-development-container-artifact)
 - [Utilities](#utilities)
   - [Testing](#testing)
@@ -26,6 +27,7 @@ This document aims to guide users with recommended and advanced workflows to bui
     - [Test Environment](#test-environment)
     - [Test Configuration](#test-configuration)
     - [Reproducing Test Failures](#reproducing-test-failures)
+  - [Code Coverage](#code-coverage)
   - [Debugging](#debugging)
     - [Sanitizer Builds](#sanitizer-builds)
   - [Linting](#linting)
@@ -116,6 +118,12 @@ We recommend looking at those commands if you want to use Docker and CMake manua
 
 To build the Holoscan SDK on a local environment, refer to the list of dependencies installed in the top-level [Dockerfile](./Dockerfile).
 
+The core runtime also needs the NVML development header (`nvml.h`) at build time. The
+SDK Dockerfile installs `cuda-nvml-dev`. For native Linux or Windows builds, install the
+corresponding NVML development files and make the header available on the compiler's
+include path. NVML is loaded optionally at runtime; the SDK does not link against it.
+If the NVML library or query is unavailable, CUDA driver API detection remains available.
+
 For CMake to find these dependencies, install them in default system paths, or pass `CMAKE_PREFIX_PATH`, `CMAKE_LIBRARY_PATH`, and/or `CMAKE_INCLUDE_PATH` during configuration.
 
 #### Build example
@@ -136,10 +144,108 @@ cmake --install $build_dir --prefix $install_dir
 
 The commands to run the [**examples**](./examples) are then the same as in the dockerized environment.
 
+#### Native Windows compiler caching
+
+Use the Ninja generator (`-G Ninja`) with an already installed `sccache.exe` and
+an MSVC toolchain. The CMake option `HOLOSCAN_USE_SCCACHE=ON` configures native C and
+C++ compiler launchers without Bash. CMake's Visual Studio generators do not run
+these compiler launchers.
+Use `SCCACHE_BIN_PATH` to select an explicit executable if it is outside the current PATH.
+The launcher uses the SDK cache directory by default; existing `SCCACHE_DIR` and
+`SCCACHE_CACHE_SIZE` environment settings override the local defaults at configure time.
+Explicit server/backend settings remain the caller's responsibility.
+
+Debug and RelWithDebInfo builds default to embedded MSVC debug information (`/Z7`)
+when no `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT` was supplied. An explicit caller setting
+is preserved. This native path does not configure CUDA or Rust caching. Setting
+`HOLOSCAN_USE_SCCACHE=OFF` retains ordinary compiler invocation; Unix launcher behavior
+is unchanged. Validate actual cache hits with the selected native toolchain before
+relying on caching for a CI profile.
+
+### Build Variants and Configuration
+
+The SDK can be built with different configurations to match various deployment targets:
+
+**CUDA Version**: 13 (pinned by the 5.x build image).
+
+**Architectures**: x86_64, aarch64 (defaults to the host architecture)
+
+```sh
+./run build --arch aarch64
+# or
+export HOLOSCAN_BUILD_ARCH=aarch64
+./run build
+```
+
+**Build Types**: Release (default), Debug, RelWithDebInfo
+
+```sh
+./run build --type debug
+# or
+export CMAKE_BUILD_TYPE=Debug
+./run build
+```
+
+The current directory layout is `build-<arch>` and `install-<arch>`, for example
+`build-x86_64` and `install-aarch64`. Use the queries above in commands that need
+a path so that they follow any future naming changes.
+
+### Choosing an iceoryx2 dependency
+
+The default build fetches a full-SHA snapshot from the public
+[nvidia-holoscan/iceoryx2 fork](https://github.com/nvidia-holoscan/iceoryx2).
+To build against an installed package, select its prefix and require the package:
+
+```bash
+cmake -S . -B build \
+  -DHOLOMQ_ICEORYX2_PREFIX=/path/to/patched/iceoryx2 \
+  -DCMAKE_REQUIRE_FIND_PACKAGE_iceoryx2-cxx=ON
+```
+
+The prefix must contain the C++, C, and building-blocks package configurations,
+headers, and libraries from one complete installation. The package must contain
+the HoloMQ changes required by this SDK and match its linkage and toolchain.
+`HOLOMQ_ICEORYX2_PREFIX` can also be supplied through the configure environment.
+CMake requests the exact `HOLOMQ_ICEORYX2_CXX_VERSION`, which defaults to `0.9.3`.
+
+`CMAKE_REQUIRE_FIND_PACKAGE_iceoryx2-cxx` is CMake's per-package control for making
+the lookup required. A missing or incompatible C++ package fails configuration
+before the iceoryx2 source fallback is reached. Omit this setting to allow the
+pinned source fallback when no compatible installed package is found. A selected
+installation with mixed package origins, inconsistent versions, or missing
+linkage targets fails configuration rather than combining it with another
+provider. The global `CPM_USE_LOCAL_PACKAGES` setting can remain enabled for
+other dependencies; iceoryx2 source fallback temporarily disables ambient
+package lookup and restores the caller's settings afterward.
+
+For a caller-owned source checkout, use CPM's source override:
+
+```bash
+cmake -S . -B build -DCPM_iceoryx2-cxx_SOURCE=/path/to/patched/iceoryx2
+```
+
+The checkout must declare the requested `HOLOMQ_ICEORYX2_CXX_VERSION`. When
+reconfiguring an existing build for a source checkout, remove any explicit
+`HOLOMQ_ICEORYX2_PREFIX` setting; a source-only request bypasses cached installed
+package locations. If both an optional prefix and a source checkout are given,
+the prefix is tried first. Use the required-package setting for installed
+providers and leave it unset when selecting a source checkout; requesting both
+required installed-package mode and an explicit source is an error.
+
+The Docker wrapper accepts these definitions through
+`./run build --config`; provider paths must be visible inside the build container.
+Nested SDK tests receive the configured source or prefix, including a prefix
+that was supplied only in the parent configure environment.
+
+A version setting selects a provider; it does not adapt the SDK to a different
+API or establish ABI/runtime compatibility. In particular, upstream `0.9.3`
+without the carried HoloMQ changes is insufficient, and using `0.10` requires
+the corresponding SDK adapter update.
+
 ## Building the development-container artifact
 
 The public [`Dockerfile.dev`](./Dockerfile.dev) produces the released development
-container: a CUDA 13 dGPU TensorRT/DLFW environment with the SDK installation,
+container: a CUDA 13 TensorRT/DLFW environment with the SDK installation,
 C++ toolchain, Python support, examples, and runtime dependencies already installed.
 The artifact has one supported public variant for amd64 and arm64; internal package
 qualification must not introduce a second public container or change its `/usr` layout.
@@ -179,36 +285,12 @@ convenience-tool executable name a compatibility promise.
 Editors and application-specific stacks such as ROS and GStreamer are not part
 of this baseline; add them in a downstream image when needed.
 
-This artifact supports CUDA 13 dGPU on amd64 and arm64. It is for developing applications
+For supported GPU and OS configurations on amd64 and arm64, see the
+[tested platform matrix](./docs/sdk_installation.mdx#tested-platforms).
+The `build_dev_image` and `launch_dev` commands currently require the CUDA 13
+`dgpu` target (`GPU=dgpu`).
+This artifact is for developing applications
 against the SDK installed under `/usr`; use `build` for SDK source development.
-
-### Build Variants and Configuration
-
-The SDK can be built with different configurations to match various deployment targets:
-
-**CUDA Version**: 13 (pinned by the 5.x build image).
-
-**Architectures**: x86_64, aarch64 (defaults to the host architecture)
-
-```sh
-./run build --arch aarch64
-# or
-export HOLOSCAN_BUILD_ARCH=aarch64
-./run build
-```
-
-**Build Types**: Release (default), Debug, RelWithDebInfo
-
-```sh
-./run build --type debug
-# or
-export CMAKE_BUILD_TYPE=Debug
-./run build
-```
-
-The current directory layout is `build-<arch>` and `install-<arch>`, for example
-`build-x86_64` and `install-aarch64`. Use the queries above in commands that need
-a path so that they follow any future naming changes.
 
 ## Utilities
 
@@ -322,6 +404,125 @@ When a test fails (especially from CI), you can reproduce it locally:
 6. **Check test artifacts**: For visual tests (e.g., Holoviz), check for:
    - `*_fail.png`: Actual output that failed
    - `*_ref.png`: Expected reference image
+
+### Code Coverage
+
+The SDK supports host C/C++ coverage with GCC/gcov and gcovr 8.7 or newer on Linux.
+Coverage is off by default. Use a dedicated single-configuration build, separate from
+ordinary and sanitizer builds. The development image supplies gcovr and the
+toolchain's gcov.
+
+Rebuild an older cached development image to pick up gcovr 8.7 or newer. Version
+8.7 fixes a [performance regression in detailed HTML generation](https://www.gcovr.com/en/stable/changelog.html)
+for template-heavy files that affects gcovr 8.4–8.6.
+
+From the SDK source root, configure and build:
+
+```sh
+./run build -d build-coverage --config \
+  "-DHOLOSCAN_ENABLE_COVERAGE:BOOL=ON \
+   -DHOLOSCAN_BUILD_TESTS:BOOL=ON -DBUILD_TESTING:BOOL=ON \
+   -DHOLOSCAN_BUILD_PYTHON:BOOL=ON -DHOLOSCAN_BUILD_EXAMPLES:BOOL=ON \
+   -DHOLOSCAN_BUILD_BENCHMARKS:BOOL=ON \
+   -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++"
+```
+
+Rebuild whenever sources or build options change. Instrumentation adds `-Og`,
+debug information, and atomic profile counters to C/C++ compilation; the build
+type's other definitions remain in effect. Coverage builds are for measuring
+execution, rather than comparing production performance.
+
+Run a fresh measurement of all configured CTest entries inside the SDK
+development container:
+
+```sh
+./run launch build-coverage --run-cmd \
+  "python3 ../scripts/generate_coverage_report.py run -j 4"
+```
+
+The command validates that the build is coverage-enabled, checks the CTest
+selection, removes old `.gcda` runtime counters, runs the selected tests, and
+generates HTML and JSON reports. Compiler `.gcno` notes and binaries are retained.
+An empty selection fails before counters are reset. The script does not build
+missing test targets: build the SDK or the selected targets first.
+
+Keep Python, examples, and benchmarks enabled when measuring the normal SDK
+test configuration. Their CTest cases also exercise SDK C++ code, including
+binding and authoring paths that a native-only selection can leave uncovered.
+For a quick check or targeted investigation, use a focused selection such as
+`run -R '^TIME\.'`; its overall percentage is not a full-suite baseline.
+
+An unfiltered measurement uses every configured CTest entry. Use `-R`/`-E` to
+include/exclude test names, `-L` for a label, `-j` for test/report parallelism, and
+`--timeout` to set CTest's default per-test timeout. For a non-default compiler
+version, select its matching gcov with `--gcov /path/to/gcov`; incompatible
+compiler/counter formats fail report generation.
+
+`--tests-from-file /path/to/test-names.txt` selects an explicit list of CTest
+names (one per line) with CTest 3.29 or newer. The report's scope banner identifies
+filtered measurements, the test selection, failures/skips, and whether Python,
+examples, and optional modules were enabled. A small focused run can have very
+low overall coverage because compiled production code outside the selection is
+still in the denominator. It is not a measurement of the full test suite.
+
+Open `build-coverage/coverage-html/index.html` on the host. It points to the latest
+attempt's report. Each attempt has a separate timestamped directory with:
+
+- A browsable directory summary and annotated source pages with line/branch data.
+- `coverage.json`, containing the gcovr measurements.
+- `summary.json`, containing merged per-file and overall coverage totals.
+- `run.json`, recording the source revision when available, build configuration,
+  tool versions, selected tests, failures, skips, and report status.
+- `ctest.log` and `ctest.xml` for a fresh run, and `gcovr.log` for report generation.
+
+Keep the entire attempt directory when sharing an HTML report, including its
+stylesheets, scripts, and source pages. Earlier snapshots remain available.
+`--output-dir` selects a different report collection directory; an existing
+nonempty directory must already belong to this reporting workflow.
+
+Report accumulated counters without resetting or running tests, or reset them
+explicitly for a custom measurement:
+
+```sh
+./run launch build-coverage --run-cmd \
+  "python3 ../scripts/generate_coverage_report.py report"
+./run launch build-coverage --run-cmd \
+  "python3 ../scripts/generate_coverage_report.py reset"
+```
+
+Accumulated reports mark their test selection as unknown. Do not run other
+instrumented programs in the same build during a fresh measurement; they also
+contribute counters. The workflow locks its own run/report/reset operations
+against one another. Use `--help` on the script or a subcommand for options.
+
+Interpret the results within their measured scope:
+
+- Production source filters include SDK Core/HoloMQ, headers, examples, and
+  module source/binding trees. Tests, fetched dependencies, and generated build
+  files stay outside production totals. Fixture-owned temporary installed-consumer
+  builds marked `.holoscan-coverage-exclude` are also excluded.
+- Files contribute only when the build emits coverage notes for them. Disabled
+  modules and uncompiled sources are unmeasured, rather than measured at zero.
+  Header/template coverage depends on the compiled instantiations. Local HTML
+  reports merge records for the same source line across function/template
+  instantiations, so a line is covered if any compiled instantiation executes it.
+  Branches and calls from those instantiations are merged accordingly; function
+  coverage still distinguishes instantiations. The detailed `coverage.json`
+  retains the original per-instantiation records for further analysis.
+- C++ binding sources under `python/holoscan/` and the headers they instantiate
+  are instrumented. Python tests, examples, and benchmarks contribute C++
+  coverage when they execute those bindings. Pure Python `.py` execution needs
+  a separate Python coverage tool.
+- CUDA-language sources, device kernels, and Rust dependencies are outside this
+  instrumentation. Skipped or failed tests can leave only partial execution data.
+- A failed CTest run still attempts to produce a report marked **PARTIAL** and
+  preserves the failing command result. Skips are recorded; an all-skipped
+  selection fails. Report-generation errors fail the command and produce an
+  error page instead of silently reusing an older successful report.
+- Branch data excludes compiler-identified unreachable branches and exception
+  throw branches. Branch percentages can still reflect compiler-generated paths.
+  Coverage records execution, not assertions or correctness; high coverage and
+  passing tests do not prove that behavior is correct.
 
 ### Debugging
 
@@ -551,6 +752,48 @@ cmake --build <build-dir> --target holomq-check-export-macro-semantics
 cmake --build <build-dir> --target holomq-check-symbols
 ```
 
+#### Exporting concrete Operator identity
+
+An Operator used through typed Graph handles across shared-library boundaries
+must opt in to provider-owned concrete identity. Declare this public static
+member on the exact concrete class, using the class's existing CMake-generated
+export annotation:
+
+```cpp
+[[nodiscard]] static const void* graph_operator_type_token(std::type_identity<MyOp>) noexcept;
+```
+
+Define it out of line in the owning library, including the public class header:
+
+```cpp
+const void* MyOp::graph_operator_type_token(std::type_identity<MyOp>) noexcept {
+  static constinit std::byte token{};
+  return &token;
+}
+```
+
+Include `<type_traits>` for the declaration and `<cstddef>` for the definition.
+Keep the sentinel mutable to prevent read-only identical-data folding from
+merging different concrete identities. Its value is never read or written.
+Return the same non-null address for the provider's lifetime, use a distinct
+sentinel for each concrete type, and keep the provider loaded while its Graph
+objects and handles exist. The accessor performs no allocation or registration.
+
+Graph creation, lookup, typed proxy resolution, erased authoring references,
+and lifecycle callback owner checks use this identity. The exact
+`std::type_identity<MyOp>` argument prevents a derived class from reusing an
+inherited base accessor; each exported concrete subclass needs its own opt-in.
+This identity remains process-local cold authoring state and never enters
+snapshots, execution plans, catalogs, traces, or wire records. Parameter and
+payload tokens retain their separate existing identity contracts.
+
+Rebuild the provider and all consumers together after adopting this contract;
+the added out-of-line symbol requires the matching provider binary. Local
+header-only Operators keep the existing local token. This mechanism does not
+automatically repair third-party DLL Operators that have not opted in, and it
+does not turn different concrete types with the same Params into one type.
+`HolovizOp` provides the SDK-owned example of this pattern.
+
 ### Building the User Guide
 
 The source of the user guide hosted at <https://docs.nvidia.com/holoscan/sdk-user-guide> is located in [docs](./docs/). From the **holoscan-sdk repository root**, use the repository wrapper to build or preview with Fern:
@@ -560,10 +803,10 @@ The source of the user guide hosted at <https://docs.nvidia.com/holoscan/sdk-use
 ./run live_docs
 ```
 
-With no arguments and no `FERN_TOKEN`, these commands reuse a prepared local
-API tree or omit the API-reference section when no tree exists. This keeps the
-local contributor workflow usable without Fern credentials. Pass
-`--with-library-mdx` explicitly to generate the API reference using
-`FERN_TOKEN` or `fern login`; other explicit options are forwarded unchanged.
+By default, these commands reuse a prepared local API tree or omit the
+API-reference section when no tree exists, regardless of Fern credentials. Pass
+`--with-library-mdx` explicitly to generate the API reference locally through
+Docker without Fern login, or `--skip-library-mdx` to reuse the local tree even
+when both flags are present. Other explicit options are forwarded unchanged.
 
 See [docs/README.md](./docs/README.md) for authoring and publishing details.

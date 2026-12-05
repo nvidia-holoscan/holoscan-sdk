@@ -140,7 +140,8 @@ HOLOSCAN_GRAPH_CLOSED_ENUM(ReadinessSourceKind,
                            HOLOSCAN_GRAPH_ENUM_CASE(ReadinessSourceKind::kReadable)
                                HOLOSCAN_GRAPH_ENUM_CASE(ReadinessSourceKind::kNotification)
                                    HOLOSCAN_GRAPH_ENUM_CASE(ReadinessSourceKind::kDoorbell)
-                                       HOLOSCAN_GRAPH_ENUM_CASE(ReadinessSourceKind::kSpin))
+                                       HOLOSCAN_GRAPH_ENUM_CASE(ReadinessSourceKind::kCondition)
+                                           HOLOSCAN_GRAPH_ENUM_CASE(ReadinessSourceKind::kSpin))
 HOLOSCAN_GRAPH_CLOSED_ENUM(
     PortRateKind, HOLOSCAN_GRAPH_ENUM_CASE(PortRateKind::kUnspecified)
                       HOLOSCAN_GRAPH_ENUM_CASE(PortRateKind::kFixedNominal)

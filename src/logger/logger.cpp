@@ -112,7 +112,7 @@ void Logger::set_level(LogLevel level, bool* is_overridden_by_env) {
     } else if (log_level == "WARN") {
       env_level = LogLevel::WARN;
     } else if (log_level == "ERROR") {
-      env_level = LogLevel::ERROR;
+      env_level = static_cast<LogLevel>(HOLOSCAN_LOG_LEVEL_ERROR);
     } else if (log_level == "CRITICAL") {
       env_level = LogLevel::CRITICAL;
     } else if (log_level == "OFF") {
@@ -163,7 +163,7 @@ void Logger::set_pattern(std::string pattern, bool* is_overridden_by_env) {
       switch (Logger::level()) {
         case LogLevel::OFF:
         case LogLevel::CRITICAL:
-        case LogLevel::ERROR:
+        case static_cast<LogLevel>(HOLOSCAN_LOG_LEVEL_ERROR):
         case LogLevel::WARN:
         case LogLevel::INFO:
           // [%s:%#] for showing filename:line_number

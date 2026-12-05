@@ -143,8 +143,10 @@ struct DLManagedTensorContext {
   /// Native Holoscan lifetime/stream hook keeping the backing memory alive.
   std::shared_ptr<TensorMemoryReference> memory_reference;
 
-  std::vector<int64_t> dl_shape;    ///< Shape of the DLTensor (owned).
-  std::vector<int64_t> dl_strides;  ///< Strides of the DLTensor in elements (owned).
+  std::vector<int64_t> dl_shape;  ///< Shape of the DLTensor (owned).
+  /// Owned element strides, also cached for borrowed exports of implicit contiguous layouts.
+  /// The internal DLTensor may retain null strides to preserve its implicit-layout identity.
+  std::vector<int64_t> dl_strides;
 
  private:
   friend class Tensor;

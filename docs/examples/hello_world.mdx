@@ -1,9 +1,10 @@
-Every SDK needs a smoke test, and this is Holoscan's: the smallest possible
-program that proves the SDK headers, the `holoscan::core` library, and your
-build configuration all work together. There are no operators, no graph, and
-no runtime here — just one function call. If this example builds and prints
-its greeting, your toolchain is ready for everything else in
-[Holoscan by Example](/holoscan/sdk-user-guide/examples/holoscan-by-example).
+`hello_world` is a Core C++ installation smoke test. It checks that SDK
+headers resolve, the program links to `holoscan::core`, and one library call
+prints `Hello Holoscan!`.
+
+After this check, continue with the
+[minimal graph checkpoint](/holoscan/sdk-user-guide/getting-started#start-with-the-minimal-application)
+to exercise graph composition, admission, and shutdown.
 
 <Note title="You will learn">
 - What the `hello_world` example does and why it exists.
@@ -14,7 +15,7 @@ its greeting, your toolchain is ready for everything else in
 
 ## The entire program
 
-The example lives at `public/examples/hello_world/` in the SDK tree. The source is
+The example lives at `examples/hello_world/cpp/` in the SDK tree. The source is
 one file, `hello_world.cpp`:
 
 ```cpp
@@ -56,11 +57,11 @@ add_executable(hello_world hello_world.cpp)
 target_link_libraries(hello_world PRIVATE holoscan::core)
 ```
 
-Three lines carry the weight:
+The package lookup and link target carry the SDK configuration:
 
 - `find_package(holoscan REQUIRED)` locates the SDK's CMake
   package configuration through CMake's normal package search paths. Set
-  `CMAKE_PREFIX_PATH` or `Holoscan_ROOT` if the SDK is installed in a
+  `CMAKE_PREFIX_PATH` or `holoscan_ROOT` if the SDK is installed in a
   non-standard prefix.
 - `target_link_libraries(... holoscan::core)` links the core runtime. This
   one imported target brings the include directories, compile features, and
@@ -72,18 +73,24 @@ starting point for every application you build outside the SDK tree.
 <Warning>
   If `find_package(holoscan ...)` fails with a "could not find a package
   configuration file" error, the SDK is not installed where CMake is looking.
-  Verify your installation prefix and pass it explicitly, for example
-  `cmake -DCMAKE_PREFIX_PATH=/path/to/holoscan/install ..`. A "CMake 4.0 or
+  From the same `examples/hello_world/cpp` directory used below, configure with:
+
+  ```bash
+  cmake -B build -S . -DCMAKE_PREFIX_PATH=/path/to/holoscan/install
+  ```
+
+  Replace the prefix with your SDK installation path. A "CMake 4.0 or
   higher is required" error means your CMake is too old. See
   [SDK Installation](/holoscan/sdk-user-guide/setup/sdk-installation).
 </Warning>
 
 ## Build and run
 
-From the example directory, configure, build, and run with standard CMake:
+From the SDK source root, enter the example's standalone C++ project,
+then configure, build, and run with standard CMake:
 
 ```bash
-cd examples/hello_world
+cd examples/hello_world/cpp
 cmake -B build -S .
 cmake --build build
 ./build/hello_world
@@ -101,9 +108,10 @@ That single line confirms the full chain: headers found, library linked,
 binary runs. The SDK's own test suite checks exactly this — the example's
 CTest entry passes when the output matches `Hello Holoscan!`.
 
-If you got the greeting, your environment is ready. The next example
-introduces the real programming model: operators, graphs, and the
-compose → compile → run flow.
+The greeting confirms this Core C++ smoke test. Run the
+[minimal graph checkpoint](/holoscan/sdk-user-guide/getting-started#start-with-the-minimal-application)
+next. Python bindings, optional modules, GPU execution, and sensor integration
+need their own checks.
 
 ## Recap
 

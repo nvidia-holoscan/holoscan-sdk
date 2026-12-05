@@ -245,7 +245,7 @@ template <typename T>
           Error{ErrorCode::kInvalidArgument, "PYTHON_SCHEMA_FIELD_TYPE_MISMATCH"});
     }
     if (!std::isfinite(source) || source < static_cast<double>(std::numeric_limits<T>::lowest()) ||
-        source > static_cast<double>(std::numeric_limits<T>::max())) {
+        source > static_cast<double>((std::numeric_limits<T>::max)())) {
       return make_unexpected(
           Error{ErrorCode::kInvalidArgument, "PYTHON_SCHEMA_FIELD_VALUE_OUT_OF_RANGE"});
     }
@@ -675,11 +675,11 @@ class HOLOSCAN_CORE_EXPORT OpaqueOperatorRef {
       : state_(handle.state_),
         index_(handle.index_),
         handle_identity_(handle.handle_identity_),
-        operator_type_token_(&holoscan::detail::kGraphOperatorTypeToken<Op>) {}
+        operator_type_token_(holoscan::detail::operator_type_token<Op>()) {}
 
   template <std::derived_from<OperatorBase> Op>
   [[nodiscard]] bool holds_type() const noexcept {
-    return operator_type_token_ == &holoscan::detail::kGraphOperatorTypeToken<Op>;
+    return operator_type_token_ == holoscan::detail::operator_type_token<Op>();
   }
 
   template <std::derived_from<OperatorBase> Op>
@@ -699,6 +699,8 @@ class HOLOSCAN_CORE_EXPORT OpaqueOperatorRef {
   friend class OpaquePortRef;
   friend class holoscan::detail::OperatorTestingAccess;
   friend struct detail::RegisteredOperatorAccess;
+  friend struct holoscan::detail::SourceSelectionHandleAccess;
+  friend struct holoscan::detail::ResourceSelectionHandleAccess;
 };
 
 /// @brief Type-erase one weak Graph port configurator.
@@ -727,6 +729,22 @@ class HOLOSCAN_CORE_EXPORT OpaquePortConfigurator {
   /// @brief Configure a diagnostic alias for either port direction.
   /// @return This configurator for fluent language-neutral authoring.
   OpaquePortConfigurator& diagnostic_alias(std::string_view alias);
+
+  /// @brief Override an input's consumer Tensor requirements.
+  /// @param spec Requirements copied before return.
+  /// @return This configurator for fluent language-neutral authoring.
+  OpaquePortConfigurator& expects_tensor(const TensorInputSpec& spec);
+
+  /// @brief State Tensor facts for an output as a trusted application declaration.
+  /// @param spec Facts that fill or narrow the Operator's own declaration, copied before return.
+  /// @return This configurator for fluent language-neutral authoring.
+  OpaquePortConfigurator& produces_tensor(const TensorOutputSpec& spec);
+
+  /// @brief State the values of one enum field of this schema output, as the application's claim.
+  /// @param field Field constraint authored for this output's payload.
+  /// @return This configurator.
+  OpaquePortConfigurator& produces_field(
+      const holoscan::detail::AuthoredSchemaFieldConstraint& field);
 
  private:
   OpaquePortConfigurator(std::weak_ptr<holoscan::detail::GraphState> state, GraphPortId port,
@@ -1132,6 +1150,35 @@ struct RegisteredPayloadType {
   /// Derive an arbitrary hosted output rate from this exact typed input.
   expected<void, Error> (*output_follows_input)(const OpaquePortRef&, const OpaquePortRef&,
                                                 RateRatio) noexcept = nullptr;
+  /// Pass Tensor facts from this exact typed input through a hosted Tensor output, with axis
+  /// layouts mapped as listed.
+  expected<void, Error> (*output_preserves_input)(
+      const OpaquePortRef&, const OpaquePortRef&, std::optional<TensorFact>,
+      std::span<const TensorAxisLayoutMapping>) noexcept = nullptr;
+  /// Author a field constraint for this schema payload from a field name and raw enum values.
+  expected<holoscan::detail::AuthoredSchemaFieldConstraint, Error> (*author_field_constraint)(
+      std::string_view, std::span<const std::uint32_t>) noexcept = nullptr;
+  /// Author a field preservation for this schema payload from a field name and raw value maps.
+  expected<holoscan::detail::AuthoredSchemaFieldPreservation, Error> (*author_field_preservation)(
+      std::string_view, std::span<const SchemaFieldValueMapping>) noexcept = nullptr;
+  /// Require (input) or promise (output) field values on this exact typed hosted port.
+  expected<void, Error> (*port_field_constraint)(
+      const OpaquePortRef&, holoscan::detail::AuthoredSchemaFieldConstraint) noexcept = nullptr;
+  /// Pass a field through a hosted schema output from this exact typed input.
+  expected<void, Error> (*output_preserves_field)(
+      const OpaquePortRef&, const OpaquePortRef&,
+      holoscan::detail::AuthoredSchemaFieldPreservation) noexcept = nullptr;
+  /// Preserve every unstated schema enum field through this exact typed input.
+  expected<void, Error> (*output_preserves_fields)(const OpaquePortRef&,
+                                                   const OpaquePortRef&) noexcept = nullptr;
+  /// Declare the Tensor facts this exact hosted output, or the requirement this input, binds
+  /// during a lifecycle stage.
+  expected<void, Error> (*port_lifecycle_tensor_facts)(const OpaquePortRef&, LifecycleStage,
+                                                       TensorFact) noexcept = nullptr;
+  /// Bind this exact hosted Tensor port's declared facts from its owner's lifecycle callback.
+  expected<void, Error> (*bind_lifecycle_tensor_facts)(
+      LifecycleContext&, const OpaquePortRef&, const TensorRepresentation&,
+      const std::optional<TensorBounds>&) noexcept = nullptr;
   /// Borrow the exact typed input declaration for cold temporal-contract authoring.
   PortRef (*contract_input_ref)(const OpaquePortRef&) = nullptr;
   /// Add an exact selector while preserving the registered input's process-local type token.
@@ -1164,6 +1211,11 @@ struct RegisteredPayloadType {
   /// Emit one exact fixed-scalar payload; null for non-scalar payload rows.
   expected<void, Error> (*emit_scalar)(const OpaquePortRef&, ParamScalarValue,
                                        EmitOptions) noexcept = nullptr;
+  /// @brief Attempt one fixed-scalar publication without consuming the supplied value.
+  /// @return Accepted publication, an owning capacity token when nothing was accepted, or a
+  /// typed error. Require current cooperative work; unsupported routes return kNotSupported.
+  expected<EmitAttempt, Error> (*try_emit_scalar)(const OpaquePortRef&, const ParamScalarValue&,
+                                                  EmitOptions) noexcept = nullptr;
   /// Receive one owning raw-POD sample as native object bytes; returns `kNotSupported` for other
   /// rows.
   expected<ForeignPodSample, Error> (*receive_pod)(const OpaquePortRef&) noexcept = nullptr;
@@ -1198,6 +1250,11 @@ struct RegisteredPayloadType {
   /// Emit one exact process-local object; returns `kNotSupported` for other rows.
   expected<void, Error> (*emit_object)(const OpaquePortRef&, ForeignPayloadValue,
                                        EmitOptions) noexcept = nullptr;
+  /// @brief Attempt one process-local object publication without consuming the supplied value.
+  /// @return Accepted publication, an owning capacity token when nothing was accepted, or a
+  /// typed error. Require current cooperative work; unsupported routes return kNotSupported.
+  expected<EmitAttempt, Error> (*try_emit_object)(const OpaquePortRef&, const ForeignPayloadValue&,
+                                                  EmitOptions) noexcept = nullptr;
   /// Receive one owning generated-schema sample; returns `kNotSupported` for other rows.
   expected<ForeignSchemaSample, Error> (*receive_schema)(const OpaquePortRef&) noexcept = nullptr;
   /// Materialize one generated-schema value from the callback-scoped scalar selection.
@@ -1221,6 +1278,9 @@ struct RegisteredPayloadType {
   expected<void, Error> (*schema_tensor_output_produces)(
       const OpaquePortRef&, std::string_view, TensorOutputSpec,
       TensorByteSpanExpression) noexcept = nullptr;
+  /// Configure one generated descriptor Tensor input field during Operator setup.
+  expected<void, Error> (*schema_tensor_input_expects)(const OpaquePortRef&, std::string_view,
+                                                       const TensorInputSpec&) noexcept = nullptr;
   /// Allocate all fields in one generated descriptor-Tensor transaction.
   expected<ForeignTensorSchemaLoan, Error> (*allocate_schema_tensors)(
       const OpaquePortRef&, std::span<const ForeignTensorFieldLoanRequest>) noexcept = nullptr;
@@ -1239,6 +1299,11 @@ struct RegisteredPayloadType {
   /// Emit one Tensor value; returns `kNotSupported` for non-Tensor rows.
   expected<void, Error> (*emit_tensor)(const OpaquePortRef&, Tensor,
                                        EmitOptions) noexcept = nullptr;
+  /// @brief Attempt one owning Tensor publication without consuming the supplied value.
+  /// @return Accepted publication, an owning capacity token when nothing was accepted, or a
+  /// typed error. Require current cooperative work; unsupported routes return kNotSupported.
+  expected<EmitAttempt, Error> (*try_emit_tensor)(const OpaquePortRef&, const Tensor&,
+                                                  EmitOptions) noexcept = nullptr;
   /// Allocate one provider-backed Tensor loan; returns `kNotSupported` for non-Tensor rows.
   expected<TensorOutputLoan, Error> (*allocate_tensor)(const OpaquePortRef&,
                                                        TensorLoanRequest) noexcept = nullptr;
@@ -1279,6 +1344,8 @@ struct RegisteredPayloadType {
       std::span<const std::pair<std::string_view, TensorBoundaryContract>>) = nullptr;
   /// Generated name-to-field-ID/ordinal map; empty for non-descriptor payloads.
   std::span<const RegisteredDescriptorTensorField> descriptor_tensor_fields;
+  /// Generated constrainable enum fields; empty when the schema has none.
+  std::span<const SchemaEnumFieldDescriptor> schema_enum_fields;
   /// Own a matching typed input/output pair for Graph interface authoring.
   InterfacePortPair (*make_interface_ports)(std::string_view) = nullptr;
   /// Synchronously publish an ordinary generated schema from an exact scalar selection.
@@ -1413,18 +1480,25 @@ struct RegisteredGraphDescription {
 /// references are immutable and remain valid until process shutdown; a later facade installation
 /// is visible to later lookups without changing earlier references. Registrant modules must remain
 /// loaded while their thunk pointers are reachable.
-class HOLOSCAN_CORE_EXPORT AuthoringRegistry {
+///
+/// This registry ABI identifies the payload and lifecycle descriptions, nonconsuming publication
+/// callbacks, and schema-field callback values. Rebuild every registrant and reader DSO with the
+/// matching headers and Core library. Previous unversioned, V2, V3, V4, and V5 registry families
+/// are unavailable, so stale registry
+/// clients fail at link/load before using incompatible rows or callbacks. This boundary does not
+/// version other public SDK layouts.
+class HOLOSCAN_CORE_EXPORT AuthoringRegistryV6 {
  public:
   /// @brief Construct an empty registry and install the SDK built-in payload and Clock rows.
-  AuthoringRegistry();
+  AuthoringRegistryV6();
 
   /// @brief Destroy registry-owned names, rows, and harvested descriptions.
-  ~AuthoringRegistry();
+  ~AuthoringRegistryV6();
 
-  AuthoringRegistry(const AuthoringRegistry&) = delete;
-  AuthoringRegistry& operator=(const AuthoringRegistry&) = delete;
-  AuthoringRegistry(AuthoringRegistry&&) = delete;
-  AuthoringRegistry& operator=(AuthoringRegistry&&) = delete;
+  AuthoringRegistryV6(const AuthoringRegistryV6&) = delete;
+  AuthoringRegistryV6& operator=(const AuthoringRegistryV6&) = delete;
+  AuthoringRegistryV6(AuthoringRegistryV6&&) = delete;
+  AuthoringRegistryV6& operator=(AuthoringRegistryV6&&) = delete;
 
   /// @brief Register one unique Operator row.
   /// @param row Complete row whose name and functions remain callable.
@@ -1549,13 +1623,17 @@ class HOLOSCAN_CORE_EXPORT AuthoringRegistry {
   [[nodiscard]] expected<RegisteredGraphDescription, Error> describe_graph(std::string_view name);
 
  private:
-  static void record_automatic_registration_failure(AuthoringRegistry* registry) noexcept;
+  static void record_automatic_registration_failure(AuthoringRegistryV6* registry) noexcept;
 
   class Impl;
   std::unique_ptr<Impl> impl_;
 
   friend struct detail::AutomaticRegistrationFailureAccess;
 };
+
+/// @brief Name the current Prototype registry ABI.
+/// Registrant and reader modules must be rebuilt when this ABI version changes.
+using AuthoringRegistry = AuthoringRegistryV6;
 
 namespace detail {
 
@@ -1570,7 +1648,13 @@ struct AutomaticRegistrationFailureAccess {
 
 /// @brief Return the Core-owned process-local Meyers singleton registry.
 /// @return Process-lifetime registry storage.
-[[nodiscard]] HOLOSCAN_CORE_EXPORT AuthoringRegistry& authoring_registry();
+[[nodiscard]] HOLOSCAN_CORE_EXPORT AuthoringRegistry& authoring_registry_v6();
+
+/// @brief Return the current Core-owned Prototype registry ABI.
+/// @return Process-lifetime registry storage; every dependent DSO must use matching headers.
+[[nodiscard]] inline AuthoringRegistry& authoring_registry() {
+  return authoring_registry_v6();
+}
 
 /// @brief Compare two complete payload identities without using local C++ type evidence.
 /// @param left First pointer-free identity.

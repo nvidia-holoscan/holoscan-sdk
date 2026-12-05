@@ -23,6 +23,7 @@
 
 #include <holoscan/channel/clock_health.hpp>
 #include <holoscan/channel/endpoint_catalog.hpp>
+#include <holoscan/core/condition_types.hpp>
 #include <holoscan/core/connection_options.hpp>
 #include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/errors.hpp>
@@ -42,6 +43,7 @@
 #include <holoscan/core/profile.hpp>
 #include <holoscan/core/rate.hpp>
 #include <holoscan/core/readiness_source.hpp>
+#include <holoscan/core/schema_field.hpp>
 #include <holoscan/core/source_id.hpp>
 #include <holoscan/core/temporal_plan.hpp>
 #include <holoscan/core/tensor_contract_types.hpp>
@@ -555,6 +557,8 @@ struct PortPlanRecord {
   /// Complete normalized input requirements or output promises when authored.
   std::optional<TensorContractRecord> tensor_contract;
   std::optional<Profile> effective_profile;  ///< Resolved owner profile, absent on rejection.
+  /// Schema enum field requirements (input) or effective promises (output), ascending field id.
+  std::vector<SchemaFieldConstraintRecord> field_constraints;
 };
 
 /// @brief Preserve a reusable-Graph interface alias in plan-local port identities.
@@ -923,11 +927,14 @@ struct TensorByteSpanDerivationPlanRecord {
   std::vector<TensorByteSpanDerivationNodePlanRecord> nodes;  ///< Canonical evaluated postorder.
 };
 
-/// @brief Classify the update boundary of a Parameter-derived Tensor memory-kind dependency.
-enum class TensorMemoryKindDerivationUpdateDisposition : std::uint8_t {
+/// @brief Classify the update boundary of a Parameter-derived Tensor fact dependency.
+enum class TensorFactDerivationUpdateDisposition : std::uint8_t {
   kFrozenCompileTime = 0,  ///< The source Parameter is compile-time immutable.
   kRecompileRequired = 1,  ///< A changed source value requires compiling a new plan.
 };
+
+/// @brief Classify the update boundary of a Parameter-derived Tensor memory-kind dependency.
+using TensorMemoryKindDerivationUpdateDisposition = TensorFactDerivationUpdateDisposition;
 
 /// @brief Record compiler evidence for one Parameter-derived Tensor output memory kind.
 ///
@@ -956,6 +963,76 @@ struct TensorMemoryKindDerivationPlanRecord {
                                                                          ///< boundary.
   TensorContractValueOrigin origin{
       TensorContractValueOrigin::kCompilerDerivedMemoryKind};  ///< Physical-fact provenance.
+};
+
+/// @brief Name which side of a connection still binds the Tensor facts its proof needs.
+enum class PortContractObligationDirection : std::uint8_t {
+  kProducer = 1,  ///< The producer binds facts its declared envelope only bounds.
+  kConsumer = 2,  ///< The consumer binds requirements its declared envelope only bounds.
+  kBoth = 3,      ///< Both sides bind facts.
+};
+
+/// @brief Record one connection whose Tensor proof waits for facts bound during a lifecycle stage.
+///
+/// Compilation proved that some binding within each side's declared envelope satisfies the
+/// connection and that none is ruled out yet. The barrier after `stage` re-evaluates the
+/// connection with the bound facts and fails startup before allocation when it is incompatible
+/// or still unresolved.
+struct PortContractObligationPlanRecord {
+  PortId source{};                                  ///< Producer output.
+  PortId target{};                                  ///< Consumer input.
+  LifecycleStage stage{LifecycleStage::kDiscover};  ///< Stage whose callbacks bind the facts.
+  PortContractObligationDirection direction{PortContractObligationDirection::kProducer};
+  std::uint32_t facts{};  ///< TensorFact flags still to be bound on either side.
+
+  friend bool operator==(const PortContractObligationPlanRecord&,
+                         const PortContractObligationPlanRecord&) noexcept = default;
+};
+
+/// @brief Record one output that passes through Tensor facts an upstream producer binds during a
+/// lifecycle stage.
+///
+/// The output preserves the facts from an input whose producer, or that producer's own source,
+/// binds them, so its contract is known only after that binding. The barrier after `stage`
+/// derives the output's contract from the producer's bound contract before it checks the output's
+/// connections, and the output is then checked against the derived contract on every emit.
+struct PortContractDerivationPlanRecord {
+  PortId output{};                                  ///< Preserving output.
+  PortId origin{};                                  ///< Output connected to the preserved input.
+  LifecycleStage stage{LifecycleStage::kDiscover};  ///< Stage whose callbacks bind the facts.
+  std::uint32_t facts{};  ///< TensorFact flags the output passes through unbound.
+  std::vector<TensorAxisLayoutMapping> axis_layouts;  ///< Layouts the output emits instead.
+
+  friend bool operator==(const PortContractDerivationPlanRecord&,
+                         const PortContractDerivationPlanRecord&) noexcept = default;
+};
+
+/// @brief Record compiler evidence for one Parameter-derived Tensor output element type.
+///
+/// This pointer-free record preserves declaration identity and the resolved element type. It
+/// deliberately excludes the accepted raw Parameter value and all process-local typed readers.
+struct TensorDtypeDerivationPlanRecord {
+  PortId output{};  ///< Owning Tensor output, runtime-pooled or pass-through.
+  /// Descriptor-schema field id, or no value for a raw Tensor output.
+  std::optional<std::uint16_t> field_id;
+  /// Dense descriptor-schema Tensor index, or no value for a raw Tensor output.
+  std::optional<std::uint16_t> tensor_index;
+  PlanGenerationId plan_generation{};             ///< Nonzero enclosing plan identity.
+  RunGenerationId run_generation{};               ///< Zero for this immutable plan-bound evidence.
+  std::string parameter_schema_id;                ///< Stable owning Params schema identity.
+  ParamSchemaVersion parameter_schema_version{};  ///< Owning Params schema version.
+  ParamFieldId parameter_field{};                 ///< Stable Parameter field identity.
+  ParamSchemaHash parameter_full_id{};            ///< Complete Parameter field identity.
+  /// Ordered complete identities for every member in the typed Parameter path.
+  std::vector<ParamSchemaHash> parameter_member_full_ids;
+  std::string parameter_path;                                        ///< Canonical display path.
+  TensorFactExpressionForm form{TensorFactExpressionForm::kMapped};  ///< Closed form.
+  std::vector<TensorDtypeMappingRecord> mapping;                     ///< Canonical mapping.
+  DLDataType resolved_dtype{};  ///< Frozen element type the output emits.
+  TensorFactDerivationUpdateDisposition update_disposition{
+      TensorFactDerivationUpdateDisposition::kFrozenCompileTime};  ///< Source update boundary.
+  TensorContractValueOrigin origin{
+      TensorContractValueOrigin::kCompilerDerivedDtype};  ///< Fact provenance.
 };
 
 /// @brief Freeze one Tensor-backed output allocation capability and capacity.
@@ -1242,8 +1319,10 @@ struct TensorDeviceResourcePlanRecord {
   std::uint32_t retirement_capacity{};   ///< Sum of retirement records.
   std::uint32_t quarantine_capacity{};   ///< Sum of safety-hold records.
   LifecycleStage materialize_before{LifecycleStage::kArm};  ///< Latest construction stage.
-  bool gpu_resident_backend_selected{};  ///< False until a separately admitted backend exists.
-  bool fallback_rejected{true};          ///< No implicit device/copy/backend fallback.
+  /// Reserved Tensor resource backend selection; remains false. CUDA Graph execution selection
+  /// is recorded separately by CUDAGraphExecutionRegionPlanRecord::gpu_resident.
+  bool gpu_resident_backend_selected{};
+  bool fallback_rejected{true};  ///< No implicit device/copy/backend fallback.
 
   /// @brief Compare every immutable materialization field.
   friend bool operator==(const TensorDeviceResourcePlanRecord&,
@@ -1519,6 +1598,12 @@ struct ProfileManifest {
   std::vector<GeneratedEndpointNameAdmissionRecord> generated_endpoint_names;
 };
 
+/// @brief Identify the cold policy that supplied a plan clock.
+enum class ClockOrigin : std::uint8_t {
+  kAuthored = 0,         ///< Explicit graph clock declaration or shared binding.
+  kCoreSynthesized = 1,  ///< Standard root default resolved by the compiler.
+};
+
 /// @brief Describe one clock declaration in the immutable plan-local catalog.
 ///
 /// The numeric \ref id is meaningful only together with the enclosing
@@ -1538,6 +1623,7 @@ struct ClockPlanRecord {
   bool external_driver_admitted{};  ///< Whether a non-independent clock has an admitted driver.
   std::string
       capability_evidence_id;  ///< Stable evidence identity for the complete capability set.
+  ClockOrigin origin{ClockOrigin::kAuthored};  ///< Declaration provenance.
 };
 
 /// @brief Retain one immutable plan-local clock catalog view.
@@ -1722,6 +1808,8 @@ struct ReadinessPlanRecord {
   std::uint64_t initial_source_generation{1};  ///< Initial lifecycle source generation.
   std::uint64_t initial_source_sequence{};     ///< Zero before the first acceptance.
   DiagnosticId disposition_reason{};           ///< Stable admission/materialization reason.
+  ReadinessBindingDeclaration binding;         ///< Frozen concrete-family and supply declaration.
+  std::optional<ConditionRecord> condition;    ///< Native Condition facts, absent for other kinds.
 };
 
 /// @brief Classify one edge in a lifecycle-stage dependency DAG.
@@ -2204,6 +2292,37 @@ class HOLOSCAN_CORE_EXPORT ExecutionPlan {
       std::optional<std::uint16_t> field_id = std::nullopt,
       std::optional<std::uint16_t> tensor_index = std::nullopt) const noexcept;
 
+  /// @brief Return compile-time evidence for Parameter-derived Tensor element types.
+  /// @return Immutable records in output PortId and descriptor-field order.
+  [[nodiscard]] std::span<const TensorDtypeDerivationPlanRecord> tensor_dtype_derivations()
+      const noexcept;
+
+  /// @brief Return the connections whose Tensor proof waits for facts bound during a lifecycle
+  /// stage.
+  /// @return Immutable records in source and target PortId order; empty when every connection is
+  /// proved at compile time.
+  [[nodiscard]] std::span<const PortContractObligationPlanRecord> port_contract_obligations()
+      const noexcept;
+
+  /// @brief Return the outputs whose contract derives from Tensor facts an upstream producer binds
+  /// during a lifecycle stage.
+  /// @return Immutable records in output PortId order; empty when no preserving output passes
+  /// such facts through.
+  [[nodiscard]] std::span<const PortContractDerivationPlanRecord> port_contract_derivations()
+      const noexcept;
+
+  /// @brief Find derived Tensor element-type evidence by authored Operator and output names.
+  /// @param operator_path Canonical Operator path, such as `convert` or `child/convert`.
+  /// @param output_name Declaration-local output name.
+  /// @param field_id Optional descriptor-schema field identity.
+  /// @param tensor_index Optional descriptor-schema Tensor index paired with `field_id`.
+  /// @return A plan-owned record, or `nullptr` when the names are absent, the field selector is
+  /// incomplete, or an omitted field selector would be ambiguous for a multi-Tensor output.
+  [[nodiscard]] const TensorDtypeDerivationPlanRecord* find_tensor_dtype_derivation(
+      std::string_view operator_path, std::string_view output_name,
+      std::optional<std::uint16_t> field_id = std::nullopt,
+      std::optional<std::uint16_t> tensor_index = std::nullopt) const noexcept;
+
   /// @brief Return field-specific allocation records for multi-Tensor schema outputs.
   /// @return Immutable records in output then canonical field-id order.
   [[nodiscard]] std::span<const TensorFieldAllocationPlanRecord> tensor_field_allocations()
@@ -2307,6 +2426,11 @@ class HOLOSCAN_CORE_EXPORT ExecutionPlan {
   /// @brief Return compile-admitted Operator completion rules.
   /// @return Plan-owned records in canonical logical Operator order.
   [[nodiscard]] std::span<const OperatorCompletionPlanRecord> operator_completion_rules()
+      const noexcept;
+
+  /// @brief Return explicit cooperative continuation policies.
+  /// @return Plan-owned records in canonical logical Operator order; ordinary Operators are absent.
+  [[nodiscard]] std::span<const OperatorContinuationPlanRecord> operator_continuations()
       const noexcept;
 
   /// @brief Return one total pointer-free record per admitted temporal trigger.

@@ -25,12 +25,12 @@ HOLOVIZ_SHADER_CONSTANT uint kImageFlagNV12 = 4u;                // Y in source,
 HOLOVIZ_SHADER_CONSTANT uint kImageFlagYUYV422 = 8u;             // packed Y0 Cb Y1 Cr in source
 
 struct PushConstants {
-  float2 view_offset;  // normalized top-left of the layer's view rect
-  float2 view_scale;   // normalized size of the view rect
-  float2 uv_scale;     // valid region of the slot texture (frame size / declared max)
-  float2 uv_max;       // (frame extent - 0.5) / declared max (last valid texel center)
-  uint flags;          // kImageFlag* bits
-  uint pad;
+  float2 view_offset;       // normalized top-left of the layer's view rect
+  float2 view_scale;        // normalized size of the view rect
+  float2 uv_scale;          // valid region of the slot texture (frame size / declared max)
+  float2 uv_max;            // (frame extent - 0.5) / declared max (last valid texel center)
+  uint flags;               // kImageFlag* bits
+  float opacity;            // layer opacity, multiplied into the output alpha
   uint2 alignment_pad;      // std140: the float4s below start on a 16-byte boundary
   float4 yuv_coefficients;  // R/Cr, B/Cb, G/Cb, G/Cr
   float4 yuv_range;         // Y offset/scale, chroma offset/scale

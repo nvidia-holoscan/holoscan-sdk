@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/canonical_text_encoding.hpp"
 
@@ -90,7 +91,96 @@ void append_cuda_placement(std::string& output, const CudaGreenContextPlacement&
   output.push_back('}');
 }
 
+// Emits one Parameter-derived fact section. Keys stay in canonical order: the fact-specific row
+// key sorts before `source_*` and the resolved key between `plan_generation` and `run_generation`.
+// An empty section is omitted, so plans without the derivation keep their artifacts byte-identical.
+template <typename Record, typename AppendRowValue, typename AppendResolved>
+void append_tensor_fact_derivations(std::string& output, std::string_view section,
+                                    const std::vector<Record>& records, std::string_view row_key,
+                                    AppendRowValue append_row_value, std::string_view resolved_key,
+                                    AppendResolved append_resolved) {
+  if (records.empty()) {
+    return;
+  }
+  output += ",\"";
+  output += section;
+  output += "\":";
+  append_array(output, records, [&](std::string& json, const Record& record) {
+    json += "{\"field_id\":";
+    if (record.field_id) {
+      append_number(json, *record.field_id);
+    } else {
+      json += "null";
+    }
+    json += ",\"form\":";
+    append_number(json, static_cast<std::uint32_t>(record.form));
+    json += ",\"mapping\":";
+    append_array(json, record.mapping, [&](std::string& row_json, const auto& row) {
+      row_json += "{\"";
+      row_json += row_key;
+      row_json += "\":";
+      append_row_value(row_json, row);
+      row_json += ",\"source_bit_width\":";
+      append_number(row_json, row.source.bit_width);
+      row_json += ",\"source_kind\":";
+      append_number(row_json, static_cast<std::uint32_t>(row.source.kind));
+      row_json += ",\"source_raw_bits\":";
+      append_number(row_json, row.source.raw_bits);
+      row_json.push_back('}');
+    });
+    json += ",\"origin\":";
+    append_number(json, static_cast<std::uint32_t>(record.origin));
+    json += ",\"output\":";
+    append_number(json, record.output.value());
+    json += ",\"parameter_field\":";
+    append_number(json, record.parameter_field);
+    json += ",\"parameter_full_id\":\"";
+    append_lowercase_hex(json, record.parameter_full_id.value, HexPrefix::kNone);
+    json += "\",\"parameter_member_full_ids\":";
+    append_array(json,
+                 record.parameter_member_full_ids,
+                 [](std::string& id_json, const auto& member_full_id) {
+                   id_json.push_back('"');
+                   append_lowercase_hex(id_json, member_full_id.value, HexPrefix::kNone);
+                   id_json.push_back('"');
+                 });
+    json += ",\"parameter_path\":";
+    append_json_string(json, record.parameter_path);
+    json += ",\"parameter_schema_id\":";
+    append_json_string(json, record.parameter_schema_id);
+    json += ",\"parameter_schema_version\":";
+    append_number(json, record.parameter_schema_version);
+    json += ",\"plan_generation\":";
+    append_number(json, record.plan_generation);
+    json += ",\"";
+    json += resolved_key;
+    json += "\":";
+    append_resolved(json, record);
+    json += ",\"run_generation\":";
+    append_number(json, record.run_generation);
+    json += ",\"tensor_index\":";
+    if (record.tensor_index) {
+      append_number(json, *record.tensor_index);
+    } else {
+      json += "null";
+    }
+    json += ",\"update_disposition\":";
+    append_number(json, static_cast<std::uint32_t>(record.update_disposition));
+    json.push_back('}');
+  });
+}
+
 }  // namespace
+
+void append_dlpack_dtype(std::string& output, const DLDataType& dtype) {
+  output += "{\"bits\":";
+  append_number(output, dtype.bits);
+  output += ",\"code\":";
+  append_number(output, dtype.code);
+  output += ",\"lanes\":";
+  append_number(output, dtype.lanes);
+  output.push_back('}');
+}
 
 // Canonical artifact order is clearer as one linear section writer; optional fields and record
 // lambdas inflate the metric without introducing control-flow coupling.
@@ -296,68 +386,66 @@ void append_tensor_and_cuda_sections(std::string& output, const ExecutionPlanSta
   // Keep artifacts for graphs that do not use this additive feature byte-identical. The plan
   // artifact is a private, forward-extensible schema; derived plans carry the complete new section,
   // while pre-existing literal-only plans do not gain an empty member.
-  if (!state.tensor_memory_kind_derivations.empty()) {
-    output += ",\"tensor_memory_kind_derivations\":";
-    append_array(
-        output, state.tensor_memory_kind_derivations, [](std::string& json, const auto& record) {
-          json += "{\"field_id\":";
-          if (record.field_id) {
-            append_number(json, *record.field_id);
-          } else {
-            json += "null";
-          }
-          json += ",\"form\":";
-          append_number(json, static_cast<std::uint32_t>(record.form));
-          json += ",\"mapping\":";
-          append_array(json, record.mapping, [](std::string& row_json, const auto& row) {
-            row_json += "{\"memory_kind\":";
-            append_number(row_json, static_cast<std::uint32_t>(row.memory_kind));
-            row_json += ",\"source_bit_width\":";
-            append_number(row_json, row.source.bit_width);
-            row_json += ",\"source_kind\":";
-            append_number(row_json, static_cast<std::uint32_t>(row.source.kind));
-            row_json += ",\"source_raw_bits\":";
-            append_number(row_json, row.source.raw_bits);
-            row_json.push_back('}');
-          });
-          json += ",\"origin\":";
-          append_number(json, static_cast<std::uint32_t>(record.origin));
-          json += ",\"output\":";
-          append_number(json, record.output.value());
-          json += ",\"parameter_field\":";
-          append_number(json, record.parameter_field);
-          json += ",\"parameter_full_id\":\"";
-          append_lowercase_hex(json, record.parameter_full_id.value, HexPrefix::kNone);
-          json += "\",\"parameter_member_full_ids\":";
-          append_array(json,
-                       record.parameter_member_full_ids,
-                       [](std::string& id_json, const auto& member_full_id) {
-                         id_json.push_back('"');
-                         append_lowercase_hex(id_json, member_full_id.value, HexPrefix::kNone);
-                         id_json.push_back('"');
-                       });
-          json += ",\"parameter_path\":";
-          append_json_string(json, record.parameter_path);
-          json += ",\"parameter_schema_id\":";
-          append_json_string(json, record.parameter_schema_id);
-          json += ",\"parameter_schema_version\":";
-          append_number(json, record.parameter_schema_version);
-          json += ",\"plan_generation\":";
-          append_number(json, record.plan_generation);
-          json += ",\"resolved_memory_kind\":";
-          append_number(json, static_cast<std::uint32_t>(record.resolved_memory_kind));
-          json += ",\"run_generation\":";
-          append_number(json, record.run_generation);
-          json += ",\"tensor_index\":";
-          if (record.tensor_index) {
-            append_number(json, *record.tensor_index);
-          } else {
-            json += "null";
-          }
-          json += ",\"update_disposition\":";
-          append_number(json, static_cast<std::uint32_t>(record.update_disposition));
-          json.push_back('}');
-        });
+  append_tensor_fact_derivations(
+      output,
+      "tensor_memory_kind_derivations",
+      state.tensor_memory_kind_derivations,
+      "memory_kind",
+      [](std::string& json, const auto& row) {
+        append_number(json, static_cast<std::uint32_t>(row.memory_kind));
+      },
+      "resolved_memory_kind",
+      [](std::string& json, const auto& record) {
+        append_number(json, static_cast<std::uint32_t>(record.resolved_memory_kind));
+      });
+  append_tensor_fact_derivations(
+      output,
+      "tensor_dtype_derivations",
+      state.tensor_dtype_derivations,
+      "dtype",
+      [](std::string& json, const auto& row) { append_dlpack_dtype(json, row.dtype); },
+      "resolved_dtype",
+      [](std::string& json, const auto& record) {
+        append_dlpack_dtype(json, record.resolved_dtype);
+      });
+  // Omitted when every connection is proved at compile so existing artifacts are unchanged.
+  if (!state.port_contract_obligations.empty()) {
+    output += ",\"port_contract_obligations\":";
+    append_array(output, state.port_contract_obligations, [](std::string& json, const auto& row) {
+      json += "{\"direction\":";
+      append_number(json, static_cast<std::uint32_t>(row.direction));
+      json += ",\"facts\":";
+      append_number(json, row.facts);
+      json += ",\"source\":";
+      append_number(json, row.source.value());
+      json += ",\"stage\":";
+      append_number(json, static_cast<std::uint32_t>(row.stage));
+      json += ",\"target\":";
+      append_number(json, row.target.value());
+      json.push_back('}');
+    });
+  }
+  if (!state.port_contract_derivations.empty()) {
+    output += ",\"port_contract_derivations\":";
+    append_array(output, state.port_contract_derivations, [](std::string& json, const auto& row) {
+      json += "{\"axis_layouts\":";
+      append_array(json, row.axis_layouts, [](std::string& mapping_json, const auto& mapping) {
+        mapping_json += "{\"from\":";
+        append_number(mapping_json, static_cast<std::uint32_t>(mapping.from));
+        mapping_json += ",\"to\":";
+        append_number(mapping_json, static_cast<std::uint32_t>(mapping.to));
+        mapping_json.push_back('}');
+      });
+      json += ",\"facts\":";
+      append_number(json, row.facts);
+      json += ",\"origin\":";
+      append_number(json, row.origin.value());
+      json += ",\"output\":";
+      append_number(json, row.output.value());
+      json += ",\"stage\":";
+      append_number(json, static_cast<std::uint32_t>(row.stage));
+      json.push_back('}');
+    });
   }
   output += ",\"cuda_compute_stream_policy\":";
   append_number(output, static_cast<std::uint32_t>(state.cuda_compute_stream_policy));

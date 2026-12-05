@@ -89,6 +89,14 @@ def main():
     _core = importlib.import_module("holoscan._core")
 
     assert _core.__file__.endswith("/_core.abi3.so")
+    for name in (
+        "_test_mark_python_exit_started",
+        "_test_hold_live_session_registry",
+        "_test_wait_for_existing_session_retirements",
+    ):
+        assert not hasattr(_core, name), name
+    assert importlib.util.find_spec("native_session_test_support") is None
+    assert not (Path(holoscan.__file__).parent / "native_session_test_support.py").exists()
     source = np.arange(6, dtype=np.float32).reshape(2, 3)
     tensor = holoscan.Tensor.as_tensor(source)
     assert tuple(tensor.shape) == source.shape

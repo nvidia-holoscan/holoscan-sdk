@@ -8,6 +8,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <holoscan/core/tensor_dtype.hpp>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -241,7 +242,7 @@ class ProjectedBatchOutput final : public holoscan::Operator<BatchProjectionPara
         .produces_tensor(
             holoscan::TensorOutputSpec{
                 .representation = {.memory_kind = holoscan::MemoryKind::kHost,
-                                   .dtype = DLDataType{kDLFloat, 32U, 1U},
+                                   .dtype = holoscan::dtype::kFloat32,
                                    .rank = 4U},
                 .storage = holoscan::TensorOutputStorage::kRuntimePool,
             },
@@ -262,7 +263,7 @@ class ProjectedBatchSink final : public holoscan::Operator<> {
     spec.input(input, "input")
         .expects_tensor(holoscan::TensorInputSpec{
             .representation = {.memory_kind = holoscan::MemoryKind::kHost,
-                               .dtype = DLDataType{kDLFloat, 32U, 1U},
+                               .dtype = holoscan::dtype::kFloat32,
                                .rank = 4U},
         });
   }

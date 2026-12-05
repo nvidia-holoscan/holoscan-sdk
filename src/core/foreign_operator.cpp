@@ -81,6 +81,58 @@ expected<authoring::OpaquePortRef, Error> ForeignOperatorSpec::output(
 #endif
 }
 
+expected<void, Error> ForeignOperatorSpec::readable_source(ReadableSource& source,
+                                                           std::string_view name,
+                                                           std::uint32_t capacity, ClockKey clock) {
+  if (spec_ == nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  spec_->readable_source(source, name).capacity(capacity).clock(std::move(clock));
+  const Error& error = detail::OperatorSpecCompilerAccess::declaration_error(*spec_);
+  if (error.code != ErrorCode::kSuccess) {
+    return make_unexpected(error);
+  }
+  return {};
+}
+
+expected<void, Error> ForeignOperatorSpec::notification_source(NotificationSource& source,
+                                                               std::string_view name,
+                                                               std::uint32_t capacity,
+                                                               ClockKey clock) {
+  return notification_source(source, name, capacity, std::move(clock), 1U);
+}
+
+expected<void, Error> ForeignOperatorSpec::notification_source(
+    NotificationSource& source, std::string_view name, std::uint32_t capacity, ClockKey clock,
+    std::uint32_t sender_reference_capacity) {
+  if (spec_ == nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  spec_->notification_source(source, name)
+      .capacity(capacity)
+      .clock(std::move(clock))
+      .sender_reference_capacity(sender_reference_capacity);
+  const Error& error = detail::OperatorSpecCompilerAccess::declaration_error(*spec_);
+  if (error.code != ErrorCode::kSuccess) {
+    return make_unexpected(error);
+  }
+  return {};
+}
+
+expected<void, Error> ForeignOperatorSpec::doorbell_source(DoorbellSource& source,
+                                                           std::string_view name,
+                                                           std::uint32_t capacity, ClockKey clock) {
+  if (spec_ == nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  spec_->doorbell_source(source, name).capacity(capacity).clock(std::move(clock));
+  const Error& error = detail::OperatorSpecCompilerAccess::declaration_error(*spec_);
+  if (error.code != ErrorCode::kSuccess) {
+    return make_unexpected(error);
+  }
+  return {};
+}
+
 struct ForeignOperatorCallbacks::State {
   explicit State(ForeignOperatorCallbackTable value) noexcept : table(value) {}
 

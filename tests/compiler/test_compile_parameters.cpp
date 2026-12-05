@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -210,6 +211,47 @@ class CompileParameterOperator final : public Operator<ParamsT> {
  public:
   expected<void, Error> compute(ExecutionContext&) override { return {}; }
 };
+
+// Supports omitted and captured defaults for
+// CapturedDefaultValuesRetainExplicitBaselineProvenance.
+class CapturedParameterOperator final : public Operator<CompileCatalogParams> {
+ public:
+  CapturedParameterOperator() = default;
+  explicit CapturedParameterOperator(CompileCatalogParams params) {
+    auto bound = detail::GraphOperatorAccess::bind(*this, std::move(params));
+    if (!bound) {
+      throw std::runtime_error(bound.error().message);
+    }
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+};
+
+// REQ: GRAPH-052
+TEST(ParameterCompile, CapturedDefaultValuesRetainExplicitBaselineProvenance) {
+  // Key setup: keep parameter values equal while varying whether a typed baseline is authored.
+  for (const bool captured : {false, true}) {
+    Graph graph{"captured-parameter-provenance"};
+    if (captured) {
+      (void)graph.op<CapturedParameterOperator>("operator", CompileCatalogParams{});
+    } else {
+      (void)graph.op<CapturedParameterOperator>("operator");
+    }
+    const auto plan = compile(graph);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    const auto* state = detail::ExecutionPlanAccess::state(plan);
+    ASSERT_NE(state, nullptr);
+    ASSERT_EQ(state->parameter_generation_zero_operators.size(), 1U);
+    const auto expected_origin = captured ? detail::ParameterGenerationZeroOrigin::kTypedBaseline
+                                          : detail::ParameterGenerationZeroOrigin::kDefault;
+    // Key assertion: operator provenance reflects the capture even when it equals the defaults.
+    EXPECT_EQ(state->parameter_generation_zero_operators.front().baseline_origin, expected_origin);
+    ASSERT_FALSE(state->parameter_generation_zero_fields.empty());
+    // Key assertions: every field preserves the same default-versus-captured distinction.
+    for (const auto& field : state->parameter_generation_zero_fields) {
+      EXPECT_EQ(field.origin, expected_origin);
+    }
+  }
+}
 
 template <typename T>
 concept HasValueMember = requires(const T& value) { value.value; };

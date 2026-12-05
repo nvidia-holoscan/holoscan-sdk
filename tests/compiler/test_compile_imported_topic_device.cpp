@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <memory>
@@ -104,15 +105,20 @@ class DeviceTensorSink final : public Operator<> {
 template <MemoryKind kMemory>
 class DeviceImageSink final : public Operator<> {
  public:
+  explicit DeviceImageSink(TensorStridePolicy strides = TensorStridePolicy::kContiguousOnly)
+      : strides_(strides) {}
+
   void setup(OperatorSpec& spec) override {
+    static constexpr std::array<std::uint64_t, 2U> kByteStrides{8U, 1U};
     spec.input(input, "input")
         .queue_depth(1U)
         .tensor_field(kImageData)
-        .expects_tensor(
-            TensorInputSpec{.representation = {.memory_kind = kMemory,
-                                               .dtype = kDtype,
-                                               .rank = 2U,
-                                               .strides = TensorStridePolicy::kContiguousOnly}});
+        .expects_tensor(TensorInputSpec{
+            .representation =
+                {.memory_kind = kMemory, .dtype = kDtype, .rank = 2U, .strides = strides_},
+            .bounds = strides_ == TensorStridePolicy::kBoundedStrided
+                          ? tensor_bounds(kImageShape, {.max_abs_byte_strides = kByteStrides})
+                          : TensorBounds{}});
   }
 
   [[nodiscard]] Contract contract() const override {
@@ -124,6 +130,55 @@ class DeviceImageSink final : public Operator<> {
   expected<void, Error> compute(ExecutionContext&) override { return {}; }
 
   Input<schema::ImageT> input;
+
+ private:
+  TensorStridePolicy strides_;
+};
+
+// Public graph boundary fixture for AdmitsExportableBoundedStridesAndRejectsStridedCopy.
+// Keep the same finite host contract on each side so stride admission is the only difference.
+[[nodiscard]] TensorBoundaryContract external_stride_contract(TensorStridePolicy strides) {
+  static constexpr std::array<TensorAxisBounds, 2U> kAxes{{
+      {.max_extent = 1U, .max_abs_stride_bytes = 8U},
+      {.max_extent = 8U, .max_abs_stride_bytes = 1U},
+  }};
+  return TensorBoundaryContract{
+      .representation = {.memory_kind = MemoryKind::kHost,
+                         .dtype = kDtype,
+                         .rank = 2U,
+                         .strides = strides},
+      .bounds = {.max_rank = 2U, .max_byte_span = 8U, .axes = kAxes},
+      .transfer = TensorTransferPolicy{.foreign_emit_policy =
+                                           InterfaceTensorEmitPolicy::kRequireExportable},
+  };
+}
+
+template <typename Payload>
+class ExternalStrideSource final : public Operator<> {
+ public:
+  explicit ExternalStrideSource(TensorStridePolicy strides) : strides_(strides) {}
+
+  void setup(OperatorSpec& spec) override {
+    const auto boundary = external_stride_contract(strides_);
+    const TensorOutputSpec output_spec{.representation = boundary.representation,
+                                       .bounds = boundary.bounds,
+                                       .storage = TensorOutputStorage::kPassThrough};
+    if constexpr (std::is_same_v<Payload, Tensor>)
+      spec.output(output, "out").produces_tensor(output_spec);
+    else
+      spec.output(output, "out").tensor_field(kImageData).produces_tensor(output_spec);
+  }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = std::chrono::milliseconds{1}});
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Output<Payload> output;
+
+ private:
+  TensorStridePolicy strides_;
 };
 
 [[nodiscard]] TensorBoundaryContract device_contract(
@@ -246,6 +301,90 @@ void add_multi_field_import(Graph& graph, InterfaceTensorEmitPolicy first_policy
 [[nodiscard]] const Diagnostic* find_diagnostic(const ExecutionPlan& plan, std::string_view token) {
   const auto found = std::ranges::find(plan.diagnostics(), token, &Diagnostic::token);
   return found == plan.diagnostics().end() ? nullptr : &*found;
+}
+
+// Exercise public Graph admission in AdmitsExportableBoundedStridesAndRejectsStridedCopy.
+template <typename Payload, bool kImport>
+void check_external_stride_boundary(InterfaceTensorEmitPolicy policy) {
+  constexpr bool kRaw = std::is_same_v<Payload, Tensor>;
+  for (const auto strides :
+       {TensorStridePolicy::kContiguousOnly, TensorStridePolicy::kBoundedStrided}) {
+    SCOPED_TRACE(kImport);
+    SCOPED_TRACE(kRaw);
+    SCOPED_TRACE(static_cast<int>(strides));
+    Graph graph{"external-stride-admission"};
+    test::add_compile_test_default_clock(graph);
+    TopicOptions options;
+    options.endpoint_name = "boundary";
+    if constexpr (kImport)
+      options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 1U};
+    else
+      options.bounds.subscriber =
+          SubscriberEndpointBounds{.queue_depth = 1U, .max_borrowed_samples = 1U};
+    const auto topic = [&] {
+      if constexpr (std::is_same_v<Payload, Tensor>) {
+        options.tensor = external_stride_contract(strides);
+        options.tensor->transfer->foreign_emit_policy = policy;
+        if constexpr (kImport)
+          return graph.import_topic<Payload>("holomq://stride-boundary", options);
+        else
+          return graph.export_topic<Payload>("holomq://stride-boundary", options);
+      } else {
+        DescriptorTensorTopicContract<Payload> fields;
+        auto contract = external_stride_contract(strides);
+        contract.transfer->foreign_emit_policy = policy;
+        fields.field(kImageData, contract);
+        if constexpr (kImport)
+          return graph.import_topic<Payload>("holomq://stride-boundary", options, fields);
+        else
+          return graph.export_topic<Payload>("holomq://stride-boundary", options, fields);
+      }
+    }();
+    if constexpr (kImport) {
+      if constexpr (std::is_same_v<Payload, Tensor>)
+        graph.add_flow(topic.output(), graph.op<DeviceTensorSink>("sink")->input);
+      else
+        graph.add_flow(topic.output(),
+                       graph.op<DeviceImageSink<MemoryKind::kHost>>("sink", strides)->input);
+    } else {
+      graph.add_flow(graph.op<ExternalStrideSource<Payload>>("source", strides)->output,
+                     topic.input());
+    }
+    const auto plan = compile(graph);
+    // Key assertion: bounded layouts are valid with exportable backing; strided copy staging
+    // fails at the exact raw/field contract before Runtime binding.
+    if (strides == TensorStridePolicy::kContiguousOnly ||
+        policy == InterfaceTensorEmitPolicy::kRequireExportable) {
+      EXPECT_TRUE(plan.ok()) << plan.json();
+    } else {
+      EXPECT_FALSE(plan.ok());
+      const auto* diagnostic =
+          find_diagnostic(plan, "PHYSICAL_TENSOR_LOGICAL_REQUIREMENTS_INVALID");
+      ASSERT_NE(diagnostic, nullptr) << plan.json();
+      EXPECT_EQ(diagnostic->json_pointer,
+                kRaw ? "/external_topics/1/tensor/strides"
+                     : "/external_topics/1/tensor_fields/4/strides");
+      EXPECT_EQ(diagnostic->provided, "bounded_strided_copy_unsupported");
+    }
+  }
+}
+
+// REQ: COMPILE-111
+TEST(CompileImportedTopicDevice, AdmitsExportableBoundedStridesAndRejectsStridedCopy) {
+  // Key setup: compile both directions of the same finite raw or ImageT boundary.
+  //
+  //   import --[Tensor or ImageT]--> sink
+  //   source --[Tensor or ImageT]--> export
+  //
+  // Key assertion: raw/schema imports and exports admit exportable bounded layouts while
+  // preserving contiguous-only staging for copy-capable transfer policies.
+  for (const auto policy :
+       {InterfaceTensorEmitPolicy::kRequireExportable, InterfaceTensorEmitPolicy::kCopyIfNeeded}) {
+    check_external_stride_boundary<Tensor, true>(policy);
+    check_external_stride_boundary<Tensor, false>(policy);
+    check_external_stride_boundary<schema::ImageT, true>(policy);
+    check_external_stride_boundary<schema::ImageT, false>(policy);
+  }
 }
 
 // Expect one PHYSICAL_TENSOR_DEVICE_BINDING_INVALID diagnostic carrying the given reason.

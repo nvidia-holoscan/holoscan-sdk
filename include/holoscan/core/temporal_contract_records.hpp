@@ -13,6 +13,7 @@
 
 #include <holoscan/holoscan_core_export.h>
 #include <holoscan/core/activation.hpp>
+#include <holoscan/core/condition_types.hpp>
 #include <holoscan/core/errors.hpp>
 #include <holoscan/core/expected.hpp>
 #include <holoscan/core/source_id.hpp>
@@ -29,16 +30,17 @@ inline constexpr std::uint32_t kTemporalRecordVersion = 2;
 
 /// @brief Identify one normalized closed trigger without retaining an authoring object.
 enum class TemporalRecordTriggerKind : std::uint8_t {
-  kAnyInput = 0,  ///< Trigger from one accepted input and pin its exact sample identity.
-  kEach,          ///< Trigger for every accepted sample on one input.
-  kClock,         ///< Trigger from one fixed-phase periodic clock schedule.
-  kReadable,      ///< Trigger from one logical level-readable source.
-  kNotified,      ///< Trigger from one logical counted-notification source.
-  kDoorbell,      ///< Trigger from one logical monotonic doorbell source.
-  kSpin,          ///< Trigger from one logical false-to-true spin source.
-  kAligned,       ///< Trigger from one deterministic oldest-head alignment.
-  kWindow,        ///< Trigger after one bounded bracketed window closes.
-  kPredicate,     ///< Trigger after one admitted predicate firing decision.
+  kAnyInput = 0,    ///< Trigger from one accepted input and pin its exact sample identity.
+  kEach,            ///< Trigger for every accepted sample on one input.
+  kClock,           ///< Trigger from one fixed-phase periodic clock schedule.
+  kReadable,        ///< Trigger from one logical level-readable source.
+  kNotified,        ///< Trigger from one logical counted-notification source.
+  kDoorbell,        ///< Trigger from one logical monotonic doorbell source.
+  kSpin = 6,        ///< Trigger from one logical false-to-true spin source.
+  kAligned = 7,     ///< Trigger from one deterministic oldest-head alignment.
+  kWindow,          ///< Trigger after one bounded bracketed window closes.
+  kPredicate,       ///< Trigger after one admitted predicate firing decision.
+  kCondition = 10,  ///< Trigger from an explicit native Condition.
 };
 
 /// @brief Explain whether a normalized contract was authored or materialized by Core.
@@ -313,6 +315,8 @@ struct ContractRecord {
   std::optional<OnViolation>
       violation;  ///< Present exactly when \ref max_start_delay_ns is present.
   TemporalRecordProvenance provenance{};  ///< Stable source and declaration order.
+
+  std::optional<ConditionRecord> condition;  ///< Present only for native Condition triggers.
 
   friend bool operator==(const ContractRecord&, const ContractRecord&) = default;
 };

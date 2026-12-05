@@ -734,7 +734,7 @@ EndpointCatalogLoweringResult lower_endpoint_catalog(
   const DiagnosticSource root_source = root_diagnostic_source(snapshot);
   validate_generated_endpoint_pins(deployment, root_source, result);
 
-  // REQ: COMPILE-007 - final endpoint identity is frozen before Runtime/backend construction.
+  // Final endpoint identity is frozen before Runtime/backend construction.
   for (const auto& topic : snapshot.external_topics) {
     auto endpoint =
         lower_endpoint_record(snapshot,

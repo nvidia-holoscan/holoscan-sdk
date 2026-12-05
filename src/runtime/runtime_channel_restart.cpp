@@ -21,6 +21,50 @@
 #include "runtime_channel_storage.hpp"
 
 namespace holoscan::detail {
+expected<void, Error> RuntimeChannelSession::validate_restart_prefix(
+    std::span<const VertexId> affected_receivers) const noexcept {
+  if (impl_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kClosed});
+  for (const auto& subscriber : impl_->subscribers_) {
+    if (std::find(affected_receivers.begin(), affected_receivers.end(), subscriber->owner) ==
+        affected_receivers.end())
+      continue;
+    const std::lock_guard lock(subscriber->mutex);
+    if (!subscriber->direct_process_local || subscriber->queue_policy != QueuePolicy::kBlocking ||
+        subscriber->direct_ingress_capacity != 0U || subscriber->externally_driven_import)
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    // Restart clears these incoming streams. Their sole ordered EOS may come from an ordinary
+    // finite upstream source, independently of the continuation source-end action.
+    if (subscriber->end_of_stream_received)
+      return make_unexpected(Error{ErrorCode::kLifecycleRunState});
+  }
+  return {};
+}
+
+expected<bool, Error> RuntimeChannelSession::restart_prefix_drained(
+    std::span<const VertexId> affected_receivers) const noexcept {
+  if (impl_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kClosed});
+  for (const auto& subscriber : impl_->subscribers_) {
+    if (std::find(affected_receivers.begin(), affected_receivers.end(), subscriber->owner) ==
+        affected_receivers.end())
+      continue;
+    const std::lock_guard lock(subscriber->mutex);
+    if (!subscriber->direct_process_local || subscriber->queue_policy != QueuePolicy::kBlocking ||
+        subscriber->direct_ingress_capacity != 0U || subscriber->externally_driven_import)
+      return make_unexpected(Error{ErrorCode::kNotSupported});
+    if (subscriber->end_of_stream_received)
+      return make_unexpected(Error{ErrorCode::kLifecycleRunState});
+    for (const auto& slot : subscriber->slots) {
+      if (slot.occupied || slot.active_selected || slot.retirement_selected ||
+          slot.typed_ingress_reserved || slot.direct_ingress_unread || slot.reuse_retained ||
+          slot.temporal_retained || slot.refill_reserved || slot.refill_prefix_reserved)
+        return false;
+    }
+  }
+  return true;
+}
+
 // Never derive this floor during receive: the live output counter could include missing data
 // published after cutover. External imports keep their endpoint-owned sequence authority.
 std::uint64_t RuntimeChannelSession::Impl::cutover_sequence_floor(
@@ -92,13 +136,17 @@ std::uint64_t RuntimeChannelSession::Impl::cutover_sequence_floor(
   if (!superseded) {
     return make_unexpected(std::move(superseded).error());
   }
-  auto detached = subscriber.detach_catalog_wait_set();
-  if (!detached) {
-    Error error = std::move(detached).error();
-    fail(error.code);
-    return make_unexpected(std::move(error));
+  if (subscriber.wait_handle != 0U) {
+    auto detached = subscriber.detach_catalog_wait_set();
+    if (!detached) {
+      Error error = std::move(detached).error();
+      fail(error.code);
+      return make_unexpected(std::move(error));
+    }
   }
-  const std::size_t retired_wait_handles = subscriber.terminal_wait_handle == 0U ? 1U : 2U;
+  const std::size_t retired_wait_handles = (subscriber.wait_handle != 0U) +
+                                           (subscriber.terminal_wait_handle != 0U) +
+                                           (subscriber.health_wait_handle != 0U);
   if (wait_attachment_count_ < retired_wait_handles) {
     fail(ErrorCode::kProtocolError);
     return make_unexpected(Error{ErrorCode::kProtocolError});
@@ -157,6 +205,10 @@ std::uint64_t RuntimeChannelSession::Impl::cutover_sequence_floor(
       return make_unexpected(std::move(error));
     }
   }
+  if (subscriber.catalog_owner_busy_poll) {
+    ++subscriber.import_generations_used;
+    return {};
+  }
   auto attached = subscriber.attach_wait_set(*wait_set_);
   if (!attached) {
     Error error = std::move(attached).error();
@@ -164,13 +216,20 @@ std::uint64_t RuntimeChannelSession::Impl::cutover_sequence_floor(
     return make_unexpected(std::move(error));
   }
   const auto terminal_attached = subscriber.secondary_wait_set_handle();
-  if (!replace_wait_handles(subscriber, *attached, terminal_attached)) {
+  const std::uint64_t health_attached = subscriber.clock_health_wait_set_handle();
+  if (!replace_wait_handles(subscriber, *attached, terminal_attached, health_attached)) {
     fail(ErrorCode::kProtocolError);
     return make_unexpected(Error{ErrorCode::kProtocolError});
   }
   subscriber.wait_handle = *attached;
   subscriber.terminal_wait_handle = terminal_attached.value_or(0U);
-  wait_attachment_count_ += terminal_attached ? 2U : 1U;
+  subscriber.health_wait_handle = health_attached;
+  wait_attachment_count_ += 1U + terminal_attached.has_value() + (health_attached != 0U);
+  auto catalog_masked = bind_catalog_activity_mask(subscriber);
+  if (!catalog_masked) {
+    fail(catalog_masked.error(), subscriber.owner);
+    return catalog_masked;
+  }
   // The replacement attachment starts unmasked; bind its own mask.
   auto masked = bind_blocked_head_mask(subscriber);
   if (!masked) {
@@ -204,7 +263,7 @@ expected<void, Error> RuntimeChannelSession::reset() noexcept {
   if (!current) {
     return make_unexpected(std::move(current).error());
   }
-  if (impl_->pump_thread_.joinable() || impl_->armed_.load(std::memory_order_acquire)) {
+  if (impl_->support_thread_joinable() || impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kBackpressured});
   }
   for (const auto& input : impl_->inputs_) {
@@ -326,7 +385,7 @@ expected<void, Error> RuntimeChannelSession::reset(VertexId owner) noexcept {
   if (!current) {
     return make_unexpected(std::move(current).error());
   }
-  if (impl_->pump_thread_.joinable() || impl_->armed_.load(std::memory_order_acquire)) {
+  if (impl_->support_thread_joinable() || impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kBackpressured});
   }
   bool found = false;
@@ -560,9 +619,23 @@ expected<void, Error> RuntimeChannelSession::prepare_rate_candidate_active_depth
 }
 
 expected<void, Error> RuntimeChannelSession::commit_rate_candidate_active_depths() noexcept {
-  if (impl_ == nullptr || impl_->armed_.load(std::memory_order_acquire)) {
+  if (impl_ == nullptr) {
     return make_unexpected(
         Error{ErrorCode::kLifecycleRunState, "QUEUE_ACTIVE_DEPTH_NOT_ENFORCEABLE"});
+  }
+  if (impl_->armed_.load(std::memory_order_acquire)) {
+    // Lifecycle control serializes prepare/commit/discard. An unrelated restart may publish
+    // an empty transaction while Channel remains armed; any engaged optional is staged work,
+    // including zero or the current depth. This path never mutates live queue state.
+    for (const auto& subscriber : impl_->subscribers_) {
+      const std::scoped_lock lock{subscriber->mutex};
+      if (subscriber->candidate_typed_slot_capacity.has_value() ||
+          subscriber->candidate_direct_ingress_capacity.has_value()) {
+        return make_unexpected(
+            Error{ErrorCode::kLifecycleRunState, "QUEUE_ACTIVE_DEPTH_NOT_ENFORCEABLE"});
+      }
+    }
+    return {};
   }
   for (const auto& subscriber : impl_->subscribers_) {
     const std::scoped_lock lock{subscriber->mutex};
@@ -596,10 +669,12 @@ expected<void, Error> RuntimeChannelSession::commit_rate_candidate_active_depths
           Error{ErrorCode::kBackpressured, "QUEUE_ACTIVE_DEPTH_NOT_ENFORCEABLE"});
     }
     subscriber->active_typed_slot_capacity = typed_capacity.value();
-    // A tick-reconciled input keeps its extra staging survivor at any active depth.
+    // Preserve both clock cuts when a rate candidate republishes the active depth.
     subscriber->active_direct_ingress_capacity =
         direct_capacity.value() +
-        (subscriber->extra_staging_survivor && direct_capacity.value() != 0U ? 1U : 0U);
+        (subscriber->extra_staging_survivor && direct_capacity.value() != 0U
+             ? (subscriber->input->clock_tick_retention ? 2U : 1U)
+             : 0U);
     typed_capacity.reset();
     direct_capacity.reset();
   }
@@ -634,7 +709,7 @@ expected<void, Error> RuntimeChannelSession::commit_restart(
   if (!current) {
     return make_unexpected(std::move(current).error());
   }
-  if (impl_->pump_thread_.joinable() || impl_->armed_.load(std::memory_order_acquire)) {
+  if (impl_->support_thread_joinable() || impl_->armed_.load(std::memory_order_acquire)) {
     return make_unexpected(Error{ErrorCode::kBackpressured});
   }
   const auto receiver_affected = [&](VertexId owner) {

@@ -14,6 +14,7 @@ if(NOT TARGET fmt::fmt-header-only)
   set_and_check(_fmt_include "@PACKAGE_HOLOSCAN_DEPENDENCY_INCLUDE_DIR@")
   set_target_properties(fmt::fmt-header-only PROPERTIES
     INTERFACE_COMPILE_DEFINITIONS "FMT_HEADER_ONLY=1"
+    INTERFACE_COMPILE_OPTIONS "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>"
     INTERFACE_INCLUDE_DIRECTORIES "${_fmt_include}")
   unset(_fmt_include)
 endif()

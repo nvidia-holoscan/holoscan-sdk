@@ -4,18 +4,25 @@
  */
 
 #include "lifecycle_executor.hpp"
+#include "runtime_lifecycle_progress.hpp"
+#include "runtime_lifecycle_stage_name.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+#include <fmt/format.h>
 
 #include <holoscan/core/parameter_catalog.hpp>
 
 #include "../compiler/execution_plan_lookup.hpp"
+#include "../compiler/snapshot_lookup.hpp"
 #include "../core/diagnostic_registry.hpp"
 #include "../core/lifecycle_context_internal.hpp"
 #include "../core/lifecycle_parameter_view.hpp"
@@ -28,9 +35,33 @@
 #include "runtime_clock_reconstruction.hpp"
 #include "runtime_notification_source.hpp"
 #include "runtime_rate_state.hpp"
+#include "runtime_readiness_registry.hpp"
 
 namespace holoscan::detail {
 namespace {
+
+// A borrowed lifecycle context carries no authority onto a different thread, even while its
+// original Arm callback is still active. Only cold lifecycle entry changes this TLS identity.
+const void*& readiness_callback_receiver() noexcept {
+  static constinit thread_local const void* receiver{nullptr};
+  return receiver;
+}
+
+// Exception capture normally replaces its destination. Lifecycle native admission or an
+// explicit report may already have supplied the primary cause before this later exception.
+void append_callback_exception(DiagnosticCapture& capture) noexcept {
+  if (capture.count == 0U) {
+    capture.capture_exception();
+    return;
+  }
+  DiagnosticCapture exception;
+  exception.capture_exception();
+  for (std::size_t index = 0U; index < exception.count; ++index) {
+    const auto& cause = exception.causes[index];
+    capture.append(cause.code, {exception.text.data() + cause.offset, cause.length});
+  }
+  capture.truncated |= exception.truncated;
+}
 
 constexpr std::size_t kForwardStageCount = 6U;
 constexpr std::size_t kLifecycleStageCount =
@@ -61,21 +92,30 @@ constexpr std::size_t kLifecycleStageCount =
   return static_cast<LifecycleNodeId>(maximum_operator + materialization_count + 1U);
 }
 
-[[nodiscard]] bool has_rate_barriers(const RuntimeRateState* rates) noexcept {
-  if (rates == nullptr) {
-    return false;
-  }
+// One synthetic node closes every stage in which rates or Tensor facts bind.
+[[nodiscard]] bool port_barrier_stage(const RuntimeRateState* rates,
+                                      const RuntimeTensorFactState* tensor_facts,
+                                      LifecycleStage stage) noexcept {
+  return (rates != nullptr && rates->requires_barrier(stage)) ||
+         (tensor_facts != nullptr && tensor_facts->requires_barrier(stage));
+}
+
+[[nodiscard]] bool allocation_materialization_stage(const RuntimeRateState* rates,
+                                                    LifecycleStage stage) noexcept {
+  return rates != nullptr && rates->requires_resource_materialization() &&
+         stage == LifecycleStage::kAllocate;
+}
+
+[[nodiscard]] bool has_rate_work(const RuntimeRateState* rates,
+                                 const RuntimeTensorFactState* tensor_facts) noexcept {
   for (std::size_t index = 0U; index < kForwardStageCount; ++index) {
-    if (rates->requires_barrier(static_cast<LifecycleStage>(index))) {
+    const auto stage = static_cast<LifecycleStage>(index);
+    if (port_barrier_stage(rates, tensor_facts, stage) ||
+        allocation_materialization_stage(rates, stage)) {
       return true;
     }
   }
   return false;
-}
-
-[[nodiscard]] bool has_rate_work(const RuntimeRateState* rates) noexcept {
-  return rates != nullptr &&
-         (has_rate_barriers(rates) || rates->requires_resource_materialization());
 }
 
 [[nodiscard]] bool contains(std::span<const OperatorInstanceId> members,
@@ -140,6 +180,47 @@ void apply_runtime_stop_order(LifecycleStageGraph& graph) {
   }
 }
 
+// Reusable Graphs repeat local Operator names, so diagnostics name the canonical path.
+[[nodiscard]] std::string clock_caller_path(std::span<const GraphRecord> graphs,
+                                            const VertexRecord& vertex) {
+  auto path = canonical_operator_path(graphs, vertex);
+  return path ? std::move(*path) : vertex.name;
+}
+
+// Messages begin in lowercase so Python keeps the error code's name as the exception token.
+[[nodiscard]] Error clock_resolution_stage_error(LifecycleStage stage,
+                                                 std::span<const GraphRecord> graphs,
+                                                 const VertexRecord& vertex) noexcept {
+  try {
+    return Error{
+        ErrorCode::kLifecycleInvalidCallingContext,
+        fmt::format("resolve_clock is not available in lifecycle stage {} (operator '{}'); "
+                    "resolve clocks in Configure through Start and retain the ClockRef",
+                    lifecycle_stage_name(stage),
+                    clock_caller_path(graphs, vertex))};
+  } catch (...) {
+    return Error{ErrorCode::kLifecycleInvalidCallingContext};
+  }
+}
+
+[[nodiscard]] Error clock_not_declared_error(const ClockKey& key,
+                                             std::span<const GraphRecord> graphs,
+                                             const VertexRecord& vertex) noexcept {
+  try {
+    if (key.is_default()) {
+      return Error{ErrorCode::kNotFound,
+                   fmt::format("no default clock is declared in the Graph that owns operator '{}'",
+                               clock_caller_path(graphs, vertex))};
+    }
+    return Error{ErrorCode::kNotFound,
+                 fmt::format("clock '{}' is not declared in the Graph that owns operator '{}'",
+                             key.name(),
+                             clock_caller_path(graphs, vertex))};
+  } catch (...) {
+    return Error{ErrorCode::kNotFound};
+  }
+}
+
 }  // namespace
 
 struct RuntimeLifecycleExecutor::CallbackReceiver {
@@ -152,6 +233,8 @@ struct RuntimeLifecycleExecutor::CallbackReceiver {
   std::size_t callback_index{};
   LifecycleStage stage{LifecycleStage::kConfigure};
   bool advanced{};
+  bool runtime_only{};
+  bool cleanup_only{};
   std::unique_ptr<LifecycleContextState> context;
   std::optional<LifecycleParameterViewSelection> creating_parameter_view;
 };
@@ -262,6 +345,58 @@ expected<NotificationSender, Error> RuntimeLifecycleExecutor::resolve_notificati
       bound->instance->vertex, source, bound->stage, bound->context->phase);
 }
 
+expected<std::shared_ptr<NativeResource>, Error> RuntimeLifecycleExecutor::resolve_resource(
+    void* receiver, const void* declaration, const std::type_info& type) noexcept {
+  auto* bound = static_cast<CallbackReceiver*>(receiver);
+  if (bound == nullptr || bound != readiness_callback_receiver() || bound->executor == nullptr ||
+      bound->instance == nullptr || bound->executor->readiness_ == nullptr) {
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  }
+  return bound->executor->readiness_->resource(bound->instance->vertex, declaration, type);
+}
+
+expected<BindingOrigin, Error> RuntimeLifecycleExecutor::resolve_binding_origin(
+    void* receiver, SourceId source, ReadinessSourceKind kind, std::uint64_t provenance) noexcept {
+  auto* bound = static_cast<CallbackReceiver*>(receiver);
+  if (bound == nullptr || bound != readiness_callback_receiver() || bound->executor == nullptr ||
+      bound->instance == nullptr || bound->executor->readiness_ == nullptr) {
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  }
+  return bound->executor->readiness_->origin(bound->instance->vertex, source, kind, provenance);
+}
+
+expected<bool, Error> RuntimeLifecycleExecutor::preflight_readiness(
+    void* receiver, const void* declaration, ReadinessBindingFamily family) noexcept {
+  auto* bound = static_cast<CallbackReceiver*>(receiver);
+  // Foreign threads cannot mutate even the failure latch of the current owner's transaction.
+  if (bound == nullptr || bound != readiness_callback_receiver() || bound->executor == nullptr ||
+      bound->instance == nullptr || bound->executor->readiness_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  return bound->executor->readiness_->preflight(bound->instance->vertex, declaration, family);
+}
+
+expected<void, Error> RuntimeLifecycleExecutor::attach_readiness(
+    void* receiver, const void* declaration, ReadinessBindingFamily family,
+    expected<std::shared_ptr<RunReadinessAttachment>, Error> attachment) noexcept {
+  auto* bound = static_cast<CallbackReceiver*>(receiver);
+  if (bound == nullptr || bound != readiness_callback_receiver() || bound->executor == nullptr ||
+      bound->instance == nullptr || bound->executor->readiness_ == nullptr) {
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  }
+  return bound->executor->readiness_->attach(
+      bound->instance->vertex, declaration, family, std::move(attachment));
+}
+
+expected<std::shared_ptr<RunReadinessIdentity>, Error>
+RuntimeLifecycleExecutor::resolve_readiness_identity(void* receiver, const void* declaration,
+                                                     ReadinessBindingFamily family) noexcept {
+  auto* bound = static_cast<CallbackReceiver*>(receiver);
+  if (bound == nullptr || bound != readiness_callback_receiver() || bound->executor == nullptr ||
+      bound->instance == nullptr || bound->executor->readiness_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  return bound->executor->readiness_->identity(bound->instance->vertex, declaration, family);
+}
+
 expected<ClockRef, Error> RuntimeLifecycleExecutor::resolve_clock(void* receiver,
                                                                   const ClockKey& key) noexcept {
   auto* const bound = static_cast<CallbackReceiver*>(receiver);
@@ -280,11 +415,17 @@ expected<ClockRef, Error> RuntimeLifecycleExecutor::resolve_clock(void* receiver
   if (vertex == vertices.end()) {
     return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
   }
+  // A ClockRef is bound for the lifecycle generation, so it is obtained while the generation is
+  // brought up and retained; teardown stages receive no new clock authority.
+  if (!is_lifecycle_forward_stage(bound->stage)) {
+    return make_unexpected(
+        clock_resolution_stage_error(bound->stage, plan.graph.graphs(), *vertex));
+  }
   // This walks the omitted/default key and any explicit embedded-clock import binding down to the
   // one declaration that owns the domain, then yields its authoritative plan-local identity.
   const ClockId id = resolve_runtime_clock_id(plan, vertex->graph, key);
   if (!id.valid()) {
-    return make_unexpected(Error{ErrorCode::kNotFound});
+    return make_unexpected(clock_not_declared_error(key, plan.graph.graphs(), *vertex));
   }
   // Bind through the plan identity rather than the authored name. Runtime reconstruction registers
   // private id-derived keys precisely so equal authored names in embedded Graphs cannot collide,
@@ -311,6 +452,57 @@ expected<void, Error> RuntimeLifecycleExecutor::bind_nominal_rate(void* receiver
   return result;
 }
 
+expected<void, Error> RuntimeLifecycleExecutor::reject_tensor_binding(void* receiver,
+                                                                      Error error) noexcept {
+  auto* const bound = static_cast<CallbackReceiver*>(receiver);
+  if (bound == nullptr || bound->executor == nullptr || bound->context == nullptr ||
+      bound->executor->tensor_facts_ == nullptr) {
+    return make_unexpected(std::move(error));
+  }
+  auto result =
+      bound->executor->tensor_facts_->reject_binding(bound->context->phase, std::move(error));
+  const bool forward = bound->context->phase == LifecycleTransitionPhase::kStartupForward ||
+                       bound->context->phase == LifecycleTransitionPhase::kRestartForward;
+  if (!result && forward) {
+    bound->executor->record_failure_diagnostic(result.error());
+  }
+  return result;
+}
+
+expected<void, Error> RuntimeLifecycleExecutor::bind_tensor_facts(
+    void* receiver, const void* declaration, bool output,
+    const TensorRepresentation& representation,
+    const std::optional<TensorBounds>& bounds) noexcept {
+  auto* const bound = static_cast<CallbackReceiver*>(receiver);
+  if (bound == nullptr || bound->executor == nullptr || bound->instance == nullptr ||
+      bound->context == nullptr) {
+    return make_unexpected(
+        Error{ErrorCode::kLifecycleInvalidCallingContext, "PORT_TENSOR_BIND_NOT_AUTHORIZED"});
+  }
+  if (bound->executor->tensor_facts_ == nullptr) {
+    return make_unexpected(Error{ErrorCode::kPermissionDenied, "PORT_TENSOR_BIND_NOT_AUTHORIZED"});
+  }
+  std::string detail;
+  auto result =
+      bound->executor->tensor_facts_->bind(bound->instance->operator_id,
+                                           bound->stage,
+                                           bound->context->phase,
+                                           declaration,
+                                           output ? PortDirection::kOutput : PortDirection::kInput,
+                                           representation,
+                                           bounds,
+                                           detail);
+  const bool forward = bound->context->phase == LifecycleTransitionPhase::kStartupForward ||
+                       bound->context->phase == LifecycleTransitionPhase::kRestartForward;
+  if (!result && forward) {
+    if (!detail.empty() && bound->executor->callback_capture_.count == 0U) {
+      bound->executor->callback_capture_.append(result.error().code, detail);
+    }
+    bound->executor->record_failure_diagnostic(result.error());
+  }
+  return result;
+}
+
 expected<PortRateView, Error> RuntimeLifecycleExecutor::resolve_rate(void* receiver,
                                                                      const void* declaration,
                                                                      bool output) noexcept {
@@ -330,6 +522,7 @@ void RuntimeLifecycleExecutor::record_callback_failure(const CallbackReceiver& b
   if (failure_count_ < failures_.size()) {
     auto& recorded = failures_[failure_count_++];
     recorded.vertex = bound.instance != nullptr ? bound.instance->vertex : VertexId{};
+    recorded.source = readiness_ != nullptr ? readiness_->callback_source() : SourceId{};
     recorded.transaction_id = transaction_id_;
     recorded.token = bound.materialization_index ? "PROFILE_MATERIALIZATION_FAILED"
                                                  : "RUNTIME_LIFECYCLE_CALLBACK_FAILED";
@@ -343,7 +536,7 @@ void RuntimeLifecycleExecutor::record_callback_failure(const CallbackReceiver& b
         *bound.materialization_index < materialization_->size()) {
       recorded.component_path = materialization_->record(*bound.materialization_index).object_id;
     } else if (bound.rate_barrier) {
-      recorded.component_path = "rate binding/materialization barrier";
+      recorded.component_path = "port rate/Tensor binding barrier";
     }
     recorded.failure = LifecycleExecutionFailure{true, bound.node_id, stage, phase, status};
     if (callback_capture_.count == 0U) {
@@ -360,10 +553,20 @@ LifecycleStatus RuntimeLifecycleExecutor::finish_callback(const CallbackReceiver
                                                           LifecycleStage stage,
                                                           LifecycleTransitionPhase phase,
                                                           LifecycleStatus status) noexcept {
+  const bool forward = phase == LifecycleTransitionPhase::kStartupForward ||
+                       phase == LifecycleTransitionPhase::kRestartForward;
+  if (forward && tensor_facts_ != nullptr && tensor_facts_->candidate_failed()) {
+    status = LifecycleStatus::kFatalFailure;
+  }
   if (status == LifecycleStatus::kOk || status == LifecycleStatus::kSkipped) {
     return status;
   }
   record_callback_failure(bound, stage, phase, status);
+  if (readiness_ != nullptr && bound.instance != nullptr &&
+      (stage == LifecycleStage::kStop || stage == LifecycleStage::kRelease)) {
+    readiness_->latch_lifecycle_failure(
+        bound.instance->vertex, stage, phase, callback_capture_, readiness_->callback_source());
+  }
   if (startup_in_progress_ && phase == LifecycleTransitionPhase::kStartupForward) {
     // Apply startup rollback bookkeeping at the single kernel callback
     // boundary so failures during materialization, lane dispatch, Parameter
@@ -386,10 +589,24 @@ LifecycleStatus RuntimeLifecycleExecutor::invoke_callback(void* receiver, Lifecy
   }
   auto& bound = *receiver_state;
   auto& executor = *bound.executor;
+  const RuntimeLifecycleProgressScope dispatch{
+      executor.progress_,
+      {.kind = RuntimeLifecycleProgressKind::kDispatch,
+       .owner = bound.instance != nullptr ? bound.instance->vertex : VertexId{},
+       .operator_id = bound.instance != nullptr ? bound.instance->operator_id : 0U,
+       .lane =
+           bound.instance != nullptr ? std::optional{bound.instance->execution_lane} : std::nullopt,
+       .stage = stage,
+       .phase = phase}};
   executor.callback_capture_.clear();
   executor.callback_diagnostic_ = 0U;
+  if (executor.readiness_ != nullptr)
+    executor.readiness_->begin_callback(executor.callback_capture_);
   const auto finish = [&](LifecycleStatus status) noexcept {
-    return executor.finish_callback(bound, stage, phase, status);
+    const auto result = executor.finish_callback(bound, stage, phase, status);
+    if (executor.readiness_ != nullptr)
+      executor.readiness_->end_callback();
+    return result;
   };
   if (bound.materialization_index.has_value() || bound.rate_barrier) {
     return finish(invoke_callback_direct(bound, stage, phase));
@@ -440,8 +657,23 @@ LifecycleStatus RuntimeLifecycleExecutor::invoke_callback_direct(
       .lifecycle_phase = phase,
   }};
   if (bound.rate_barrier) {
-    if (bound.executor == nullptr || bound.executor->rates_ == nullptr || bound.stage != stage) {
+    if (bound.executor == nullptr || bound.stage != stage) {
       return LifecycleStatus::kFatalFailure;
+    }
+    if (auto* const tensor_facts = bound.executor->tensor_facts_.get();
+        tensor_facts != nullptr && tensor_facts->requires_barrier(stage)) {
+      std::string detail;
+      auto closed = tensor_facts->close_stage_barrier(stage, phase, detail);
+      if (!closed) {
+        if (!detail.empty() && bound.executor->callback_capture_.count == 0U) {
+          bound.executor->callback_capture_.append(closed.error().code, detail);
+        }
+        bound.executor->record_failure_diagnostic(closed.error());
+        return LifecycleStatus::kFatalFailure;
+      }
+    }
+    if (bound.executor->rates_ == nullptr) {
+      return LifecycleStatus::kOk;
     }
     if (bound.executor->rates_->requires_barrier(stage)) {
       auto closed = bound.executor->rates_->close_stage_barrier(stage, phase);
@@ -497,8 +729,23 @@ LifecycleStatus RuntimeLifecycleExecutor::invoke_callback_direct(
   if (bound.executor == nullptr || bound.executor->exec_ == nullptr) {
     return LifecycleStatus::kFatalFailure;
   }
-  if (!bound.advanced && stage == LifecycleStage::kStop && bound.executor->startup_in_progress_ &&
-      phase == LifecycleTransitionPhase::kForwardRollback &&
+  if (bound.executor->readiness_ != nullptr &&
+      bound.executor->readiness_->unsafe(bound.instance->vertex)) {
+    // The first failed inverse already records the cause. Do not call a destructive later
+    // inverse, or permit new forward work/restoration against the uncertain native owner.
+    return stage == LifecycleStage::kStop || stage == LifecycleStage::kRelease
+               ? LifecycleStatus::kSkipped
+               : LifecycleStatus::kFatalFailure;
+  }
+  if (phase == LifecycleTransitionPhase::kForwardRollback &&
+      (stage == LifecycleStage::kStop || stage == LifecycleStage::kRelease) &&
+      !bound.creating_parameter_view) {
+    // A logical checkpoint can complete without running this Operator's user callbacks.
+    // The suffix acquired no user state to unwind; its retained prefix still owns that state.
+    return LifecycleStatus::kSkipped;
+  }
+  if (!bound.advanced && !bound.runtime_only && stage == LifecycleStage::kStop &&
+      bound.executor->startup_in_progress_ && phase == LifecycleTransitionPhase::kForwardRollback &&
       bound.executor->startup_position(bound.instance->operator_id) >=
           bound.executor->startup_legacy_stop_cutoff_) {
     // A startup failure can occur while preparing a later legacy start()
@@ -540,11 +787,12 @@ LifecycleStatus RuntimeLifecycleExecutor::invoke_callback_direct(
     return LifecycleStatus::kFatalFailure;
   }
   if (phase == LifecycleTransitionPhase::kStartupForward ||
-      phase == LifecycleTransitionPhase::kRestartForward) {
+      phase == LifecycleTransitionPhase::kRestartForward ||
+      phase == LifecycleTransitionPhase::kRestoreOld) {
     // Rollback invokes the node's Stop/Release receiver, not necessarily the receiver that
-    // created the forward work. Retain the exact startup-zero or restart-candidate view across
+    // created the forward work. Retain the exact startup, candidate, or restored old view across
     // every callback receiver for this Operator so rollback cannot accidentally consult another
-    // generation.
+    // generation. All candidate cleanup finishes before the first RestoreOld callback enters.
     for (auto& receiver : bound.executor->receivers_) {
       if (receiver.instance == bound.instance) {
         receiver.creating_parameter_view = *selected;
@@ -566,6 +814,7 @@ LifecycleStatus RuntimeLifecycleExecutor::invoke_callback_direct(
   bound.context->phase = phase;
   bound.context->params = selected_pin.header()->value;
   bound.context->params_type = selected_pin.header()->local_type_token;
+  bound.context->params_descriptor = &OperatorRuntimeAccess::parameter_type(*bound.instance->op);
   bound.context->params_generation = selected_pin.header()->generation;
   if (!bound.advanced) {
     // Legacy start()/stop() callbacks have no LifecycleContext argument. Keep
@@ -576,16 +825,27 @@ LifecycleStatus RuntimeLifecycleExecutor::invoke_callback_direct(
     OperatorRuntimeAccess::replace_runtime_parameter_value(*bound.instance->op,
                                                            selected_pin.header()->value);
   }
+  const detail::TensorConsumerScope tensor_scope;
+  const ParamGeneralControlContextScope general_control_scope;
+  bool user_entered = false;
   const auto invoke_user = [&]() noexcept {
-    const detail::TensorConsumerScope tensor_scope;
-    const ParamGeneralControlContextScope general_control_scope;
+    if (bound.runtime_only)
+      return LifecycleStatus::kOk;
+    if (bound.advanced && bound.instance->replay_spec == nullptr)
+      return LifecycleStatus::kFatalFailure;
+    user_entered = true;
+    const RuntimeLifecycleProgressScope user_callback{
+        bound.executor->progress_,
+        {.kind = RuntimeLifecycleProgressKind::kUserCallback,
+         .owner = bound.instance->vertex,
+         .operator_id = bound.instance->operator_id,
+         .lane = bound.instance->execution_lane,
+         .stage = stage,
+         .phase = phase}};
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
 #endif
       if (bound.advanced) {
-        if (bound.instance->replay_spec == nullptr) {
-          return LifecycleStatus::kFatalFailure;
-        }
         return OperatorSpecRuntimeAccess::invoke(*bound.instance->replay_spec,
                                                  bound.callback_index,
                                                  bound.instance->op.get(),
@@ -601,13 +861,74 @@ LifecycleStatus RuntimeLifecycleExecutor::invoke_callback_direct(
       }
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     } catch (...) {
-      bound.executor->callback_capture_.capture_exception();
+      append_callback_exception(bound.executor->callback_capture_);
       return LifecycleStatus::kFatalFailure;
     }
 #endif
     return LifecycleStatus::kFatalFailure;
   };
-  const LifecycleStatus status = invoke_user();
+  auto* readiness = bound.executor->readiness_;
+  const void* previous_readiness_receiver = readiness_callback_receiver();
+  if (readiness != nullptr)
+    readiness_callback_receiver() = &bound;
+  if (bound.cleanup_only) {
+    auto cleaned = readiness->cleanup_defaults(bound.instance->vertex,
+                                               stage,
+                                               phase,
+                                               bound.executor->cleanup_cause_,
+                                               bound.executor->cleanup_creation_phase_);
+    if (!cleaned)
+      bound.executor->callback_capture_.append(cleaned.error().code, cleaned.error().message);
+    readiness_callback_receiver() = previous_readiness_receiver;
+    parameters.release(selected_pin);
+    return cleaned ? LifecycleStatus::kOk : LifecycleStatus::kFatalFailure;
+  }
+  LifecycleStatus status = LifecycleStatus::kFatalFailure;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+#endif
+    expected<void, Error> prepared;
+    if (readiness != nullptr) {
+      auto context = LifecycleContextRuntimeAccess::make(*bound.context);
+      prepared = readiness->enter_callback(bound.instance->vertex, stage, phase, context);
+      if (!prepared && !readiness->callback_failed())
+        bound.executor->callback_capture_.append(prepared.error().code, prepared.error().message);
+    }
+    if (prepared)
+      status = invoke_user();
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  } catch (...) {
+    append_callback_exception(bound.executor->callback_capture_);
+  }
+#endif
+  if (status != LifecycleStatus::kOk && status != LifecycleStatus::kSkipped) {
+    // Materialize the user/preparation failure before native cleanup can add a second cause.
+    if (bound.executor->callback_capture_.count == 0U) {
+      bound.executor->callback_capture_.append(
+          ErrorCode::kLifecycleStageFailed, "lifecycle stage failed without an explanatory error");
+    }
+    if (readiness != nullptr &&
+        (stage == LifecycleStage::kStop || stage == LifecycleStage::kRelease))
+      readiness->latch_lifecycle_failure(bound.instance->vertex,
+                                         stage,
+                                         phase,
+                                         bound.executor->callback_capture_,
+                                         readiness->callback_source());
+  }
+  if (readiness != nullptr && !readiness->unsafe(bound.instance->vertex)) {
+    auto committed = readiness->leave_callback(
+        bound.instance->vertex,
+        stage,
+        phase,
+        status == LifecycleStatus::kOk || status == LifecycleStatus::kSkipped,
+        user_entered,
+        bound.executor->callback_capture_);
+    if (!committed) {
+      // The registry records its own failure at the originating branch, including cleanup.
+      status = LifecycleStatus::kFatalFailure;
+    }
+  }
+  readiness_callback_receiver() = previous_readiness_receiver;
   parameters.release(selected_pin);
   return status;
 }
@@ -618,12 +939,12 @@ LifecycleStatus RuntimeLifecycleExecutor::invoke_callback_direct(
 expected<LifecycleStageGraph, Error> RuntimeLifecycleExecutor::build_graph(
     const ExecutionPlanState& plan, std::span<const OperatorInstanceId> members,
     std::span<const CallbackReceiver> receivers, const RuntimeMaterializationState* materialization,
-    const RuntimeRateState* rates) {
+    const RuntimeRateState* rates, const RuntimeTensorFactState* tensor_facts) {
   LifecycleStageGraphInput input;
   input.scopes.push_back({.scope_id = 1U, .parent_scope_id = std::nullopt});
   const std::size_t materialization_count =
       materialization == nullptr ? 0U : materialization->size();
-  const bool include_rate_barrier = has_rate_work(rates);
+  const bool include_rate_barrier = has_rate_work(rates, tensor_facts);
   const auto rate_node = include_rate_barrier ? rate_barrier_node_id(plan) : std::nullopt;
   if (include_rate_barrier && !rate_node) {
     return make_unexpected(lifecycle_error("RUNTIME_LIFECYCLE_PLAN_INVALID"));
@@ -737,9 +1058,8 @@ expected<LifecycleStageGraph, Error> RuntimeLifecycleExecutor::build_graph(
     });
     for (std::size_t index = 0U; index < kForwardStageCount; ++index) {
       const LifecycleStage stage = static_cast<LifecycleStage>(index);
-      const bool rate_resolution_barrier = rates->requires_barrier(stage);
-      const bool allocation_materialization =
-          rates->requires_resource_materialization() && stage == LifecycleStage::kAllocate;
+      const bool rate_resolution_barrier = port_barrier_stage(rates, tensor_facts, stage);
+      const bool allocation_materialization = allocation_materialization_stage(rates, stage);
       if (!rate_resolution_barrier && !allocation_materialization) {
         continue;
       }
@@ -798,6 +1118,21 @@ expected<LifecycleStageGraph, Error> RuntimeLifecycleExecutor::build_graph(
     });
   }
 
+  // Only the execution/restart receiver inventory contains these records. The authored graph was
+  // validated before adding them, so no user callback/checkpoint is invented or reinterpreted.
+  for (const auto& receiver : receivers) {
+    if (receiver.runtime_only && receiver.instance != nullptr &&
+        contains(members, receiver.instance->operator_id)) {
+      input.callbacks.push_back({
+          .node_id = receiver.instance->operator_id,
+          .stage = receiver.stage,
+          .required = true,
+          .method = static_cast<LifecycleMethodId>(static_cast<std::uint8_t>(receiver.stage) + 1U),
+          .origin = LifecycleLogicalCallbackOrigin::kAdvancedMember,
+      });
+    }
+  }
+
   const LifecycleKernelCapacity capacity{
       .max_scopes = 1U,
       .max_nodes = input.nodes.size(),
@@ -839,16 +1174,19 @@ std::vector<LifecycleCallbackBinding> RuntimeLifecycleExecutor::bindings_for(
 expected<void, Error> RuntimeLifecycleExecutor::initialize_restart_runtime(
     const ExecutionPlanState& plan, std::span<CallbackReceiver> receivers,
     std::vector<OperatorInstanceId> members, bool union_graph, RestartRuntime& runtime) {
-  const RuntimeRateState* const rates = receivers.empty() || receivers.front().executor == nullptr
-                                            ? nullptr
-                                            : receivers.front().executor->rates_;
-  auto graph = build_graph(plan, members, receivers, nullptr, rates);
+  const RuntimeLifecycleExecutor* const executor =
+      receivers.empty() ? nullptr : receivers.front().executor;
+  const RuntimeRateState* const rates = executor == nullptr ? nullptr : executor->rates_;
+  const RuntimeTensorFactState* const tensor_facts =
+      executor == nullptr ? nullptr : executor->tensor_facts_.get();
+  auto graph = build_graph(plan, members, receivers, nullptr, rates, tensor_facts);
   if (!graph) {
     return make_unexpected(std::move(graph.error()));
   }
   runtime.members = std::move(members);
   runtime.graph = std::move(graph).value();
-  runtime.bindings = bindings_for(receivers, runtime.members, false, has_rate_work(rates));
+  runtime.bindings =
+      bindings_for(receivers, runtime.members, false, has_rate_work(rates, tensor_facts));
   runtime.state = make_lifecycle_kernel_state(runtime.graph);
   runtime.state.defer_failure_report = true;
   for (std::size_t stage_index = 0U; stage_index < kForwardStageCount; ++stage_index) {
@@ -895,7 +1233,8 @@ expected<std::unique_ptr<RuntimeLifecycleExecutor>, Error> RuntimeLifecycleExecu
     RunGenerationId run_generation, const std::atomic_bool* cancellation, GraphExec* exec,
     ExecutionLaneSet* lanes, const RuntimePackageCapabilityMatchReport& package,
     RuntimeNotificationSourceRegistry* notifications, RuntimeRateState* rates,
-    RuntimeRateMaterializationBinding rate_materialization) {
+    RuntimeRateMaterializationBinding rate_materialization, RuntimeReadinessRegistry* readiness,
+    RuntimeLifecycleProgress* progress) {
   if (lanes == nullptr || !lanes->ready()) {
     return make_unexpected(lifecycle_error("RUNTIME_LANES_NOT_READY"));
   }
@@ -908,11 +1247,19 @@ expected<std::unique_ptr<RuntimeLifecycleExecutor>, Error> RuntimeLifecycleExecu
   result->exec_ = exec;
   result->lanes_ = lanes;
   result->notifications_ = notifications;
+  result->readiness_ = readiness;
+  result->progress_ = progress;
   result->rates_ = rates;
   result->rate_materialization_ = rate_materialization;
   result->run_generation_ = run_generation;
   result->cancellation_ = cancellation;
   result->operators_ = operators;
+  auto tensor_facts = RuntimeTensorFactState::create(plan, operators);
+  if (!tensor_facts) {
+    return make_unexpected(std::move(tensor_facts.error()));
+  }
+  result->tensor_facts_ = std::move(tensor_facts).value();
+  const RuntimeTensorFactState* const bound_facts = result->tensor_facts_.get();
 
   result->restart_target_bindings_.reserve(plan.lifecycle_restart_targets.size());
   for (const auto& target : plan.lifecycle_restart_targets) {
@@ -984,16 +1331,15 @@ expected<std::unique_ptr<RuntimeLifecycleExecutor>, Error> RuntimeLifecycleExecu
     }
   }
   std::sort(all_members.begin(), all_members.end());
-  if (has_rate_work(rates)) {
+  if (has_rate_work(rates, bound_facts)) {
     const auto node_id = rate_barrier_node_id(plan);
     if (!node_id) {
       return make_unexpected(lifecycle_error("RUNTIME_LIFECYCLE_PLAN_INVALID"));
     }
     for (std::size_t index = 0U; index < kForwardStageCount; ++index) {
       const LifecycleStage stage = static_cast<LifecycleStage>(index);
-      const bool rate_resolution_barrier = rates->requires_barrier(stage);
-      const bool allocation_materialization =
-          rates->requires_resource_materialization() && stage == LifecycleStage::kAllocate;
+      const bool rate_resolution_barrier = port_barrier_stage(rates, bound_facts, stage);
+      const bool allocation_materialization = allocation_materialization_stage(rates, stage);
       if (!rate_resolution_barrier && !allocation_materialization) {
         continue;
       }
@@ -1014,9 +1360,32 @@ expected<std::unique_ptr<RuntimeLifecycleExecutor>, Error> RuntimeLifecycleExecu
   // Compiler checkpoints describe the authored logical callback graph. Runtime-only
   // rate barriers and resource materializers intentionally add ordering levels, but
   // must not make those immutable authored checkpoint levels appear stale.
-  auto logical_graph = build_graph(plan, all_members, result->receivers_, nullptr, nullptr);
+  auto logical_graph =
+      build_graph(plan, all_members, result->receivers_, nullptr, nullptr, nullptr);
   if (!logical_graph || !checkpoint_levels_match(logical_graph.value(), plan, all_members)) {
     return make_unexpected(lifecycle_error("RUNTIME_LIFECYCLE_PLAN_INVALID"));
+  }
+
+  if (readiness != nullptr) {
+    for (auto& instance : operators) {
+      for (std::size_t index = 0U; index < kLifecycleStageCount; ++index) {
+        const auto stage = static_cast<LifecycleStage>(index);
+        if (!readiness->requires_callback(instance.vertex, stage) ||
+            std::ranges::any_of(result->receivers_, [&](const auto& receiver) {
+              return receiver.instance == &instance && receiver.stage == stage;
+            }))
+          continue;
+        result->receivers_.push_back({
+            .executor = result.get(),
+            .instance = &instance,
+            .lanes = lanes,
+            .node_id = instance.operator_id,
+            .stage = stage,
+            .runtime_only = true,
+            .context = std::make_unique<LifecycleContextState>(),
+        });
+      }
+    }
   }
 
   auto materialization = RuntimeMaterializationState::create(plan, package, lanes);
@@ -1054,23 +1423,31 @@ expected<std::unique_ptr<RuntimeLifecycleExecutor>, Error> RuntimeLifecycleExecu
     receiver.context->service_state = &receiver;
     receiver.context->resolve_clock = &RuntimeLifecycleExecutor::resolve_clock;
     receiver.context->notification_sender = &RuntimeLifecycleExecutor::resolve_notification_sender;
+    receiver.context->binding_origin = &RuntimeLifecycleExecutor::resolve_binding_origin;
+    receiver.context->bind_readiness = &RuntimeLifecycleExecutor::attach_readiness;
+    receiver.context->preflight_readiness = &RuntimeLifecycleExecutor::preflight_readiness;
+    receiver.context->readiness_identity = &RuntimeLifecycleExecutor::resolve_readiness_identity;
+    receiver.context->resource = &RuntimeLifecycleExecutor::resolve_resource;
     receiver.context->restart_target = &RuntimeLifecycleExecutor::resolve_restart_target;
     receiver.context->restart_path = &RuntimeLifecycleExecutor::resolve_restart_path;
     receiver.context->report_failure = &RuntimeLifecycleExecutor::report_callback_failure;
     receiver.context->rate_state = &receiver;
     receiver.context->bind_nominal_rate = &RuntimeLifecycleExecutor::bind_nominal_rate;
     receiver.context->resolve_rate = &RuntimeLifecycleExecutor::resolve_rate;
+    receiver.context->bind_tensor_facts = &RuntimeLifecycleExecutor::bind_tensor_facts;
+    receiver.context->reject_tensor_binding = &RuntimeLifecycleExecutor::reject_tensor_binding;
     receiver.context->diagnostic_capture = &result->callback_capture_;
   }
 
-  auto graph =
-      build_graph(plan, all_members, result->receivers_, &*result->materialization_, rates);
+  auto graph = build_graph(
+      plan, all_members, result->receivers_, &*result->materialization_, rates, bound_facts);
   if (!graph) {
     return make_unexpected(std::move(graph.error()));
   }
   result->graph_ = std::move(graph).value();
   apply_runtime_stop_order(result->graph_);
-  result->bindings_ = bindings_for(result->receivers_, all_members, true, has_rate_work(rates));
+  result->bindings_ =
+      bindings_for(result->receivers_, all_members, true, has_rate_work(rates, bound_facts));
   result->state_ = make_lifecycle_kernel_state(result->graph_);
   result->state_.defer_failure_report = true;
 
@@ -1136,9 +1513,14 @@ bool RuntimeLifecycleExecutor::startup() noexcept {
           std::memory_order_release);
     }
   }
+  if (tensor_facts_ != nullptr) {
+    tensor_facts_->begin_candidate({});
+  }
   startup_in_progress_ = true;
   startup_legacy_stop_cutoff_ = graph_.nodes.size();
   result_ = execute_lifecycle_startup(graph_, bindings_, state_);
+  if (result_.disposition != LifecycleExecutionDisposition::kCompleted)
+    cleanup_pending_defaults(LifecycleTransitionPhase::kForwardRollback);
   const auto& result = result_;
   startup_in_progress_ = false;
   if (result.disposition != LifecycleExecutionDisposition::kCompleted && materialization_) {
@@ -1172,12 +1554,47 @@ LifecycleRestartExecutionOutcome RuntimeLifecycleExecutor::restart(
           std::memory_order_release);
     }
   }
+  if (tensor_facts_ != nullptr) {
+    tensor_facts_->begin_candidate(request.members);
+  }
   active_restart_members_ = request.members;
   active_restart_candidates_ = request.parameter_candidates;
+  if (readiness_ != nullptr)
+    readiness_->set_restart_stage(request.stage, request.transaction);
   for (auto& receiver : receivers_) {
     receiver.creating_parameter_view.reset();
   }
-  result_ = execute_lifecycle_restart(found->graph, found->bindings, request.stage, found->state);
+  result_ = execute_lifecycle_restart(
+      found->graph,
+      found->bindings,
+      request.stage,
+      found->state,
+      LifecycleRestartCleanup{
+          .state = this,
+          .before_restore = [](void* state, const LifecycleExecutionFailure& primary) noexcept {
+            return static_cast<RuntimeLifecycleExecutor*>(state)->cleanup_pending_defaults(
+                LifecycleTransitionPhase::kForwardRollback,
+                LifecycleTransitionPhase::kRestartForward,
+                primary);
+          }});
+  if (result_.disposition != LifecycleExecutionDisposition::kCompleted &&
+      result_.disposition != LifecycleExecutionDisposition::kRolledBack) {
+    const bool restoring = result_.restoration_failure.present;
+    auto& rollback_failure =
+        restoring ? result_.restoration_rollback_failure : result_.rollback_failure;
+    const auto cleaned =
+        cleanup_pending_defaults(LifecycleTransitionPhase::kForwardRollback,
+                                 restoring ? LifecycleTransitionPhase::kRestoreOld
+                                           : LifecycleTransitionPhase::kRestartForward,
+                                 restoring ? result_.restoration_failure : result_.primary_failure);
+    if (!rollback_failure.present && cleaned.present) {
+      rollback_failure = cleaned;
+      result_.disposition = LifecycleExecutionDisposition::kRollbackFailed;
+      result_.steady_state = false;
+    }
+  }
+  if (readiness_ != nullptr)
+    readiness_->set_restart_stage({});
   const auto& result = result_;
   active_restart_members_ = {};
   active_restart_candidates_ = {};
@@ -1217,12 +1634,63 @@ bool RuntimeLifecycleExecutor::shutdown() noexcept {
     }
   }
   result_ = execute_lifecycle_shutdown(graph_, bindings_, state_);
+  cleanup_pending_defaults(LifecycleTransitionPhase::kShutdownTeardown);
   const auto& result = result_;
   if (materialization_) {
     materialization_->cleanup_remaining();
   }
-  return result.disposition == LifecycleExecutionDisposition::kCompleted &&
-         (!materialization_ || !materialization_->failed());
+  const bool complete = result.disposition == LifecycleExecutionDisposition::kCompleted &&
+                        (readiness_ == nullptr || !readiness_->unsafe()) &&
+                        (!materialization_ || !materialization_->failed());
+  if (complete && readiness_ != nullptr)
+    readiness_->mark_lifecycle_shutdown_complete();
+  return complete;
+}
+
+LifecycleExecutionFailure RuntimeLifecycleExecutor::cleanup_pending_defaults(
+    LifecycleTransitionPhase phase, LifecycleTransitionPhase created_phase,
+    const LifecycleExecutionFailure& primary) noexcept {
+  if (readiness_ == nullptr)
+    return {};
+  cleanup_cause_ = failure_count_ == 0U ? DiagnosticCapture{} : failures_[0].capture;
+  // The kernel has not returned/assigned result_ at its pre-restoration boundary. Capture the
+  // explicitly supplied failure before cleanup dispatch replaces callback-local scratch state.
+  if (primary.present) {
+    for (const auto& failure : failures()) {
+      if (failure.failure.node_id == primary.node_id && failure.failure.stage == primary.stage &&
+          failure.failure.phase == primary.phase && failure.failure.status == primary.status) {
+        cleanup_cause_ = failure.capture;
+        break;
+      }
+    }
+  }
+  cleanup_creation_phase_ = created_phase;
+  LifecycleExecutionFailure first_failure;
+  // Configure/Discover failures can precede the kernel's Allocate completion. Run only the
+  // independent native attempt cleanup in its existing Release receiver's lane/context. During
+  // restart, retain predecessor attempts even when they were created by an earlier restart.
+  for (auto& receiver : receivers_) {
+    if (receiver.instance == nullptr || receiver.stage != LifecycleStage::kRelease ||
+        (!active_restart_members_.empty() &&
+         !contains(active_restart_members_, receiver.instance->operator_id)))
+      continue;
+    if (readiness_->unsafe(receiver.instance->vertex)) {
+      if (!first_failure.present)
+        first_failure = {
+            true, receiver.node_id, receiver.stage, phase, LifecycleStatus::kFatalFailure};
+      continue;
+    }
+    if (!readiness_->has_pending_default(receiver.instance->vertex, created_phase))
+      continue;
+    receiver.cleanup_only = true;
+    const auto status = invoke_callback(&receiver, receiver.stage, phase);
+    receiver.cleanup_only = false;
+    if (status != LifecycleStatus::kOk && status != LifecycleStatus::kSkipped &&
+        !first_failure.present)
+      first_failure = {true, receiver.node_id, receiver.stage, phase, status};
+  }
+  cleanup_creation_phase_ = LifecycleTransitionPhase::kNone;
+  return first_failure;
 }
 
 std::string_view RuntimeLifecycleExecutor::failure_token() const noexcept {

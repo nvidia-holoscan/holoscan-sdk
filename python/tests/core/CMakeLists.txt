@@ -4,12 +4,15 @@
 include(GoogleTest)
 
 set(HOLOSCAN_PYTHON_CORE_TEST_FILES
+    test_allocator_errors.py
     test_channel.py
     test_channel_asyncio.py
     test_channel_catalog.py
+    test_channel_contracts.py
     test_channel_tensor.py
     test_channel_torch.py
     test_public_namespace.py
+    test_time.py
     test_tensor.py
     test_params.py
     test_graph_authoring.py
@@ -23,6 +26,12 @@ set(HOLOSCAN_PYTHON_CORE_TEST_FILES
     test_first_pipeline.py
     test_native_lifecycle.py
     test_native_operator.py
+    test_native_continuation.py
+    test_native_continuation_replay.py
+    test_native_continuation_capacity.py
+  test_native_continuation_eos.py
+    test_native_continuation_boundaries.py
+    test_native_continuation_restart.py
     test_native_selection_publication.py
     test_native_tensor_authoring.py
     test_pod_payload.py
@@ -30,36 +39,77 @@ set(HOLOSCAN_PYTHON_CORE_TEST_FILES
     test_native_tensor_io.py
     test_native_cupy.py
     test_native_temporal_contract.py
+    test_notification_sender.py
     test_plan.py
     test_policy_authoring.py
+    test_port_contract_validation.py
     test_reusable_graph.py
     test_registry.py
     test_runtime_control.py
     test_schema_payload.py
+    test_schema_tensor_inputs.py
     test_schema_bytes.py
     test_sensor_io.py
     test_session_misuse.py
+    test_session_test_support.py
+    test_gpu_resident_status.py
+    test_session_shutdown.py
+    test_external_readiness.py
+    test_condition.py
+    test_run_resources.py
+    test_resource_factories.py
     test_shipped_examples.py
     test_topics.py
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND HOLOSCAN_PYTHON_CORE_TEST_FILES test_session_asyncio.py test_capture_acceptance.py)
+endif()
 if(HOLOSCAN_BUILD_PYTHON_STUBS)
     list(APPEND HOLOSCAN_PYTHON_CORE_TEST_FILES test_stubs.py)
 endif()
 
 find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.SABIModule)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_SHARED_LIBS)
+    # Observe the actual shared Core NVTX initializer without linking another NVTX implementation.
+    add_library(holoscan_python_runtime_profiling_injector SHARED runtime_profiling_injector.cpp)
+    target_link_libraries(holoscan_python_runtime_profiling_injector PRIVATE
+        nvtx3::nvtx3-c ${CMAKE_DL_LIBS})
+    set_target_properties(holoscan_python_runtime_profiling_injector PROPERTIES
+        CXX_VISIBILITY_PRESET hidden)
+    add_dependencies(holoscan-python-tests holoscan_python_runtime_profiling_injector)
+    list(APPEND HOLOSCAN_PYTHON_CORE_TEST_FILES test_runtime_profiling.py test_runtime_logging.py)
+    list(APPEND _HOLOSCAN_PYTHON_TEST_ENVIRONMENT
+        "HOLOSCAN_RUNTIME_PROFILING_INJECTOR=$<TARGET_FILE:holoscan_python_runtime_profiling_injector>"
+        "HOLOSCAN_RUNTIME_PROFILING_CORE=$<TARGET_FILE:core>")
+    if(TARGET holoscan_testing_python)
+        list(APPEND _HOLOSCAN_PYTHON_TEST_ENVIRONMENT
+            "HOLOSCAN_RUNTIME_PROFILING_TEST_HARNESS=1")
+    endif()
+endif()
+
 if(HOLOSCAN_PYTHON_NANOBIND_SPLIT_MODE_PROTOTYPE)
     nanobind_add_module(holoscan_python_test_support
         BACKEND_MODULE nanobind_backend
         STABLE_ABI_VERSION 3.12
+        allocator_test_support.cpp
         operator_test_support.cpp
+        dlpack_producer_support.cpp
         phase_counter_support.cpp
     )
 else()
     nanobind_add_module(holoscan_python_test_support STABLE_ABI
+        allocator_test_support.cpp
         operator_test_support.cpp
+        dlpack_producer_support.cpp
         phase_counter_support.cpp)
 endif()
+target_sources(holoscan_python_test_support PRIVATE session_test_support.cpp resource_test_support.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(holoscan_python_test_support PRIVATE capture_test_support.cpp)
+endif()
+target_compile_definitions(holoscan_python_test_support PRIVATE
+    HOLOSCAN_PYTHON_SERVICES_VERSION="${HOLOSCAN_BUILD_VERSION}")
 target_link_libraries(holoscan_python_test_support PRIVATE
     holoscan::core holoscan::params holomq::holomq CUDA::cudart CUDA::cuda_driver)
 # The phase-counter seam reads private Runtime headers, as the C++ benchmarks do.
@@ -90,6 +140,16 @@ set_target_properties(holoscan_python_constructor_handle_provider PROPERTIES
     BUILD_RPATH "\$ORIGIN/../../lib"
 )
 add_dependencies(holoscan-python-tests holoscan_python_constructor_handle_provider)
+
+# Native resource factory provider: separate extension, no product test capsule.
+nanobind_add_module(holoscan_python_resource_factory_provider STABLE_ABI
+    resource_factory_provider.cpp)
+target_link_libraries(holoscan_python_resource_factory_provider PRIVATE holoscan::core)
+set_target_properties(holoscan_python_resource_factory_provider PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${HOLOSCAN_PYTHON_MODULE_ROOT}"
+    OUTPUT_NAME "holoscan_resource_factory_provider"
+    BUILD_RPATH "\$ORIGIN/../../lib")
+add_dependencies(holoscan-python-tests holoscan_python_resource_factory_provider)
 
 include("${holoscan_SOURCE_DIR}/tests/cmake/consumer_test.cmake")
 # REQ: PY-API-024
@@ -124,6 +184,67 @@ foreach(_holoscan_builtin_schema_target IN LISTS _holoscan_builtin_schema_target
         add_dependencies(holoscan-python-tests "${_holoscan_builtin_schema_codec_target}")
     endif()
 endforeach()
+# A native factory provider compiles in a separate project against installed public headers.
+# Its isolated Python component has no optional adapter requirement and no build-tree fallback.
+set(_resource_factory_targets holoscan-python-init holoscan-python-graph-stubs holoscan_core_python)
+foreach(_schema IN LISTS _holoscan_builtin_schema_targets)
+    get_target_property(_component "${_schema}" HOLOSCAN_FLATBUFFER_PYTHON_INSTALL_COMPONENT)
+    get_target_property(_codec "${_schema}" HOLOSCAN_FLATBUFFER_PYTHON_CODEC_TARGET)
+    if(_component STREQUAL "holoscan-python_libs" AND _codec AND NOT _codec MATCHES "-NOTFOUND$")
+        list(APPEND _resource_factory_targets "${_codec}")
+    endif()
+endforeach()
+set(_resource_factory_work "${CMAKE_CURRENT_BINARY_DIR}/installed_resource_factory_provider")
+file(WRITE "${_resource_factory_work}/dependencies.cmake"
+    "set(nanobind_DIR [==[${nanobind_SOURCE_DIR}/cmake]==] CACHE PATH \"\")\n")
+# REQ: OPERATOR-087
+# REQ: PY-API-040
+holoscan_add_installed_consumer_test(
+    python-core.installed_resource_factory_provider
+    SOURCE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/installed_resource_factory_provider"
+    WORKING_DIRECTORY "${_resource_factory_work}"
+    CMAKE_ARGS
+        "-DHOLOSCAN_EXTRA_BUILD_TARGETS=${_resource_factory_targets}"
+        "-DHOLOSCAN_EXTRA_INSTALL_COMPONENTS=holoscan-python_libs"
+        "-DHOLOSCAN_CONSUMER_INITIAL_CACHE=${_resource_factory_work}/dependencies.cmake"
+    LABELS python)
+unset(_resource_factory_work)
+# F2D requires independent shared extensions and Linux descriptor/mapping witnesses.
+# Keep the existing portable Core-only provider fixture free of adapter prerequisites.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_SHARED_LIBS AND TARGET essential)
+    set(_two_dso_work "${CMAKE_CURRENT_BINARY_DIR}/installed_two_dso_resource_provider")
+    set(_two_dso_targets ${_resource_factory_targets} essential holoscan_essential_python)
+    if(HOLOSCAN_BUILD_PYTHON_STUBS)
+        list(APPEND _two_dso_targets holoscan-essential-python-native-stubs)
+    endif()
+    string(REPLACE ";" "\\;" _two_dso_targets "${_two_dso_targets}")
+    set(_two_dso_components "holoscan-python_libs;holoscan-essential;holoscan-essential-python_libs")
+    string(REPLACE ";" "\\;" _two_dso_components "${_two_dso_components}")
+    file(WRITE "${_two_dso_work}/dependencies.cmake"
+        "set(Python_EXECUTABLE [==[${Python_EXECUTABLE}]==] CACHE FILEPATH \"\")\n"
+        "set(HOLOSCAN_TEST_NANOBIND_SOURCE [==[${nanobind_SOURCE_DIR}]==] CACHE PATH \"\")\n"
+        "set(HOLOSCAN_TEST_NANOBIND_HELPER [==[${holoscan_SOURCE_DIR}/tests/cmake/prepare_nanobind_package.cmake]==] CACHE FILEPATH \"\")\n")
+    # REQ: OPERATOR-087
+    # REQ: OPERATOR-086
+    # REQ: PY-API-040
+    holoscan_add_installed_consumer_test(
+        python-core.installed_two_dso_resource_provider
+        SOURCE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/installed_two_dso_resource_provider"
+        WORKING_DIRECTORY "${_two_dso_work}"
+        CMAKE_ARGS
+            "-DHOLOSCAN_EXTRA_BUILD_TARGETS=${_two_dso_targets}"
+            "-DHOLOSCAN_EXTRA_INSTALL_COMPONENTS=${_two_dso_components}"
+            "-DHOLOSCAN_CONSUMER_INITIAL_CACHE=${_two_dso_work}/dependencies.cmake"
+        TIMEOUT 420
+        LABELS python)
+    unset(_two_dso_work)
+    unset(_two_dso_targets)
+    unset(_two_dso_components)
+endif()
+unset(_resource_factory_targets)
+unset(_schema)
+unset(_component)
+unset(_codec)
 unset(_holoscan_builtin_schema_codec_target)
 unset(_holoscan_builtin_schema_target)
 unset(_holoscan_builtin_schema_targets)
@@ -325,15 +446,38 @@ endif()
 add_executable(
     python_core_session_reaper_test
     test_session_reaper.cpp
-    ../../holoscan/core/session_reaper.cpp
 )
 target_link_libraries(
     python_core_session_reaper_test
     PRIVATE
+        holoscan_python_session_control
         holoscan::core
         GTest::gtest_main
 )
 add_dependencies(holoscan-python python_core_session_reaper_test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(python_core_session_completion_test test_session_completion.cpp)
+    target_link_libraries(python_core_session_completion_test PRIVATE
+        holoscan_python_session_control
+        holoscan::core
+        GTest::gtest_main
+    )
+    add_dependencies(holoscan-python python_core_session_completion_test)
+    add_executable(python_core_session_registry_test test_session_registry.cpp)
+    target_include_directories(python_core_session_registry_test PRIVATE "${holoscan_SOURCE_DIR}/src")
+    target_sources(python_core_session_registry_test PRIVATE
+        ../../../tests/common/allocation_counter.cpp)
+    target_link_libraries(python_core_session_registry_test PRIVATE
+        holoscan_python_session_control
+        holoscan::core
+        holomq::holomq
+        GTest::gtest_main
+    )
+    add_dependencies(holoscan-python python_core_session_registry_test)
+    add_dependencies(holoscan-python-tests
+        python_core_session_completion_test
+        python_core_session_registry_test)
+endif()
 add_dependencies(
     holoscan-python-tests
     python_core_config_plan
@@ -347,18 +491,21 @@ add_dependencies(
     python_core_topic_plan
 )
 
-if(TARGET slow_fast_fusion
+if(TARGET first_pipeline
+   AND TARGET slow_fast_fusion
    AND TARGET graph_composition
    AND TARGET camera_imu_control
    AND TARGET derived_tensor_pool_capacity)
     add_dependencies(
         holoscan-python-tests
+        first_pipeline
         slow_fast_fusion
         graph_composition
         camera_imu_control
         derived_tensor_pool_capacity
     )
     list(APPEND _HOLOSCAN_PYTHON_TEST_ENVIRONMENT
+        "HOLOSCAN_CPP_FIRST_PIPELINE=$<TARGET_FILE:first_pipeline>"
         "HOLOSCAN_CPP_SLOW_FAST_FUSION=$<TARGET_FILE:slow_fast_fusion>"
         "HOLOSCAN_CPP_GRAPH_COMPOSITION=$<TARGET_FILE:graph_composition>"
         "HOLOSCAN_CPP_CAMERA_IMU_CONTROL=$<TARGET_FILE:camera_imu_control>"
@@ -374,6 +521,20 @@ gtest_discover_tests(python_core_session_reaper_test
     WORKING_DIRECTORY ${holoscan_BINARY_DIR}
     PROPERTIES TIMEOUT 30
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    gtest_discover_tests(python_core_session_completion_test
+        DISCOVERY_MODE PRE_TEST
+        TEST_PREFIX python-core.
+        WORKING_DIRECTORY ${holoscan_BINARY_DIR}
+        PROPERTIES TIMEOUT 30
+    )
+    gtest_discover_tests(python_core_session_registry_test
+        DISCOVERY_MODE PRE_TEST
+        TEST_PREFIX python-core.
+        WORKING_DIRECTORY ${holoscan_BINARY_DIR}
+        PROPERTIES TIMEOUT 30
+    )
+endif()
 
 list(APPEND _HOLOSCAN_PYTHON_TEST_ENVIRONMENT
     "HOLOSCAN_CONFIG_PLAN_HELPER=$<TARGET_FILE:python_core_config_plan>"
@@ -419,6 +580,9 @@ holoscan_add_pytest_tests(
     ENVIRONMENT ${_HOLOSCAN_PYTHON_TEST_ENVIRONMENT}
 )
 
+# Nanobind selects the platform-specific stable-ABI extension suffix.
+get_target_property(_holoscan_python_extension_suffix holoscan_core_python SUFFIX)
+
 add_test(
     NAME python-core.prepare-installed-package
     COMMAND
@@ -427,6 +591,7 @@ add_test(
         "-DHOLOSCAN_INSTALL_PREFIX=${CMAKE_CURRENT_BINARY_DIR}/installed-python"
         "-DHOLOSCAN_INSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}"
         "-DHOLOSCAN_PYTHON_VERSION=${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}"
+        "-DHOLOSCAN_PYTHON_EXTENSION_SUFFIX=${_holoscan_python_extension_suffix}"
         "-DHOLOSCAN_REQUIRE_TYPING=${HOLOSCAN_BUILD_PYTHON_STUBS}"
         -DHOLOSCAN_INSTALL_SENSOR_IO=ON
         -P "${CMAKE_CURRENT_SOURCE_DIR}/prepare_installed_python.cmake"
@@ -448,6 +613,7 @@ add_test(
         "-DHOLOSCAN_INSTALL_PREFIX=${CMAKE_CURRENT_BINARY_DIR}/installed-python-core-only"
         "-DHOLOSCAN_INSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}"
         "-DHOLOSCAN_PYTHON_VERSION=${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}"
+        "-DHOLOSCAN_PYTHON_EXTENSION_SUFFIX=${_holoscan_python_extension_suffix}"
         "-DHOLOSCAN_REQUIRE_TYPING=${HOLOSCAN_BUILD_PYTHON_STUBS}"
         -DHOLOSCAN_INSTALL_SENSOR_IO=OFF
         -P "${CMAKE_CURRENT_SOURCE_DIR}/prepare_installed_python.cmake"
@@ -549,6 +715,7 @@ if(TARGET holoscan_testing_python)
         "-DHOLOSCAN_INSTALL_PREFIX=${_testing_prefix}"
         "-DHOLOSCAN_INSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}"
         "-DHOLOSCAN_PYTHON_VERSION=${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}"
+        "-DHOLOSCAN_PYTHON_EXTENSION_SUFFIX=${_holoscan_python_extension_suffix}"
         "-DHOLOSCAN_REQUIRE_TYPING=${HOLOSCAN_BUILD_PYTHON_STUBS}"
         -DHOLOSCAN_INSTALL_TESTING=ON
         -P "${CMAKE_CURRENT_SOURCE_DIR}/prepare_installed_python.cmake")

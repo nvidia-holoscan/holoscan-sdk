@@ -37,3 +37,5 @@ if(BUILD_TESTING)
         TIMEOUT 30
     )
 endif()
+
+holoscan_require_example_contract_evidence()

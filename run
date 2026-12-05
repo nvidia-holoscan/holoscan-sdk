@@ -37,6 +37,7 @@ init_globals() {
     export SDK_RUN_IMG="holoscan-sdk-run"
     export SDK_BUILD_DIR="build"
     export SDK_INSTALL_DIR="install"
+    export SDK_SENSOR_BRIDGE_INSTALL_DIR="install-hololink"
 
     # Use buildkit for docker build
     export DOCKER_BUILDKIT=1
@@ -108,6 +109,9 @@ configure_sccache_docker_args() {
     local cache_host_dir="${SCCACHE_DIR:-${HOME}/.cache/sccache}"
     run_command mkdir -p "$cache_host_dir" || return
     cache_docker_args=(-v "$cache_host_dir:/.cache/sccache" -e SCCACHE_DIR=/.cache/sccache)
+    if [[ -n "${SCCACHE_RECACHE:-}" ]]; then
+        cache_docker_args+=(-e SCCACHE_RECACHE)
+    fi
 
     # Build and test containers must select the same backend. A dry run must not probe the network.
     if [[ -n "${SCCACHE_MEMCACHED_ENDPOINT:-}" ]]; then
@@ -256,6 +260,10 @@ get_build_dir() {
 
 get_install_dir() {
     echo -n "${SDK_INSTALL_DIR}-$(get_build_dir_flavor_str)"
+}
+
+get_sensor_bridge_install_dir() {
+    echo -n "${SDK_SENSOR_BRIDGE_INSTALL_DIR}-$(get_build_dir_flavor_str)"
 }
 
 get_driver_version() {
@@ -505,6 +513,9 @@ This will generate an image will the following tags:
 
 The git commit sha is used by the build and launch methods in a git checkout.
 VERSION is used instead for source archives.
+
+The default image includes optional Holoscan Sensor Bridge RDMA and DOCA build
+dependencies. Pass `--target build` to omit that dependency stage.
 '
 }
 build_image() {
@@ -528,6 +539,15 @@ build_image() {
         ${TOP}
 }
 
+validate_dev_container_feature() {
+    case "${1-}" in
+        sensor-bridge | camera) ;;
+        *)
+            fatal R "Unsupported development-container feature '${1-}'. Supported: sensor-bridge, camera."
+            ;;
+    esac
+}
+
 validate_dev_container_target() {
     if [ "${GPU}" != "dgpu" ] || [ "${CUDA_MAJOR}" != "13" ]; then
         fatal R "The public development container currently supports only CUDA 13 dGPU targets (received GPU=${GPU}, CUDA=${CUDA_MAJOR})."
@@ -540,6 +560,14 @@ Builds a CUDA 13 dGPU TensorRT/DLFW image containing a pre-installed Holoscan SD
 Builds and installs the SDK first unless --standalone is supplied. In standalone mode,
 the matching SDK installation must already exist at install-<arch> in this checkout.
 
+Arguments:
+  --feature <name> : Opt in to an optional feature. Repeat to combine features.
+        sensor-bridge: Also build Holoscan Sensor Bridge and install it in the image at
+        /opt/nvidia/hololink. In standalone mode, the matching HSB installation must
+        already exist at install-hololink-<arch>.
+        camera: Also build the Holoscan Camera V4L2 operator and demo, which install with
+        the SDK in /usr. In standalone mode, install-<arch> must already include Camera.
+
 All other arguments are passed to docker build. The image receives the standard local
 tags (latest, SDK version, git branch, git tag, and git SHA).
 '
@@ -547,15 +575,14 @@ tags (latest, SDK version, git branch, git tag, and git SHA).
 build_dev_image() {
     validate_dev_container_target
 
-    if [ "$DO_STANDALONE" != "true" ]; then
-        build
-    fi
-
+    local features=()
     local extra_args=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --feature)
-                fatal R "Development-container features are not supported."
+                validate_dev_container_feature "${2-}"
+                features+=("$2")
+                shift 2
                 ;;
             *)
                 extra_args+=("$1")
@@ -564,10 +591,47 @@ build_dev_image() {
         esac
     done
 
+    local feature
+    local build_args=()
+    for feature in ${features[@]+"${features[@]}"}; do
+        case "${feature}" in
+            sensor-bridge)
+                build_args+=(--config "-DHOLOSCAN_BUILD_SENSOR_BRIDGE:BOOL=ON")
+                ;;
+            camera)
+                build_args+=(--config "-DHOLOSCAN_BUILD_CAMERA:BOOL=ON")
+                ;;
+        esac
+    done
+
+    if [ "$DO_STANDALONE" != "true" ]; then
+        build ${build_args[@]+"${build_args[@]}"}
+    fi
+
     local install_dir="$(get_install_dir)"
     if [ "$DO_DRY_RUN" != "true" ] && [ ! -d "${TOP}/${install_dir}" ]; then
         fatal R "SDK installation '${TOP}/${install_dir}' is missing. Run './public/run build' first."
     fi
+
+    # Each feature selects its Dockerfile.dev stages with DEV_CONTAINER_<FEATURE>=on.
+    local feature_args=()
+    for feature in ${features[@]+"${features[@]}"}; do
+        feature_args+=(--build-arg "DEV_CONTAINER_$(printf %s "${feature}" | tr 'a-z-' 'A-Z_')=on")
+        case "${feature}" in
+            sensor-bridge)
+                local sensor_bridge_install_dir="$(get_sensor_bridge_install_dir)"
+                if [ "$DO_DRY_RUN" != "true" ] && [ ! -d "${TOP}/${sensor_bridge_install_dir}" ]; then
+                    fatal R "Holoscan Sensor Bridge installation '${TOP}/${sensor_bridge_install_dir}' is missing. Run './public/run build --config \"-DHOLOSCAN_BUILD_SENSOR_BRIDGE:BOOL=ON\"' first."
+                fi
+                feature_args+=(--build-arg HOST_HOLOLINK_INSTALL_DIR=${sensor_bridge_install_dir})
+                ;;
+            camera)
+                if [ "$DO_DRY_RUN" != "true" ] && [ -z "$(find "${TOP}/${install_dir}" -path '*/cmake/holoscan/holoscan-camera-targets.cmake' -print -quit)" ]; then
+                    fatal R "SDK installation '${TOP}/${install_dir}' does not include Holoscan Camera. Run './public/run build --config \"-DHOLOSCAN_BUILD_CAMERA:BOOL=ON\"' first."
+                fi
+                ;;
+        esac
+    done
 
     local docker_tags
     docker_tags=$(get_image_tag_flags "$(get_dev_img_name)")
@@ -580,6 +644,7 @@ build_dev_image() {
         --build-arg CUDA_MAJOR=${CUDA_MAJOR} \
         --build-arg HOST_INSTALL_DIR=${install_dir} \
         --build-arg HOLOSCAN_SDK_VERSION=$(get_version) \
+        ${feature_args[@]+"${feature_args[@]}"} \
         --platform $(get_platform_str) \
         --network=host \
         ${NO_CACHE} \
@@ -593,15 +658,20 @@ launch_dev_desc() { c_echo 'Launch the public Holoscan development container
 
 Builds the requested artifact first unless --standalone is supplied, then starts it with
 GPU access in /workspace. Use --run-cmd to run a command instead of an interactive shell.
+Use --feature sensor-bridge or --feature camera to build the image with Holoscan Sensor
+Bridge or Holoscan Camera.
 '
 }
 launch_dev() {
     local extra_args=()
+    local build_args=()
     local run_cmd="bash"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --feature)
-                fatal R "Development-container features are not supported."
+                validate_dev_container_feature "${2-}"
+                build_args+=("$1" "$2")
+                shift 2
                 ;;
             --run-cmd)
                 if [ -z "${2-}" ]; then
@@ -619,7 +689,7 @@ launch_dev() {
 
     validate_dev_container_target
     if [ "$DO_STANDALONE" != "true" ]; then
-        build_dev_image
+        build_dev_image ${build_args[@]+"${build_args[@]}"}
     fi
 
     run_command $HOLOSCAN_DOCKER_EXE run \
@@ -661,6 +731,9 @@ Arguments:
   --installprefix, -i <install_directory> : Specify the install directory
         Default: install-<arch>
         Associated environment variable: CMAKE_INSTALL_PREFIX
+        When the build enables HOLOSCAN_BUILD_SENSOR_BRIDGE, Holoscan Sensor Bridge is
+        installed separately to install-hololink-<arch>, or to
+        HOLOSCAN_SENSOR_BRIDGE_INSTALL_PREFIX when set.
   --reconfigure, -f: Force reconfiguration of the CMake project. By default CMake is only run if
         a CMakeCache.txt does not exist in the build directory or if CMake detects a reconfigure
         is needed.
@@ -687,6 +760,7 @@ Arguments:
         Default: true
         Associated environment variable: HOLOSCAN_USE_SCCACHE
         Optional: Set SCCACHE_MEMCACHED_ENDPOINT for distributed caching (e.g., server:11211)
+        Set SCCACHE_RECACHE=1 to replace cache entries for compilations that run.
 '
 }
 build() {
@@ -707,6 +781,7 @@ build() {
     local build_njobs="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
     local build_path="${CMAKE_BUILD_PATH:-$(get_build_dir)}"
     local install_prefix="${CMAKE_INSTALL_PREFIX:-$(get_install_dir)}"
+    local sensor_bridge_install_prefix="${HOLOSCAN_SENSOR_BRIDGE_INSTALL_PREFIX:-$(get_sensor_bridge_install_dir)}"
     local reconfigure=false
     local clean_build=false
     local build_python="${HOLOSCAN_BUILD_PYTHON:-ON}"
@@ -952,8 +1027,13 @@ build() {
                     -D CMAKE_BUILD_TYPE=${build_type} \
                     ${config_args}
             fi
+            if [ '${use_sccache}' = 'ON' ] && [ -x '${build_path}/launch_sccache_c' ]; then
+                # Connect or start once before parallel compiler launches can race to start daemons.
+                # Unlike --start-server, --zero-stats reuses an existing server safely.
+                ${build_path}/launch_sccache_c --zero-stats
+            fi
             cmake --build ${build_path} -j ${build_njobs}
-            if [ '${use_sccache}' = 'ON' ]; then
+            if [ '${use_sccache}' = 'ON' ] && [ -x '${build_path}/launch_sccache_c' ]; then
                 ${build_path}/launch_sccache_c --show-stats > ${build_path}/sccache-stats.txt
             fi
 
@@ -972,6 +1052,8 @@ build() {
             cmake --install ${build_path} --prefix ${install_prefix} --component holoscan-core
             cmake --install ${build_path} --prefix ${install_prefix} --component holoscan-holomq
             cmake --install ${build_path} --prefix ${install_prefix} --component holoscan-sensor-io
+            install_component_if_present holoscan-essential
+            install_component_if_present holoscan-rdma-readiness
             install_component_if_present holoscan-testing
             install_component_if_present holoscan-config
             install_component_if_present holoscan-config-io
@@ -979,26 +1061,56 @@ build() {
             install_component_if_present holoscan-inference
             install_component_if_present holoscan-vision
             install_component_if_present holoscan-visualization
+            install_component_if_present holoscan-camera
             install_component_if_present holoscan-core-examples
+            install_component_if_present holoscan-essential-examples
+            install_component_if_present holoscan-rdma-readiness-examples
             install_component_if_present holoscan-testing-examples
             install_component_if_present holoscan-inference-examples
             install_component_if_present holoscan-vision-examples
             install_component_if_present holoscan-visualization-examples
+            install_component_if_present holoscan-camera-examples
             install_component_if_present holoscan-benchmarks
             install_component_if_present holoscan-dependencies
             # Install the iceoryx2 C++ and Rust FFI libraries required by Core and HoloMQ.
             # They ship in iceoryx2's install component, renamed to 'iceoryx2-lib' by
-            # cmake/deps/patches/iceoryx2/0004-name-library-install-component.patch.
+            # the patched source pinned in cmake/deps/iceoryx2.cmake.
             install_component_if_present iceoryx2-lib
             # Install iceoryx2 CMake package metadata required by downstream HoloMQ consumers.
             install_component_if_present dev
             if [ \"${build_python}\" != 'OFF' ]; then
                 install_component_if_present holoscan-python_libs
+                install_component_if_present holoscan-essential-python_libs
+                install_component_if_present holoscan-rdma-readiness-python_libs
                 install_component_if_present holoscan-testing-python_libs
                 install_component_if_present holoscan-visualization-python_libs
                 install_component_if_present holoscan-inference-python_libs
                 install_component_if_present holoscan-vision-python_libs
                 install_component_if_present holoscan-sensor-io-python_libs
+            fi
+            # Install Holoscan Sensor Bridge into its own prefix when the build includes it.
+            if grep -q '^HOLOSCAN_BUILD_SENSOR_BRIDGE:BOOL=ON$' '${build_path}/CMakeCache.txt'; then
+                for component in \
+                    hololink-camera-sensor \
+                    hololink-cmake \
+                    hololink-common \
+                    hololink-core \
+                    hololink-emulation \
+                    hololink-emulation-sensors \
+                    hololink-examples \
+                    hololink-module \
+                    hololink-module-tools \
+                    hololink-operators \
+                    hololink-roce-operators \
+                    hololink-roce-transport \
+                    hololink-scripts \
+                    hololink-sensors \
+                    hololink-tools; do
+                    install_component_if_present \"\${component}\" '${sensor_bridge_install_prefix}'
+                done
+                if [ \"${build_python}\" != 'OFF' ]; then
+                    install_component_if_present hololink-python_libs '${sensor_bridge_install_prefix}'
+                fi
             fi
         "
 }
@@ -1011,8 +1123,9 @@ build_docs_desc() { c_echo 'Build and validate the Fern user guide
 
 Runs the repository documentation pipeline from the current checkout. Any
 remaining arguments are passed to docs/scripts/build_holoscan_docs.py.
-With no arguments and no FERN_TOKEN, generated library MDX is skipped; when no
-local API tree exists, validation omits the API-reference section.
+API generation is explicit: pass --with-library-mdx to generate locally through
+Docker without Fern login. The default reuses the local API tree, or omits the
+API-reference section when no tree exists, regardless of Fern credentials.
 
 Examples:
   ./public/run build_docs
@@ -1022,7 +1135,7 @@ Examples:
 }
 build_docs() {
     local docs_args=("$@")
-    if [[ $# -eq 0 && -z "${FERN_TOKEN:-}" ]]; then
+    if [[ $# -eq 0 ]]; then
         docs_args=(--skip-library-mdx)
     fi
     run_command "${HOLOSCAN_PY_EXE}" \
@@ -1033,8 +1146,9 @@ live_docs_desc() { c_echo 'Start a foreground local Fern user-guide preview
 
 Runs the same documentation pipeline with --preview. Any remaining arguments
 are passed to docs/scripts/build_holoscan_docs.py after --preview.
-With no arguments and no FERN_TOKEN, the local preview omits the API-reference
-section when no generated library MDX exists.
+API generation is explicit: pass --with-library-mdx to generate locally through
+Docker without Fern login. The default reuses the local API tree, or omits the
+API-reference section when no tree exists, regardless of Fern credentials.
 
 Examples:
   ./public/run live_docs
@@ -1044,7 +1158,7 @@ Examples:
 }
 live_docs() {
     local docs_args=(--preview "$@")
-    if [[ $# -eq 0 && -z "${FERN_TOKEN:-}" ]]; then
+    if [[ $# -eq 0 ]]; then
         docs_args+=(--skip-library-mdx)
     fi
     build_docs "${docs_args[@]}"
@@ -1195,10 +1309,17 @@ test() {
     #   Additionally, `xvfb-run -a docker run ...` is not used, as no solution was found
     #   that could reliably set the `-e DISPLAY` parameter using this approach.
     #
-    if [ -z ${no_xvfb-} ]; then
-        local run_headless=$([ -z ${DISPLAY-} ] && echo "xvfb-run -a")
-    else
-        local run_headless=""
+    #   Xvfb has no NVIDIA X driver. Without __NV_PRIME_RENDER_OFFLOAD=1 and
+    #   __VK_LAYER_NV_optimus=NVIDIA_only, the NVIDIA Vulkan driver reports that no GPU can
+    #   present to it on IGX Thor (both variables are required), and only one GPU can on a
+    #   multi-GPU host. Holoviz then fails with "No suitable adapter found for surface."
+    #   These are defaults: the single quotes defer expansion to the container shell, so a
+    #   value passed with `-e` (including an empty one) takes precedence.
+    #
+    local run_headless=""
+    if [[ -z ${no_xvfb-} && -z ${DISPLAY-} ]]; then
+        run_headless='__NV_PRIME_RENDER_OFFLOAD="${__NV_PRIME_RENDER_OFFLOAD-1}"'
+        run_headless+=' __VK_LAYER_NV_optimus="${__VK_LAYER_NV_optimus-NVIDIA_only}" xvfb-run -a'
     fi
 
     local build_dir="$(get_build_dir)"
@@ -1718,6 +1839,8 @@ $HOME/.cache/sccache by default, is mounted at /.cache/sccache. The selected bui
 configuration controls whether it is mounted; HOLOSCAN_USE_SCCACHE overrides that
 choice. Setting it to OFF suppresses the automatic mount for custom Docker cache
 options. This does not reconfigure the SDK or disable an existing compiler launcher.
+SCCACHE_RECACHE is forwarded when compiler caching is enabled; set it to 1 to
+bypass cached results and write fresh successful compilations to the cache.
 '
 }
 launch() {

@@ -288,6 +288,9 @@ void check_optional_payload_sessions() {
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(RunSessionTest, OptionalGeneratedSchemaPreservesAbsenceAndConnectedPayload) {
   // Key setup: run StringT through unwired, connected-silent, and selected scenarios.
   // Key assertion: absence stays allocation-free; connected samples retain their values and
@@ -303,6 +306,9 @@ TEST(RunSessionTest, OptionalGeneratedSchemaPreservesAbsenceAndConnectedPayload)
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(RunSessionTest, OptionalTensorPreservesAbsenceAndConnectedPayload) {
   // Key setup: run Tensor through unwired, connected-silent, and selected scenarios.
   // Key assertion: absence stays allocation-free; connected samples retain their values and
@@ -318,6 +324,9 @@ TEST(RunSessionTest, OptionalTensorPreservesAbsenceAndConnectedPayload) {
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(RunSessionTest, OptionalDescriptorSchemaPreservesAbsenceAndConnectedPayload) {
   // Key setup: run ImageT with a Tensor descriptor through unwired, connected-silent, and
   // selected scenarios.
@@ -334,6 +343,9 @@ TEST(RunSessionTest, OptionalDescriptorSchemaPreservesAbsenceAndConnectedPayload
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
+// REQ: COMPILE-136
 TEST(RunSessionTest, OptionalDeclaredPODPreservesAbsenceAndConnectedPayload) {
   // Key setup: run declared raw POD through unwired, connected-silent, and selected scenarios.
   // Key assertion: absence stays allocation-free; connected samples retain their values and
@@ -465,7 +477,10 @@ void check_optional_payload_resources_and_guards() {
 // REQ: COMPILE-087
 // REQ: COMPILE-091
 // REQ: COMPILE-098
+// REQ: COMPILE-124
+// REQ: COMPILE-129
 // REQ: OPERATOR-020
+// REQ: COMPILE-136
 TEST(RuntimeChannelBinding, OptionalPayloadFamiliesPreserveResourcesAndAccessorPrecedence) {
   // Key setup: exercise four payload families with unwired and connected-silent single-sample
   // inputs.

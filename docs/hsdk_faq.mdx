@@ -65,8 +65,8 @@ and [Running and stopping](/holoscan/sdk-user-guide/getting-started/running-and-
 ### What replaced Conditions (`CountCondition`, `PeriodicCondition`, ...)?
 
 Triggers and selectors inside `contract()`. A 4.x `PeriodicCondition` becomes
-`OnClock{.period = ...}`; message-availability conditions become the default
-`OnAnyInput{}` or an explicit `OnEach{port}`; alignment of multiple inputs
+`OnClock{.period = ...}`; message-availability conditions become `OnEach{port}`
+(the single-connected-input default) or `OnAnyInput{}` for multiple connected inputs; alignment of multiple inputs
 becomes `OnAligned{...}`. Unlike Conditions, these are typed value objects
 that the compiler validates as part of the plan rather than runtime components
 attached to an operator. See
@@ -84,16 +84,20 @@ operators testable and reusable across graphs with different timing. See
 
 ### Why does my run fail with a clock-binding diagnostic?
 
-Ordinary input- and clock-triggered pipelines must select a default clock.
-If it is absent, `compile()` rejects the plan with `TEMPORAL_CLOCK_UNDECLARED`.
-Declare and select it before compiling:
+Eligible Standard-profile roots resolve a real-time clock when no clock is
+authored and a declaration needs one. If you declare a clock without selecting
+it, use another profile, or place a root operator in a
+[region with a non-Standard profile](/holoscan/sdk-user-guide/configuration/configuring-applications#profiles-naming-your-deployment-posture),
+select the default explicitly. Otherwise compilation reports `TEMPORAL_CLOCK_UNDECLARED`:
 
 ```cpp
 graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
 ```
 
 Python can use `hs.Graph("pipeline", default_clock=hs.RealtimeClock)`.
-Readiness-only sources may be clock-free. `RUNTIME_CLOCK_BINDING_UNAVAILABLE`
+Set `CompileOptions::require_explicit_clock` (Python `require_explicit_clock=True`)
+when missing clocks should fail, such as in deterministic test fixtures.
+Empty and inert graphs can be clock-free. `RUNTIME_CLOCK_BINDING_UNAVAILABLE`
 instead means an admitted plan's required clock could not be bound at startup.
 See [Time and clocks](/holoscan/sdk-user-guide/getting-started/time-and-clocks).
 
@@ -220,7 +224,7 @@ core runtime — the graph/compile/run machinery, temporal contracts, payloads,
 tensors, and channels — from domain operators, which ship as separately
 selectable modules on top of it. This release carries three core modules:
 [Inference](/holoscan/sdk-user-guide/modules/inference) (`InferenceOp`),
-[Vision](/holoscan/sdk-user-guide/modules/vision) (nine CV-CUDA and NPP operators),
+[Vision](/holoscan/sdk-user-guide/modules/vision) (eleven operators backed by CV-CUDA, NPP, and dedicated CUDA kernels),
 and [Visualization](/holoscan/sdk-user-guide/modules/visualization)
 (`HolovizOp`). For other capabilities, author your own operators against the core API or
 look for a community module on
@@ -233,7 +237,7 @@ SDK repository, are released on the SDK cadence as separate, optional Debian pac
 Python wheels, and are supported through the SDK release process. External modules live in a
 separate project, are published by the community or by hardware partners on their own cadence,
 and are supported by their maintainers. See
-[Core modules and ecosystem modules](/holoscan/sdk-user-guide/modules#core-modules-and-ecosystem-modules).
+[Core modules and external modules](/holoscan/sdk-user-guide/modules#core-modules-and-external-modules).
 
 ### How do I publish my own module?
 
@@ -282,4 +286,5 @@ unfamiliar terms, the
 [Understanding failures](/holoscan/sdk-user-guide/debugging-and-testing/understanding-failures)
 page for any diagnostic the runtime printed, and the
 [Holoscan by example](/holoscan/sdk-user-guide/examples/holoscan-by-example)
-tour for working code to compare against.
+tour for working code to compare against. If you still need help, use the forum and issue-reporting
+channels in [Support and Contributing](/holoscan/sdk-user-guide/resources/support-and-contributing).

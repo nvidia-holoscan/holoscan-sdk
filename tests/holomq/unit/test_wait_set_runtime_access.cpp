@@ -23,7 +23,7 @@
 #include <thread>
 #include <utility>
 
-#include <unistd.h>
+#include "../../support/host_unique_test_name.hpp"
 
 namespace {
 
@@ -33,11 +33,16 @@ struct RuntimeAccessTestPayload {
   std::uint64_t sequence{0};
 };
 
-std::atomic<std::uint64_t> g_topic_counter{0};
-
 [[nodiscard]] std::string make_unique_topic() {
-  return "holomq_wait_set_runtime_access_test_" + std::to_string(static_cast<long>(::getpid())) +
-         "_" + std::to_string(g_topic_counter.fetch_add(1U));
+  return holoscan::test::make_host_unique_test_name("holomq_wait_set_runtime_access_test");
+}
+
+[[nodiscard]] auto make_context() {
+#if defined(_WIN32)
+  return holomq::ContextBuilder().with_vmm_fd_export(false).create();
+#else
+  return holomq::ContextBuilder().create();
+#endif
 }
 
 [[nodiscard]] auto make_publisher(holomq::Context& context, const std::string& topic,
@@ -111,7 +116,7 @@ std::atomic<std::uint64_t> g_topic_counter{0};
 // sample is reported at once.
 // REQ: RUNTIME-090
 TEST(WaitSetRuntimeAccessTest, MaskedSubscriberIsNotReportedReady) {
-  ASSERT_EXPECTED(context, holomq::ContextBuilder().create());
+  ASSERT_EXPECTED(context, make_context());
   const std::string topic = make_unique_topic();
   ASSERT_EXPECTED(publisher, make_publisher(context, topic, true));
   ASSERT_EXPECTED(subscriber, make_subscriber(context, topic, true));
@@ -155,7 +160,7 @@ TEST(WaitSetRuntimeAccessTest, MaskedSubscriberIsNotReportedReady) {
 // ready, and the following wait times out.
 // REQ: RUNTIME-090
 TEST(WaitSetRuntimeAccessTest, WakeEndsABlockedWaitAndRearms) {
-  ASSERT_EXPECTED(context, holomq::ContextBuilder().create());
+  ASSERT_EXPECTED(context, make_context());
   const std::string topic = make_unique_topic();
   ASSERT_EXPECTED(publisher, make_publisher(context, topic, true));
   ASSERT_EXPECTED(subscriber, make_subscriber(context, topic, true));
@@ -200,7 +205,7 @@ TEST(WaitSetRuntimeAccessTest, WakeEndsABlockedWaitAndRearms) {
 // and unmasking reports the still-queued sample without another publication.
 // REQ: RUNTIME-090
 TEST(WaitSetRuntimeAccessTest, MaskedSubscriberIsReportedAgainAfterWakeAndUnmask) {
-  ASSERT_EXPECTED(context, holomq::ContextBuilder().create());
+  ASSERT_EXPECTED(context, make_context());
   const std::string topic = make_unique_topic();
   ASSERT_EXPECTED(publisher, make_publisher(context, topic, true));
   ASSERT_EXPECTED(subscriber, make_subscriber(context, topic, true));
@@ -239,7 +244,7 @@ TEST(WaitSetRuntimeAccessTest, MaskedSubscriberIsReportedAgainAfterWakeAndUnmask
 // and KernelWait over a subscriber without event wake is still rejected.
 // REQ: RUNTIME-090
 TEST(WaitSetRuntimeAccessTest, WakeIsNotASubscriber) {
-  ASSERT_EXPECTED(context, holomq::ContextBuilder().create());
+  ASSERT_EXPECTED(context, make_context());
   const std::string topic = make_unique_topic();
   ASSERT_EXPECTED(publisher, make_publisher(context, topic, false));
   ASSERT_EXPECTED(subscriber, make_subscriber(context, topic, false));

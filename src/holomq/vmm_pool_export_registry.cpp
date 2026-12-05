@@ -28,16 +28,14 @@ void VmmPoolExportRegistry::unregister_vmm_fd_export(std::uint64_t pool_cookie) 
 }
 
 ScopedFileDescriptor VmmPoolExportRegistry::dup_exported_fd(std::uint64_t pool_cookie) {
-  std::function<ScopedFileDescriptor()> dup_fd;
-  {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = fd_exports_.find(pool_cookie);
-    if (it == fd_exports_.end()) {
-      return {};
-    }
-    dup_fd = it->second;
+  // Invoke the callback under mutex_. unregister_vmm_fd_export takes the same lock and runs before
+  // the pool closes its fd, so teardown cannot close the export between this lookup and the dup.
+  const std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = fd_exports_.find(pool_cookie);
+  if (it == fd_exports_.end()) {
+    return {};
   }
-  return dup_fd();
+  return it->second();
 }
 
 }  // namespace holomq

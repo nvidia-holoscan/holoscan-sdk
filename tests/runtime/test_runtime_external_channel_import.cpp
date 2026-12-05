@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <holomq/buffer_pool.hpp>
 #include <holomq/context_builder.hpp>
 
 #include <cuda_runtime_api.h>
@@ -16,13 +17,17 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <holoscan/core/compile.hpp>
 #include <holoscan/core/execution_context.hpp>
@@ -45,6 +50,7 @@
 #include "channel/channel_payload_frame.hpp"
 #include "channel/channel_tensor_test_access.hpp"
 #include "channel/endpoint_catalog_state.hpp"
+#include "channel/holomq_tensor.hpp"
 #include "core/diagnostic_registry.hpp"
 #include "core/graph_compiler_access.hpp"
 #include "runtime/channel_runtime_binding_access.hpp"
@@ -979,6 +985,656 @@ class RetainedTensorEndOfStreamSink final : public Operator<> {
                  : expected<void, Error>{make_unexpected(std::move(emitted).error())};
 }
 
+// Shared contract for PaddedExternalGraph.PreservesLayoutAndReusesFiniteImportCapacity. Without an
+// exact rank, the two axis bounds cover each axis permitted by max_rank.
+[[nodiscard]] TensorBoundaryContract padded_graph_contract(MemoryKind memory,
+                                                           std::optional<std::uint32_t> rank = 2U) {
+  static constexpr std::array<TensorAxisBounds, 2U> kAxes{{
+      {.max_extent = 2U, .max_abs_stride_bytes = 3U},
+      {.max_extent = 2U, .max_abs_stride_bytes = 1U},
+  }};
+  return TensorBoundaryContract{
+      .representation = {.memory_kind = memory,
+                         .dtype = kExternalTensorDtype,
+                         .rank = rank,
+                         .strides = TensorStridePolicy::kBoundedStrided},
+      .bounds = {.max_rank = 2U, .max_byte_span = 5U, .axes = kAxes},
+      .transfer = TensorTransferPolicy{.foreign_emit_policy =
+                                           InterfaceTensorEmitPolicy::kRequireExportable},
+  };
+}
+
+// Relay both payload families through the actual Graph ingress/egress bindings in
+// PaddedExternalGraph.
+template <typename Payload>
+class PaddedExternalRelay final : public Operator<> {
+ public:
+  explicit PaddedExternalRelay(MemoryKind memory, std::optional<std::uint32_t> rank = 2U)
+      : memory_(memory), rank_(rank) {}
+
+  void setup(OperatorSpec& spec) override {
+    const auto contract = padded_graph_contract(memory_, rank_);
+    TensorInputSpec input_spec{.representation = contract.representation,
+                               .bounds = contract.bounds};
+    TensorOutputSpec output_spec{.representation = contract.representation,
+                                 .bounds = contract.bounds,
+                                 .storage = TensorOutputStorage::kPassThrough,
+                                 .transfer = contract.transfer};
+    auto rank_one = contract.representation;
+    auto rank_two = contract.representation;
+    rank_one.rank = 1U;
+    rank_two.rank = 2U;
+    const std::array variable_forms{
+        TensorAlternative{.representation = rank_one,
+                          .bounds = TensorBounds{.max_rank = 1U,
+                                                 .max_byte_span = 5U,
+                                                 .axes = contract.bounds.axes.first(1U)}},
+        TensorAlternative{.representation = rank_two, .bounds = contract.bounds}};
+    if (!rank_) {
+      // Each form states only the axes that exist at that rank. Two axis entries on a single
+      // Tensor contract require at least two axes, even when max_rank alone is only an upper limit.
+      input_spec = TensorInputSpec{.alternatives = variable_forms};
+      output_spec = TensorOutputSpec{.transfer = contract.transfer, .alternatives = variable_forms};
+    }
+    if constexpr (std::is_same_v<Payload, Tensor>) {
+      spec.input(input, "input").queue_depth(1U).expects_tensor(input_spec);
+      spec.output(output, "output").produces_tensor(output_spec);
+    } else {
+      spec.input(input, "input")
+          .queue_depth(1U)
+          .tensor_field(kExternalImageData)
+          .expects_tensor(input_spec);
+      spec.output(output, "output").tensor_field(kExternalImageData).produces_tensor(output_spec);
+    }
+  }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+
+  expected<void, Error> compute(ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(std::move(sample).error());
+    if (sample->metadata.byte_size == 4U)
+      logical_samples.fetch_add(1U, std::memory_order_relaxed);
+    return output.emit(std::move(*sample));
+  }
+
+  Input<Payload> input;
+  Output<Payload> output;
+  inline static std::atomic<std::uint32_t> logical_samples{};
+
+ private:
+  MemoryKind memory_;
+  std::optional<std::uint32_t> rank_;
+};
+
+// Exercise padded loans and a shared schema backing through finite Graph import capacity.
+// Representative: PaddedExternalGraph.PreservesLayoutAndReusesFiniteImportCapacity.
+template <typename Payload>
+void check_padded_external_graph(MemoryKind memory) {
+  constexpr bool kRaw = std::is_same_v<Payload, Tensor>;
+  const auto name = unique_endpoint_name();
+  const auto input_name = name + "-input";
+  const auto output_name = name + "-output";
+  Graph graph{"padded-external-graph"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  TopicOptions input_options;
+  input_options.endpoint_name = input_name;
+  input_options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 1U};
+  TopicOptions output_options;
+  output_options.endpoint_name = output_name;
+  output_options.bounds.subscriber =
+      SubscriberEndpointBounds{.queue_depth = 1U, .max_borrowed_samples = 1U};
+  const auto boundary = padded_graph_contract(memory);
+  PaddedExternalRelay<Payload>::logical_samples = 0U;
+  const auto relay = graph.op<PaddedExternalRelay<Payload>>("relay", memory);
+  if constexpr (kRaw) {
+    input_options.tensor = boundary;
+    output_options.tensor = boundary;
+    const auto imported = graph.import_topic<Payload>("holomq://" + input_name, input_options);
+    const auto exported = graph.export_topic<Payload>("holomq://" + output_name, output_options);
+    graph.add_flow(imported.output(), relay->input, ConnectionOptions{.queue_depth = 1U});
+    graph.add_flow(relay->output, exported.input(), ConnectionOptions{.queue_depth = 1U});
+  } else {
+    DescriptorTensorTopicContract<Payload> fields;
+    fields.field(kExternalImageData, boundary);
+    const auto imported =
+        graph.import_topic<Payload>("holomq://" + input_name, input_options, fields);
+    const auto exported =
+        graph.export_topic<Payload>("holomq://" + output_name, output_options, fields);
+    graph.add_flow(imported.output(), relay->input, ConnectionOptions{.queue_depth = 1U});
+    graph.add_flow(relay->output, exported.input(), ConnectionOptions{.queue_depth = 1U});
+  }
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  EXPECT_TRUE(plan.tensor_interface_pools().empty());
+  constexpr std::array<std::uint8_t, 5U> kBytes{11U, 22U, 0xEEU, 33U, 44U};
+  constexpr std::array<std::int64_t, 2U> kShape{2, 2};
+  constexpr std::array<std::int64_t, 2U> kStrides{3, 1};
+  std::optional<holomq::BufferPool> pool;
+  Tensor tensor;
+  std::vector<std::byte> metadata;
+  if constexpr (!kRaw) {
+    auto context = holomq::ContextBuilder().with_vmm_fd_export(true).create();
+    ASSERT_TRUE(context);
+    auto created_pool = memory == MemoryKind::kHost
+                            ? context->create_host_buffer_pool(5U, 1U)
+                            : context->create_host_pinned_buffer_pool(5U, 1U, 0U);
+    ASSERT_TRUE(created_pool);
+    pool.emplace(std::move(*created_pool));
+    auto buffer = pool->acquire();
+    ASSERT_TRUE(buffer);
+    std::memcpy(buffer->ptr(), kBytes.data(), kBytes.size());
+    auto created_tensor = channel_internal::make_tensor_from_holomq_buffer(
+        kShape, kExternalTensorDtype, TensorByteStridesSpan{kStrides}, std::move(*buffer));
+    ASSERT_TRUE(created_tensor);
+    tensor = std::move(*created_tensor);
+    auto encoded = schema::build_image_metadata(
+        tensor,
+        schema::ImageMetadataOptions{
+            .height = 2U, .width = 2U, .encoding = schema::ImageEncoding_MONO8});
+    ASSERT_TRUE(encoded);
+    metadata = std::move(*encoded);
+  }
+  {
+    auto runtime = ChannelRuntime::create();
+    ASSERT_TRUE(runtime);
+    auto publisher = [&] {
+      if constexpr (kRaw)
+        return runtime->template create_publisher<Tensor>(plan.endpoint_catalog(), input_name);
+      else
+        return runtime->template create_tensor_schema_publisher<ExternalImagePayload>(
+            plan.endpoint_catalog(), input_name);
+    }();
+    auto subscriber = [&] {
+      if constexpr (kRaw)
+        return runtime->template create_subscriber<Tensor>(plan.endpoint_catalog(), output_name);
+      else
+        return runtime->template create_tensor_schema_subscriber<ExternalImagePayload>(
+            plan.endpoint_catalog(), output_name);
+    }();
+    ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+    ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+    RunSession session = run_async(plan);
+    if constexpr (kRaw)
+      ASSERT_TRUE(wait_for_subscriber(*publisher));
+    else
+      ASSERT_TRUE(wait_for_schema_subscriber(*publisher));
+    constexpr std::uint64_t kSamples = 8U;
+    std::set<const void*> loan_backings;
+    for (std::uint64_t sequence = 1U; sequence <= kSamples; ++sequence) {
+      SCOPED_TRACE(sequence);
+      auto emitted = [&]() -> expected<std::uint32_t, Error> {
+        if constexpr (kRaw) {
+          auto loan = publisher->loan_tensor(
+              TensorLoanRequest{.shape = kShape,
+                                .dtype = kExternalTensorDtype,
+                                .byte_strides = TensorByteStridesSpan{kStrides}});
+          if (!loan)
+            return make_unexpected(std::move(loan).error());
+          auto writer = loan->write_host();
+          if (!writer)
+            return make_unexpected(std::move(writer).error());
+          loan_backings.insert(writer->data());
+          std::memcpy(writer->data(), kBytes.data(), kBytes.size());
+          auto committed = std::move(*writer).commit();
+          if (!committed)
+            return make_unexpected(std::move(committed).error());
+          return publisher->emit(std::move(*loan), EmitOptions{.frame_id = sequence});
+        } else {
+          const std::array tensors{tensor};
+          return publisher->emit(metadata, tensors, EmitOptions{.frame_id = sequence});
+        }
+      }();
+      ASSERT_TRUE(emitted) << runtime_error_message(emitted.error());
+      const auto receive = [&] {
+        if constexpr (kRaw)
+          return subscriber->receive_sample();
+        else
+          return subscriber->receive_tensors();
+      };
+      auto received = receive();
+      const auto deadline = std::chrono::steady_clock::now() + 5s;
+      while (!received && received.error().code == ErrorCode::kNotReady &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+        received = receive();
+      }
+      std::string failure_context;
+      if (!received) {
+        session.request_stop();
+        session.wait();
+        for (const auto& diagnostic : session.diagnostics()) {
+          failure_context += diagnostic.token;
+          if (diagnostic.detail)
+            failure_context += ": " + diagnostic.detail->error.message;
+          failure_context += "\n";
+        }
+      }
+      ASSERT_TRUE(received) << runtime_error_message(received.error()) << "\n" << failure_context;
+      const auto& actual = [&]() -> const Tensor& {
+        if constexpr (kRaw)
+          return received->data;
+        else
+          return received->tensors[0];
+      }();
+      const auto& sample_metadata = [&]() -> const SampleMetadata& {
+        if constexpr (kRaw)
+          return received->metadata;
+        else
+          return received->sample_metadata;
+      }();
+      EXPECT_EQ(sample_metadata.byte_size, kRaw ? 5U : 4U);
+      EXPECT_EQ(sample_metadata.sequence, sequence);
+      EXPECT_EQ(sample_metadata.frame_id, sequence);
+      EXPECT_TRUE(actual.is_read_only());
+      EXPECT_EQ(actual.nbytes(), 4);
+      EXPECT_TRUE(std::ranges::equal(actual.dlpack_strides_span(), kStrides));
+      EXPECT_EQ(std::memcmp(actual.data(), kBytes.data(), kBytes.size()), 0);
+    }
+    session.request_stop();
+    session.wait();
+    EXPECT_EQ(session.termination(), RunTermination::kStopped);
+    EXPECT_TRUE(session.diagnostics().empty());
+    EXPECT_EQ(PaddedExternalRelay<Payload>::logical_samples.load(), kSamples);
+    if constexpr (kRaw)
+      EXPECT_LT(loan_backings.size(), kSamples);
+  }
+  if constexpr (!kRaw) {
+    tensor = Tensor{};
+    EXPECT_TRUE(pool->acquire());
+  }
+}
+
+struct PaddedGraphCase {
+  const char* name;
+  MemoryKind memory;
+  bool schema;
+};
+class PaddedExternalGraph : public testing::TestWithParam<PaddedGraphCase> {};
+
+// REQ: COMPILE-111
+// REQ: EXTERNAL-012
+TEST_P(PaddedExternalGraph, PreservesLayoutAndReusesFiniteImportCapacity) {
+  // Key setup: a finite 2x2 padded backing crosses both Graph boundaries without a staging pool.
+  //   catalog publisher --> Graph import --> raw/Image relay --> Graph export --> catalog
+  //   subscriber
+  if (!test::has_cuda_device())
+    GTEST_SKIP() << "HoloMQ pool generation storage requires CUDA";
+  const auto cuda_context = test::ScopedCudaPrimaryContext::create();
+  ASSERT_TRUE(cuda_context);
+  // Key assertion: preserve five addressed bytes, four logical bytes, strides, metadata and reuse.
+  if (GetParam().schema)
+    check_padded_external_graph<schema::ImageT>(GetParam().memory);
+  else
+    check_padded_external_graph<Tensor>(GetParam().memory);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PayloadsAndMemory, PaddedExternalGraph,
+    testing::Values(PaddedGraphCase{"RawHost", MemoryKind::kHost, false},
+                    PaddedGraphCase{"RawPinned", MemoryKind::kPinnedHost, false},
+                    PaddedGraphCase{"ImageHost", MemoryKind::kHost, true}),
+    [](const testing::TestParamInfo<PaddedGraphCase>& info) { return info.param.name; });
+
+// REQ: COMPILE-111
+// REQ: COMPILE-113
+// REQ: COMPILE-114
+TEST(RuntimeExternalChannelTest, VariableRankRawRelayAdmitsTensorsBelowMaxRank) {
+  // Key setup: with no exact rank, the max_rank-two raw contract admits rank one or two.
+  //   catalog publisher --> Graph import --> raw relay --> Graph export --> catalog subscriber
+  if (!test::has_cuda_device())
+    GTEST_SKIP() << "HoloMQ pool generation storage requires CUDA";
+  const auto cuda_context = test::ScopedCudaPrimaryContext::create();
+  ASSERT_TRUE(cuda_context);
+  const auto name = unique_endpoint_name();
+  const auto input_name = name + "-input";
+  const auto output_name = name + "-output";
+  Graph graph{"variable-rank-external-graph"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const auto boundary = padded_graph_contract(MemoryKind::kHost, std::nullopt);
+  TopicOptions input_options;
+  input_options.endpoint_name = input_name;
+  input_options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 1U};
+  input_options.tensor = boundary;
+  TopicOptions output_options;
+  output_options.endpoint_name = output_name;
+  output_options.bounds.subscriber =
+      SubscriberEndpointBounds{.queue_depth = 1U, .max_borrowed_samples = 1U};
+  output_options.tensor = boundary;
+  const auto relay = graph.op<PaddedExternalRelay<Tensor>>(
+      "relay", MemoryKind::kHost, std::optional<std::uint32_t>{});
+  const auto imported = graph.import_topic<Tensor>("holomq://" + input_name, input_options);
+  const auto exported = graph.export_topic<Tensor>("holomq://" + output_name, output_options);
+  graph.add_flow(imported.output(), relay->input, ConnectionOptions{.queue_depth = 1U});
+  graph.add_flow(relay->output, exported.input(), ConnectionOptions{.queue_depth = 1U});
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  struct RankCase {
+    std::vector<std::int64_t> shape;
+    std::optional<TensorByteStrides> byte_strides;
+    std::vector<std::uint8_t> bytes;
+    std::uint64_t addressed_bytes;
+  };
+  // Rank one precedes and follows the padded rank-two view through the same finite slots.
+  const std::array cases{
+      RankCase{{2}, std::nullopt, {11U, 22U}, 2U},
+      RankCase{{2, 2}, TensorByteStrides{3, 1}, {11U, 22U, 0xEEU, 33U, 44U}, 5U},
+      RankCase{{2}, std::nullopt, {55U, 66U}, 2U},
+  };
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto publisher = runtime->create_publisher<Tensor>(plan.endpoint_catalog(), input_name);
+  auto subscriber = runtime->create_subscriber<Tensor>(plan.endpoint_catalog(), output_name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+  RunSession session = run_async(plan);
+  ASSERT_TRUE(wait_for_subscriber(*publisher));
+  for (std::uint64_t sequence = 1U; sequence <= cases.size(); ++sequence) {
+    SCOPED_TRACE(sequence);
+    const auto& sample = cases[sequence - 1U];
+    auto loan = publisher->loan_tensor(TensorLoanRequest{
+        .shape = sample.shape, .dtype = kExternalTensorDtype, .byte_strides = sample.byte_strides});
+    ASSERT_TRUE(loan) << runtime_error_message(loan.error());
+    auto writer = loan->write_host();
+    ASSERT_TRUE(writer) << runtime_error_message(writer.error());
+    std::memcpy(writer->data(), sample.bytes.data(), sample.bytes.size());
+    auto committed = std::move(*writer).commit();
+    ASSERT_TRUE(committed) << runtime_error_message(committed.error());
+    auto emitted = publisher->emit(std::move(*loan), EmitOptions{.frame_id = sequence});
+    ASSERT_TRUE(emitted) << runtime_error_message(emitted.error());
+
+    auto received = subscriber->receive_sample();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!received && received.error().code == ErrorCode::kNotReady &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+      received = subscriber->receive_sample();
+    }
+    std::string failure_context;
+    if (!received) {
+      session.request_stop();
+      session.wait();
+      for (const auto& diagnostic : session.diagnostics()) {
+        failure_context += diagnostic.token;
+        if (diagnostic.detail)
+          failure_context += ": " + diagnostic.detail->error.message;
+        failure_context += "\n";
+      }
+    }
+    ASSERT_TRUE(received) << runtime_error_message(received.error()) << "\n" << failure_context;
+    // Key assertion: Graph ingress and egress admit each rank and preserve its layout and bytes.
+    EXPECT_EQ(received->metadata.sequence, sequence);
+    EXPECT_EQ(received->metadata.byte_size, sample.addressed_bytes);
+    EXPECT_TRUE(std::ranges::equal(received->data.shape_span(), sample.shape));
+    if (sample.byte_strides)
+      EXPECT_TRUE(std::ranges::equal(received->data.dlpack_strides_span(), *sample.byte_strides));
+    else
+      EXPECT_TRUE(received->data.is_contiguous());
+    EXPECT_EQ(std::memcmp(received->data.data(), sample.bytes.data(), sample.bytes.size()), 0);
+  }
+  session.request_stop();
+  session.wait();
+  EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  EXPECT_TRUE(session.diagnostics().empty())
+      << (session.diagnostics().empty() ? "" : session.diagnostics().front().token);
+}
+
+// Build standalone catalogs for one bounded-strided rank-two Image field with one finite slot.
+void make_padded_schema_catalogs(const std::string& name, const std::uint64_t max_byte_span,
+                                 std::optional<ChannelEndpointCatalog>& publisher_catalog,
+                                 std::optional<ChannelEndpointCatalog>& subscriber_catalog) {
+  Graph graph{"padded-schema-catalog"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const auto imported = graph.import_topic<schema::ImageT>(
+      "holomq://" + name, external_image_import_options(name), external_image_contract());
+  const auto sink = graph.op<ExternalImageImportSink>("sink");
+  graph.add_flow(imported.output(), sink->input, ConnectionOptions{.queue_depth = 1U});
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto* state = detail::ChannelEndpointCatalogAccess::state(plan.endpoint_catalog());
+  ASSERT_NE(state, nullptr);
+  auto records = state->endpoints;
+  ASSERT_EQ(records.size(), 1U);
+  ASSERT_EQ(records.front().tensor_fields.size(), 1U);
+  auto& field = records.front().tensor_fields.front().tensor;
+  field.rank = field.max_rank = 2U;
+  field.max_byte_span = max_byte_span;
+  field.axes = {{.max_extent = 2U, .max_abs_stride_bytes = 3U},
+                {.max_extent = 2U, .max_abs_stride_bytes = 1U}};
+  field.strides = TensorStridePolicy::kBoundedStrided;
+  field.foreign_emit_policy = InterfaceTensorEmitPolicy::kRequireExportable;
+  field.max_staging_byte_span.reset();
+  records.front().service_max_subscriber_depth = 1U;
+  records.front().service_max_subscriber_borrowed = 1U;
+  records.front().bounds =
+      EndpointBounds{.publisher = PublisherEndpointBounds{.max_loaned_samples = 1U}};
+  auto publisher =
+      detail::ChannelEndpointCatalogAccess::normalize("padded-schema-standalone", records);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  records.front().direction = TopicDirection::kExport;
+  records.front().bounds = EndpointBounds{
+      .subscriber = SubscriberEndpointBounds{.queue_depth = 1U, .max_borrowed_samples = 1U}};
+  auto subscriber = detail::ChannelEndpointCatalogAccess::normalize("padded-schema-standalone",
+                                                                    std::move(records));
+  ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+  ASSERT_TRUE(ChannelEndpointCatalog::parse_json(publisher->json()));
+  ASSERT_TRUE(ChannelEndpointCatalog::parse_json(subscriber->json()));
+  publisher_catalog.emplace(std::move(*publisher));
+  subscriber_catalog.emplace(std::move(*subscriber));
+}
+
+// REQ: EXTERNAL-010
+// REQ: EXTERNAL-012
+// REQ: TENSOR-SCHEMA-005
+TEST(RuntimeExternalChannelTest, StandalonePaddedSchemaCatalogRetainsLogicalFieldBytes) {
+  if (!test::has_cuda_device()) {
+    GTEST_SKIP() << "HoloMQ host pools require CUDA-backed generation storage";
+  }
+  const auto cuda_context = test::ScopedCudaPrimaryContext::create();
+  ASSERT_TRUE(cuda_context);
+  const auto name = unique_endpoint_name();
+  std::optional<ChannelEndpointCatalog> publisher_catalog;
+  std::optional<ChannelEndpointCatalog> subscriber_catalog;
+  ASSERT_NO_FATAL_FAILURE(
+      make_padded_schema_catalogs(name, 16U, publisher_catalog, subscriber_catalog));
+
+  // Key setup: standalone catalog clients support this layout independently of Graph binding.
+  // Its four logical bytes occupy five addressed bytes in one exportable pool lease.
+  //
+  //   host pool[11,22,pad,33,44] --> schema publisher --> schema subscriber[one import slot]
+  auto context = holomq::ContextBuilder().with_vmm_fd_export(true).create();
+  ASSERT_TRUE(context) << context.error().message;
+  auto pool = context->create_host_buffer_pool(16U, 1U);
+  ASSERT_TRUE(pool) << pool.error().message;
+  auto buffer = pool->acquire();
+  ASSERT_TRUE(buffer) << buffer.error().message;
+  constexpr std::array<std::uint8_t, 5U> kBytes{11U, 22U, 0xEEU, 33U, 44U};
+  std::memcpy(buffer->ptr(), kBytes.data(), kBytes.size());
+  constexpr std::array<std::int64_t, 2U> kShape{2, 2};
+  constexpr std::array<std::int64_t, 2U> kStrides{3, 1};
+  auto tensor = channel_internal::make_tensor_from_holomq_buffer(
+      kShape, DLDataType{kDLUInt, 8U, 1U}, TensorByteStridesSpan{kStrides}, std::move(*buffer));
+  ASSERT_TRUE(tensor) << runtime_error_message(tensor.error());
+  auto metadata = schema::build_image_metadata(
+      *tensor,
+      schema::ImageMetadataOptions{
+          .height = 2U, .width = 2U, .encoding = schema::ImageEncoding_MONO8});
+  ASSERT_TRUE(metadata) << runtime_error_message(metadata.error());
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto copied_records = detail::ChannelEndpointCatalogAccess::state(*publisher_catalog)->endpoints;
+  auto& copied_field = copied_records.front().tensor_fields.front().tensor;
+  copied_field.foreign_emit_policy = InterfaceTensorEmitPolicy::kCopyIfNeeded;
+  copied_field.max_staging_byte_span = 16U;
+  auto copied_catalog = detail::ChannelEndpointCatalogAccess::normalize("padded-schema-standalone",
+                                                                        std::move(copied_records));
+  ASSERT_TRUE(copied_catalog);
+  auto unsupported_copy =
+      runtime->create_tensor_schema_publisher<ExternalImagePayload>(*copied_catalog, name);
+  ASSERT_FALSE(unsupported_copy);
+  EXPECT_EQ(unsupported_copy.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(unsupported_copy.error().message, "ENDPOINT_SERVICE_CONTRACT_INVALID");
+  auto publisher =
+      runtime->create_tensor_schema_publisher<ExternalImagePayload>(*publisher_catalog, name);
+  auto subscriber =
+      runtime->create_tensor_schema_subscriber<ExternalImagePayload>(*subscriber_catalog, name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+  ASSERT_TRUE(wait_for_schema_subscriber(*publisher, 2s, 5ms));
+  {
+    // A valid exportable backing cannot authorize a row stride above the frozen field bound.
+    auto invalid_pool = context->create_host_buffer_pool(16U, 1U);
+    ASSERT_TRUE(invalid_pool);
+    auto invalid_buffer = invalid_pool->acquire();
+    ASSERT_TRUE(invalid_buffer);
+    constexpr std::array<std::int64_t, 2U> kExcessiveStrides{4, 1};
+    auto invalid_tensor =
+        channel_internal::make_tensor_from_holomq_buffer(kShape,
+                                                         DLDataType{kDLUInt, 8U, 1U},
+                                                         TensorByteStridesSpan{kExcessiveStrides},
+                                                         std::move(*invalid_buffer));
+    ASSERT_TRUE(invalid_tensor);
+    auto invalid_metadata = schema::build_image_metadata(
+        *invalid_tensor,
+        schema::ImageMetadataOptions{
+            .height = 2U, .width = 2U, .encoding = schema::ImageEncoding_MONO8});
+    ASSERT_TRUE(invalid_metadata);
+    const std::array invalid_tensors{*invalid_tensor};
+    auto rejected = publisher->emit(*invalid_metadata, invalid_tensors);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(rejected.error().message,
+              "Tensor schema source axis 0 violates its immutable field contract "
+              "(extent 2, max_extent 2, byte stride 4, max_abs_stride_bytes 3)");
+  }
+  // Rejection consumes no sequence or finite receive capacity; the valid samples start at one.
+  const std::array tensors{*tensor};
+  for (std::uint64_t sequence = 1U; sequence <= 2U; ++sequence) {
+    SCOPED_TRACE(sequence);
+    ASSERT_TRUE(publisher->emit(*metadata, tensors));
+    auto received = subscriber->receive_tensors();
+    ASSERT_TRUE(received) << runtime_error_message(received.error());
+    // Key assertion: schema metadata and descriptors agree on logical bytes despite padding;
+    // the addressed-span raw-Tensor catalog change must not alter this separate convention.
+    EXPECT_EQ(received->sample_metadata.byte_size, 4U);
+    EXPECT_EQ(received->sample_metadata.sequence, sequence);
+    EXPECT_EQ(received->tensors[0].nbytes(), 4);
+    EXPECT_TRUE(received->tensors[0].is_read_only());
+    EXPECT_TRUE(std::ranges::equal(received->tensors[0].dlpack_strides_span(), kStrides));
+    const auto* data = static_cast<const std::uint8_t*>(received->tensors[0].data());
+    EXPECT_EQ(data[0], 11U);
+    EXPECT_EQ(data[1], 22U);
+    EXPECT_EQ(data[3], 33U);
+    EXPECT_EQ(data[4], 44U);
+  }
+}
+
+// Copy bytes into one pool buffer and describe them as a 2x2 MONO8 image with the given strides.
+void make_test_image(holomq::BufferPool& pool, std::span<const std::uint8_t> bytes,
+                     TensorByteStridesSpan strides, Tensor& tensor,
+                     std::vector<std::byte>& metadata) {
+  constexpr std::array<std::int64_t, 2U> kShape{2, 2};
+  auto buffer = pool.acquire();
+  ASSERT_TRUE(buffer) << buffer.error().message;
+  std::memcpy(buffer->ptr(), bytes.data(), bytes.size());
+  auto created = channel_internal::make_tensor_from_holomq_buffer(
+      kShape, DLDataType{kDLUInt, 8U, 1U}, strides, std::move(*buffer));
+  ASSERT_TRUE(created) << runtime_error_message(created.error());
+  tensor = std::move(*created);
+  auto encoded = schema::build_image_metadata(
+      tensor,
+      schema::ImageMetadataOptions{
+          .height = 2U, .width = 2U, .encoding = schema::ImageEncoding_MONO8});
+  ASSERT_TRUE(encoded) << runtime_error_message(encoded.error());
+  metadata = std::move(*encoded);
+}
+
+// REQ: EXTERNAL-012
+TEST(RuntimeExternalChannelTest, StandalonePaddedSchemaFieldRejectsAddressedSpanAboveItsLimit) {
+  if (!test::has_cuda_device()) {
+    GTEST_SKIP() << "HoloMQ host pools require CUDA-backed generation storage";
+  }
+  const auto cuda_context = test::ScopedCudaPrimaryContext::create();
+  ASSERT_TRUE(cuda_context);
+  // Key setup: both 2x2 images carry four logical bytes, within a four-byte field limit. Each
+  // axis of the padded image fits its bound, but its row stride of three addresses five bytes.
+  //
+  //   padded   [11,22,pad,33,44] -- 5 addressed bytes > max_byte_span 4
+  //   compact  [11,22,33,44]     -- 4 addressed bytes
+  auto context = holomq::ContextBuilder().with_vmm_fd_export(true).create();
+  ASSERT_TRUE(context) << context.error().message;
+  auto padded_pool = context->create_host_buffer_pool(16U, 1U);
+  ASSERT_TRUE(padded_pool) << padded_pool.error().message;
+  auto compact_pool = context->create_host_buffer_pool(16U, 1U);
+  ASSERT_TRUE(compact_pool) << compact_pool.error().message;
+  constexpr std::array<std::uint8_t, 5U> kPaddedBytes{11U, 22U, 0xEEU, 33U, 44U};
+  constexpr std::array<std::int64_t, 2U> kPaddedStrides{3, 1};
+  constexpr std::array<std::uint8_t, 4U> kCompactBytes{11U, 22U, 33U, 44U};
+  constexpr std::array<std::int64_t, 2U> kCompactStrides{2, 1};
+  Tensor padded;
+  std::vector<std::byte> padded_metadata;
+  ASSERT_NO_FATAL_FAILURE(
+      make_test_image(*padded_pool, kPaddedBytes, kPaddedStrides, padded, padded_metadata));
+  Tensor compact;
+  std::vector<std::byte> compact_metadata;
+  ASSERT_NO_FATAL_FAILURE(
+      make_test_image(*compact_pool, kCompactBytes, kCompactStrides, compact, compact_metadata));
+  const std::array padded_tensors{padded};
+  const std::array compact_tensors{compact};
+
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  const auto receive = [](auto& subscriber) {
+    auto received = subscriber.receive_tensors();
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!received && received.error().code == ErrorCode::kNotReady &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+      received = subscriber.receive_tensors();
+    }
+    return received;
+  };
+
+  const auto name = unique_endpoint_name();
+  std::optional<ChannelEndpointCatalog> publisher_catalog;
+  std::optional<ChannelEndpointCatalog> subscriber_catalog;
+  ASSERT_NO_FATAL_FAILURE(
+      make_padded_schema_catalogs(name, 4U, publisher_catalog, subscriber_catalog));
+  auto publisher =
+      runtime->create_tensor_schema_publisher<ExternalImagePayload>(*publisher_catalog, name);
+  auto subscriber =
+      runtime->create_tensor_schema_subscriber<ExternalImagePayload>(*subscriber_catalog, name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  ASSERT_TRUE(subscriber) << runtime_error_message(subscriber.error());
+  ASSERT_TRUE(wait_for_schema_subscriber(*publisher, 2s, 5ms));
+
+  auto rejected = publisher->emit(padded_metadata, padded_tensors);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(rejected.error().message,
+            "Tensor schema source addresses 5 bytes, exceeding its immutable field "
+            "max_byte_span 4");
+  // Key assertion: the rejection consumes no sequence and leaves the one import slot free, so
+  // compact images then pass twice.
+  for (std::uint64_t sequence = 1U; sequence <= 2U; ++sequence) {
+    SCOPED_TRACE(sequence);
+    auto sent = publisher->emit(compact_metadata, compact_tensors);
+    ASSERT_TRUE(sent) << runtime_error_message(sent.error());
+    auto received = receive(*subscriber);
+    ASSERT_TRUE(received) << runtime_error_message(received.error());
+    EXPECT_EQ(received->sample_metadata.sequence, sequence);
+    EXPECT_EQ(received->sample_metadata.byte_size, 4U);
+    EXPECT_EQ(std::memcmp(received->tensors[0].data(), kCompactBytes.data(), kCompactBytes.size()),
+              0);
+  }
+}
+
 // REQ: CHAN-122
 // REQ: EXTERNAL-010
 TEST(RuntimeExternalChannelTest,
@@ -1123,6 +1779,7 @@ TEST(RuntimeExternalChannelTest,
 // REQ: RUNTIME-034
 // REQ: EXTERNAL-010
 // REQ: CHAN-136
+// REQ: RUNTIME-102
 TEST(RuntimeExternalChannelTest,
      DescriptorTensorSchemaImportDeadlineUsesCaptureTimeAndTreatsEndOfStreamAsControl) {
   ExternalImageDeadlineProbe::reset();
@@ -1499,12 +2156,29 @@ class ExternalImageDeviceSink final : public Operator<> {
 // Counts imported raw Tensor samples that the consumer declares as CUDA device storage.
 class ExternalCudaTensorSink final : public Operator<> {
  public:
-  static void reset() noexcept { received.store(0U, std::memory_order_relaxed); }
+  static void reset() noexcept {
+    const std::lock_guard lock{mutex};
+    hold_first = false;
+    received.store(0U, std::memory_order_relaxed);
+    last_sequence.store(0U, std::memory_order_relaxed);
+  }
 
   [[nodiscard]] static bool wait_for_sample(std::chrono::milliseconds timeout = 5s) {
     std::unique_lock lock{mutex};
     return ready.wait_for(
         lock, timeout, [] { return received.load(std::memory_order_acquire) != 0U; });
+  }
+
+  static void set_hold_first(const bool hold) {
+    const std::lock_guard lock{mutex};
+    hold_first = hold;
+    ready.notify_all();
+  }
+
+  [[nodiscard]] static bool wait_for_count(const std::uint32_t count) {
+    std::unique_lock lock{mutex};
+    return ready.wait_for(
+        lock, 5s, [count] { return received.load(std::memory_order_acquire) >= count; });
   }
 
   void setup(OperatorSpec& spec) override {
@@ -1528,13 +2202,20 @@ class ExternalCudaTensorSink final : public Operator<> {
     if (!sample) {
       return make_unexpected(std::move(sample).error());
     }
-    received.fetch_add(1U, std::memory_order_release);
+    std::unique_lock lock{mutex};
+    last_sequence.store(sample->metadata.sequence, std::memory_order_relaxed);
+    const auto count = received.fetch_add(1U, std::memory_order_release) + 1U;
     ready.notify_all();
+    if (count == 1U && !ready.wait_for(lock, 5s, [] { return !hold_first; })) {
+      return make_unexpected(Error{ErrorCode::kTimeout});
+    }
     return {};
   }
 
   Input<Tensor> input;
   static inline std::atomic<std::uint32_t> received{};
+  static inline std::atomic<std::uint64_t> last_sequence{};
+  static inline bool hold_first{};
   static inline std::mutex mutex;
   static inline std::condition_variable ready;
 };
@@ -1595,6 +2276,91 @@ TEST(RuntimeExternalChannelTest, CudaRawTensorImportBoundByEndpointDeliversToSin
   EXPECT_TRUE(session.diagnostics().empty())
       << (session.diagnostics().empty() ? "" : session.diagnostics().front().token);
   EXPECT_EQ(ExternalCudaTensorSink::received.load(std::memory_order_acquire), 1U);
+}
+
+// Hold an armed busy owner in its first device callback, then overflow the transport queue.
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, BusyDeviceRawTensorImportDrainsDropOldestOverflowWithoutPump) {
+  if (!test::has_cuda_device()) {
+    GTEST_SKIP() << "No CUDA devices available";
+  }
+  int device_ordinal = -1;
+  ASSERT_EQ(cudaGetDevice(&device_ordinal), cudaSuccess);
+  ExternalCudaTensorSink::reset();
+  const auto endpoint_name = unique_endpoint_name();
+  Graph graph{"busy-device-import-overflow"};
+  const auto capture = graph.add_clock<ManualClock>("capture", std::int64_t{0});
+  graph.set_default_clock(capture);
+  auto options = optional_tensor_export_options(endpoint_name);
+  options.bounds.subscriber.reset();
+  constexpr std::uint32_t kPublications = 9U;
+  options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = kPublications};
+  options.capture_time = RequireCaptureTime{.clock = capture};
+  ASSERT_TRUE(options.tensor);
+  // NOLINTNEXTLINE(bugprone-unchecked-optional-access): guarded by ASSERT_TRUE above.
+  options.tensor->representation.memory_kind = MemoryKind::kCudaDevice;
+  const auto imported = graph.import_topic<Tensor>("holomq://" + endpoint_name, std::move(options));
+  const auto sink = graph.op<ExternalCudaTensorSink>("sink");
+  graph.add_flow(imported.output(),
+                 sink->input,
+                 ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 1U});
+  graph.partition("consumer").add(sink);
+  CompileOptions compile_options;
+  compile_options.deployment.bind_thread_placement(
+      "consumer", ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  compile_options.deployment.bind_imported_topic_device(ImportedTopicDevicePlacement{
+      .endpoint_name = endpoint_name, .device = DeviceId{device_ordinal}});
+  auto plan = compile(graph, std::move(compile_options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto external = ChannelRuntime::create();
+  ASSERT_TRUE(external) << runtime_error_message(external.error());
+  auto publisher = external->create_publisher<Tensor>(plan.endpoint_catalog(), endpoint_name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  test::UniqueCudaStream stream;
+  ASSERT_EQ(test::create_non_blocking_cuda_stream(stream), cudaSuccess);
+  auto inventory = std::make_shared<CheckImportPumpInventory>(0U, true);
+  auto support_threads = std::make_shared<ExternalImportSupportThreadProbe>();
+  plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(plan, inventory);
+  plan = detail::RuntimeTestPlanAccess::with_support_thread_control(plan, support_threads);
+  auto session = run_async(plan);
+  ASSERT_TRUE(wait_for_subscriber(*publisher, 5s, 20ms));
+  const auto publish = [&](const std::uint32_t sequence) -> expected<void, Error> {
+    auto captured = publisher->make_capture_time(sequence);
+    if (!captured) {
+      return make_unexpected(std::move(captured).error());
+    }
+    return publish_external_device_tensor(*publisher, ::cuda::stream_ref{stream.get()}, *captured);
+  };
+  ExternalCudaTensorSink::set_hold_first(true);
+  auto published = publish(1U);
+  const bool first_delivered = published && ExternalCudaTensorSink::wait_for_count(1U);
+  if (first_delivered) {
+    // The owner is armed and holds its first claim throughout this burst. Only sequence 9
+    // survives in the depth-one transport; the owner must import it after the callback retires.
+    for (std::uint32_t sequence = 2U; sequence <= kPublications; ++sequence) {
+      published = publish(sequence);
+      if (!published) {
+        break;
+      }
+    }
+  }
+  ExternalCudaTensorSink::set_hold_first(false);
+  EXPECT_TRUE(first_delivered);
+  EXPECT_TRUE(published) << (published ? "" : runtime_error_message(published.error()));
+  const bool delivered = first_delivered && published && ExternalCudaTensorSink::wait_for_count(2U);
+  EXPECT_TRUE(delivered);
+  const auto closed = publisher->close();
+  EXPECT_TRUE(closed);
+  if (!delivered || !closed) {
+    session.request_stop();
+  }
+  session.wait();
+  EXPECT_EQ(session.termination(), RunTermination::kCompleted);
+  EXPECT_TRUE(session.diagnostics().empty());
+  EXPECT_TRUE(inventory->teardown_checked());
+  EXPECT_FALSE(support_threads->entered(SupportThreadRole::kChannelPump));
+  EXPECT_EQ(ExternalCudaTensorSink::received.load(std::memory_order_acquire), 2U);
+  EXPECT_EQ(ExternalCudaTensorSink::last_sequence.load(std::memory_order_relaxed), kPublications);
 }
 
 // An imported descriptor-schema topic whose Image data field is CUDA device storage, compiled
@@ -2002,6 +2768,7 @@ TEST(RuntimeExternalChannelTest, RawTensorImportConsumesOrderedEndOfStreamWithou
 // window's compiled deadline.
 // REQ: RUNTIME-007
 // REQ: RUNTIME-034
+// REQ: RUNTIME-102
 TEST(RuntimeExternalChannelTest, EndOfStreamClosedWindowRetainsCompiledDeadline) {
   const std::string anchor_endpoint = unique_endpoint_name();
   const std::string window_endpoint = unique_endpoint_name();
@@ -2087,6 +2854,7 @@ TEST(RuntimeExternalChannelTest, EndOfStreamClosedWindowRetainsCompiledDeadline)
 // REQ: CHAN-078
 // REQ: RUNTIME-007
 // REQ: CONTRACT-019
+// REQ: RUNTIME-102
 TEST(RuntimeExternalChannelTest, BracketedInputIgnoresAnchorsAfterEmptyEndOfStreamClosure) {
   PostEndOfStreamWindowProbe::reset();
   const std::string endpoint_name = unique_endpoint_name();
@@ -2812,6 +3580,7 @@ void run_raw_tensor_full_reuse_last_scenario(const RawTensorFullReuseLastScenari
 // REQ: RUNTIME-017
 // REQ: SYSTEM-006
 // REQ: CHAN-136
+// REQ: RUNTIME-105
 TEST(RuntimeExternalChannelTest, RawTensorEndOfStreamCrossesFullReuseLastCache) {
   ASSERT_NO_FATAL_FAILURE(
       run_raw_tensor_full_reuse_last_scenario(RawTensorFullReuseLastScenario::kPostRetirementIdle));
@@ -2848,6 +3617,7 @@ TEST(RuntimeExternalChannelTest,
 // finish. W3 may retry while retirement is open, but it cannot be accepted until W2 releases its
 // physical credit and must then observe staged B before EOS.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeExternalChannelTest, RawTensorNotificationCreditSpansCompleteActivationRetirement) {
   ASSERT_NO_FATAL_FAILURE(run_raw_tensor_full_reuse_last_scenario(
       RawTensorFullReuseLastScenario::kNotificationCreditDuringRetirement));
@@ -2858,6 +3628,7 @@ TEST(RuntimeExternalChannelTest, RawTensorNotificationCreditSpansCompleteActivat
 // observe the retained sample exactly once.
 // REQ: CHAN-102
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeExternalChannelTest, AuxiliaryEndOfStreamWaitsForIndependentActivationAuthority) {
   for (const IndependentSideInputTriggerRoute route :
        {IndependentSideInputTriggerRoute::kClock, IndependentSideInputTriggerRoute::kNotified}) {
@@ -2947,6 +3718,98 @@ TEST(RuntimeExternalChannelTest, AuxiliaryEndOfStreamWaitsForIndependentActivati
     EXPECT_EQ(IndependentSideInputProbe::value.load(std::memory_order_relaxed), 42U);
     EXPECT_NE(IndependentSideInputProbe::sequence.load(std::memory_order_relaxed), 0U);
   }
+}
+
+// REQ: RUNTIME-068
+// REQ: RUNTIME-092
+// REQ: CHAN-136
+TEST(RuntimeExternalChannelTest, ScalarCatalogSideOnlyEndOfStreamWakesOwnerAfterOrderedReceive) {
+  // Key setup: catalog publisher -> clock-triggered side input. Drive the normal owner receive
+  // directly so a transport-handle wake cannot conceal a missing decoded-EOS wake.
+  const auto endpoint_name = unique_endpoint_name();
+  Graph graph{"scalar-side-only-terminal-wake"};
+  const auto clock = graph.add_clock<ManualClock>("clock", std::int64_t{0});
+  graph.set_default_clock(clock);
+  TopicOptions options;
+  options.endpoint_name = endpoint_name;
+  options.capture_time = RequireCaptureTime{.clock = clock};
+  const auto imported = graph.import_topic<std::uint32_t>("holomq://" + endpoint_name, options);
+  const auto sink =
+      graph.op<IndependentSideInputSink>("sink", IndependentSideInputTriggerRoute::kClock);
+  graph.add_flow(imported.output(),
+                 sink->input,
+                 ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 2U});
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto state = detail::ExecutionPlanAccess::retain(plan);
+  const auto input = std::ranges::find_if(state->ports, [](const auto& port) {
+    return port.owner_kind == PortOwnerKind::kOperator && port.direction == PortDirection::kInput;
+  });
+  ASSERT_NE(input, state->ports.end());
+  IndependentSideInputSink runtime_sink{IndependentSideInputTriggerRoute::kClock};
+  OperatorSpec runtime_spec;
+  runtime_sink.setup(runtime_spec);
+  const std::array replay{detail::RuntimeChannelPortReplayRecord{
+      .port = input->id,
+      .owner = input->owner,
+      .direction = PortDirection::kInput,
+      .declaration = &runtime_sink.input,
+      .type_ops = detail::runtime_port_type_ops<std::uint32_t>(),
+  }};
+  std::atomic<std::uint32_t> owner_signals{};
+  auto session = detail::RuntimeChannelSession::create(
+      *state,
+      replay,
+      {},
+      detail::RuntimeChannelReadinessWake{
+          .state = &owner_signals,
+          .signal = [](void*) noexcept {},
+          .signal_owner_progress =
+              [](void* opaque, VertexId) noexcept {
+                static_cast<std::atomic<std::uint32_t>*>(opaque)->fetch_add(1U);
+              },
+      });
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  auto marked = (*session)->mark_side_only_input(input->id, false);
+  ASSERT_TRUE(marked) << runtime_error_message(marked.error());
+  ASSERT_TRUE(*marked);
+  auto external = ChannelRuntime::create();
+  ASSERT_TRUE(external);
+  auto publisher =
+      external->create_publisher<std::uint32_t>(plan.endpoint_catalog(), endpoint_name);
+  ASSERT_TRUE(publisher);
+  ASSERT_TRUE(
+      detail::RuntimeChannelSessionTestAccess::drain_external_inputs(**session, input->owner));
+  ASSERT_TRUE(wait_for_subscriber(*publisher));
+  const auto receive_until = [&](const auto& accepted) {
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto drained =
+          detail::RuntimeChannelSessionTestAccess::drain_external_inputs(**session, input->owner);
+      if (!drained) {
+        ADD_FAILURE() << runtime_error_message(drained.error());
+        return false;
+      }
+      auto observed =
+          detail::RuntimeChannelSessionTestAccess::input_reset_state(**session, input->id);
+      if (observed && accepted(*observed)) {
+        return true;
+      }
+      std::this_thread::yield();
+    }
+    return false;
+  };
+  ASSERT_TRUE(publisher->emit_captured(42U, 0));
+  ASSERT_TRUE(receive_until([](const auto& observed) { return observed.occupied_samples == 1U; }));
+  // Key assertion: ordinary side-only data stays quiet, but decoded scalar catalog EOS wakes
+  // the owner once even when no protected terminal-handle notification was processed.
+  EXPECT_EQ(owner_signals.load(), 0U);
+  ASSERT_TRUE(publisher->close());
+  ASSERT_TRUE(receive_until([](const auto& observed) { return observed.end_of_stream_received; }));
+  EXPECT_EQ(owner_signals.load(), 1U);
+  ASSERT_TRUE(
+      detail::RuntimeChannelSessionTestAccess::drain_external_inputs(**session, input->owner));
+  EXPECT_EQ(owner_signals.load(), 1U);
 }
 
 // Two independently monitored imports share the run-wide clock-health substrate while their
@@ -3082,6 +3945,7 @@ TEST(RuntimeExternalChannelTest,
 // REQ: RUNTIME-007
 // REQ: RUNTIME-018
 // REQ: RUNTIME-034
+// REQ: RUNTIME-102
 TEST(RuntimeExternalChannelTest,
      IndependentAlignedSourcesPreserveCaptureCoordinatesAndReplayLateVisibility) {
   const std::string first_endpoint = unique_endpoint_name();
@@ -3266,6 +4130,339 @@ TEST(RuntimeExternalChannelTest,
             second_observation.first_metadata.capture_timestamp_ns);
   EXPECT_EQ(first_observation.second_metadata.capture_timestamp_ns,
             second_observation.second_metadata.capture_timestamp_ns);
+}
+
+class ImportedFamilySink final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    static constexpr std::array forms{
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 8U, 1U},
+                                             .rank = 1U}},
+        TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                             .dtype = DLDataType{kDLUInt, 16U, 1U},
+                                             .rank = 1U}}};
+    spec.input(input, "input").expects_tensor(TensorInputSpec{.alternatives = forms});
+  }
+  expected<void, Error> compute(ExecutionContext&) override {
+    const auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(sample.error());
+    received.fetch_add(1U);
+    return {};
+  }
+  static inline std::atomic<unsigned> received{};
+  Input<Tensor> input;
+};
+
+// REQ: COMPILE-113
+// REQ: COMPILE-114
+TEST(RuntimeExternalChannelTest, RelaxedTensorImportEnforcesTheConsumerAlternativeFamily) {
+  if (!test::has_cuda_device())
+    GTEST_SKIP() << "HoloMQ generation storage requires CUDA";
+  const auto cuda_context = test::ScopedCudaPrimaryContext::create();
+  ASSERT_TRUE(cuda_context);
+  for (const auto dtype :
+       {DLDataType{kDLUInt, 8U, 1U}, DLDataType{kDLUInt, 16U, 1U}, DLDataType{kDLFloat, 32U, 1U}}) {
+    ImportedFamilySink::received.store(0U);
+    const auto name = unique_endpoint_name();
+    Graph graph{"relaxed-import-family"};
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    TopicOptions options;
+    options.endpoint_name = name;
+    options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 1U};
+    options.tensor = TensorBoundaryContract{
+        .representation = {.memory_kind = MemoryKind::kHost,
+                           .rank = 1U,
+                           .strides = TensorStridePolicy::kContiguousOnly},
+        .bounds = {.max_rank = 1U, .max_byte_span = 64U},
+        .transfer = TensorTransferPolicy{.foreign_emit_policy =
+                                             InterfaceTensorEmitPolicy::kRequireExportable}};
+    const auto imported = graph.import_topic<Tensor>("holomq://" + name, options);
+    const auto sink = graph.op<ImportedFamilySink>("sink");
+    graph.add_flow(imported.output(), sink->input);
+    const auto rejected =
+        compile(graph, CompileOptions{.missing_tensor_evidence = MissingEvidencePolicy::kReject});
+    EXPECT_FALSE(rejected.ok());
+    EXPECT_TRUE(std::ranges::any_of(rejected.diagnostics(), [](const auto& diagnostic) {
+      return diagnostic.token == "PORT_CONTRACT_UNRESOLVED";
+    }));
+    CompileOptions relaxed;
+    relaxed.missing_tensor_evidence = MissingEvidencePolicy::kWarn;
+    const auto plan = compile(graph, relaxed);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    auto runtime = ChannelRuntime::create();
+    ASSERT_TRUE(runtime);
+    auto publisher = runtime->create_publisher<Tensor>(plan.endpoint_catalog(), name);
+    ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+    auto session = run_async(plan);
+    ASSERT_TRUE(wait_for_subscriber(*publisher));
+    constexpr std::array<std::int64_t, 1> shape{4};
+    auto loan = publisher->loan_tensor(TensorLoanRequest{.shape = shape, .dtype = dtype});
+    ASSERT_TRUE(loan) << runtime_error_message(loan.error());
+    auto writer = loan->write_host();
+    ASSERT_TRUE(writer);
+    auto committed = std::move(*writer).commit();
+    ASSERT_TRUE(committed);
+    ASSERT_TRUE(publisher->emit(std::move(*loan)));
+    const bool admitted = dtype.code == kDLUInt;
+    if (admitted) {
+      const auto deadline = std::chrono::steady_clock::now() + 5s;
+      while (ImportedFamilySink::received.load() == 0U &&
+             std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    } else {
+      EXPECT_TRUE(session.wait_for(5s));
+    }
+    session.request_stop();
+    session.wait();
+    EXPECT_EQ(ImportedFamilySink::received.load(), admitted ? 1U : 0U);
+    EXPECT_EQ(session.termination(), admitted ? RunTermination::kStopped : RunTermination::kFailed);
+    if (!admitted)
+      EXPECT_FALSE(session.diagnostics().empty());
+  }
+}
+
+// A consumer that learns at Discover the element type and rank it accepts, as a model does.
+class DiscoveringImportSink final : public Operator<> {
+ public:
+  explicit DiscoveringImportSink(std::uint32_t bound_rank) : bound_rank_(bound_rank) {}
+
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .expects_tensor(TensorInputSpec{.representation = {.memory_kind = MemoryKind::kHost}})
+        .lifecycle_tensor_requirement(LifecycleStage::kDiscover,
+                                      TensorFact::kDtype | TensorFact::kRank);
+    spec.lifecycle().stage(LifecycleStage::kDiscover, &DiscoveringImportSink::discover);
+  }
+
+  LifecycleStatus discover(LifecycleContext& context) noexcept {
+    return context.bind_tensor_requirement(
+               input,
+               TensorRepresentation{.dtype = DLDataType{kDLFloat, 32U, 1U}, .rank = bound_rank_})
+               ? LifecycleStatus::kOk
+               : LifecycleStatus::kFatalFailure;
+  }
+
+  expected<void, Error> compute(ExecutionContext&) override {
+    if (input.receive()) {
+      received.fetch_add(1U);
+    }
+    return {};
+  }
+
+  Input<Tensor> input;
+  static inline std::atomic<std::uint32_t> received{};
+
+ private:
+  std::uint32_t bound_rank_;
+};
+
+// An imported Tensor's topic catalog states its facts. The Discover barrier proves a consumer's
+// binding against them: a binding they satisfy receives the Tensor, and one they contradict fails
+// startup before compute.
+// REQ: COMPILE-121
+// REQ: LIFECYCLE-016
+TEST(RuntimeExternalChannelTest, ImportedTensorFactsProveADiscoverBinding) {
+  if (!test::has_cuda_device())
+    GTEST_SKIP() << "HoloMQ generation storage requires CUDA";
+  const auto cuda_context = test::ScopedCudaPrimaryContext::create();
+  ASSERT_TRUE(cuda_context);
+  constexpr DLDataType kFloat32{kDLFloat, 32U, 1U};
+  for (const std::uint32_t bound_rank : {2U, 3U}) {
+    DiscoveringImportSink::received.store(0U);
+    const auto name = unique_endpoint_name();
+    Graph graph{"imported-discover-binding"};
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    TopicOptions options;
+    options.endpoint_name = name;
+    options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 1U};
+    options.tensor = TensorBoundaryContract{
+        .representation = {.memory_kind = MemoryKind::kHost,
+                           .dtype = kFloat32,
+                           .rank = 2U,
+                           .strides = TensorStridePolicy::kContiguousOnly},
+        .bounds = {.max_rank = 2U, .max_byte_span = 64U},
+        .transfer = TensorTransferPolicy{.foreign_emit_policy =
+                                             InterfaceTensorEmitPolicy::kRequireExportable}};
+    const auto imported = graph.import_topic<Tensor>("holomq://" + name, options);
+    const auto sink = graph.op<DiscoveringImportSink>("sink", bound_rank);
+    graph.add_flow(imported.output(), sink->input);
+    const auto plan = compile(graph);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    ASSERT_EQ(plan.port_contract_obligations().size(), 1U);
+
+    if (bound_rank != 2U) {
+      auto session = run_async(plan);
+      EXPECT_TRUE(session.wait_for(5s));
+      session.request_stop();
+      session.wait();
+      EXPECT_EQ(session.termination(), RunTermination::kFailed);
+      EXPECT_TRUE(std::ranges::any_of(session.diagnostics(), [](const auto& diagnostic) {
+        return diagnostic.token == "PORT_CONTRACT_BINDING_MISMATCH";
+      }));
+      EXPECT_EQ(DiscoveringImportSink::received.load(), 0U);
+      continue;
+    }
+
+    auto runtime = ChannelRuntime::create();
+    ASSERT_TRUE(runtime);
+    auto publisher = runtime->create_publisher<Tensor>(plan.endpoint_catalog(), name);
+    ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+    auto session = run_async(plan);
+    ASSERT_TRUE(wait_for_subscriber(*publisher));
+    constexpr std::array<std::int64_t, 2> shape{2, 2};
+    auto loan = publisher->loan_tensor(TensorLoanRequest{.shape = shape, .dtype = kFloat32});
+    ASSERT_TRUE(loan) << runtime_error_message(loan.error());
+    auto writer = loan->write_host();
+    ASSERT_TRUE(writer);
+    ASSERT_TRUE(std::move(*writer).commit());
+    ASSERT_TRUE(publisher->emit(std::move(*loan)));
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (DiscoveringImportSink::received.load() == 0U &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    session.request_stop();
+    session.wait();
+    EXPECT_EQ(DiscoveringImportSink::received.load(), 1U);
+    EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  }
+}
+
+// The external Image field is a host uint8[1, 8] Tensor. Neither form of the first family admits
+// it, one being too small and the other a different element type; the second family's last form
+// does.
+constexpr std::array kDisjointImageForms{
+    TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                         .dtype = kExternalTensorDtype,
+                                         .rank = 2U},
+                      .bounds = TensorBounds{.max_byte_span = 4U}},
+    TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                         .dtype = DLDataType{kDLUInt, 16U, 1U},
+                                         .rank = 2U},
+                      .bounds = TensorBounds{.max_byte_span = 8U}}};
+constexpr std::array kAdmittingImageForms{
+    kDisjointImageForms.back(),
+    TensorAlternative{.representation = {.memory_kind = MemoryKind::kHost,
+                                         .dtype = kExternalTensorDtype,
+                                         .rank = 2U,
+                                         .strides = TensorStridePolicy::kContiguousOnly},
+                      .bounds = TensorBounds{.max_byte_span = 8U}}};
+
+// Consumes an imported Image, stating one of the families above on the port or on its data field.
+class ImportedImageRequirementSink final : public Operator<> {
+ public:
+  ImportedImageRequirementSink(bool on_field, bool admitting)
+      : on_field_(on_field), admitting_(admitting) {}
+
+  void setup(OperatorSpec& spec) override {
+    const TensorInputSpec required{
+        .alternatives = admitting_ ? std::span<const TensorAlternative>{kAdmittingImageForms}
+                                   : std::span<const TensorAlternative>{kDisjointImageForms}};
+    auto& port = spec.input(input, "input").queue_depth(1U);
+    if (on_field_) {
+      port.tensor_field(kExternalImageData, required);
+    } else {
+      port.expects_tensor(required);
+    }
+  }
+
+  expected<void, Error> compute(ExecutionContext&) override {
+    const auto sample = input.receive();
+    if (!sample)
+      return make_unexpected(sample.error());
+    received.fetch_add(1U);
+    return {};
+  }
+
+  static inline std::atomic<unsigned> received{};
+  Input<schema::ImageT> input;
+
+ private:
+  bool on_field_;
+  bool admitting_;
+};
+
+// A consumer of an imported single-Tensor schema may state its requirement on the port or on the
+// field. Either spelling is proved against the catalog field's complete contract, so a family that
+// admits no Tensor the catalog allows rejects at compile under every missing-evidence policy.
+// REQ: COMPILE-113
+// REQ: COMPILE-114
+// REQ: EXTERNAL-010
+TEST(RuntimeExternalChannelTest, ImportedSchemaFieldsAreProvedAgainstTheConsumerFamily) {
+  for (const bool on_field : {false, true}) {
+    SCOPED_TRACE(on_field ? "field" : "port");
+    const auto compile_with = [&](bool admitting, MissingEvidencePolicy policy) {
+      const auto name = unique_endpoint_name();
+      Graph graph{"imported-schema-family"};
+      graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+      const auto imported = graph.import_topic<schema::ImageT>(
+          "holomq://" + name, external_image_import_options(name), external_image_contract());
+      const auto sink = graph.op<ImportedImageRequirementSink>("sink", on_field, admitting);
+      graph.add_flow(imported.output(), sink->input, ConnectionOptions{.queue_depth = 1U});
+      CompileOptions options;
+      options.missing_tensor_evidence = policy;
+      return compile(graph, options);
+    };
+    for (const auto policy : {MissingEvidencePolicy::kReject, MissingEvidencePolicy::kWarn}) {
+      const auto rejected = compile_with(false, policy);
+      ASSERT_FALSE(rejected.ok());
+      const auto diagnostics = rejected.diagnostics();
+      const auto mismatch = std::ranges::find(
+          diagnostics, std::string{"PHYSICAL_TENSOR_LAYOUT_MISMATCH"}, &Diagnostic::token);
+      ASSERT_NE(mismatch, diagnostics.end()) << rejected.json();
+      EXPECT_NE(mismatch->provided.find("conflicting:"), std::string::npos) << mismatch->provided;
+      const auto admitted = compile_with(true, policy);
+      EXPECT_TRUE(admitted.ok()) << admitted.json();
+    }
+  }
+}
+
+// An admitted single-Tensor import keeps the consumer's port-level requirement for every sample,
+// as an internal subscriber does, and a Tensor that satisfies it is delivered.
+// REQ: COMPILE-113
+// REQ: EXTERNAL-010
+TEST(RuntimeExternalChannelTest, ImportedSchemaKeepsThePortLevelRequirementAtRuntime) {
+  if (!test::has_cuda_device())
+    GTEST_SKIP() << "HoloMQ generation storage requires CUDA";
+  const auto cuda_context = test::ScopedCudaPrimaryContext::create();
+  ASSERT_TRUE(cuda_context);
+  ImportedImageRequirementSink::received.store(0U);
+  const auto name = unique_endpoint_name();
+  Graph graph{"imported-schema-port-requirement"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const auto imported = graph.import_topic<schema::ImageT>(
+      "holomq://" + name, external_image_import_options(name), external_image_contract());
+  const auto sink = graph.op<ImportedImageRequirementSink>("sink", false, true);
+  graph.add_flow(imported.output(), sink->input, ConnectionOptions{.queue_depth = 1U});
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto publisher =
+      runtime->create_tensor_schema_publisher<ExternalImagePayload>(plan.endpoint_catalog(), name);
+  ASSERT_TRUE(publisher) << runtime_error_message(publisher.error());
+  auto session = run_async(plan);
+  ASSERT_TRUE(wait_for_schema_subscriber(*publisher));
+  auto tensor = make_external_image_tensor(0x5aU);
+  ASSERT_TRUE(tensor) << runtime_error_message(tensor.error());
+  auto metadata = schema::build_image_metadata(
+      *tensor,
+      schema::ImageMetadataOptions{
+          .height = 1U, .width = 8U, .encoding = schema::ImageEncoding_MONO8});
+  ASSERT_TRUE(metadata) << runtime_error_message(metadata.error());
+  ASSERT_TRUE(publisher->emit(*metadata, std::move(*tensor)));
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (ImportedImageRequirementSink::received.load() == 0U &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  session.request_stop();
+  session.wait();
+  EXPECT_EQ(ImportedImageRequirementSink::received.load(), 1U);
+  EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  EXPECT_TRUE(session.diagnostics().empty())
+      << (session.diagnostics().empty() ? "" : session.diagnostics().front().token);
 }
 
 }  // namespace

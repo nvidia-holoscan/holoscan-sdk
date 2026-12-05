@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../core/run_bindings_internal.hpp"
 #include "run_session_internal.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <holoscan/core/run.hpp>
 
@@ -57,6 +59,29 @@ namespace {
     throw RuntimeError{Error{ErrorCode::kIncompatible}};
   }
   return plan;
+}
+
+[[nodiscard]] std::shared_ptr<GPUResidentRunState> make_gpu_resident_status(
+    const ExecutionPlanState& plan, ProcessGroupId process_group, bool failed_admission = false) {
+  std::vector<GPUResidentRunState::Entry> entries;
+  entries.reserve(plan.execution_partitions.size());
+  for (const auto& partition : plan.execution_partitions) {
+    const auto region =
+        std::ranges::find_if(plan.cuda_graph_execution_regions, [&](const auto& item) {
+          return item.partition == partition.id &&
+                 ((failed_admission && !process_group) || item.process_group == process_group);
+        });
+    const bool candidate =
+        region != plan.cuda_graph_execution_regions.end() && region->gpu_resident;
+    entries.push_back({partition.id,
+                       candidate ? (failed_admission ? GPUResidentRunState::Phase::kFailed
+                                                     : GPUResidentRunState::Phase::kStarting)
+                                 : GPUResidentRunState::Phase::kNotSelected,
+                       !candidate && region != plan.cuda_graph_execution_regions.end()
+                           ? region->gpu_resident_selection_reason
+                           : std::string{}});
+  }
+  return std::make_shared<GPUResidentRunState>(std::move(entries));
 }
 
 inline constexpr std::array<std::string_view, 18> kRuntimeFallbackTokens{{
@@ -147,8 +172,8 @@ static_assert(runtime_fallback_tokens_are_registered(),
 
 void publish_terminal_summary(RunGenerationId run_generation,
                               std::span<const Diagnostic> diagnostics,
-                              RuntimeTerminalSummarySink* sink,
-                              DiagnosticSource fallback_source = {}) noexcept {
+                              RuntimeTerminalSummarySink* sink, DiagnosticSource fallback_source,
+                              const ExecutionGraphView& graph) noexcept {
   const RuntimeTerminalSummary summary =
       make_terminal_summary(run_generation, diagnostics, fallback_source);
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
@@ -163,7 +188,7 @@ void publish_terminal_summary(RunGenerationId run_generation,
         summary.run_generation,
         summary.diagnostic_count,
         diagnostics.empty() ? "No diagnostic detail retained."
-                            : format_diagnostics(diagnostics, ExecutionGraphView{}));
+                            : format_diagnostics(diagnostics, graph));
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   } catch (...) {
     // Supplemental observability cannot weaken an already-committed terminal outcome.
@@ -370,8 +395,9 @@ constexpr ParamControlOperations kParameterControlOperations{
 void publish_runtime_terminal_summary(RunGenerationId run_generation,
                                       std::span<const Diagnostic> diagnostics,
                                       RuntimeTerminalSummarySink* sink,
-                                      DiagnosticSource fallback_source) noexcept {
-  publish_terminal_summary(run_generation, diagnostics, sink, fallback_source);
+                                      DiagnosticSource fallback_source,
+                                      const ExecutionGraphView& graph) noexcept {
+  publish_terminal_summary(run_generation, diagnostics, sink, fallback_source, graph);
 }
 
 // A failed CUDA quiesce leaves native execution state uncertain. Preserve every dependent owner
@@ -379,6 +405,7 @@ void publish_runtime_terminal_summary(RunGenerationId run_generation,
 // underneath potentially active device work. The device claim remains quarantined as well, so
 // recovery requires process restart. Nodes are intentionally never destroyed at process exit.
 struct QuarantinedRunExecutionOwners {
+  std::shared_ptr<RuntimeReadinessRegistry> readiness;
   std::unique_ptr<GraphExec> graph;
   std::unique_ptr<RuntimeTensorResources> tensors;
   std::shared_ptr<RuntimeChannelSession> channels;
@@ -391,11 +418,18 @@ void quarantine_run_execution_owners(std::unique_ptr<GraphExec> graph,
                                      std::unique_ptr<RuntimeTensorResources> tensors,
                                      std::shared_ptr<RuntimeChannelSession> channels,
                                      std::unique_ptr<RuntimeCUDAGraphRegionResources> cuda_graph,
-                                     std::unique_ptr<RuntimeCudaExecutionResources> cuda) noexcept {
+                                     std::unique_ptr<RuntimeCudaExecutionResources> cuda,
+                                     std::shared_ptr<RuntimeReadinessRegistry> readiness) noexcept {
+  // Quarantine preserves backing, but the session-owned diagnostics/wake pointers are not part
+  // of that retained closure. No asynchronous publisher callback may use them after this handoff.
+  if (channels != nullptr) {
+    channels->quiesce_publisher_maintenance();
+  }
   if (cuda_graph != nullptr) {
     cuda_graph->detach_session_state();
   }
-  auto* node = new (std::nothrow) QuarantinedRunExecutionOwners{.graph = std::move(graph),
+  auto* node = new (std::nothrow) QuarantinedRunExecutionOwners{.readiness = std::move(readiness),
+                                                                .graph = std::move(graph),
                                                                 .tensors = std::move(tensors),
                                                                 .channels = std::move(channels),
                                                                 .cuda_graph = std::move(cuda_graph),
@@ -404,6 +438,13 @@ void quarantine_run_execution_owners(std::unique_ptr<GraphExec> graph,
     // Allocation failure cannot make destruction safe. Deliberately relinquish ownership while
     // retaining the quarantined native claim instead of running unsafe destructors.
     // NOLINTBEGIN(bugprone-unused-return-value,clang-analyzer-cplusplus.NewDeleteLeaks)
+    if (readiness != nullptr) {
+      auto* leaked_readiness =
+          new (std::nothrow) std::shared_ptr<RuntimeReadinessRegistry>(std::move(readiness));
+      if (leaked_readiness == nullptr)
+        std::terminate();
+      static_cast<void>(leaked_readiness);
+    }
     static_cast<void>(graph.release());
     static_cast<void>(tensors.release());
     if (channels != nullptr) {
@@ -433,6 +474,8 @@ RunSessionState::RunSessionState(std::shared_ptr<const ExecutionPlanState> plan,
     : plan_(validate_run_plan(std::move(plan))),
       run_generation_(run_generation),
       process_group_(process_group),
+      gpu_resident_status_(make_gpu_resident_status(*plan_, process_group)),
+      lifecycle_progress_(make_lifecycle_progress(run_generation)),
       phase_counters_(plan_->executable_factories.phase_counters.get()),
       compute_lane_invoke_(phase_counters_ != nullptr ? &invoke_compute_lane<true>
                                                       : &invoke_compute_lane<false>),
@@ -457,6 +500,7 @@ RunSessionState::RunSessionState(std::shared_ptr<const ExecutionPlanState> plan,
           diagnostic_id("RUNTIME_DIAGNOSTIC_CAPACITY_EXHAUSTED"),
           DiagnosticSource{.graph_generation = plan_ != nullptr ? plan_->graph.generation() : 0U}) {
   if (plan_ != nullptr) {
+    initialize_failed_gpu_resident_status();
     // The default-zero process_group_ is the deliberate unselected sentinel. Inventory
     // validation still runs, but worker_owns_vertex() materializes no local progress cells.
     initialize_local_operator_completion_progress();
@@ -465,12 +509,31 @@ RunSessionState::RunSessionState(std::shared_ptr<const ExecutionPlanState> plan,
   finish(RunTermination::kFailed);
 }
 
+void RunSessionState::initialize_failed_gpu_resident_status() {
+  if (plan_) {
+    // Managed-signal admission precedes worker construction. Resolve the same sole local group
+    // used by normal admission; a selection-required attempt has no selected group.
+    const auto group =
+        process_group_ ? process_group_ : resolve_process_group(*plan_, std::nullopt).process_group;
+    gpu_resident_status_ = make_gpu_resident_status(*plan_, group, true);
+  }
+}
+
 RunSessionState::~RunSessionState() {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   try {
 #endif
+    {
+      const std::lock_guard lock{gpu_resident_stop_mutex_};
+      gpu_resident_stop_target_ = nullptr;
+    }
+    if (channel_session_ != nullptr) {
+      channel_session_->quiesce_publisher_maintenance();
+    }
     retire_parameter_control();
-    if (cuda_graph_quiesce_failure_) {
+    if (readiness_registry_)
+      readiness_registry_->finalize_terminal_cleanup();
+    if (cuda_graph_quiesce_failure_ || (readiness_registry_ && readiness_registry_->unsafe())) {
       if (cuda_execution_resources_ != nullptr) {
         cuda_execution_resources_->quarantine_after_external_failure();
       }
@@ -478,13 +541,16 @@ RunSessionState::~RunSessionState() {
                                       std::move(tensor_resources_),
                                       std::move(channel_session_),
                                       std::move(cuda_graph_region_resources_),
-                                      std::move(cuda_execution_resources_));
+                                      std::move(cuda_execution_resources_),
+                                      std::move(readiness_registry_));
       return;
     }
     const bool graph_quiesced = cuda_graph_region_resources_ == nullptr ||
                                 cuda_graph_region_resources_->quiesce().has_value();
+    // A failed graph proof must not lead into an unbounded stream synchronization.
     const bool streams_quiesced =
-        cuda_execution_resources_ == nullptr || cuda_execution_resources_->quiesce().has_value();
+        graph_quiesced &&
+        (cuda_execution_resources_ == nullptr || cuda_execution_resources_->quiesce().has_value());
     if (!graph_quiesced || !streams_quiesced) {
       if (!graph_quiesced && cuda_execution_resources_ != nullptr) {
         cuda_execution_resources_->quarantine_after_external_failure();
@@ -493,7 +559,8 @@ RunSessionState::~RunSessionState() {
                                       std::move(tensor_resources_),
                                       std::move(channel_session_),
                                       std::move(cuda_graph_region_resources_),
-                                      std::move(cuda_execution_resources_));
+                                      std::move(cuda_execution_resources_),
+                                      std::move(readiness_registry_));
       return;
     }
     if (cuda_graph_region_resources_ != nullptr &&
@@ -505,7 +572,8 @@ RunSessionState::~RunSessionState() {
                                       std::move(tensor_resources_),
                                       std::move(channel_session_),
                                       std::move(cuda_graph_region_resources_),
-                                      std::move(cuda_execution_resources_));
+                                      std::move(cuda_execution_resources_),
+                                      std::move(readiness_registry_));
       return;
     }
     if (tensor_resources_ != nullptr) {
@@ -532,7 +600,8 @@ RunSessionState::~RunSessionState() {
                                     std::move(tensor_resources_),
                                     std::move(channel_session_),
                                     std::move(cuda_graph_region_resources_),
-                                    std::move(cuda_execution_resources_));
+                                    std::move(cuda_execution_resources_),
+                                    std::move(readiness_registry_));
   }
 #endif
 }
@@ -584,7 +653,8 @@ void RunSessionState::publish_startup_failure(
       DiagnosticSource{
           .graph_generation =
               attempted_plan != nullptr ? attempted_plan->graph.generation() : GraphGeneration{},
-      });
+      },
+      ExecutionPlanAccess::make(attempted_plan).graph());
 }
 
 void RunSessionState::start() noexcept {
@@ -609,6 +679,30 @@ void RunSessionState::start() noexcept {
     fail_worker_start();
   }
 #endif
+}
+
+RunPartitionView RunSessionState::partition(std::string_view authored_name) const {
+  if (!plan_ || !gpu_resident_status_) {
+    throw RuntimeError{ErrorCode::kClosed};
+  }
+  const auto found = std::ranges::find_if(plan_->execution_partitions, [&](const auto& partition) {
+    return partition.authored_name && *partition.authored_name == authored_name;
+  });
+  if (found == plan_->execution_partitions.end()) {
+    throw RuntimeError{ErrorCode::kInvalidArgument};
+  }
+  return partition(found->id);
+}
+
+RunPartitionView RunSessionState::partition(ExecutionPartitionId id) const {
+  if (!plan_ || !gpu_resident_status_) {
+    throw RuntimeError{ErrorCode::kClosed};
+  }
+  if (!id || std::ranges::find(plan_->execution_partitions, id, &ExecutionPartitionRecord::id) ==
+                 plan_->execution_partitions.end()) {
+    throw RuntimeError{ErrorCode::kInvalidArgument};
+  }
+  return RunPartitionView{GPUResidentStatus{gpu_resident_status_, id}};
 }
 
 [[nodiscard]] bool RunSessionState::is_running() const noexcept {
@@ -680,7 +774,16 @@ void RunSessionState::request_shutdown() noexcept {
   if (lifecycle_control_ != nullptr) {
     lifecycle_control_->request_stop_ingress();
   }
-  stop_requested_.store(true, std::memory_order_release);
+  stop_requested_.store(true, std::memory_order_seq_cst);
+  if (gpu_resident_status_) {
+    gpu_resident_status_->close();
+  }
+  {
+    const std::lock_guard lock{gpu_resident_stop_mutex_};
+    if (gpu_resident_stop_target_ != nullptr) {
+      gpu_resident_stop_target_->request_gpu_resident_stop();
+    }
+  }
   // Every accepted close or completion-to-stop promotion wakes all partition owners. Repeated
   // requests are rejected by the atomic publication above and therefore do not add wake work.
   signal_controller_wake(RuntimePhaseCounter::kStopSignals);
@@ -762,6 +865,33 @@ void RunSessionState::wait() {
   joining_ = false;
   lock.unlock();
   join_cv_.notify_all();
+}
+
+expected<void, Error> RunSessionState::observe_terminal(
+    std::shared_ptr<RunSessionTerminalObserver> observer) {
+  if (observer == nullptr) {
+    return make_unexpected(
+        Error{ErrorCode::kInvalidArgument, "RUNTIME_TERMINAL_OBSERVER_REQUIRED"});
+  }
+  if (shared_terminal_) {
+    // The process-lifetime startup-failure tombstone cannot retain per-attempt observer state.
+    observer->terminal_ready();
+    return {};
+  }
+  {
+    const std::lock_guard lock(join_mutex_);
+    if (terminal_observer_registered_) {
+      return make_unexpected(
+          Error{ErrorCode::kInvalidArgument, "RUNTIME_TERMINAL_OBSERVER_ALREADY_REGISTERED"});
+    }
+    terminal_observer_registered_ = true;
+    if (termination_.load(std::memory_order_acquire) == RunTermination::kRunning) {
+      terminal_observer_ = std::move(observer);
+      return {};
+    }
+  }
+  observer->terminal_ready();
+  return {};
 }
 
 bool RunSessionState::wait_for(std::chrono::nanoseconds timeout) {
@@ -960,33 +1090,37 @@ void RunSessionState::signal_channel_owner_progress(VertexId owner) noexcept {
     signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
     return;
   }
+  signal_owner_progress(*wake);
+}
+
+void RunSessionState::signal_owner_progress(RuntimeWakeState& wake) noexcept {
   count_phase(RuntimePhaseCounter::kWakeSignals);
   trace_phase(RuntimePhaseTracePoint::kControllerWakeSignaled, kNoRuntimePhaseReceiver, {}, 0U);
   const RuntimeWakeState* const current = current_partition_owner_wake();
-  if (wake == current) {
+  if (&wake == current) {
     // This thread is the destination's owner and rescans before it parks: no token is needed.
     current_partition_owner_rescan() = true;
     if (phase_counters_ != nullptr) {
-      phase_counters_->increment(wake->accounting_partition, RuntimePartitionCounter::kSignals);
-      phase_counters_->increment(wake->accounting_partition, RuntimePartitionCounter::kSelfSignals);
+      phase_counters_->increment(wake.accounting_partition, RuntimePartitionCounter::kSignals);
+      phase_counters_->increment(wake.accounting_partition, RuntimePartitionCounter::kSelfSignals);
     }
     return;
   }
   if (phase_counters_ != nullptr) {
-    phase_counters_->increment(wake->accounting_partition, RuntimePartitionCounter::kSignals);
+    phase_counters_->increment(wake.accounting_partition, RuntimePartitionCounter::kSignals);
     if (current == nullptr) {
-      phase_counters_->increment(wake->accounting_partition,
+      phase_counters_->increment(wake.accounting_partition,
                                  RuntimePartitionCounter::kForeignSignals);
     }
   }
   bool kernel_wake = false;
-  if (wake->signal_coalesced(&kernel_wake)) {
+  if (wake.signal_coalesced(&kernel_wake)) {
     count_phase(RuntimePhaseCounter::kPartitionRunnerWakeSignals);
     if (phase_counters_ != nullptr) {
-      phase_counters_->increment(wake->accounting_partition,
+      phase_counters_->increment(wake.accounting_partition,
                                  RuntimePartitionCounter::kSignalsPublished);
       if (kernel_wake) {
-        phase_counters_->increment(wake->accounting_partition,
+        phase_counters_->increment(wake.accounting_partition,
                                    RuntimePartitionCounter::kKernelWakes);
       }
     }
@@ -1162,6 +1296,18 @@ void RunSessionState::append_diagnostic(std::string_view token, VertexId vertex,
                                         ::holoscan::DiagnosticSeverity severity, GraphId graph,
                                         PortId explicit_port) noexcept {
   const std::lock_guard diagnostic_lock(diagnostic_mutex_);
+  if (severity == ::holoscan::DiagnosticSeverity::kError && gpu_resident_status_) {
+    std::string_view reason = token;
+    if (detail && detail->capture && detail->capture->count != 0U) {
+      const auto& cause = detail->capture->causes.front();
+      if (cause.length != 0U) {
+        reason = std::string_view{detail->capture->text.data() + cause.offset, cause.length};
+      }
+    } else if (detail && !detail->error.message.empty()) {
+      reason = detail->error.message;
+    }
+    gpu_resident_status_->record_failure(reason);
+  }
   const auto graph_view = plan_ != nullptr ? plan_->graph : GraphView{};
   GraphId graph_id = graph;
   if (!graph_id && detail != nullptr) {
@@ -1225,10 +1371,33 @@ namespace detail {
 
 class RunSessionAccess {
  public:
+  [[nodiscard]] static RunSessionState* state(const RunSession& session) noexcept {
+    return session.state_;
+  }
+
   [[nodiscard]] static RunSession make(RunSessionState* state) noexcept {
     return RunSession{state};
   }
 };
+
+expected<void, Error> observe_session_terminal(
+    const RunSession& session, std::shared_ptr<RunSessionTerminalObserver> observer) {
+  if (auto admitted = session.wait_admission(); !admitted) {
+    return make_unexpected(std::move(admitted).error());
+  }
+  auto* const state = RunSessionAccess::state(session);
+  if (state == nullptr || observer == nullptr) {
+    return make_unexpected(
+        Error{ErrorCode::kInvalidArgument, "RUNTIME_TERMINAL_OBSERVER_INVALID_SESSION"});
+  }
+  return state->observe_terminal(std::move(observer));
+}
+
+std::shared_ptr<RuntimeLifecycleProgress> session_lifecycle_progress(
+    const RunSession& session) noexcept {
+  const auto* state = RunSessionAccess::state(session);
+  return state != nullptr ? state->lifecycle_progress() : nullptr;
+}
 
 RunSession make_run_session(RunSessionState* state) noexcept {
   return RunSessionAccess::make(state);
@@ -1238,7 +1407,8 @@ RunSession make_run_session(RunSessionState* state) noexcept {
     const std::shared_ptr<const ExecutionPlanState>& retained,
     const std::optional<ProcessGroupId> process_group,
     const std::shared_ptr<RuntimeTerminalParticipant>& terminal_participant,
-    const std::shared_ptr<RuntimeFixtureObservation>& observation) {
+    const std::shared_ptr<RuntimeFixtureObservation>& observation,
+    std::unique_ptr<RunBindingState> bindings, std::optional<Error> binding_error) {
   const ProcessGroupResolution resolution = resolve_process_group(*retained, process_group);
   RunGenerationId attempted_run_generation{};
   std::unique_ptr<RunSessionState> state;
@@ -1271,6 +1441,9 @@ RunSession make_run_session(RunSessionState* state) noexcept {
     // the participant is attached, and that reads the lifecycle state initialized above.
     state->attach_terminal_participant(terminal_participant);
     participant_attached = true;
+    if (!state->admit_run_bindings(std::move(bindings), std::move(binding_error))) {
+      return make_run_session(state.release());
+    }
     state->start();
     return make_run_session(state.release());
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
@@ -1338,6 +1511,16 @@ RunSession run_async_worker(const ExecutionPlan& plan, ProcessGroupId process_gr
   return start_run_session(plan, process_group);
 }
 
+RunSession run_async_worker(const ExecutionPlan& plan, ProcessGroupId process_group,
+                            RunBindings&& bindings) {
+  plan.require_no_errors();
+  auto consumed = RunBindingsAccess::consume(bindings);
+  const auto retained = ExecutionPlanAccess::retain(plan);
+  if (!consumed)
+    return start_run_session_retained(retained, process_group, {}, {}, {}, consumed.error());
+  return start_run_session_retained(retained, process_group, {}, {}, std::move(*consumed));
+}
+
 [[nodiscard]] std::span<const OperatorCompletionProgressRecord>
 RunSessionState::operator_completion_progress() const noexcept {
   return termination_.load(std::memory_order_acquire) == RunTermination::kRunning
@@ -1346,6 +1529,31 @@ RunSessionState::operator_completion_progress() const noexcept {
 }
 
 }  // namespace detail
+
+expected<void, Error> detail::GPUResidentStatusAccess::wait_for(const GPUResidentStatus& status,
+                                                                std::chrono::nanoseconds timeout) {
+  if (detail::current_run_owned_session() != nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  if (!status.state_) {
+    return make_unexpected(Error{ErrorCode::kClosed});
+  }
+  return status.state_->wait_until_running_for(status.partition_, timeout);
+}
+
+bool GPUResidentStatus::is_running() const noexcept {
+  return state_ != nullptr && state_->is_running(partition_);
+}
+
+expected<void, Error> GPUResidentStatus::wait_until_running() const {
+  if (detail::current_run_owned_session() != nullptr) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  if (!state_) {
+    return make_unexpected(Error{ErrorCode::kClosed});
+  }
+  return state_->wait_until_running(partition_);
+}
 
 RunSession::RunSession(detail::RunSessionState* state) noexcept : state_(state) {}
 
@@ -1370,6 +1578,20 @@ RunSession::~RunSession() noexcept {
 
 bool RunSession::is_running() const noexcept {
   return state_ != nullptr && state_->is_running();
+}
+
+RunPartitionView RunSession::partition(std::string_view authored_name) const {
+  if (state_ == nullptr) {
+    throw RuntimeError{ErrorCode::kClosed};
+  }
+  return state_->partition(authored_name);
+}
+
+RunPartitionView RunSession::partition(ExecutionPartitionId id) const {
+  if (state_ == nullptr) {
+    throw RuntimeError{ErrorCode::kClosed};
+  }
+  return state_->partition(id);
 }
 
 RunTermination RunSession::termination() const noexcept {
@@ -1447,6 +1669,16 @@ expected<RateGenerationSnapshot, Error> RunSession::capture_rate_generations() {
     return make_unexpected(Error{ErrorCode::kClosed});
   }
   return state_->capture_rate_generations();
+}
+
+RunSession run_async(const ExecutionPlan& plan, RunBindings&& bindings) {
+  plan.require_no_errors();
+  auto consumed = detail::RunBindingsAccess::consume(bindings);
+  const auto retained = detail::ExecutionPlanAccess::retain(plan);
+  if (!consumed) {
+    return detail::start_run_session_retained(retained, {}, {}, {}, {}, consumed.error());
+  }
+  return detail::start_run_session_retained(retained, {}, {}, {}, std::move(*consumed));
 }
 
 RunSession run_async(const ExecutionPlan& plan) {

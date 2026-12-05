@@ -33,6 +33,7 @@
 
 #include <holoscan/channel/runtime.hpp>
 #include <holoscan/core/compile.hpp>
+#include <holoscan/core/domain/dlpack_utils.hpp>
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/graph.hpp>
@@ -41,8 +42,10 @@
 #include <holoscan/schema/descriptor_flatbuffer_payload.hpp>
 #include <holoscan/time/realtime_clock.hpp>
 
+#include "channel/endpoint_catalog_state.hpp"
 #include "compiler/compile_internal.hpp"
 #include "compiler/execution_plan_state.hpp"
+#include "core/domain/tensor_access.hpp"
 #include "descriptor_frame_multi_order_traits.hpp"
 #include "runtime/runtime_phase_counters.hpp"
 #include "runtime/runtime_tensor_resources.hpp"
@@ -423,12 +426,14 @@ class HostTensorFixtureStorage {
 }
 
 [[nodiscard]] holoscan::DescriptorTensorTopicContract<Native> external_topic_contract(
-    const std::array<holoscan::MemoryKind, 3U>& memory_kinds) {
+    const std::array<holoscan::MemoryKind, 3U>& memory_kinds,
+    const bool require_first_two = false) {
   const auto contract = [](const holoscan::MemoryKind memory_kind,
                            const DLDataType dtype,
                            const std::uint32_t rank,
                            const holoscan::TensorShapeView shape,
-                           const std::uint64_t max_byte_span) {
+                           const std::uint64_t max_byte_span,
+                           const bool require_exportable) {
     return holoscan::TensorBoundaryContract{
         .representation = {.memory_kind = memory_kind,
                            .dtype = dtype,
@@ -437,21 +442,35 @@ class HostTensorFixtureStorage {
         .bounds = holoscan::tensor_bounds(
             shape, holoscan::TensorBoundsOptions{.max_byte_span = max_byte_span}),
         .transfer =
-            holoscan::TensorTransferPolicy{.foreign_emit_policy =
-                                               holoscan::InterfaceTensorEmitPolicy::kCopyIfNeeded},
+            holoscan::TensorTransferPolicy{
+                .foreign_emit_policy = require_exportable
+                                           ? holoscan::InterfaceTensorEmitPolicy::kRequireExportable
+                                           : holoscan::InterfaceTensorEmitPolicy::kCopyIfNeeded},
     };
   };
   holoscan::DescriptorTensorTopicContract<Native> result;
   result
       .field(Fields::first,
-             contract(
-                 memory_kinds[0], DLDataType{kDLFloat, 32U, 1U}, 2U, kFirstShape, kFieldBounds[0]))
-      .field(
-          Fields::second,
-          contract(memory_kinds[1], DLDataType{kDLUInt, 8U, 1U}, 1U, kSecondShape, kFieldBounds[1]))
-      .field(
-          Fields::third,
-          contract(memory_kinds[2], DLDataType{kDLInt, 16U, 1U}, 2U, kThirdShape, kFieldBounds[2]));
+             contract(memory_kinds[0],
+                      DLDataType{kDLFloat, 32U, 1U},
+                      2U,
+                      kFirstShape,
+                      kFieldBounds[0],
+                      require_first_two))
+      .field(Fields::second,
+             contract(memory_kinds[1],
+                      DLDataType{kDLUInt, 8U, 1U},
+                      1U,
+                      kSecondShape,
+                      kFieldBounds[1],
+                      require_first_two))
+      .field(Fields::third,
+             contract(memory_kinds[2],
+                      DLDataType{kDLInt, 16U, 1U},
+                      2U,
+                      kThirdShape,
+                      kFieldBounds[2],
+                      false));
   return result;
 }
 
@@ -1173,7 +1192,10 @@ void configure_inline_output(Builder& builder) {
   const auto contract =
       [](const DLDataType dtype, const std::uint32_t rank, const std::uint64_t max_byte_span) {
         return holoscan::TensorOutputSpec{
-            .representation = {.memory_kind = Kind, .dtype = dtype, .rank = rank},
+            .representation = {.memory_kind = Kind,
+                               .dtype = dtype,
+                               .rank = rank,
+                               .strides = holoscan::TensorStridePolicy::kContiguousOnly},
             .bounds = holoscan::tensor_bounds(max_byte_span),
             .storage = holoscan::TensorOutputStorage::kRuntimePool,
             .transfer =
@@ -2368,12 +2390,13 @@ template <SourceMode Mode>
   const bool started = ProbeState::wait_for(ProbeState::source_starts, 1U);
   ProbeState::source_released.store(started, std::memory_order_release);
   ProbeState::notify();
-  const bool completed = started && ProbeState::wait_for(ProbeState::received, 1U) &&
-                         ProbeState::emitted.load(std::memory_order_acquire) == 1U;
+  const bool received = started && ProbeState::wait_for(ProbeState::received, 1U);
   session.request_stop();
   session.wait();
-  // Key assertion: all three Tensor fields and the non-Tensor header arrive exactly once.
-  const bool valid = completed && session.termination() == holoscan::RunTermination::kStopped &&
+  // Key assertion: all three Tensor fields and the non-Tensor header arrive exactly once. Read the
+  // source's count only after the session joins: the sink can receive before emit() returns.
+  const bool valid = received && ProbeState::emitted.load(std::memory_order_acquire) == 1U &&
+                     session.termination() == holoscan::RunTermination::kStopped &&
                      session.diagnostics().empty();
   if (!valid) {
     HOLOSCAN_LOG_ERROR("probe source_starts={} sink_starts={} emitted={} received={}",
@@ -3271,6 +3294,469 @@ wait_for_schema_bundle(holoscan::ChannelTensorSchemaSubscriber<Payload>& subscri
 }
 #endif
 
+// A publication-specific owner observes the export claim, independently of receive-slot metadata
+// caches and the downstream Tensor leases. Two imported fields remain exportable; the third is
+// ordinary host storage so the same native schema reservation includes direct and staged fields.
+struct IdleMultiExportObservation {
+  std::mutex mutex;
+  std::condition_variable ready;
+  std::array<std::weak_ptr<holoscan::DLManagedTensorContext>, 2U> contexts;
+  bool retired{};
+};
+
+class IdleMultiExportForwarder final : public holoscan::Operator<> {
+ public:
+  static inline IdleMultiExportObservation* observation{};
+
+  void setup(holoscan::OperatorSpec& spec) override {
+    auto& inbound = spec.input(input, "input").queue_depth(1U);
+    configure_inline_input<holoscan::MemoryKind::kHost>(inbound);
+    auto& outbound = spec.output(output, "output").max_emits_per_compute(1U);
+    const auto field =
+        [](DLDataType dtype, std::uint32_t rank, std::uint64_t bytes, bool require_exportable) {
+          return holoscan::TensorOutputSpec{
+              .representation = {.memory_kind = holoscan::MemoryKind::kHost,
+                                 .dtype = dtype,
+                                 .rank = rank},
+              .bounds = holoscan::tensor_bounds(bytes),
+              .storage = holoscan::TensorOutputStorage::kRuntimePool,
+              .transfer = holoscan::TensorTransferPolicy{
+                  .foreign_emit_policy =
+                      require_exportable ? holoscan::InterfaceTensorEmitPolicy::kRequireExportable
+                                         : holoscan::InterfaceTensorEmitPolicy::kCopyIfNeeded}};
+        };
+    outbound.tensor_field(Fields::first,
+                          field(DLDataType{kDLFloat, 32U, 1U}, 2U, kFieldBounds[0], true));
+    outbound.tensor_field(Fields::second,
+                          field(DLDataType{kDLUInt, 8U, 1U}, 1U, kFieldBounds[1], true));
+    outbound.tensor_field(Fields::third,
+                          field(DLDataType{kDLInt, 16U, 1U}, 2U, kFieldBounds[2], false));
+    spec.output(completed, "completed").max_emits_per_compute(1U);
+  }
+
+  [[nodiscard]] holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnEach{input});
+    return result;
+  }
+
+  void start() override {
+    foreign_third_ =
+        make_tensor(third_values_.data(), {1, 2}, DLDevice{kDLCPU, 0}, DLDataType{kDLInt, 16U, 1U});
+  }
+
+  [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
+      holoscan::ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample || !host_multi_tensor_value_matches(sample->data)) {
+      return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
+    }
+    std::array fields{&sample->data.first, &sample->data.second};
+    for (std::size_t index = 0; index < fields.size(); ++index) {
+      auto& tensor = **fields[index];
+      const auto& original = holoscan::detail::TensorAccess::context(tensor);
+      if (original == nullptr || original->memory_reference == nullptr ||
+          tensor.data() == nullptr) {
+        return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
+      }
+      auto context = std::make_shared<holoscan::DLManagedTensorContext>();
+      holoscan::copy_dl_tensor_with_owned_metadata(*context, original->tensor);
+      context->memory_reference = original->memory_reference;
+      auto forwarded = holoscan::detail::TensorAccess::from_context(
+          context, holoscan::detail::TensorAuthority::kReadOnly);
+      if (forwarded.data() != tensor.data() || context.get() == original.get() ||
+          context->memory_reference.get() != original->memory_reference.get()) {
+        return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
+      }
+      {
+        const std::lock_guard lock{observation->mutex};
+        observation->contexts[index] = context;
+      }
+      *fields[index] = std::make_shared<holoscan::Tensor>(std::move(forwarded));
+    }
+    sample->data.third = foreign_third_;
+    auto emitted = output.emit(std::move(*sample));
+    return emitted ? completed.emit(1U) : emitted;
+  }
+
+  holoscan::Input<Native> input;
+  holoscan::Output<Native> output;
+  holoscan::Output<std::uint32_t> completed;
+
+ private:
+  std::array<std::int16_t, 2U> third_values_{kThirdValues};
+  std::shared_ptr<holoscan::Tensor> foreign_third_;
+};
+
+class IdleMultiExportWitness final : public holoscan::Operator<> {
+ public:
+  static inline IdleMultiExportObservation* observation{};
+  void setup(holoscan::OperatorSpec& spec) override { spec.input(input, "input").queue_depth(1U); }
+  [[nodiscard]] holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnEach{input});
+    return result;
+  }
+  [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
+      holoscan::ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample) {
+      return holoscan::make_unexpected(std::move(sample).error());
+    }
+    auto& observed = *observation;
+    {
+      const std::lock_guard lock{observed.mutex};
+      observed.retired = true;
+    }
+    observed.ready.notify_all();
+    return {};
+  }
+  holoscan::Input<std::uint32_t> input;
+};
+
+[[nodiscard]] bool idle_host_bundle_matches(
+    const holoscan::ChannelResolvedTensorBundle<ExternalPayload>& bundle) {
+  const auto* root = bundle.root();
+  if (bundle.tensors.size() != 3U || bundle.payloads.size() != 3U || root == nullptr ||
+      root->label() == nullptr || root->header() == nullptr ||
+      root->header()->source() == nullptr || root->sequence() != 42U ||
+      root->label()->string_view() != "heterogeneous three-Tensor frame" ||
+      root->exposure() != 2.5F || root->header()->source()->string_view() != "stereo-camera" ||
+      root->header()->frame_id() != 17U ||
+      std::ranges::any_of(bundle.payloads, [](const auto& payload) {
+        return payload.payload_kind != holoscan::ChannelPayloadKind::kBufferHandle;
+      })) {
+    return false;
+  }
+  auto resolved = make_native_metadata();
+  resolved.first = std::make_shared<holoscan::Tensor>(bundle.tensors[0]);
+  resolved.second = std::make_shared<holoscan::Tensor>(bundle.tensors[1]);
+  resolved.third = std::make_shared<holoscan::Tensor>(bundle.tensors[2]);
+  return host_multi_tensor_value_matches(resolved);
+}
+
+[[nodiscard]] bool idle_multifield_plan_matches(const holoscan::ExecutionPlan& plan,
+                                                const std::string_view exported_name) {
+  const auto owner = std::ranges::find_if(plan.execution_partitions(), [](const auto& partition) {
+    return partition.authored_name == "serialized-forwarder";
+  });
+  if (!check(owner != plan.execution_partitions().end() &&
+                 owner->operator_paths == std::vector<std::string>{"forwarder", "witness"},
+             "idle multifield witness does not share the serialized forwarder owner")) {
+    return false;
+  }
+  const auto endpoint = plan.endpoint_catalog().endpoint(exported_name);
+  const auto* contract =
+      endpoint ? holoscan::detail::ChannelEndpointCatalogAccess::record(*endpoint) : nullptr;
+  if (!check(contract != nullptr && contract->tensor_fields.size() == 3U,
+             "mixed export needs three frozen field contracts")) {
+    return false;
+  }
+  for (const auto& field : contract->tensor_fields) {
+    const bool direct = field.tensor_index < 2U;
+    if (!check(field.tensor_index < kFieldIds.size() &&
+                   field.field_id == kFieldIds[field.tensor_index] &&
+                   field.tensor.memory_kind == holoscan::MemoryKind::kHost &&
+                   field.tensor.foreign_emit_policy ==
+                       (direct ? holoscan::InterfaceTensorEmitPolicy::kRequireExportable
+                               : holoscan::InterfaceTensorEmitPolicy::kCopyIfNeeded),
+               "mixed export field contract differs from the authored direct/staged policies")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// REQ: RUNTIME-100
+[[nodiscard]] bool run_idle_multifield_export() {
+  ProbeState::reset();
+  IdleMultiExportObservation observed;
+  IdleMultiExportForwarder::observation = &observed;
+  IdleMultiExportWitness::observation = &observed;
+  constexpr std::array host_fields{
+      holoscan::MemoryKind::kHost, holoscan::MemoryKind::kHost, holoscan::MemoryKind::kHost};
+  const auto imported_name = external_topic_name("idle-import");
+  const auto exported_name = external_topic_name("idle-export");
+  holoscan::Graph graph{"idle-multifield-export"};
+  const auto clock = graph.add_clock<holoscan::RealtimeClock>("clock");
+  graph.set_default_clock(clock);
+  auto imported = graph.import_topic<Native>(fmt::format("holomq://{}", imported_name),
+                                             external_topic_options(imported_name, true),
+                                             external_topic_contract(host_fields));
+  auto exported = graph.export_topic<Native>(fmt::format("holomq://{}", exported_name),
+                                             external_topic_options(exported_name, false),
+                                             external_topic_contract(host_fields, true));
+  auto forwarder = graph.op<IdleMultiExportForwarder>("forwarder");
+  auto witness = graph.op<IdleMultiExportWitness>("witness");
+  graph.add_flow(
+      imported.output(), forwarder->input, holoscan::ConnectionOptions{.queue_depth = 1U});
+  const holoscan::ConnectionOptions delivery{.queue_depth = 1U};
+  graph.add_flow(forwarder->output, exported.input(), delivery);
+  graph.add_flow(
+      forwarder->completed, witness->input, holoscan::ConnectionOptions{.queue_depth = 1U});
+  graph.partition("serialized-forwarder").add(forwarder).add(witness);
+  const auto compiled = holoscan::compile(graph);
+  if (!compiled.ok()) {
+    HOLOSCAN_LOG_ERROR("{}", compiled.json());
+    return false;
+  }
+  if (!idle_multifield_plan_matches(compiled, exported_name)) {
+    return false;
+  }
+  const auto plan =
+      holoscan::detail::RuntimeTestPlanAccess::disable_direct_continuation_elision_for_test(
+          compiled);
+  auto client = holoscan::ChannelRuntime::create();
+  if (!client) {
+    return false;
+  }
+  auto publisher = client->create_tensor_schema_publisher<ExternalPayload>(plan.endpoint_catalog(),
+                                                                           imported_name);
+  if (!publisher) {
+    return false;
+  }
+  auto session = holoscan::run_async(plan);
+  auto subscriber = client->create_tensor_schema_subscriber<ExternalPayload>(
+      plan.endpoint_catalog(), exported_name);
+  if (!subscriber || !wait_for_schema_subscriber(*publisher) ||
+      !wait_for_schema_publisher(*subscriber)) {
+    return false;
+  }
+  HostTensorFixtureStorage storage;
+  storage.initialize();
+  const auto value = make_native(storage);
+  auto metadata = external_topic_metadata(value);
+  const std::array tensors{*storage.first, *storage.second, *storage.third};
+  if (!metadata || !publisher->emit(*metadata, tensors)) {
+    return false;
+  }
+  std::array<std::weak_ptr<holoscan::DLManagedTensorContext>, 2U> owners;
+  {
+    std::unique_lock lock{observed.mutex};
+    if (!observed.ready.wait_for(lock, 5s, [&] { return observed.retired; })) {
+      return false;
+    }
+    owners = observed.contexts;
+  }
+  if (!check(session.is_running() && subscriber->has_publishers() &&
+                 std::ranges::none_of(owners, [](const auto& owner) { return owner.expired(); }),
+             "queued multifield envelope lost its no-copy publication owners")) {
+    return false;
+  }
+  // The witness follows full forwarder retirement. Only now return the queued envelope; retain
+  // the independently resolved Tensor leases while observing passive export-claim retirement.
+  auto received = wait_for_schema_bundle(*subscriber);
+  if (!received || received->tensors.size() != 3U) {
+    return false;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  const auto owners_reclaimed = [&] {
+    return std::ranges::all_of(owners, [](const auto& owner) { return owner.expired(); });
+  };
+  while (!owners_reclaimed() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  const bool reclaimed = owners_reclaimed();
+  const bool data_valid = idle_host_bundle_matches(*received);
+  const bool live = session.is_running() && subscriber->has_publishers();
+  session.request_stop();
+  session.wait();
+  bool valid = check(reclaimed, "idle mixed-field publication owners remain retained");
+  valid &= check(data_valid, "idle mixed-field downstream Tensor leases lost data");
+  valid &= check(live, "idle mixed-field session or subscriber stopped");
+  valid &= check(session.diagnostics().empty(), "idle mixed-field session reported diagnostics");
+  return valid;
+}
+
+struct IdleOutputOwnedObservation : IdleMultiExportObservation {
+  std::shared_ptr<holoscan::detail::RuntimeTensorOutputTestControl> control;
+  bool emit_requested{};
+  bool probe_requested{};
+  bool retained_after_probe{};
+  bool free_after_probe{};
+  std::size_t probes{};
+  std::array<holoscan::detail::RuntimeTensorOutputTestControl::PoolSnapshot, 3U> last_probe;
+};
+
+class IdleOutputOwnedSource final : public holoscan::Operator<> {
+ public:
+  static inline IdleOutputOwnedObservation* observation{};
+  void setup(holoscan::OperatorSpec& spec) override {
+    auto& declaration = spec.output(output, "output").max_emits_per_compute(1U);
+    configure_inline_output<holoscan::MemoryKind::kHost>(declaration);
+    spec.output(completed, "completed").max_emits_per_compute(1U);
+  }
+  [[nodiscard]] holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnClock{.period = 1ms});
+    return result;
+  }
+  [[nodiscard]] holoscan::expected<void, holoscan::Error> compute(
+      holoscan::ExecutionContext& context) override {
+    bool emit_requested{};
+    bool probe_requested{};
+    {
+      const std::lock_guard lock{observation->mutex};
+      emit_requested = observation->emit_requested;
+      probe_requested = observation->probe_requested;
+    }
+    if (!sent_ && emit_requested) {
+      auto result = emit_inline_bundle<holoscan::MemoryKind::kHost>(
+          output, make_native_metadata(), context.cuda_stream(), false);
+      if (!result) {
+        return result;
+      }
+      sent_ = true;
+      return completed.emit(1U);
+    }
+    if (sent_ && probe_requested) {
+      {
+        // Allocation reconciles pool-local deferred releases; it never loans from the export
+        // publisher. Drop this unwritten bundle before observing the refreshed pool snapshots.
+        auto probe = output.allocate_tensors(make_shape_requests());
+        if (!probe) {
+          return holoscan::make_unexpected(std::move(probe).error());
+        }
+      }
+      bool retained = true;
+      bool free = true;
+      decltype(observation->last_probe) snapshots;
+      for (std::size_t index = 0; index < 3U; ++index) {
+        const auto snapshot = observation->control->snapshot(index);
+        snapshots[index] = snapshot;
+        retained &= snapshot.active_slot_count == 1U &&
+                    snapshot.metrics.physical_free_slot_depth + 1U == snapshot.physical_slot_count;
+        free &= snapshot.active_slot_count == 0U && snapshot.active_claim_mask == 0U &&
+                snapshot.metrics.physical_free_slot_depth == snapshot.physical_slot_count &&
+                snapshot.invariant_failure_count == 0U;
+      }
+      {
+        const std::lock_guard lock{observation->mutex};
+        observation->retained_after_probe = retained;
+        observation->free_after_probe = free;
+        observation->last_probe = snapshots;
+        ++observation->probes;
+      }
+      observation->ready.notify_all();
+    }
+    return {};
+  }
+  holoscan::Output<Native> output;
+  holoscan::Output<std::uint32_t> completed;
+
+ private:
+  bool sent_{};
+};
+
+// REQ: RUNTIME-100
+[[nodiscard]] bool run_idle_output_owned_export() {
+  IdleOutputOwnedObservation observed;
+  observed.control = std::make_shared<holoscan::detail::RuntimeTensorOutputTestControl>();
+  IdleOutputOwnedSource::observation = &observed;
+  IdleMultiExportWitness::observation = &observed;
+  constexpr std::array host_fields{
+      holoscan::MemoryKind::kHost, holoscan::MemoryKind::kHost, holoscan::MemoryKind::kHost};
+  const auto name = external_topic_name("idle-output-owned");
+  holoscan::Graph graph{"idle-output-owned-export"};
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  auto source = graph.op<IdleOutputOwnedSource>("source");
+  auto witness = graph.op<IdleMultiExportWitness>("witness");
+  auto exported = graph.export_topic<Native>(fmt::format("holomq://{}", name),
+                                             external_topic_options(name, false),
+                                             external_topic_contract(host_fields));
+  graph.add_flow(source->output, exported.input(), holoscan::ConnectionOptions{.queue_depth = 1U});
+  graph.add_flow(source->completed, witness->input, holoscan::ConnectionOptions{.queue_depth = 1U});
+  graph.partition("serialized-source").add(source).add(witness);
+  const auto compiled = holoscan::compile(graph);
+  if (!compiled.ok()) {
+    HOLOSCAN_LOG_ERROR("{}", compiled.json());
+    return false;
+  }
+  const auto owner = std::ranges::find_if(
+      compiled.execution_partitions(),
+      [](const auto& partition) { return partition.authored_name == "serialized-source"; });
+  if (!check(owner != compiled.execution_partitions().end() &&
+                 owner->operator_paths == std::vector<std::string>{"source", "witness"},
+             "output-owned witness does not share the serialized source owner")) {
+    return false;
+  }
+  const auto allocations = compiled.tensor_field_allocations();
+  if (!check(allocations.size() == 3U &&
+                 std::ranges::all_of(allocations,
+                                     [](const auto& allocation) {
+                                       return allocation.memory_kind ==
+                                                  holoscan::MemoryKind::kHost &&
+                                              allocation.slot_count >= 2U;
+                                     }),
+             "output-owned export needs three finite host field pools")) {
+    return false;
+  }
+  auto plan = holoscan::detail::RuntimeTestPlanAccess::disable_direct_continuation_elision_for_test(
+      compiled);
+  plan = holoscan::detail::RuntimeTestPlanAccess::with_tensor_output_test_control(plan,
+                                                                                  observed.control);
+  auto client = holoscan::ChannelRuntime::create();
+  if (!client) {
+    return false;
+  }
+  auto session = holoscan::run_async(plan);
+  auto subscriber =
+      client->create_tensor_schema_subscriber<ExternalPayload>(plan.endpoint_catalog(), name);
+  if (!subscriber || !wait_for_schema_publisher(*subscriber)) {
+    return false;
+  }
+  {
+    const std::lock_guard lock{observed.mutex};
+    observed.emit_requested = true;
+  }
+  {
+    std::unique_lock lock{observed.mutex};
+    if (!observed.ready.wait_for(lock, 5s, [&] { return observed.retired; })) {
+      return false;
+    }
+    observed.probe_requested = true;
+    if (!observed.ready.wait_for(lock, 2s, [&] { return observed.retained_after_probe; })) {
+      return false;
+    }
+  }
+  if (!session.is_running() || !subscriber->has_publishers()) {
+    return false;
+  }
+  {
+    auto received = wait_for_schema_bundle(*subscriber);
+    if (!received || received->tensors.size() != 3U) {
+      return false;
+    }
+    if (!idle_host_bundle_matches(*received)) {
+      return false;
+    }
+  }
+  bool reclaimed{};
+  {
+    std::unique_lock lock{observed.mutex};
+    reclaimed = observed.ready.wait_for(lock, 2s, [&] { return observed.free_after_probe; });
+    observed.probe_requested = false;
+  }
+  const bool live = session.is_running() && subscriber->has_publishers();
+  session.request_stop();
+  session.wait();
+  if (!reclaimed) {
+    HOLOSCAN_LOG_ERROR("output-owned export retained slots after {} allocation-only probes",
+                       observed.probes);
+    for (std::size_t index = 0U; index < 3U; ++index) {
+      const auto& snapshot = observed.last_probe[index];
+      HOLOSCAN_LOG_ERROR("field {}: active={} claims={} free={} capacity={}",
+                         index,
+                         snapshot.active_slot_count,
+                         snapshot.active_claim_mask,
+                         snapshot.metrics.physical_free_slot_depth,
+                         snapshot.physical_slot_count);
+    }
+  }
+  return check(reclaimed && live && session.diagnostics().empty(),
+               "idle output-owned pools did not retire the final publication without another emit");
+}
+
 [[nodiscard]] std::optional<std::uint32_t> parse_uint(const std::string_view value) {
   const std::string owned{value};
   char* end = nullptr;
@@ -3298,6 +3784,12 @@ int main(const int argc, char** argv) {
   const auto scenario_result = [](const bool success) {
     return cuda_scenario_skipped ? 77 : (success ? 0 : 1);
   };
+  if (scenario == "idle-mixed-field-export" && argc == 2) {
+    return scenario_result(run_idle_multifield_export());
+  }
+  if (scenario == "idle-output-owned-export" && argc == 2) {
+    return scenario_result(run_idle_output_owned_export());
+  }
   if (scenario == "contracts" && argc == 2) {
     return scenario_result(run_contract_validation(kDefaultQueueDepth));
   }

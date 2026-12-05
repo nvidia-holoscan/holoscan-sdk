@@ -16,6 +16,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -468,6 +469,117 @@ TEST(LinuxThreadController, AppliesDeadline) {
   EXPECT_TRUE(restored) << runtime_error_message(restored.error());
 #endif
 }
+
+#ifdef __linux__
+// Restore the original state on fatal assertions; retain the existing raw-OS fallback for cleanup.
+// Representative test: RestoresCapturedRealtimePolicyAffinityAndFlags.
+class CapturedThreadCleanup {
+ public:
+  explicit CapturedThreadCleanup(LinuxThreadSnapshot original) : original_(std::move(original)) {}
+  ~CapturedThreadCleanup() {
+    const auto restored = LinuxThreadController::restore(original_);
+    if (!restored) {
+      SchedulingRestore fallback;
+      (void)fallback.restore();
+      (void)LinuxThreadController::apply(ThreadPlacement{.affinity = original_.affinity});
+    }
+  }
+  CapturedThreadCleanup(const CapturedThreadCleanup&) = delete;
+  CapturedThreadCleanup& operator=(const CapturedThreadCleanup&) = delete;
+
+ private:
+  LinuxThreadSnapshot original_;
+};
+
+#endif
+
+class RealtimeSnapshotRestore : public testing::TestWithParam<SchedulingPolicy> {};
+
+// REQ: THREAD-LINUX-013
+TEST_P(RealtimeSnapshotRestore, RestoresCapturedRealtimePolicyAffinityAndFlags) {
+#ifndef __linux__
+  GTEST_SKIP() << "Linux scheduling restoration requires Linux";
+#else
+  // Key setup: capture and restore policy/affinity only on an owned worker, with RAII cleanup.
+  //   RT snapshot --> ordinary policy --> different affinity --> SDK restore(snapshot)
+  const auto policy = GetParam();
+  std::thread([policy] {
+    if ((policy == SchedulingPolicy::kDeadline &&
+         std::getenv("HOLOSCAN_RUN_DEADLINE_THREAD_TESTS") == nullptr) ||
+        (policy != SchedulingPolicy::kDeadline && !realtime_thread_tests_enabled())) {
+      GTEST_SKIP() << "Enable the corresponding real-time scheduling opt-in";
+    }
+    auto original = LinuxThreadController::snapshot();
+    ASSERT_TRUE(original);
+    if (original->policy != SchedulingPolicy::kOther || original->affinity.cores.size() < 2U)
+      GTEST_SKIP() << "An ordinary thread with multiple permitted CPUs is required";
+    ThreadPlacement target;
+    if (policy == SchedulingPolicy::kDeadline) {
+      target.scheduling = ThreadScheduling{
+          .policy = policy,
+          .deadline = DeadlineScheduling{
+              .runtime_ns = 1'000'000, .deadline_ns = 10'000'000, .period_ns = 10'000'000}};
+    } else {
+      target.affinity = CPUAffinity{original->affinity.cores.front()};
+      target.scheduling = ThreadScheduling{
+          .policy = policy,
+          .priority =
+              sched_get_priority_min(policy == SchedulingPolicy::kFIFO ? SCHED_FIFO : SCHED_RR)};
+    }
+    auto probe = LinuxThreadController::probe(target);
+    ASSERT_TRUE(probe);
+    // RLIMIT_RTPRIO can admit FIFO/Round Robin but cannot clear reset-on-fork on restoration.
+    if (!probe->has_cap_sys_nice || !probe->can_apply_realtime)
+      GTEST_SKIP() << "Complete policy/flag restoration requires CAP_SYS_NICE";
+    CapturedThreadCleanup cleanup{*original};
+    auto applied = LinuxThreadController::apply(target);
+    if (!applied && policy == SchedulingPolicy::kDeadline)
+      GTEST_SKIP() << runtime_error_message(applied.error());
+    ASSERT_TRUE(applied) << runtime_error_message(applied.error());
+    auto captured = LinuxThreadController::snapshot();
+    ASSERT_TRUE(captured);
+    ASSERT_EQ(captured->policy, policy);
+    ASSERT_TRUE(captured->reset_on_fork);
+    ASSERT_TRUE(LinuxThreadController::restore(*original));
+    if (policy == SchedulingPolicy::kDeadline) {
+      // Narrow the worker's mask so restore must expand affinity before Deadline policy admission.
+      ASSERT_TRUE(LinuxThreadController::apply(
+          ThreadPlacement{.affinity = CPUAffinity{original->affinity.cores.front()}}));
+    }
+    auto restored = LinuxThreadController::restore(*captured);
+    ASSERT_TRUE(restored) << runtime_error_message(restored.error());
+    auto actual = LinuxThreadController::snapshot();
+    ASSERT_TRUE(actual);
+    EXPECT_EQ(actual->policy, captured->policy);
+    EXPECT_EQ(actual->affinity.cores, captured->affinity.cores);
+    EXPECT_EQ(actual->reset_on_fork, captured->reset_on_fork);
+    EXPECT_EQ(actual->priority, captured->priority);
+    EXPECT_EQ(actual->deadline.has_value(), captured->deadline.has_value());
+    if (actual->deadline && captured->deadline) {
+      EXPECT_EQ(actual->deadline->runtime_ns, captured->deadline->runtime_ns);
+      EXPECT_EQ(actual->deadline->deadline_ns, captured->deadline->deadline_ns);
+      EXPECT_EQ(actual->deadline->period_ns, captured->deadline->period_ns);
+    }
+    // Key assertion: explicit SDK restoration returns the worker to its complete initial state.
+    ASSERT_TRUE(LinuxThreadController::restore(*original));
+    auto final = LinuxThreadController::snapshot();
+    ASSERT_TRUE(final);
+    EXPECT_EQ(final->policy, original->policy);
+    EXPECT_EQ(final->affinity.cores, original->affinity.cores);
+    EXPECT_EQ(final->reset_on_fork, original->reset_on_fork);
+  }).join();
+#endif
+}
+
+INSTANTIATE_TEST_SUITE_P(Policies, RealtimeSnapshotRestore,
+                         testing::Values(SchedulingPolicy::kFIFO, SchedulingPolicy::kRoundRobin,
+                                         SchedulingPolicy::kDeadline),
+                         [](const testing::TestParamInfo<SchedulingPolicy>& info) {
+                           if (info.param == SchedulingPolicy::kFIFO)
+                             return "Fifo";
+                           return info.param == SchedulingPolicy::kRoundRobin ? "RoundRobin"
+                                                                              : "Deadline";
+                         });
 
 }  // namespace
 }  // namespace holoscan::detail

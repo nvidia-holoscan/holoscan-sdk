@@ -1,0 +1,14 @@
+Holoscan SDK
+Copyright (c) 2021-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This product includes software developed at NVIDIA CORPORATION (https://www.nvidia.com/).
+
+Holoscan uses the following open source software:
+
+CV-CUDA (https://github.com/CVCUDA/CV-CUDA)
+Copyright (c) 2023-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0 (https://github.com/CVCUDA/CV-CUDA/blob/v0.19.0/LICENSE.md)
+
+nanobind (https://github.com/wjakob/nanobind)
+Copyright (c) 2022 Wenzel Jakob <wenzel.jakob@epfl.ch>, All rights reserved.
+Licensed under BSD-3-Clause (https://github.com/wjakob/nanobind/blob/v3.0.1/LICENSE)

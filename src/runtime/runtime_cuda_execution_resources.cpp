@@ -1197,7 +1197,8 @@ expected<void, Error> RuntimeCudaExecutionResources::Impl::quiesce(
     }
   }
   // The required Green Context default stream cannot carry HSDK work: HSDK never exposes that
-  // stream or makes the converted CUcontext current. Every stream to which HSDK can submit is
+  // stream. Graph construction can temporarily select the converted CUcontext, but every
+  // submission still uses an explicit owned stream. Every stream to which HSDK can submit is
   // therefore owned in this inventory and synchronized explicitly before native teardown.
   if (test_control != nullptr) {
     test_control->observe_lifecycle(RuntimeTensorOutputTestControl::LifecyclePoint::kCudaQuiesce);
@@ -1548,6 +1549,45 @@ expected<void, Error> RuntimeCudaExecutionResources::shutdown(
 expected<void, Error> RuntimeCudaExecutionResources::quiesce(
     RuntimeCudaExecutionDiagnostic* diagnostic) {
   return impl_ != nullptr ? impl_->quiesce(diagnostic) : expected<void, Error>{};
+}
+
+expected<void, Error> RuntimeCudaExecutionResources::synchronize_submitted(
+    RuntimeCudaExecutionDiagnostic* output, std::span<const cudaStream_t> excluded_streams) {
+  if (!impl_)
+    return {};
+  impl_->diagnostic_output = output;
+  struct ResetOutput {
+    Impl& impl;
+    ~ResetOutput() { impl.diagnostic_output = nullptr; }
+  };
+  const ResetOutput reset{*impl_};
+  // Fresh synchronization only: do not consult or update terminal quiescence caches, claims,
+  // StreamLifetime admission, or pins. Provider release owns any independent backing obligation.
+  for (auto& stream : impl_->streams) {
+    if (std::ranges::find(excluded_streams, stream.native_handle()) != excluded_streams.end()) {
+      continue;
+    }
+    record_diagnostic(*impl_,
+                      "resource_stream_sync",
+                      nullptr,
+                      nullptr,
+                      stream.plan,
+                      -1,
+                      LifecycleStage::kRelease);
+    std::int32_t native_result = -1;
+    auto synchronized = stream.synchronize(&native_result);
+    if (!synchronized) {
+      record_diagnostic(*impl_,
+                        "resource_stream_sync",
+                        nullptr,
+                        nullptr,
+                        stream.plan,
+                        native_result,
+                        LifecycleStage::kRelease);
+      return synchronized;
+    }
+  }
+  return {};
 }
 
 void RuntimeCudaExecutionResources::quarantine_after_external_failure() noexcept {

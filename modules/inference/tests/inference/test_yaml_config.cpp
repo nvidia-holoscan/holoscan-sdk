@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include <holoscan/cuda_execution/cuda_green_context_pool.hpp>
 #include <holoscan/operators/inference/inference.hpp>
 
 #include "support/host_unique_test_name.hpp"
@@ -398,6 +399,28 @@ cuda_green_context_pool:
 
   const auto params = InferenceOpParams::from_yaml(path.string());
   ASSERT_NE(params.cuda_green_context_pool, nullptr);
+}
+
+TEST_F(YamlConfigTest, YamlConfig_IsolatedExamples_DeclareBothPartitionSizes) {
+  for (const auto* name :
+       {"06_multi_model_concurrent_isolated.yaml", "08_dynamic_shape_concurrent_isolated.yaml"}) {
+    SCOPED_TRACE(name);
+    const auto path = std::filesystem::path(HOLOSCAN_INFERENCE_EXAMPLE_CONFIG_DIR) / name;
+    const auto params = InferenceOpParams::from_yaml(path.string());
+    ASSERT_EQ(params.model_path_map.size(), 2U);
+    EXPECT_EQ(params.model_path_map.count("model_a"), 1U);
+    EXPECT_EQ(params.model_path_map.count("model_b"), 1U);
+    EXPECT_TRUE(params.parallel_inference);
+    EXPECT_TRUE(params.enable_cuda_graphs);
+    ASSERT_NE(params.cuda_green_context_pool, nullptr);
+    // Inspect the parsed request without initializing the pool or querying a GPU.
+    const auto& config = params.cuda_green_context_pool->config();
+    EXPECT_EQ(config.num_partitions, 2U);
+    ASSERT_EQ(config.sms_per_partition.size(), 2U);
+    for (const auto count : config.sms_per_partition) {
+      EXPECT_GT(count, 0);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

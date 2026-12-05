@@ -102,7 +102,7 @@ Counts vary slightly run to run with scheduling; the semantic shape does not:
 
 ### Why the anchor, not the scheduler, sets the rate
 
-With the default `OnAnyInput{}` (E04), *either* port's arrival activates the
+With the multi-input default `OnAnyInput{}` (E04), *either* port's arrival activates the
 operator, so the effective rate is the sum of both streams. Control-loop-style
 operators usually want one designated input to dictate cadence.
 `c.trigger(holoscan::OnEach{anchor})` states that intent declaratively: one

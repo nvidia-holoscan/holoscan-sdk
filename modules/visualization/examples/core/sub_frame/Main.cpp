@@ -850,7 +850,7 @@ int run(int argc, char** argv) {
       {.render_targets = {{.format = swapchain_format, .shared_present = shared_mode}}}));
   // The band pass — the 4.x DONT_CLEAR_COLOR|DONT_CLEAR_DEPTH analogue: LoadOp::kLoad
   // keeps the presentable image's existing contents, so each pass adds one band and the
-  // bands accumulate. (Depth has no equivalent knob in 5.0; this example needs none.)
+  // bands accumulate. (Depth has no equivalent knob; this example needs none.)
   auto band_pass = UNWRAP(device.create_render_pass({.render_targets = {{
                                                          .load = holoviz::LoadOp::kLoad,
                                                          .format = swapchain_format,

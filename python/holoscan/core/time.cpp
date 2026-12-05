@@ -32,12 +32,11 @@ namespace {
 }
 
 std::int64_t checked_duration(std::int64_t value, std::int64_t scale) {
-  const __int128 product = static_cast<__int128>(value) * static_cast<__int128>(scale);
-  if (product < std::numeric_limits<std::int64_t>::min() ||
-      product > std::numeric_limits<std::int64_t>::max()) {
+  if (value < std::numeric_limits<std::int64_t>::min() / scale ||
+      value > std::numeric_limits<std::int64_t>::max() / scale) {
     throw_duration_error("PARAM_VALIDATION_FAILED category=out_of_range");
   }
-  return static_cast<std::int64_t>(product);
+  return value * scale;
 }
 
 }  // namespace
@@ -55,14 +54,21 @@ std::int64_t python_duration_nanoseconds(nb::handle value, std::string_view fiel
   const std::int64_t days = nb::cast<std::int64_t>(value.attr("days"));
   const std::int64_t seconds = nb::cast<std::int64_t>(value.attr("seconds"));
   const std::int64_t microseconds = nb::cast<std::int64_t>(value.attr("microseconds"));
-  const __int128 total = static_cast<__int128>(days) * 86'400'000'000'000LL +
-                         static_cast<__int128>(seconds) * 1'000'000'000LL +
-                         static_cast<__int128>(microseconds) * 1'000LL;
-  if (total < std::numeric_limits<std::int64_t>::min() ||
-      total > std::numeric_limits<std::int64_t>::max()) {
+  // A negative normalized day can overflow before its positive subday is added.
+  // Python integers preserve the exact sum without a compiler-specific wide integer.
+  const nb::object total = nb::int_(days) * nb::int_(86'400'000'000'000LL) +
+                           nb::int_(seconds) * nb::int_(1'000'000'000LL) +
+                           nb::int_(microseconds) * nb::int_(1'000LL);
+  int overflow = 0;
+  const long long result = PyLong_AsLongLongAndOverflow(total.ptr(), &overflow);
+  if (PyErr_Occurred() != nullptr) {
+    throw nb::python_error();
+  }
+  if (overflow != 0 || result < std::numeric_limits<std::int64_t>::min() ||
+      result > std::numeric_limits<std::int64_t>::max()) {
     throw_duration_error(range_error_token, field);
   }
-  return static_cast<std::int64_t>(total);
+  return static_cast<std::int64_t>(result);
 }
 
 void init_time(nb::module_& module) {

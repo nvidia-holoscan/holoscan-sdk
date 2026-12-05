@@ -67,7 +67,7 @@ foreach(_kind IN ITEMS scalar descriptor)
 endforeach()
 unset(_kind)
 holoscan_configure_test_clang_tidy(prepared_schema_test)
-target_include_directories(prepared_schema_test PRIVATE ${holoscan_SOURCE_DIR}/tests)
+target_include_directories(prepared_schema_test PRIVATE ${holoscan_SOURCE_DIR}/tests ${holoscan_SOURCE_DIR}/src)
 target_link_libraries(prepared_schema_test PRIVATE
     prepared_descriptor_schema_generated prepared_ordinary_schema_generated
     holoscan::schema holoscan::sensor_io GTest::gtest_main
@@ -171,6 +171,7 @@ add_executable(operator_test
     test_rate.cpp
     test_rate_math_internal.cpp
     test_readiness_source.cpp
+    test_condition_flag.cpp
     test_sample.cpp
     test_schema_identity.cpp
     test_tensor_contract.cpp
@@ -260,6 +261,20 @@ gtest_discover_tests(lifecycle_test
 )
 
 add_executable(graph_test
+    ../common/allocation_counter.cpp
+    test_callback_readiness.cpp
+    test_condition.cpp
+    test_condition_flag_binding.cpp
+    test_run_bindings.cpp
+    test_native_readiness_wait.cpp
+    test_readiness_process_groups.cpp
+    test_run_resources.cpp
+    test_resource_lifecycle.cpp
+    test_resource_factory.cpp
+    test_resource_factory_restart.cpp
+    test_capture_acceptance.cpp
+    test_source_selector.cpp
+    test_binding_diagnostics.cpp
     test_graph_partition_instances.cpp
     test_graph.cpp
     test_graph_tensor_schema.cpp
@@ -270,6 +285,7 @@ target_include_directories(graph_test PRIVATE ${holoscan_SOURCE_DIR}/src)
 
 target_link_libraries(graph_test
     PRIVATE
+        holoscan::essential
         holoscan::core
         holoscan::schema
         holoscan::sensor_io
@@ -334,6 +350,7 @@ add_executable(temporal_contract_test
     ../common/allocation_counter.cpp
     test_predicate_evaluator.cpp
     test_temporal_contract.cpp
+    test_continuation_contract.cpp
     test_temporal_contract_lowering.cpp
     test_temporal_input_cache.cpp
     test_temporal_preselection.cpp
@@ -415,7 +432,7 @@ target_compile_options(parameter_dso_test_plugin
     PRIVATE
         $<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>
 )
-target_link_libraries(parameter_dso_test_plugin PRIVATE holoscan::core)
+target_link_libraries(parameter_dso_test_plugin PRIVATE holoscan::core holoscan::sensor_io)
 
 add_executable(parameter_dso_test test_parameter_dso.cpp)
 holoscan_configure_test_clang_tidy(parameter_dso_test)
@@ -425,6 +442,7 @@ target_link_libraries(parameter_dso_test
         holoscan::core
         holoscan::params
         parameter_dso_test_plugin
+        holoscan::sensor_io
         GTest::gtest_main
 )
 target_compile_definitions(parameter_dso_test PRIVATE HOLOSCAN_PARAMETER_DSO_PARAMS_TESTS=1)
@@ -466,6 +484,17 @@ function(holoscan_add_expected_compile_fail_test test_name source_name diagnosti
     holoscan_add_compile_fail_test("EXPECTED_COMPILE_FAIL.${test_name}"
         "${target_name}" "${diagnostic_fragment}")
 endfunction()
+
+holoscan_add_expected_compile_fail_test(
+    callback_installer_deleted_move
+    callback_installer_deleted_move.cpp
+    "callback installer must be copy constructible"
+)
+holoscan_add_expected_compile_fail_test(
+    callback_installer_wrong_return
+    callback_installer_wrong_return.cpp
+    "callback installer must be copy constructible"
+)
 
 holoscan_add_expected_compile_fail_test(
     non_expected
@@ -852,6 +881,11 @@ holoscan_add_expected_compile_fail_test(
     "experimental raw POD field member does not match its declared offsetof value"
 )
 holoscan_add_expected_compile_fail_test(
+    pod_nonliteral_member_offset_mismatch
+    pod_nonliteral_member_offset_mismatch.cpp
+    "experimental raw POD field member does not match its declared offsetof value"
+)
+holoscan_add_expected_compile_fail_test(
     pod_duplicate_field_name
     pod_duplicate_field_name.cpp
     "experimental raw POD field names must be unique"
@@ -905,7 +939,13 @@ gtest_discover_tests(tensor_test
     WORKING_DIRECTORY ${holoscan_BINARY_DIR}
 )
 
-add_executable(schema_test test_schema.cpp)
+add_executable(schema_test
+    test_schema.cpp
+    test_schema_tensor_boundaries.cpp
+    test_schema_tensor_scopes.cpp
+    test_schema_codec_failures.cpp
+    test_schema_scope_admission.cpp
+)
 holoscan_configure_test_clang_tidy(schema_test)
 add_dependencies(schema_test holoscan_flatbuffer_schemas_generated)
 
@@ -961,7 +1001,7 @@ if(HOLOSCAN_BUILD_TESTING_LIBRARY)
       test_operator_test_restart.cpp
       test_operator_test_helper_restart.cpp
       test_operator_test_clock.cpp
-      $<TARGET_OBJECTS:holoscan_testing_private_objects>)
+      $<TARGET_OBJECTS:operator_test_harness_consumer_objects>)
     target_include_directories(operator_test_harness_test PRIVATE ${holoscan_SOURCE_DIR}/src)
     holoscan_configure_test_clang_tidy(operator_test_harness_test)
     target_link_libraries(operator_test_harness_test PRIVATE holoscan::testing holoscan::schema GTest::gtest_main)
@@ -970,4 +1010,32 @@ if(HOLOSCAN_BUILD_TESTING_LIBRARY)
         TEST_PREFIX OPERATOR_TESTING.
         WORKING_DIRECTORY ${holoscan_BINARY_DIR}
     )
+endif()
+
+add_executable(rdma_readiness_test test_rdma_readiness_portable.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(rdma_readiness_test PRIVATE test_rdma_readiness.cpp)
+    # The mixed-owner regression posts through a real Essential callback registration.
+    target_link_libraries(rdma_readiness_test PRIVATE holoscan::essential)
+endif()
+target_compile_definitions(rdma_readiness_test PRIVATE
+    HOLOSCAN_TEST_RDMA_WITH_IBVERBS=$<BOOL:${HOLOSCAN_RDMA_WITH_IBVERBS}>)
+holoscan_configure_test_clang_tidy(rdma_readiness_test)
+target_include_directories(rdma_readiness_test PRIVATE ${holoscan_SOURCE_DIR}/src)
+target_link_libraries(rdma_readiness_test PRIVATE holoscan::rdma_readiness GTest::gtest_main)
+gtest_discover_tests(rdma_readiness_test DISCOVERY_MODE PRE_TEST TEST_PREFIX RDMA_NATIVE.
+    WORKING_DIRECTORY ${holoscan_BINARY_DIR})
+
+if(HOLOSCAN_RDMA_WITH_IBVERBS)
+    add_executable(rdma_backend_loader_test test_rdma_backend_loader.cpp
+        ${holoscan_SOURCE_DIR}/src/essential/rdma_backend_verbs.cpp)
+    target_include_directories(rdma_backend_loader_test PRIVATE ${holoscan_SOURCE_DIR}/src
+        ${HOLOSCAN_IBVERBS_INCLUDE_DIR})
+    target_link_libraries(rdma_backend_loader_test PRIVATE holoscan::core GTest::gtest_main ${CMAKE_DL_LIBS})
+    target_link_options(rdma_backend_loader_test PRIVATE
+        -Wl,--wrap=dlopen -Wl,--wrap=dlsym -Wl,--wrap=dlerror -Wl,--wrap=dlclose
+        -Wl,--wrap=_Znwm)
+    holoscan_configure_test_clang_tidy(rdma_backend_loader_test)
+    gtest_discover_tests(rdma_backend_loader_test DISCOVERY_MODE PRE_TEST TEST_PREFIX RDMA_LOADER.
+        WORKING_DIRECTORY ${holoscan_BINARY_DIR})
 endif()

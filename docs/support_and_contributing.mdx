@@ -1,0 +1,54 @@
+Use the Holoscan community channels to ask questions, report SDK problems,
+and propose improvements. For the contribution process, including pull
+requests, required checks, and Developer Certificate of Origin (DCO)
+sign-off, see the
+[Contributing Guide](https://github.com/nvidia-holoscan/holoscan-sdk/blob/main/CONTRIBUTING.md)
+on GitHub.
+
+## Choose a channel
+
+| What you need | Where to go |
+| --- | --- |
+| Help using the SDK, troubleshooting, or discussing an approach | [Holoscan NVIDIA Developer Forum](https://forums.developer.nvidia.com/c/robotics-edge-computing/holoscan/757) |
+| Report a reproducible SDK bug or propose a feature | [Holoscan SDK GitHub Issues](https://github.com/nvidia-holoscan/holoscan-sdk/issues) |
+| Contribute an SDK fix or documentation improvement | [Contributing Guide](https://github.com/nvidia-holoscan/holoscan-sdk/blob/main/CONTRIBUTING.md) |
+| Report a potential security vulnerability | Follow the private reporting channels in the [Security Policy](https://github.com/nvidia-holoscan/holoscan-sdk/blob/main/SECURITY.md) |
+
+Search existing forum topics and GitHub issues before opening a new report.
+If a forum discussion leads to an SDK issue, link the discussion so the
+reproduction steps and investigation stay connected.
+
+## Ask a question or report a problem
+
+Include enough information for another developer to reproduce the behavior:
+
+- The SDK version or source commit and how you installed it: Python wheels,
+  Debian packages, an NGC container, or a source build. Include the module
+  version if the problem involves a separately installed module.
+- The hardware, architecture, operating system, GPU driver, and CUDA
+  version. On Jetson, include the JetPack and Jetson Linux versions.
+- A minimal example, the exact command you ran, and any configuration it
+  needs.
+- The expected behavior, actual behavior, relevant diagnostics, and whether
+  the problem happens every time or intermittently.
+
+For a migration question, include the source and target SDK versions and the
+behavior you need to preserve. For an upgrade from 5.0, see
+[Moving from 5.0 to 5.1](/holoscan/sdk-user-guide/introduction/migrating-from-50).
+For a migration from 4.x, start with the
+[shared migration map](/holoscan/sdk-user-guide/introduction/migrating-from-4x),
+[Python migration guide](/holoscan/sdk-user-guide/introduction/migrating-python-from-4x),
+or [Holoviz migration guide](/holoscan/sdk-user-guide/introduction/migrating-holoviz-from-4x)
+to identify the replacement or documented limitation.
+
+## Propose or contribute a change
+
+Discuss a new feature with the maintainers before implementing it. For an
+SDK fix or documentation change, follow the
+[pull request guidance](https://github.com/nvidia-holoscan/holoscan-sdk/blob/main/CONTRIBUTING.md#pull-requests)
+and describe the problem in the pull request. If an issue or forum discussion
+already covers it, include the link.
+
+The Contributing Guide describes how accepted changes enter SDK development
+and quality assurance. It also explains when a new application operator or
+sample belongs in [HoloHub](https://github.com/nvidia-holoscan/holohub).

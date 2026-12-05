@@ -64,13 +64,16 @@ class HolovizBackendGeometryTest : public ::testing::Test {
   }
 
   void make_backend(std::vector<GeometryTopology> topologies, uint32_t max_primitives = 64) {
+    make_backend(GeometryLayerDesc{std::move(topologies), max_primitives, 4.0F});
+  }
+
+  void make_backend(GeometryLayerDesc desc) {
     auto backend = create_holoviz_render_backend(device_, {});
     ASSERT_TRUE(backend.has_value());
     backend_ = std::move(*backend);
 
     LayerStack bundle;
-    bundle.add_geometry_layer("overlay",
-                              GeometryLayerDesc{std::move(topologies), max_primitives, 4.0F});
+    bundle.add_geometry_layer("overlay", std::move(desc));
 
     RenderConfig config;
     config.headless = true;
@@ -503,6 +506,54 @@ TEST_F(HolovizBackendGeometryTest, SemiTransparentOutlineComposesStraightAlpha) 
   }
 
   maybe_dump("geom_alpha", pixels, pixels, holoviz::Extent2D{kSize, kSize}, HasFailure());
+}
+
+TEST_F(HolovizBackendGeometryTest, LayerOpacityScalesBatchAlpha) {
+  make_backend(GeometryLayerDesc{.topologies = {GeometryTopology::kRectangleList},
+                                 .max_primitives = 4,
+                                 .default_line_width = 8.0F,
+                                 .opacity = 0.5F});
+
+  // Opaque red at layer opacity 0.5 over the opaque black clear: ~50% red, no green or blue.
+  // The headless target reads back as RGBA, so red is byte 0.
+  const std::array<float, 4> coords = {{0.25F, 0.25F, 0.75F, 0.75F}};
+  const GeometryBatch batch{
+      GeometryTopology::kRectangleList, coords, 1, {1.0F, 0.0F, 0.0F, 1.0F}, 8.0F};
+  std::vector<uint8_t> pixels;
+  ASSERT_NO_FATAL_FAILURE(render({&batch, 1}, pixels));
+
+  const size_t top_edge_i = (static_cast<size_t>(64) * kSize + 128) * 4;
+  EXPECT_GE(pixels[top_edge_i + 0], 119);
+  EXPECT_LE(pixels[top_edge_i + 0], 137);
+  EXPECT_LE(pixels[top_edge_i + 1], 8);
+  EXPECT_LE(pixels[top_edge_i + 2], 8);
+
+  maybe_dump("geom_opacity", pixels, pixels, holoviz::Extent2D{kSize, kSize}, HasFailure());
+}
+
+TEST_F(HolovizBackendGeometryTest, OutOfRangeColorOrOpacityIsRejected) {
+  RenderConfig config;
+  config.headless = true;
+  config.headless_width = kSize;
+  config.headless_height = kSize;
+  config.max_frames_in_flight = 2;
+
+  // A failed allocate() is terminal, so each case uses a fresh backend.
+  const auto expect_rejected = [&](GeometryLayerDesc desc) {
+    auto backend = create_holoviz_render_backend(device_, {});
+    ASSERT_TRUE(backend.has_value());
+    desc.topologies = {GeometryTopology::kLineList};
+    desc.max_primitives = 4;
+    LayerStack bundle;
+    bundle.add_geometry_layer("overlay", std::move(desc));
+    const auto allocated = (*backend)->allocate(bundle, config);
+    ASSERT_FALSE(allocated.has_value());
+    EXPECT_EQ(allocated.error().code, ErrorCode::kInvalidArgument);
+  };
+  expect_rejected(GeometryLayerDesc{.opacity = 1.5F});
+  expect_rejected(GeometryLayerDesc{.opacity = -0.1F});
+  expect_rejected(GeometryLayerDesc{.opacity = std::nanf("")});
+  expect_rejected(GeometryLayerDesc{.color = {1.0F, 2.0F, 1.0F, 1.0F}});
 }
 
 TEST_F(HolovizBackendGeometryTest, AlternatingSlotsKeepIndependentGeometry) {

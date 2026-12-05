@@ -21,6 +21,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -55,6 +57,21 @@
 #include "runtime_external_channel_test_support.hpp"
 #include "runtime_test_graph.hpp"
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <system_error>
+
+#include <holoscan/core/run_bindings.hpp>
+#include <holoscan/core/source_selector.hpp>
+#include <holoscan/essential/fd_run_bindings.hpp>
+
+#include "essential/fd_readiness_internal.hpp"
+#include "native_wait_probe.hpp"
+#endif
+
 namespace holoscan {
 namespace {
 
@@ -62,21 +79,52 @@ using namespace std::chrono_literals;
 
 using namespace test::external_channel;
 
-// Records cold Runtime support-thread entry so external-import tests can distinguish the
-// controller-owned catalog drain from the process-local HoloMQ pump.
-class ExternalImportSupportThreadProbe final : public detail::RuntimeSupportThreadControl {
+// An arrival-driven import with no temporal deadlines can park until transport activity.
+class EventWakeImportSink final : public Operator<> {
  public:
-  [[nodiscard]] expected<void, Error> enter(const SupportThreadRole role) override {
-    entered_[static_cast<std::size_t>(role)].store(true, std::memory_order_release);
+  void setup(OperatorSpec& spec) override { spec.input(input, "input").queue_depth(4U); }
+
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample) {
+      return make_unexpected(std::move(sample).error());
+    }
+    ExternalImportProbe::record(*sample);
+    delivered.fetch_add(1U, std::memory_order_release);
+    gate_ready.notify_all();
+    std::unique_lock lock{gate_mutex};
+    if (!gate_ready.wait_for(lock, 5s, [&] { return !hold_first || sample->data != held_value; })) {
+      return make_unexpected(Error{ErrorCode::kTimeout});
+    }
     return {};
   }
 
-  [[nodiscard]] bool entered(const SupportThreadRole role) const noexcept {
-    return entered_[static_cast<std::size_t>(role)].load(std::memory_order_acquire);
+  static void set_hold(const bool hold) {
+    const std::lock_guard lock{gate_mutex};
+    hold_first = hold;
+    held_value = 1U;
+    gate_ready.notify_all();
   }
 
- private:
-  std::array<std::atomic_bool, 2U> entered_{};
+  static void hold_at(const std::uint32_t value) {
+    const std::lock_guard lock{gate_mutex};
+    hold_first = true;
+    held_value = value;
+    gate_ready.notify_all();
+  }
+
+  Input<std::uint32_t> input;
+  static inline std::atomic<std::uint32_t> delivered{};
+  static inline std::uint32_t held_value{1U};
+  static inline std::mutex gate_mutex;
+  static inline std::condition_variable gate_ready;
+  static inline bool hold_first{};
 };
 
 // Records whether compute was ever called on a graph where an external topic exists only
@@ -826,7 +874,8 @@ TEST(RuntimeExternalChannelTest, UnmonitoredScalarImportDrainsEverySampleInPubli
       detail::RuntimeTestPlanAccess::with_support_thread_control(compiled, support_threads);
   ASSERT_TRUE(plan.ok()) << plan.json();
   // Key setup: import has RequireCaptureTime but no ClockHealthOptions. Runtime must drain this
-  // externally driven catalog input on the controller path rather than starting a Channel pump.
+  // externally driven catalog input on the controller path, with the Channel pump announcing
+  // events.
   ASSERT_EQ(plan.endpoint_clock_health().size(), 1U);
   EXPECT_EQ(plan.endpoint_clock_health().front().capability, ClockHealthCapability::kUnavailable);
   auto external_runtime = ChannelRuntime::create();
@@ -861,7 +910,7 @@ TEST(RuntimeExternalChannelTest, UnmonitoredScalarImportDrainsEverySampleInPubli
   EXPECT_EQ(ExternalImportProbe::sequences[0], 1U);
   EXPECT_EQ(ExternalImportProbe::sequences[1], 2U);
   EXPECT_TRUE(support_threads->entered(SupportThreadRole::kController));
-  EXPECT_FALSE(support_threads->entered(SupportThreadRole::kChannelPump));
+  EXPECT_TRUE(support_threads->entered(SupportThreadRole::kChannelPump));
 }
 
 // The catalog inline wrapper may retain N+1 in its own bounded staging buffer while the typed
@@ -944,6 +993,657 @@ TEST(RuntimeExternalChannelTest, CatalogInlineReuseLastPublishesFinalDataBeforeO
   EXPECT_EQ(CatalogScalarReuseProbe::sequences, (std::array<std::uint64_t, 2U>{1U, 2U}));
   EXPECT_EQ(CatalogScalarReuseProbe::states,
             (std::array<InputState, 2U>{InputState::kSelected, InputState::kSelected}));
+}
+
+// A health-only report must wake the transport wait even though it cannot activate an Operator.
+template <typename Payload, typename Sink>
+void check_catalog_health_transport_wait() {
+  const std::string endpoint_name = unique_endpoint_name();
+  Graph graph{"runtime-health-event-wait"};
+  const auto clock = graph.add_clock<ManualClock>("capture", std::int64_t{0});
+  const auto runtime_clock = graph.add_clock<RealtimeClock>("clock");
+  graph.set_default_clock(runtime_clock);
+  graph.add_clock_conversion(clock, runtime_clock, AffineClockConversion{});
+  TopicOptions options;
+  if constexpr (std::is_same_v<Payload, Tensor>) {
+    options = optional_tensor_export_options(endpoint_name);
+    options.bounds.subscriber.reset();
+    options.bounds.publisher = PublisherEndpointBounds{.max_loaned_samples = 1U};
+  } else if constexpr (std::is_same_v<Payload, schema::ImageT>) {
+    options = external_image_import_options(endpoint_name);
+  }
+  options.endpoint_name = endpoint_name;
+  options.capture_time = RequireCaptureTime{.clock = clock};
+  options.clock_health = ClockHealthOptions{
+      .capability = ClockHealthCapability::kStatusReports,
+      .requirement = ClockHealthRequirement::kFreshHealthyReport,
+      .max_report_age = 5s,
+  };
+  const auto imported = [&] {
+    if constexpr (std::is_same_v<Payload, schema::ImageT>) {
+      return graph.import_topic<Payload>(
+          "holomq://" + endpoint_name, options, external_image_contract());
+    } else {
+      return graph.import_topic<Payload>("holomq://" + endpoint_name, options);
+    }
+  }();
+  const auto sink = graph.op<Sink>("sink");
+  graph.add_flow(imported.output(),
+                 sink->input,
+                 ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 4U});
+  const auto plan = compile(graph);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto state = detail::ExecutionPlanAccess::retain(plan);
+  ASSERT_TRUE(state);
+  const auto planned_input = std::ranges::find_if(state->ports, [](const auto& port) {
+    return port.owner_kind == PortOwnerKind::kOperator && port.direction == PortDirection::kInput;
+  });
+  ASSERT_NE(planned_input, state->ports.end());
+  Sink runtime_sink;
+  OperatorSpec runtime_spec;
+  runtime_sink.setup(runtime_spec);
+  const std::array replay{detail::RuntimeChannelPortReplayRecord{
+      .port = planned_input->id,
+      .owner = planned_input->owner,
+      .direction = PortDirection::kInput,
+      .declaration = &runtime_sink.input,
+      .type_ops = detail::runtime_port_type_ops<Payload>(),
+  }};
+  auto session = detail::RuntimeChannelSession::create(*state, replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  auto external = ChannelRuntime::create();
+  ASSERT_TRUE(external);
+  auto publisher = [&] {
+    if constexpr (std::is_same_v<Payload, schema::ImageT>) {
+      return external->create_tensor_schema_publisher<ExternalImagePayload>(plan.endpoint_catalog(),
+                                                                            endpoint_name);
+    } else {
+      return external->create_publisher<Payload>(plan.endpoint_catalog(), endpoint_name);
+    }
+  }();
+  ASSERT_TRUE(publisher);
+  ASSERT_TRUE((*session)->refresh_connections());
+  ASSERT_TRUE(([&] {
+    if constexpr (std::is_same_v<Payload, schema::ImageT>) {
+      return wait_for_schema_subscriber(*publisher);
+    } else {
+      return wait_for_subscriber(*publisher);
+    }
+  }()));
+  ASSERT_TRUE(publisher->report_clock_health(ClockHealthReport::healthy()));
+  const auto waited =
+      detail::RuntimeChannelSessionTestAccess::wait_as_pump(**session, planned_input->id, 1s);
+  ASSERT_TRUE(waited) << runtime_error_message(waited.error());
+  EXPECT_TRUE(waited->ready);
+  EXPECT_FALSE(waited->input_ready);
+}
+
+// REQ: CHAN-142
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, CatalogClockHealthLaneParticipatesInTransportWait) {
+  ASSERT_NO_FATAL_FAILURE(
+      (check_catalog_health_transport_wait<std::uint32_t, EventWakeImportSink>()));
+}
+
+// REQ: CHAN-142
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, RawTensorClockHealthLaneParticipatesInTransportWait) {
+  ASSERT_NO_FATAL_FAILURE(
+      (check_catalog_health_transport_wait<Tensor, ExternalTensorExportSink>()));
+}
+
+// REQ: CHAN-142
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, DescriptorSchemaClockHealthLaneParticipatesInTransportWait) {
+  ASSERT_NO_FATAL_FAILURE(
+      (check_catalog_health_transport_wait<schema::ImageT, ExternalImageImportSink>()));
+}
+
+// A ten-second owner park makes a missing event wake observable without requiring a
+// submillisecond wall-clock assertion on a loaded workstation.
+// REQ: CHAN-130
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, ScalarImportEventsWakeLongParkedOwnerAndOrderedEndOfStream) {
+  for (const QueuePolicy policy : {QueuePolicy::kBlocking, QueuePolicy::kDropOldest}) {
+    SCOPED_TRACE(static_cast<int>(policy));
+    ExternalImportProbe::reset();
+    EventWakeImportSink::set_hold(false);
+    const std::string endpoint_name = unique_endpoint_name();
+    Graph graph{"runtime-event-wake-import"};
+    graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+    TopicOptions options;
+    options.endpoint_name = endpoint_name;
+    const auto imported = graph.import_topic<std::uint32_t>("holomq://" + endpoint_name, options);
+    const auto sink = graph.op<EventWakeImportSink>("sink");
+    graph.add_flow(imported.output(),
+                   sink->input,
+                   ConnectionOptions{.queue_policy = policy, .queue_depth = 4U});
+    auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+    const ExecutionPlan plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(
+        detail::RuntimeTestPlanAccess::with_phase_counters(compile(graph), counters), 10s);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    auto external = ChannelRuntime::create();
+    ASSERT_TRUE(external);
+    auto publisher =
+        external->create_publisher<std::uint32_t>(plan.endpoint_catalog(), endpoint_name);
+    ASSERT_TRUE(publisher);
+    RunSession session = run_async(plan);
+    ASSERT_TRUE(wait_for_subscriber(*publisher));
+    const auto phase = [&](const detail::RuntimePhaseCounter counter) {
+      return counters->snapshot()[detail::RuntimePhaseCounters::index(counter)];
+    };
+    const auto parks = [&] { return phase(detail::RuntimePhaseCounter::kWaitCalls); };
+    const auto wait_for_park = [&](const std::uint64_t previous) {
+      const auto deadline = std::chrono::steady_clock::now() + 1s;
+      while (parks() <= previous && session.is_running() &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      return parks() > previous;
+    };
+    ASSERT_TRUE(wait_for_park(0U));
+    const auto idle_waits = phase(detail::RuntimePhaseCounter::kWaitCalls);
+    std::this_thread::sleep_for(30ms);
+    EXPECT_EQ(phase(detail::RuntimePhaseCounter::kWaitCalls), idle_waits);
+    EXPECT_EQ(phase(detail::RuntimePhaseCounter::kTimeoutReturns), 0U);
+
+    const auto pump_wakes = phase(detail::RuntimePhaseCounter::kChannelPumpWaitsReady);
+    for (std::uint32_t value = 1U; value <= 4U; ++value) {
+      const auto before = parks();
+      ASSERT_TRUE(publisher->emit(value));
+      ASSERT_TRUE(ExternalImportProbe::wait_for_count(value, 1s));
+      ASSERT_TRUE(wait_for_park(before));
+    }
+    // Each isolated publication needs a pump wake to announce it. A queued sample and its
+    // notification can end separate waits, so the ready count has no fixed upper bound; the owner
+    // rearms an emptied import itself and never wakes the pump to do it.
+    EXPECT_GE(phase(detail::RuntimePhaseCounter::kChannelPumpWaitsReady) - pump_wakes, 4U);
+    EXPECT_EQ(phase(detail::RuntimePhaseCounter::kChannelCatalogRearmWakes), 0U);
+    ASSERT_TRUE(publisher->close());
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (phase(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained) == 0U &&
+           session.is_running() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    EXPECT_EQ(phase(detail::RuntimePhaseCounter::kChannelEndOfStreamRetained), 1U);
+    session.request_stop();
+    session.wait();
+    EXPECT_TRUE(session.diagnostics().empty());
+    EXPECT_EQ(ExternalImportProbe::values, (std::array<std::uint32_t, 4U>{1U, 2U, 3U, 4U}));
+    EXPECT_EQ(ExternalImportProbe::sequences, (std::array<std::uint64_t, 4U>{1U, 2U, 3U, 4U}));
+    EXPECT_GT(phase(detail::RuntimePhaseCounter::kChannelPumpWaitsReady), 0U);
+  }
+}
+
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, ImportEventPumpSleepsWhileOwnerHandlesQueuedActivity) {
+  ExternalImportProbe::reset();
+  EventWakeImportSink::set_hold(true);
+  // Release before session teardown on every assertion path.
+  struct ReleaseGate {
+    ~ReleaseGate() { EventWakeImportSink::set_hold(false); }
+  };
+  const std::string endpoint_name = unique_endpoint_name();
+  Graph graph{"runtime-import-event-backlog"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  TopicOptions options;
+  options.endpoint_name = endpoint_name;
+  const auto imported = graph.import_topic<std::uint32_t>("holomq://" + endpoint_name, options);
+  const auto sink = graph.op<EventWakeImportSink>("sink");
+  graph.add_flow(imported.output(), sink->input, ConnectionOptions{.queue_depth = 4U});
+  auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  const auto plan = detail::RuntimeTestPlanAccess::with_phase_counters(compile(graph), counters);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto external = ChannelRuntime::create();
+  ASSERT_TRUE(external);
+  auto publisher =
+      external->create_publisher<std::uint32_t>(plan.endpoint_catalog(), endpoint_name);
+  ASSERT_TRUE(publisher);
+  RunSession session = run_async(plan);
+  const ReleaseGate release_gate;
+  ASSERT_TRUE(wait_for_subscriber(*publisher));
+  ASSERT_TRUE(publisher->emit(1U));
+  ASSERT_TRUE(ExternalImportProbe::wait_for_count(1U));
+  for (std::uint32_t value = 2U; value <= 4U; ++value) {
+    ASSERT_TRUE(publisher->emit(value));
+  }
+  const auto phase = [&](const detail::RuntimePhaseCounter counter) {
+    return counters->snapshot()[detail::RuntimePhaseCounters::index(counter)];
+  };
+  std::this_thread::sleep_for(20ms);
+  const auto ready_before = phase(detail::RuntimePhaseCounter::kChannelPumpWaitsReady);
+  std::this_thread::sleep_for(40ms);
+  EXPECT_LE(phase(detail::RuntimePhaseCounter::kChannelPumpWaitsReady) - ready_before, 2U);
+  EventWakeImportSink::set_hold(false);
+  ASSERT_TRUE(ExternalImportProbe::wait_for_count(4U));
+  session.request_stop();
+  session.wait();
+  EXPECT_TRUE(session.diagnostics().empty());
+  EXPECT_EQ(ExternalImportProbe::values, (std::array<std::uint32_t, 4U>{1U, 2U, 3U, 4U}));
+}
+
+class SuppressCatalogAnnouncement final : public detail::RuntimeChannelSessionBindTestControl {
+ public:
+  explicit SuppressCatalogAnnouncement(PortId input) : input_(input) {}
+  [[nodiscard]] expected<void, Error> bind(
+      detail::RuntimeChannelSession& session) noexcept override {
+    return detail::RuntimeChannelSessionTestAccess::suppress_next_catalog_announcement(session,
+                                                                                       input_);
+  }
+
+ private:
+  PortId input_;
+};
+
+enum class ImportWakeCase { kForeignPublisher, kRecovery, kMultipleOwners, kBusyPoll, kMixedBusy };
+
+void run_import_wake_case(const ImportWakeCase scenario, const bool instrumented = true) {
+  ExternalImportProbe::reset();
+  EventWakeImportSink::set_hold(false);
+  const auto endpoint_name = unique_endpoint_name();
+  Graph graph{"review-import-wake"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  TopicOptions options;
+  options.endpoint_name = endpoint_name;
+  const auto imported = graph.import_topic<std::uint32_t>("holomq://" + endpoint_name, options);
+  const auto sink = graph.op<EventWakeImportSink>("sink");
+  graph.add_flow(imported.output(), sink->input, ConnectionOptions{.queue_depth = 4U});
+  if (scenario == ImportWakeCase::kMultipleOwners || scenario == ImportWakeCase::kMixedBusy) {
+    const auto idle_endpoint = unique_endpoint_name();
+    options.endpoint_name = idle_endpoint;
+    const auto idle = graph.import_topic<std::uint32_t>("holomq://" + idle_endpoint, options);
+    const auto idle_sink = graph.op<EventWakeImportSink>("idle-sink");
+    graph.add_flow(idle.output(), idle_sink->input, ConnectionOptions{.queue_depth = 4U});
+    graph.partition("active-owner").add(sink);
+    graph.partition("idle-owner").add(idle_sink);
+  }
+  CompileOptions compile_options;
+  if (scenario == ImportWakeCase::kBusyPoll) {
+    graph.partition("busy-owner").add(sink);
+    compile_options.deployment.bind_thread_placement(
+        "busy-owner", ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  }
+  if (scenario == ImportWakeCase::kMixedBusy) {
+    compile_options.deployment.bind_thread_placement(
+        "active-owner", ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  }
+  auto plan = compile(graph, std::move(compile_options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  if (scenario == ImportWakeCase::kRecovery) {
+    const auto state = detail::ExecutionPlanAccess::retain(plan);
+    const auto input = std::ranges::find_if(state->ports, [](const auto& port) {
+      return port.owner_kind == PortOwnerKind::kOperator && port.direction == PortDirection::kInput;
+    });
+    ASSERT_NE(input, state->ports.end());
+    plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(
+        plan, std::make_shared<SuppressCatalogAnnouncement>(input->id));
+  }
+  auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  if (instrumented) {
+    plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
+  }
+  auto support_threads = std::make_shared<ExternalImportSupportThreadProbe>();
+  plan = detail::RuntimeTestPlanAccess::with_support_thread_control(plan, support_threads);
+  if (scenario == ImportWakeCase::kBusyPoll || scenario == ImportWakeCase::kMixedBusy) {
+    plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(
+        plan,
+        std::make_shared<CheckImportPumpInventory>(scenario == ImportWakeCase::kBusyPoll ? 0U
+                                                                                         : 1U));
+  }
+  plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(
+      plan, scenario == ImportWakeCase::kRecovery ? 50ms : 10s);
+  if (scenario == ImportWakeCase::kMultipleOwners || scenario == ImportWakeCase::kMixedBusy) {
+    ASSERT_EQ(plan.scheduler_plan().worker_count, 2U);
+  }
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto publisher = runtime->create_publisher<std::uint32_t>(plan.endpoint_catalog(), endpoint_name);
+  ASSERT_TRUE(publisher);
+  RunSession session = run_async(plan);
+  ASSERT_TRUE(wait_for_subscriber(*publisher));
+  const auto phase = [&](const detail::RuntimePhaseCounter counter) {
+    return counters->snapshot()[detail::RuntimePhaseCounters::index(counter)];
+  };
+  if (instrumented && scenario == ImportWakeCase::kRecovery) {
+    // Start after the owner parks so startup polling cannot consume the sample before its
+    // suppressed announcement exercises the stalled-progress recovery probe.
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (phase(detail::RuntimePhaseCounter::kWaitCalls) == 0U && session.is_running() &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_GT(phase(detail::RuntimePhaseCounter::kWaitCalls), 0U);
+  }
+  ASSERT_TRUE(publisher->emit(10U));
+  ASSERT_TRUE(ExternalImportProbe::wait_for_count(1U, 1s));
+  if (scenario == ImportWakeCase::kForeignPublisher) {
+    auto foreign = runtime->create_publisher<std::uint32_t>(plan.endpoint_catalog(), endpoint_name);
+    ASSERT_TRUE(foreign);
+    ASSERT_TRUE(wait_for_subscriber(*foreign));
+    ASSERT_TRUE(foreign->emit(999U));
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (phase(detail::RuntimePhaseCounter::kChannelCatalogIncarnationFences) == 0U &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_GE(phase(detail::RuntimePhaseCounter::kChannelCatalogIncarnationFences), 1U);
+    ASSERT_TRUE(publisher->emit(11U));
+    ASSERT_TRUE(ExternalImportProbe::wait_for_count(2U, 1s));
+    EXPECT_EQ(ExternalImportProbe::values[1], 11U);
+  }
+  session.request_stop();
+  session.wait();
+  EXPECT_TRUE(session.diagnostics().empty());
+  EXPECT_EQ(ExternalImportProbe::values[0], 10U);
+  if (instrumented && scenario == ImportWakeCase::kRecovery) {
+    EXPECT_GE(phase(detail::RuntimePhaseCounter::kChannelCatalogRecoveryPolls), 1U);
+  } else {
+    EXPECT_EQ(phase(detail::RuntimePhaseCounter::kChannelCatalogRecoveryPolls), 0U);
+  }
+  EXPECT_EQ(support_threads->entered(SupportThreadRole::kChannelPump),
+            scenario != ImportWakeCase::kBusyPoll);
+}
+
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, ImportResumesLatchedPublisherAfterForeignHead) {
+  ASSERT_NO_FATAL_FAILURE(run_import_wake_case(ImportWakeCase::kForeignPublisher));
+}
+
+// REQ: RUNTIME-094
+TEST(RuntimeExternalChannelTest, ImportRecoversAMaskedSourceAfterDroppedAnnouncement) {
+  ASSERT_NO_FATAL_FAILURE(run_import_wake_case(ImportWakeCase::kRecovery));
+}
+
+// REQ: RUNTIME-094
+TEST(RuntimeExternalChannelTest, ImportRecoveryWorksWithoutPhaseCounters) {
+  ASSERT_NO_FATAL_FAILURE(run_import_wake_case(ImportWakeCase::kRecovery, false));
+}
+
+#if defined(__linux__)
+class QuietImportPipe {
+ public:
+  QuietImportPipe() {
+    if (pipe2(descriptors_.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
+      throw std::system_error(errno, std::generic_category());
+    }
+  }
+  ~QuietImportPipe() {
+    close(descriptors_[0]);
+    close(descriptors_[1]);
+  }
+  QuietImportPipe(const QuietImportPipe&) = delete;
+  QuietImportPipe& operator=(const QuietImportPipe&) = delete;
+  [[nodiscard]] int reader() const noexcept { return descriptors_[0]; }
+
+ private:
+  std::array<int, 2U> descriptors_{};
+};
+
+class QuietImportFDSource final : public Operator<> {
+ public:
+  explicit QuietImportFDSource(std::shared_ptr<std::atomic<unsigned>> computes)
+      : computes_(std::move(computes)) {}
+  void setup(OperatorSpec& spec) override {
+    spec.readable_source(ready_, "ready");
+    binding_.declare(spec, ready_, BindingSupply::kExternalRequired);
+  }
+  [[nodiscard]] Contract contract() const override {
+    return Contract{}.trigger(OnReadable{ready_});
+  }
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override {
+    computes_->fetch_add(1U, std::memory_order_relaxed);
+    return make_unexpected(Error{ErrorCode::kProtocolError});
+  }
+
+ private:
+  std::shared_ptr<std::atomic<unsigned>> computes_;
+  ReadableSource ready_;
+  essential::FDReadinessBinding binding_;
+};
+
+// REQ: RUNTIME-094
+// REQ: RUNTIME-106
+TEST(RuntimeExternalChannelTest, MaskedImportRecoversThroughNativeWaitWithoutPhaseCounters) {
+  ExternalImportProbe::reset();
+  EventWakeImportSink::set_hold(false);
+  const QuietImportPipe pipe;
+  const auto fd_computes = std::make_shared<std::atomic<unsigned>>();
+  const auto endpoint_name = unique_endpoint_name();
+  Graph graph{"native-wait-import-recovery"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  TopicOptions options;
+  options.endpoint_name = endpoint_name;
+  const auto imported = graph.import_topic<std::uint32_t>("holomq://" + endpoint_name, options);
+  const auto sink = graph.op<EventWakeImportSink>("sink");
+  const auto native = graph.op<QuietImportFDSource>("native", fd_computes);
+  graph.add_flow(imported.output(), sink->input, ConnectionOptions{.queue_depth = 4U});
+  graph.partition("mixed").include_all();
+  CompileOptions compile_options;
+  compile_options.deployment.bind_thread_placement(
+      "mixed", ThreadPlacement{.wake_mode = WakeMode::kSleepingWaitset});
+  auto plan = compile(graph, std::move(compile_options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  ASSERT_EQ(plan.scheduler_plan().worker_count, 1U);
+  const auto state = detail::ExecutionPlanAccess::retain(plan);
+  const auto input = std::ranges::find_if(state->ports, [](const auto& port) {
+    return port.owner_kind == PortOwnerKind::kOperator && port.direction == PortDirection::kInput;
+  });
+  ASSERT_NE(input, state->ports.end());
+  plan = detail::RuntimeTestPlanAccess::with_channel_session_bind_test_control(
+      plan, std::make_shared<SuppressCatalogAnnouncement>(input->id));
+  plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(plan, 50ms);
+  const auto waits = std::make_shared<test::NativeWaitProbe>();
+  plan = detail::RuntimeTestPlanAccess::with_external_wait_observer(plan, waits);
+  RunBindings bindings;
+  const auto selector = select_source<ReadableSource>(native, "ready");
+  ASSERT_TRUE(essential::bind_fd(bindings, selector, essential::borrow_fd(pipe.reader())));
+  const int captured = essential::detail::FdReadinessTestAccess::descriptor(bindings, selector);
+  ASSERT_GE(captured, 0);
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto publisher = runtime->create_publisher<std::uint32_t>(plan.endpoint_catalog(), endpoint_name);
+  ASSERT_TRUE(publisher);
+  const auto contains_native = [captured](const test::NativeWaitProbe::Record& entry) {
+    return entry.count > 1U &&
+           std::ranges::any_of(std::span{entry.descriptors}.first(entry.count).subspan(1U),
+                               [captured](const auto& slot) { return slot.fd == captured; });
+  };
+  RunSession session = run_async(plan, std::move(bindings));
+  const auto connected = wait_for_subscriber(*publisher);
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (waits->count_if(
+             [&](const auto& entry) { return !entry.returned && contains_native(entry); }) == 0U &&
+         session.is_running() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  const bool submitted = waits->count_if([&](const auto& entry) {
+    return !entry.returned && contains_native(entry);
+  }) != 0U;
+  const auto prior_timeouts = waits->count_if([&](const auto& entry) {
+    return entry.returned && entry.result == 0 && contains_native(entry);
+  });
+  // No descriptor is stimulated. The masked import must progress through a real cap timeout
+  // without phase counters, rather than startup polling or an unrelated native wake.
+  const auto emitted = publisher->emit(10U);
+  const bool delivered = ExternalImportProbe::wait_for_count(1U, 1s);
+  session.request_stop();
+  session.wait();
+  EXPECT_TRUE(connected);
+  EXPECT_TRUE(submitted);
+  EXPECT_TRUE(emitted);
+  EXPECT_TRUE(delivered);
+  EXPECT_GT(waits->count_if([&](const auto& entry) {
+    return entry.returned && entry.result == 0 && contains_native(entry);
+  }),
+            prior_timeouts);
+  EXPECT_EQ(ExternalImportProbe::count.load(std::memory_order_acquire), 1U);
+  EXPECT_EQ(ExternalImportProbe::values[0], 10U);
+  EXPECT_EQ(fd_computes->load(std::memory_order_relaxed), 0U);
+  EXPECT_EQ(session.termination(), RunTermination::kStopped);
+  EXPECT_FALSE(waits->overflowed());
+  EXPECT_TRUE(session.diagnostics().empty());
+}
+#endif
+
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, BusyImportStaysOutOfSleepingOwnersWaitSet) {
+  ASSERT_NO_FATAL_FAILURE(run_import_wake_case(ImportWakeCase::kMixedBusy));
+}
+
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, ImportRoutesTransportWakeToItsPartitionOwner) {
+  ASSERT_NO_FATAL_FAILURE(run_import_wake_case(ImportWakeCase::kMultipleOwners));
+}
+
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, BusyPollImportDoesNotDependOnPumpAnnouncement) {
+  ASSERT_NO_FATAL_FAILURE(run_import_wake_case(ImportWakeCase::kBusyPoll));
+}
+
+class EventWakeImportRelay final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.input(input, "input").queue_depth(4U);
+    spec.output(output, "output").max_emits_per_compute(1U);
+  }
+  [[nodiscard]] Contract contract() const override {
+    Contract result;
+    result.trigger(OnEach{input});
+    return result;
+  }
+  [[nodiscard]] expected<void, Error> compute(ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample) {
+      return make_unexpected(std::move(sample).error());
+    }
+    return output.emit(sample->data);
+  }
+  Input<std::uint32_t> input;
+  Output<std::uint32_t> output;
+};
+
+// REQ: RUNTIME-093
+TEST(RuntimeExternalChannelTest, ImportBridgePreservesEventlessLocalActivationCuts) {
+  ExternalImportProbe::reset();
+  EventWakeImportSink::set_hold(false);
+  Graph graph{"import-and-eventless-local"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  const auto endpoint = unique_endpoint_name();
+  TopicOptions options;
+  options.endpoint_name = endpoint;
+  const auto imported = graph.import_topic<std::uint32_t>("holomq://" + endpoint, options);
+  const auto relay = graph.op<EventWakeImportRelay>("relay");
+  const auto sink = graph.op<EventWakeImportSink>("sink");
+  graph.add_flow(imported.output(), relay->input, ConnectionOptions{.queue_depth = 4U});
+  graph.add_flow(relay->output, sink->input, ConnectionOptions{.queue_depth = 4U});
+  graph.partition("owner").add(relay).add(sink);
+  // Disable direct retention and emit admission, keeping the local edge eventless.
+  auto plan = detail::compile_with_process_local_pump_delivery(graph, {}, true);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  ASSERT_EQ(plan.scheduler_plan().worker_count, 1U);
+  auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  plan = detail::RuntimeTestPlanAccess::with_phase_counters(plan, counters);
+  plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(plan, 10s);
+  auto external = ChannelRuntime::create();
+  ASSERT_TRUE(external);
+  auto publisher = external->create_publisher<std::uint32_t>(plan.endpoint_catalog(), endpoint);
+  ASSERT_TRUE(publisher);
+  auto session = run_async(plan);
+  ASSERT_TRUE(wait_for_subscriber(*publisher));
+  const auto before_publication = counters->snapshot();
+  ASSERT_TRUE(publisher->emit(10U));
+  ASSERT_TRUE(ExternalImportProbe::wait_for_count(1U, 1s));
+  const auto observed = counters->snapshot();
+  session.request_stop();
+  session.wait();
+  ASSERT_TRUE(session.diagnostics().empty());
+  const auto phase = [&](const detail::RuntimePhaseCounter counter) {
+    return observed[detail::RuntimePhaseCounters::index(counter)];
+  };
+  EXPECT_EQ(ExternalImportProbe::values[0], 10U);
+  EXPECT_GT(phase(detail::RuntimePhaseCounter::kChannelPumpWaits), 0U);
+  EXPECT_EQ(phase(detail::RuntimePhaseCounter::kChannelScanLockAcquisitionsPump), 0U);
+  EXPECT_GT(phase(detail::RuntimePhaseCounter::kChannelActivationCutsPostCompute), 0U);
+  EXPECT_GT(phase(detail::RuntimePhaseCounter::kChannelActivationCutMaterializations), 0U);
+  EXPECT_EQ(phase(detail::RuntimePhaseCounter::kChannelActivationCutInventoryScans),
+            before_publication[detail::RuntimePhaseCounters::index(
+                detail::RuntimePhaseCounter::kChannelActivationCutInventoryScans)]);
+}
+
+// REQ: RUNTIME-092
+TEST(RuntimeExternalChannelTest, ArrivalOnlyImportRetriesStagedHeadAfterStorageRelease) {
+  ExternalImportProbe::reset();
+  EventWakeImportSink::delivered.store(0U);
+  EventWakeImportSink::set_hold(true);
+  struct ReleaseGate {
+    ~ReleaseGate() { EventWakeImportSink::set_hold(false); }
+  };
+  const auto endpoint_name = unique_endpoint_name();
+  Graph graph{"review-import-storage-release"};
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  TopicOptions options;
+  options.endpoint_name = endpoint_name;
+  const auto imported = graph.import_topic<std::uint32_t>("holomq://" + endpoint_name, options);
+  const auto sink = graph.op<EventWakeImportSink>("sink");
+  graph.add_flow(imported.output(), sink->input, ConnectionOptions{.queue_depth = 4U});
+  auto counters = std::make_shared<detail::RuntimePhaseCounters>();
+  auto plan = detail::RuntimeTestPlanAccess::with_phase_counters(compile(graph), counters);
+  plan = detail::RuntimeTestPlanAccess::with_owner_park_cap(plan, 10s);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto runtime = ChannelRuntime::create();
+  ASSERT_TRUE(runtime);
+  auto publisher = runtime->create_publisher<std::uint32_t>(plan.endpoint_catalog(), endpoint_name);
+  ASSERT_TRUE(publisher);
+  RunSession session = run_async(plan);
+  const ReleaseGate release;
+  ASSERT_TRUE(wait_for_subscriber(*publisher));
+  ASSERT_TRUE(publisher->emit(1U));
+  ASSERT_TRUE(ExternalImportProbe::wait_for_count(1U));
+  std::atomic<std::uint32_t> sent{1U};
+  std::atomic<ErrorCode> error{ErrorCode::kSuccess};
+  std::jthread driver{[&](std::stop_token stop) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    for (std::uint32_t value = 2U; value <= 16U && !stop.stop_requested();) {
+      auto emitted = publisher->emit(value);
+      if (emitted) {
+        sent.store(value++);
+      } else if (emitted.error().code != ErrorCode::kBackpressured &&
+                 emitted.error().code != ErrorCode::kNotReady) {
+        error.store(emitted.error().code);
+        return;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        error.store(ErrorCode::kTimeout);
+        return;
+      }
+      std::this_thread::yield();
+    }
+  }};
+  const auto wait_for = [&](auto ready) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!ready() && error.load() == ErrorCode::kSuccess &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    return ready();
+  };
+  ASSERT_TRUE(wait_for([&] { return sent.load() >= 5U; }));
+  EventWakeImportSink::hold_at(2U);
+  ASSERT_TRUE(
+      wait_for([&] { return EventWakeImportSink::delivered.load() >= 2U && sent.load() >= 9U; }));
+  EventWakeImportSink::set_hold(false);
+  ASSERT_TRUE(wait_for([&] { return EventWakeImportSink::delivered.load() == 16U; }));
+  driver.join();
+  session.request_stop();
+  session.wait();
+  EXPECT_EQ(error.load(), ErrorCode::kSuccess);
+  EXPECT_TRUE(session.diagnostics().empty());
+  EXPECT_GT(counters->snapshot()[detail::RuntimePhaseCounters::index(
+                detail::RuntimePhaseCounter::kChannelReceiveBackpressured)],
+            0U);
+  EXPECT_EQ(counters->snapshot()[detail::RuntimePhaseCounters::index(
+                detail::RuntimePhaseCounter::kChannelCatalogRecoveryPolls)],
+            0U);
 }
 
 }  // namespace

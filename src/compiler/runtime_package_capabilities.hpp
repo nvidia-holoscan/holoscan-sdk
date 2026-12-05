@@ -17,7 +17,7 @@
 #include <holoscan/core/execution_plan.hpp>
 #include <holoscan/core/expected.hpp>
 
-#include "process_local_fanout_experiment.hpp"
+#include "process_local_delivery_controls.hpp"
 
 namespace holoscan::detail {
 
@@ -169,18 +169,8 @@ struct RuntimeCompileEvidenceView {
   std::span<const RuntimeEndpointClockHealthQualification> endpoint_clock_health;
   std::span<const TensorDeviceBindingRecord> tensor_device_bindings;
   std::span<const CudaGreenContextCapabilityEvidence> cuda_green_context_capabilities;
-  /// Source-private diagnostic seam that preserves the prior HoloMQ path for exact A/B checks.
-  bool force_holomq_process_local_inline{};
-  /// Source-private diagnostic seam that preserves event attachment for exact HoloMQ A/B checks.
-  bool force_holomq_process_local_event_wake{};
-  /// Source-private A/B seam: serve every process-local HoloMQ service from the pump, as before
-  /// delivery inside emit() existed. Never selected by compile().
-  bool force_process_local_pump_delivery{};
-  /// Source-private A/B seam: keep drop-oldest fanout families on HoloMQ, as before direct fanout
-  /// existed, while fanout-one edges keep direct retention. Never selected by compile().
-  bool force_holomq_process_local_fanout{};
-  /// Restricted, source-private fanout experiment; production defaults remain unchanged.
-  ProcessLocalFanoutExperiment fanout_experiment{ProcessLocalFanoutExperiment::kDisabled};
+  /// Source-private delivery A/B controls; compile() keeps the defaults.
+  ProcessLocalDeliveryControls process_local_delivery{};
 };
 
 /// @brief Return canonical package bytes with or without the digest field.

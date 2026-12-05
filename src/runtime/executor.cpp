@@ -130,7 +130,9 @@ expected<void, Error> GraphExec::wait_until(ClockId id, std::int64_t timestamp_n
 expected<void, Error> GraphExec::initialize_lifecycle(
     RunGenerationId run_generation, const std::atomic_bool* cancellation, ExecutionLaneSet* lanes,
     RuntimeNotificationSourceRegistry* notifications, RuntimeRateState* rates,
-    RuntimeRateMaterializationBinding rate_materialization) {
+    RuntimeRateMaterializationBinding rate_materialization,
+    std::shared_ptr<RuntimeReadinessRegistry> readiness,
+    std::shared_ptr<RuntimeLifecycleProgress> progress) {
   if (!package_capability_report_ || !package_capability_report_->compatible() ||
       package_capability_report_->context.run_generation != run_generation) {
     return make_unexpected(
@@ -146,10 +148,14 @@ expected<void, Error> GraphExec::initialize_lifecycle(
                                                     *package_capability_report_,
                                                     notifications,
                                                     rates,
-                                                    rate_materialization);
+                                                    rate_materialization,
+                                                    readiness.get(),
+                                                    progress.get());
   if (!lifecycle) {
     return make_unexpected(std::move(lifecycle.error()));
   }
+  readiness_ = std::move(readiness);
+  lifecycle_progress_ = std::move(progress);
   lifecycle_ = std::move(lifecycle).value();
   return {};
 }
@@ -194,6 +200,12 @@ std::span<const RuntimeLifecycleFailure> GraphExec::lifecycle_failures() const n
 std::string_view GraphExec::lifecycle_failure_token() const noexcept {
   return lifecycle_ == nullptr ? std::string_view{"RUNTIME_LIFECYCLE_CALLBACK_FAILED"}
                                : lifecycle_->failure_token();
+}
+
+std::span<const RuntimeBoundTensorContract> GraphExec::lifecycle_bound_tensor_contracts()
+    const noexcept {
+  return lifecycle_ == nullptr ? std::span<const RuntimeBoundTensorContract>{}
+                               : lifecycle_->bound_tensor_contracts();
 }
 
 }  // namespace holoscan::detail

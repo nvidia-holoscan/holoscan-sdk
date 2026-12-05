@@ -25,6 +25,7 @@
 #include <holoscan/core/operator.hpp>
 #include <holoscan/core/operator_spec.hpp>
 #include <holoscan/core/payload_options.hpp>
+#include <holoscan/core/resolved_defaults.hpp>
 #include <holoscan/core/run.hpp>
 #include <holoscan/core/temporal_contract.hpp>
 #include <holoscan/core/tensor_output_loan.hpp>
@@ -35,8 +36,8 @@ namespace {
 using namespace std::chrono_literals;
 
 constexpr DLDataType kFloat32{kDLFloat, 32U, 1U};
-constexpr std::array<std::int64_t, 1U> kFrameShape{16};
-constexpr std::size_t kFrameBytes = 16U * sizeof(float);
+const holoscan::TensorShape kFrameShape{16};
+const std::size_t kFrameBytes = static_cast<std::size_t>(kFrameShape.front()) * sizeof(float);
 constexpr holoscan::TensorRepresentation kHostFloatFrame{
     .memory_kind = holoscan::MemoryKind::kHost,
     .dtype = kFloat32,
@@ -121,11 +122,8 @@ class FrameProducer final : public holoscan::Operator<> {
 
   void setup(holoscan::OperatorSpec& spec) override {
     spec.output(frame, "frame")
-        .produces_tensor(holoscan::TensorOutputSpec{
-            .representation = kHostFloatFrame,
-            .bounds = holoscan::tensor_bounds(kFrameBytes),
-            .storage = holoscan::TensorOutputStorage::kRuntimePool,
-        });
+        .produces_tensor(holoscan::TensorOutputSpec::bounded_shape(
+            kFrameShape, kFloat32, holoscan::MemoryKind::kHost));
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
@@ -140,8 +138,7 @@ class FrameProducer final : public holoscan::Operator<> {
 
     // Step 1: borrow one pool slot. allocate_tensor never blocks and never
     // heap-allocates; an exhausted pool answers immediately.
-    auto loan =
-        frame.allocate_tensor(holoscan::TensorLoanRequest{.shape = kFrameShape, .dtype = kFloat32});
+    auto loan = frame.allocate_tensor(kFrameShape);
     if (!loan) {
       if (loan.error().code == holoscan::ErrorCode::kResourceExhausted) {
         // Drop-and-continue: record the refusal and keep producing. There is
@@ -290,10 +287,16 @@ int main(int argc, char** argv) {
   graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
 
   const holoscan::ExecutionPlan plan = holoscan::compile(graph);
+  holoscan::log_diagnostics(plan);
   if (!plan.ok()) {
-    std::cerr << plan.json() << '\n';
     return 1;
   }
+  const auto defaults = holoscan::inspect_resolved_defaults(plan);
+  if (!defaults) {
+    std::cerr << "tensors_101: " << defaults.error().message << '\n';
+    return 1;
+  }
+  std::cout << holoscan::format_resolved_defaults(*defaults);
 
   holoscan::RunSession session = holoscan::run_async(plan);
   const bool complete = exhaust_pool ? RoundTripObservation::wait_for_drops(kDropGoal)

@@ -35,11 +35,13 @@ struct ImageFacts {
   std::int32_t width = 0;                           ///< Image width in pixels.
   ImageEncoding encoding = ImageEncoding_CUSTOM;    ///< Sample organization of the data.
   ColorSpace color_space = ColorSpace_UNSPECIFIED;  ///< Primaries and transfer function.
-  std::uint8_t significant_bits = 0;                ///< Bits of real precision per component.
-  std::int32_t roi_offset_x = 0;                    ///< Column of the first pixel.
-  std::int32_t roi_offset_y = 0;                    ///< Row of the first pixel.
-  std::int64_t exposure_time_ns = 0;                ///< Sensor integration time in nanoseconds.
-  float gain = 0.0F;                                ///< Linear sensor gain.
+  std::uint8_t significant_bits = 0;  ///< Coded precision (decode width) per component.
+  std::int32_t roi_offset_x = 0;      ///< Column of the first pixel.
+  std::int32_t roi_offset_y = 0;      ///< Row of the first pixel.
+  std::int64_t exposure_time_ns = 0;  ///< Sensor integration time in nanoseconds.
+  float gain = 0.0F;                  ///< Linear sensor gain.
+  ColorRange color_range = ColorRange_UNSPECIFIED;              ///< YUV code range.
+  ChromaLocation chroma_location = ChromaLocation_UNSPECIFIED;  ///< Chroma siting.
   std::span<const ImagePlaneLayout> plane_layouts;  ///< Borrowed per-plane layout records.
   /// Addressable byte extent of the Tensor backing the Image, measured from its first logical
   /// element, or zero when the backing has none or its layout cannot be represented.
@@ -61,6 +63,8 @@ enum class ImageFactViolation : std::uint8_t {
   kDimensions,              ///< A non-positive height or width.
   kEncoding,                ///< An encoding outside the enumeration.
   kColorSpace,              ///< A color space outside the enumeration.
+  kColorRange,              ///< A color range outside the enumeration.
+  kChromaLocation,          ///< A chroma location outside the enumeration.
   kRoiOffset,               ///< A pixel origin left of or above the sensor.
   kExposureTime,            ///< A negative integration time.
   kGain,                    ///< A gain that is negative or not a real number.

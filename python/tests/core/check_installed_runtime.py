@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# REQ: COMPILE-125
+# REQ: COMPILE-137
+
 """Smoke-test an installed Core package without depending on typing artifacts."""
 
 import argparse

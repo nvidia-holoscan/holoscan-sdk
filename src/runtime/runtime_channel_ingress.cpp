@@ -13,8 +13,11 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+#include <fmt/format.h>
 
 #include "../channel/blocked_head_wait_set.hpp"
 #include "../channel/payload_descriptor_wire.hpp"
@@ -198,6 +201,7 @@ void RuntimeChannelSession::Impl::SubscriberState::clear_samples(
   wait_subscriber_by_handle_.reserve(wait_attachment_count_);
   pump_reported_ready_.reserve(wait_attachment_count_);
   pump_subscribers_.reserve(subscribers_.size());
+  catalog_wake_subscribers_.reserve(subscribers_.size());
   for (const auto& subscriber : subscribers_) {
     subscriber->transport_mutex.attach(phase_counters_,
                                        RuntimePhaseCounter::kChannelTransportMutexAcquisitions,
@@ -205,25 +209,26 @@ void RuntimeChannelSession::Impl::SubscriberState::clear_samples(
     subscriber->mutex.attach(phase_counters_,
                              RuntimePhaseCounter::kChannelCacheMutexAcquisitions,
                              RuntimePhaseCounter::kChannelCacheMutexContended);
-    if (subscriber->wait_handle != 0U) {
-      const auto [iterator, inserted] =
-          wait_subscriber_by_handle_.emplace(subscriber->wait_handle, subscriber.get());
-      static_cast<void>(iterator);
-      if (!inserted) {
+    for (const std::uint64_t handle : subscriber->wait_handles()) {
+      if (handle == 0U) {
+        continue;
+      }
+      if (!wait_subscriber_by_handle_.emplace(handle, subscriber.get()).second) {
         return make_unexpected(Error{ErrorCode::kProtocolError});
       }
     }
-    if (subscriber->terminal_wait_handle != 0U) {
-      const auto [iterator, inserted] =
-          wait_subscriber_by_handle_.emplace(subscriber->terminal_wait_handle, subscriber.get());
-      static_cast<void>(iterator);
-      if (!inserted) {
-        return make_unexpected(Error{ErrorCode::kProtocolError});
-      }
+    const bool pumped_tensor_import =
+        subscriber->catalog_tensor_import && subscriber->tensor_endpoint.has_value() &&
+        !subscriber->clock_health_endpoint && !subscriber->catalog_owner_busy_poll;
+    if (subscriber->externally_driven_import && !pumped_tensor_import &&
+        !subscriber->catalog_owner_busy_poll &&
+        subscriber->wait_set_subscriber()->event_wake_enabled() &&
+        channel_internal::blocked_head_wait_set(*wait_set_) != nullptr) {
+      subscriber->catalog_activity_mask = std::make_shared<std::atomic<bool>>(false);
+      catalog_wake_subscribers_.push_back(subscriber.get());
     }
     if (!subscriber->direct_process_local && !subscriber->clock_health_endpoint &&
-        (!subscriber->externally_driven_import ||
-         (subscriber->catalog_tensor_import && subscriber->tensor_endpoint.has_value()))) {
+        (!subscriber->externally_driven_import || pumped_tensor_import)) {
       pump_subscribers_.push_back(subscriber.get());
       subscriber->transport_inventory = true;
     }
@@ -231,12 +236,14 @@ void RuntimeChannelSession::Impl::SubscriberState::clear_samples(
   if (wait_subscriber_by_handle_.size() != wait_attachment_count_) {
     return make_unexpected(Error{ErrorCode::kProtocolError});
   }
+  update_process_local_pump_mode();
   return {};
 }
 
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::bind_blocked_head_wake() {
   if (wait_set_ == nullptr || blocked_head_wait_set_ != nullptr ||
-      (fanout_test_control_ != nullptr && fanout_test_control_->disable_blocked_head_wake)) {
+      (fanout_test_control_ != nullptr && fanout_test_control_->disable_blocked_head_wake &&
+       catalog_wake_subscribers_.empty())) {
     return {};
   }
   if (fanout_test_control_ != nullptr && fanout_test_control_->blocked_head_spin) {
@@ -246,7 +253,7 @@ void RuntimeChannelSession::Impl::SubscriberState::clear_samples(
   const bool maskable = std::ranges::any_of(pump_subscribers_, [](SubscriberState* subscriber) {
     return subscriber->wait_handle != 0U && !subscriber->supports_cold_sample_replacement();
   });
-  if (capability == nullptr || !maskable) {
+  if (capability == nullptr || (!maskable && catalog_wake_subscribers_.empty())) {
     return {};
   }
   auto attached = capability->attach_wake();
@@ -254,6 +261,15 @@ void RuntimeChannelSession::Impl::SubscriberState::clear_samples(
     return make_unexpected(std::move(attached).error());
   }
   blocked_head_wait_set_ = capability;
+  for (SubscriberState* const subscriber : catalog_wake_subscribers_) {
+    auto bound = bind_catalog_activity_mask(*subscriber);
+    if (!bound) {
+      return bound;
+    }
+  }
+  if (fanout_test_control_ != nullptr && fanout_test_control_->disable_blocked_head_wake) {
+    return {};
+  }
   for (SubscriberState* const subscriber : pump_subscribers_) {
     // A head that can replace a retained sample progresses on a later attempt instead of waiting
     // for a retirement, so it is never hidden.
@@ -269,6 +285,62 @@ void RuntimeChannelSession::Impl::SubscriberState::clear_samples(
   return {};
 }
 
+[[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::bind_catalog_activity_mask(
+    SubscriberState& subscriber) {
+  if (!subscriber.catalog_activity_mask) {
+    return {};
+  }
+  if (blocked_head_wait_set_ == nullptr) {
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  }
+  subscriber.catalog_activity_mask->store(false, std::memory_order_seq_cst);
+  for (const std::uint64_t handle : subscriber.wait_handles()) {
+    if (handle != 0U) {
+      auto bound =
+          blocked_head_wait_set_->set_readiness_mask(handle, subscriber.catalog_activity_mask);
+      if (!bound) {
+        return bound;
+      }
+    }
+  }
+  return {};
+}
+
+void RuntimeChannelSession::Impl::announce_catalog_activity(SubscriberState& subscriber,
+                                                            const bool terminal_activity) noexcept {
+  if (subscriber.suppress_next_catalog_announcement_for_test.load(std::memory_order_relaxed) &&
+      subscriber.suppress_next_catalog_announcement_for_test.exchange(false)) {
+    return;
+  }
+  subscriber.input->readiness_revision.fetch_add(1U, std::memory_order_release);
+  if (subscriber.catalog_owner_busy_poll || (subscriber.input->side_only && !terminal_activity)) {
+    return;
+  }
+  if (owner_progress_wake_enabled()) {
+    signal_owner_progress(subscriber.owner);
+  } else if (readiness_wake_.signal != nullptr) {
+    readiness_wake_.signal(readiness_wake_.state);
+  }
+}
+
+bool RuntimeChannelSession::Impl::release_catalog_activity(SubscriberState& subscriber) noexcept {
+  return subscriber.catalog_activity_mask &&
+         subscriber.catalog_activity_mask->load(std::memory_order_seq_cst) &&
+         subscriber.catalog_activity_mask->exchange(false, std::memory_order_seq_cst);
+}
+
+void RuntimeChannelSession::Impl::rearm_catalog_activity(SubscriberState& subscriber) noexcept {
+  if (release_catalog_activity(subscriber)) {
+    // A publication can race the unmask. Wake the checked wait so its shared-memory probe
+    // observes anything queued before rearming, without depending on a second publication.
+    count_phase(phase_counters_, RuntimePhaseCounter::kChannelCatalogRearmWakes);
+    auto woken = blocked_head_wait_set_->wake();
+    if (!woken) {
+      fail(woken.error(), subscriber.owner);
+    }
+  }
+}
+
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::bind_blocked_head_mask(
     SubscriberState& subscriber) noexcept {
   if (blocked_head_wait_set_ == nullptr || subscriber.blocked_head_mask == nullptr) {
@@ -279,14 +351,20 @@ void RuntimeChannelSession::Impl::SubscriberState::clear_samples(
                                                     subscriber.blocked_head_mask);
 }
 
+/// Start the refused-head grace period and require both its expiry and a pump-ready observation.
+/// The receive path serializes the spin origin. A test clock replaces only the time sample;
+/// production reads the steady clock, and both paths use the configured spin duration.
 [[nodiscard]] bool RuntimeChannelSession::Impl::blocked_head_hide_due(
     SubscriberState& subscriber) noexcept {
   if (subscriber.blocked_head_mask == nullptr) {
     return false;
   }
-  const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
+  const std::int64_t now =
+      fanout_test_control_ != nullptr && fanout_test_control_->blocked_head_now_ns != nullptr
+          ? fanout_test_control_->blocked_head_now_ns(fanout_test_control_->context)
+          : std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
   if (subscriber.blocked_since_ns == 0) {
     subscriber.blocked_since_ns = now;
   }
@@ -326,6 +404,23 @@ void RuntimeChannelSession::Impl::wake_pump_for_blocked_heads(
   if (blocked_head_wait_set_ == nullptr) {
     return;
   }
+  // A catalog endpoint can own a staged head that is no longer visible to the transport wait.
+  // Releasing typed capacity must therefore announce work directly to its receiving owner.
+  const auto retry_catalog = [&](SubscriberState* subscriber) {
+    if (subscriber->catalog_activity_mask &&
+        subscriber->catalog_activity_mask->load(std::memory_order_seq_cst)) {
+      announce_catalog_activity(*subscriber);
+    }
+  };
+  if (released.empty() && unknown_release) {
+    for (SubscriberState* subscriber : catalog_wake_subscribers_) {
+      retry_catalog(subscriber);
+    }
+  } else {
+    for (SubscriberState* subscriber : released) {
+      retry_catalog(subscriber);
+    }
+  }
   // Releases free capacity under the subscriber's cache mutex before reaching here, and a receive
   // sets the mask before retrying its reservation under that mutex. So either that retry saw the
   // freed capacity, or this exchange sees the mask. The release that finds a head hidden shows it
@@ -357,27 +452,51 @@ void RuntimeChannelSession::Impl::wake_pump_for_blocked_heads(
   }
 }
 
+template <typename Visit>
+expected<void, Error> RuntimeChannelSession::Impl::for_each_process_local_endpoint(
+    const Visit& visit) {
+  const auto visit_family = [&](auto& endpoints) -> expected<void, Error> {
+    for (auto& endpoint : endpoints) {
+      if (!endpoint.process_local_transport) {
+        continue;
+      }
+      if (auto visited = visit(endpoint); !visited) {
+        return visited;
+      }
+    }
+    return {};
+  };
+  for (auto& output : outputs_) {
+    if (auto visited = visit_family(output->endpoints); !visited) {
+      return visited;
+    }
+    if (auto visited = visit_family(output->tensor_endpoints); !visited) {
+      return visited;
+    }
+    if (auto visited = visit_family(output->tensor_schema_endpoints); !visited) {
+      return visited;
+    }
+  }
+  return {};
+}
+
 // Freeze the complete subscriber inventory used to establish activation cuts.
 [[nodiscard]] expected<void, Error>
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 RuntimeChannelSession::Impl::initialize_activation_cut_subscriber_index() {
   std::size_t pending_capacity = 0U;
-  const auto index_endpoint =
-      [&](const std::string& service,
-          const std::uint32_t expected_recipient_count,
-          std::vector<SubscriberState*>& indexed_subscribers) -> expected<void, Error> {
-    if (service.empty()) {
+  auto indexed = for_each_process_local_endpoint([&](auto& endpoint) -> expected<void, Error> {
+    if (endpoint.process_local_service.empty()) {
       return {};
     }
-    indexed_subscribers.reserve(expected_recipient_count);
+    auto& indexed_subscribers = endpoint.activation_cut_subscribers;
+    indexed_subscribers.reserve(endpoint.expected_recipient_count);
     for (const auto& subscriber : subscribers_) {
-      if (!subscriber->direct_process_local && !subscriber->cross_process_transport &&
-          subscriber->queue_policy == QueuePolicy::kBlocking && subscriber->service == service &&
-          subscriber->wait_handle == 0U && subscriber->terminal_wait_handle == 0U) {
+      if (subscriber->queue_policy == QueuePolicy::kBlocking &&
+          transported_recipient_of(*subscriber, endpoint.process_local_service)) {
         indexed_subscribers.push_back(subscriber.get());
       }
     }
-    if (indexed_subscribers.size() != expected_recipient_count) {
+    if (indexed_subscribers.size() != endpoint.expected_recipient_count) {
       indexed_subscribers.clear();
       return {};
     }
@@ -388,38 +507,9 @@ RuntimeChannelSession::Impl::initialize_activation_cut_subscriber_index() {
       pending_capacity += subscriber->drain_capacity;
     }
     return {};
-  };
-  for (auto& output : outputs_) {
-    for (auto& endpoint : output->endpoints) {
-      if (!endpoint.process_local_transport) {
-        continue;
-      }
-      auto indexed = index_endpoint(endpoint.process_local_service,
-                                    endpoint.expected_recipient_count,
-                                    endpoint.activation_cut_subscribers);
-      if (!indexed) {
-        return make_unexpected(std::move(indexed).error());
-      }
-    }
-    for (auto& endpoint : output->tensor_endpoints) {
-      auto indexed = index_endpoint(endpoint.process_local_service,
-                                    endpoint.expected_recipient_count,
-                                    endpoint.activation_cut_subscribers);
-      if (!indexed) {
-        return make_unexpected(std::move(indexed).error());
-      }
-    }
-    for (auto& endpoint : output->tensor_schema_endpoints) {
-      if (!endpoint.process_local_transport) {
-        continue;
-      }
-      auto indexed = index_endpoint(endpoint.process_local_service,
-                                    endpoint.expected_recipient_count,
-                                    endpoint.activation_cut_subscribers);
-      if (!indexed) {
-        return make_unexpected(std::move(indexed).error());
-      }
-    }
+  });
+  if (!indexed) {
+    return indexed;
   }
   activation_cut_pending_subscribers_.reserve(pending_capacity);
   activation_cut_index_available_ = pending_capacity != 0U;
@@ -431,52 +521,33 @@ RuntimeChannelSession::Impl::initialize_activation_cut_subscriber_index() {
 // first emit then fails closed instead of scanning the inventory.
 // Keep recipient proofs and the complementary pump inventory in one initialization pass so
 // emit-admitted subscribers are excluded from autonomous scans using the same frozen facts.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::initialize_emit_recipient_index() {
-  const auto index_endpoint = [&](const std::string& service,
-                                  const std::uint32_t expected_recipient_count,
-                                  std::vector<SubscriberState*>& recipients) {
-    recipients.clear();
-    if (service.empty()) {
-      return;
+  // Materialization admits emit delivery only for process-local transported endpoints.
+  auto indexed = for_each_process_local_endpoint([&](auto& endpoint) -> expected<void, Error> {
+    if (!endpoint.emit_admitted) {
+      return {};
     }
-    recipients.reserve(expected_recipient_count);
+    auto& recipients = endpoint.emit_recipients;
+    recipients.clear();
+    if (endpoint.process_local_service.empty()) {
+      return {};
+    }
+    recipients.reserve(endpoint.expected_recipient_count);
     for (const auto& subscriber : subscribers_) {
-      if (!subscriber->direct_process_local && !subscriber->cross_process_transport &&
-          subscriber->service == service && subscriber->wait_handle == 0U &&
-          subscriber->terminal_wait_handle == 0U) {
+      if (transported_recipient_of(*subscriber, endpoint.process_local_service)) {
         recipients.push_back(subscriber.get());
       }
     }
-    if (recipients.size() != expected_recipient_count) {
+    if (recipients.size() != endpoint.expected_recipient_count) {
       recipients.clear();
     }
     for (SubscriberState* const recipient : recipients) {
       recipient->emit_admitted = true;
     }
-  };
-  for (auto& output : outputs_) {
-    for (auto& endpoint : output->endpoints) {
-      if (endpoint.emit_admitted) {
-        index_endpoint(endpoint.process_local_service,
-                       endpoint.expected_recipient_count,
-                       endpoint.emit_recipients);
-      }
-    }
-    for (auto& endpoint : output->tensor_endpoints) {
-      if (endpoint.emit_admitted) {
-        index_endpoint(endpoint.process_local_service,
-                       endpoint.expected_recipient_count,
-                       endpoint.emit_recipients);
-      }
-    }
-    for (auto& endpoint : output->tensor_schema_endpoints) {
-      if (endpoint.emit_admitted) {
-        index_endpoint(endpoint.process_local_service,
-                       endpoint.expected_recipient_count,
-                       endpoint.emit_recipients);
-      }
-    }
+    return {};
+  });
+  if (!indexed) {
+    return indexed;
   }
   // The pump serves every other inventory subscriber; emit-admitted ones are admitted by their
   // producers and retried on retirement.
@@ -489,54 +560,28 @@ RuntimeChannelSession::Impl::initialize_activation_cut_subscriber_index() {
   return {};
 }
 
-// Keep all endpoint families on the same blocking-subscriber credit policy and allocation
-// failure boundary before producers can use the published recipient index.
+// Keep all endpoint families on the same blocking-subscriber credit policy before producers can
+// use the published recipient index. RuntimeChannelSession::create() maps an allocation failure
+// here, as anywhere in materialization, to kResourceExhausted.
 [[nodiscard]] expected<void, Error>
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 RuntimeChannelSession::Impl::initialize_publication_credit_index() {
   if (!publication_credits_) {
     return {};
   }
-  const auto index_endpoint = [&](auto& endpoint) -> expected<void, Error> {
-    if (!endpoint.process_local_transport || endpoint.process_local_service.empty()) {
+  return for_each_process_local_endpoint([&](auto& endpoint) -> expected<void, Error> {
+    endpoint.credit_subscribers.clear();
+    if (endpoint.process_local_service.empty()) {
       return {};
     }
-    endpoint.credit_subscribers.clear();
     for (const auto& subscriber : subscribers_) {
-      if (!subscriber->direct_process_local && !subscriber->cross_process_transport &&
+      if (subscriber->process_local_transport &&
           subscriber->queue_policy == QueuePolicy::kBlocking &&
           subscriber->service == endpoint.process_local_service) {
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        try {
-#endif
-          endpoint.credit_subscribers.push_back(subscriber.get());
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        } catch (const std::bad_alloc&) {
-          return make_unexpected(Error{ErrorCode::kResourceExhausted});
-        }
-#endif
+        endpoint.credit_subscribers.push_back(subscriber.get());
       }
     }
     return {};
-  };
-  for (auto& output : outputs_) {
-    for (auto& endpoint : output->endpoints) {
-      if (auto indexed = index_endpoint(endpoint); !indexed) {
-        return indexed;
-      }
-    }
-    for (auto& endpoint : output->tensor_endpoints) {
-      if (auto indexed = index_endpoint(endpoint); !indexed) {
-        return indexed;
-      }
-    }
-    for (auto& endpoint : output->tensor_schema_endpoints) {
-      if (auto indexed = index_endpoint(endpoint); !indexed) {
-        return indexed;
-      }
-    }
-  }
-  return {};
+  });
 }
 
 bool RuntimeChannelSession::publication_cancelled_by_stop(const VertexId owner,
@@ -551,12 +596,21 @@ bool RuntimeChannelSession::publication_cancelled_by_stop(const VertexId owner,
          });
 }
 
+[[nodiscard]] bool RuntimeChannelSession::Impl::process_local_pump_required() const noexcept {
+  return process_local_pump_required_;
+}
+
+void RuntimeChannelSession::Impl::update_process_local_pump_mode() noexcept {
+  process_local_pump_required_ =
+      !pump_subscribers_.empty() &&
+      (force_process_local_channel_pump_ ||
+       std::ranges::any_of(pump_subscribers_, [](const auto* subscriber) {
+         return subscriber->wait_handle != 0U || subscriber->terminal_wait_handle != 0U;
+       }));
+}
+
 [[nodiscard]] bool RuntimeChannelSession::Impl::background_pump_required() const noexcept {
-  return !pump_subscribers_.empty() &&
-         (force_process_local_channel_pump_ ||
-          std::ranges::any_of(pump_subscribers_, [](const auto* subscriber) {
-            return subscriber->wait_handle != 0U || subscriber->terminal_wait_handle != 0U;
-          }));
+  return process_local_pump_required() || !catalog_wake_subscribers_.empty();
 }
 
 bool RuntimeChannelSession::Impl::drain_cut_retains(const SampleSlot& slot) noexcept {
@@ -570,7 +624,8 @@ bool RuntimeChannelSession::Impl::drain_cut_retains(const SampleSlot& slot) noex
 }
 
 [[nodiscard]] RuntimeChannelSession::Impl::SampleSlot*
-RuntimeChannelSession::Impl::writable_direct_ingress_slot(SubscriberState& subscriber) noexcept {
+RuntimeChannelSession::Impl::writable_direct_ingress_slot(
+    SubscriberState& subscriber, const ClockTickRetention::Guard* tick_guard) noexcept {
   if (subscriber.active_direct_ingress_capacity == 0U) {
     return nullptr;
   }
@@ -597,13 +652,18 @@ RuntimeChannelSession::Impl::writable_direct_ingress_slot(SubscriberState& subsc
            !slot.refill_prefix_reserved && !slot.staged_arrival_evidence &&
            !drain_cut_retains(slot);
   };
-  // A tick-reconciled input keeps its newest staged survivor at or before the owner's next tick.
-  // The extra staging slot outlives one publication racing that tick, but a scan delayed past
-  // several publications would otherwise find only survivors after the tick, decline them, and
-  // drain the older record already in the typed slot.
+  // Keep the newest survivor for the frozen activation and, while it is pinned, the future
+  // coalesced tick. Later arrivals must not overwrite either before the owner takes its claims.
   const SampleSlot* tick_survivor = nullptr;
+  const SampleSlot* next_survivor = nullptr;
+  ClockTickRetention::Guard local_guard;
   if (subscriber.input->tick_reconciled) {
-    const std::int64_t fence = subscriber.input->tick_fence_ns.load(std::memory_order_acquire);
+    if (tick_guard == nullptr) {
+      local_guard = protect_tick(subscriber);
+      tick_guard = &local_guard;
+    }
+    const std::int64_t fence = tick_guard->fence_ns;
+    const auto next_fence = tick_guard->next_fence_ns.value_or(fence);
     for (const SampleSlot& slot : subscriber.slots) {
       if (!replaceable(slot)) {
         continue;
@@ -614,11 +674,16 @@ RuntimeChannelSession::Impl::writable_direct_ingress_slot(SubscriberState& subsc
            is_strictly_newer_sample(slot.temporal, tick_survivor->temporal))) {
         tick_survivor = &slot;
       }
+      if (coordinate && *coordinate <= next_fence &&
+          (next_survivor == nullptr ||
+           is_strictly_newer_sample(slot.temporal, next_survivor->temporal))) {
+        next_survivor = &slot;
+      }
     }
   }
   SampleSlot* oldest = nullptr;
   for (SampleSlot& slot : subscriber.slots) {
-    if (replaceable(slot) && &slot != tick_survivor &&
+    if (replaceable(slot) && &slot != tick_survivor && &slot != next_survivor &&
         (oldest == nullptr || slot.temporal.source_sequence < oldest->temporal.source_sequence)) {
       oldest = &slot;
     }
@@ -626,34 +691,62 @@ RuntimeChannelSession::Impl::writable_direct_ingress_slot(SubscriberState& subsc
   return oldest != nullptr && !oldest->typed_ingress_reserved ? oldest : nullptr;
 }
 
-bool RuntimeChannelSession::Impl::normalize_direct_ingress_after_freshness_release(
-    SubscriberState& subscriber, DeferredSampleReleases& releases) noexcept {
-  const std::size_t occupied = static_cast<std::size_t>(
-      std::count_if(subscriber.slots.begin(), subscriber.slots.end(), [](const auto& slot) {
-        return slot.occupied && slot.direct_ingress_unread && !slot.staged_arrival_evidence;
-      }));
+bool RuntimeChannelSession::Impl::normalize_direct_ingress(
+    SubscriberState& subscriber, DeferredSampleReleases& releases,
+    const DirectIngressNormalization mode, const ClockTickRetention::Guard* tick_guard) noexcept {
+  // A receive leaves live refill reservations in their separate headroom. Reservation release
+  // instead returns that target to ordinary drop-oldest before the caller clears its marker.
+  const bool receiving = mode == DirectIngressNormalization::kReceive;
+  const auto normal = [receiving](const SampleSlot& slot) noexcept {
+    return slot.occupied && slot.direct_ingress_unread && (!receiving || !slot.refill_reserved) &&
+           !slot.staged_arrival_evidence;
+  };
+  const auto occupied = static_cast<std::size_t>(
+      std::count_if(subscriber.slots.begin(), subscriber.slots.end(), normal));
   if (occupied <= subscriber.active_direct_ingress_capacity) {
     return true;
   }
-  // Materialization preallocates exactly one refill-headroom slot. A larger excess means the
-  // staging ledger is already inconsistent, and must not be hidden by destructive recovery.
+  // One preallocated reservation slot admits a receive or the target of a freshness trade.
   if (occupied != static_cast<std::size_t>(subscriber.active_direct_ingress_capacity) + 1U) {
     return false;
   }
-  const auto oldest = std::min_element(
-      subscriber.slots.begin(), subscriber.slots.end(), [](const auto& lhs, const auto& rhs) {
-        const std::uint64_t lhs_sequence =
-            lhs.occupied && lhs.direct_ingress_unread && !lhs.staged_arrival_evidence
-                ? lhs.temporal.source_sequence
-                : std::numeric_limits<std::uint64_t>::max();
-        const std::uint64_t rhs_sequence =
-            rhs.occupied && rhs.direct_ingress_unread && !rhs.staged_arrival_evidence
-                ? rhs.temporal.source_sequence
-                : std::numeric_limits<std::uint64_t>::max();
-        return lhs_sequence < rhs_sequence;
-      });
-  if (oldest == subscriber.slots.end() || !oldest->occupied || !oldest->direct_ingress_unread ||
-      oldest->staged_arrival_evidence || oldest->typed_ingress_reserved) {
+  ClockTickRetention::Guard local_guard;
+  const SampleSlot* survivor = nullptr;
+  const SampleSlot* next_survivor = nullptr;
+  if (subscriber.input->tick_reconciled) {
+    if (tick_guard == nullptr) {
+      local_guard = protect_tick(subscriber);
+      tick_guard = &local_guard;
+    }
+    const auto fence = tick_guard->fence_ns;
+    const auto next_fence = tick_guard->next_fence_ns.value_or(fence);
+    for (const auto& slot : subscriber.slots) {
+      if (!normal(slot) ||
+          (receiving && (slot.refill_prefix_reserved || drain_cut_retains(slot)))) {
+        continue;
+      }
+      const auto coordinate = tick_fence_coordinate(*subscriber.input, slot);
+      if (coordinate && *coordinate <= fence &&
+          (survivor == nullptr || is_strictly_newer_sample(slot.temporal, survivor->temporal))) {
+        survivor = &slot;
+      }
+      if (coordinate && *coordinate <= next_fence &&
+          (next_survivor == nullptr ||
+           is_strictly_newer_sample(slot.temporal, next_survivor->temporal))) {
+        next_survivor = &slot;
+      }
+    }
+  }
+  SampleSlot* oldest = nullptr;
+  for (auto& slot : subscriber.slots) {
+    if (normal(slot) && &slot != survivor && &slot != next_survivor &&
+        (!receiving || !slot.refill_prefix_reserved) && !slot.typed_ingress_reserved &&
+        (!receiving || !drain_cut_retains(slot)) &&
+        (oldest == nullptr || slot.temporal.source_sequence < oldest->temporal.source_sequence)) {
+      oldest = &slot;
+    }
+  }
+  if (oldest == nullptr) {
     return false;
   }
   reset_sample_slot(*oldest, releases);
@@ -665,7 +758,45 @@ RuntimeChannelSession::Impl::reserve_typed_ingress_destination_locked(
     SubscriberState& subscriber) noexcept {
   // This is a claim, not a capacity probe: typed_ingress_reserved fences the selected slot and
   // the receive commits through that exact destination without asking writable_slot() again.
-  SampleSlot* destination = writable_slot(subscriber, WritableSlotIntent::kClaim);
+  // A clock-fenced transport must inspect the incoming coordinate before replacing a typed
+  // record. Receive into bounded staging first, then let promotion apply the same tick fence as
+  // direct retention. The reserved destination remains stable while Tensor import is in flight.
+  if (subscriber.input->clock_tick_retention) {
+    std::size_t unread = 0U;
+    std::size_t possible_victims = 0U;
+    for (const auto& slot : subscriber.slots) {
+      if (!slot.occupied || !slot.direct_ingress_unread || slot.refill_reserved ||
+          slot.staged_arrival_evidence) {
+        continue;
+      }
+      ++unread;
+      if (!slot.refill_prefix_reserved && !slot.typed_ingress_reserved &&
+          !drain_cut_retains(slot)) {
+        ++possible_victims;
+      }
+    }
+    // The incoming coordinate is unknown until import. Two records can be clock survivors;
+    // require a third eligible record to guarantee normalization can discard an older victim.
+    // Otherwise leave the transport head queued until the owner advances its finite drain cut.
+    if (unread >= subscriber.active_direct_ingress_capacity && possible_victims < 3U) {
+      return std::nullopt;
+    }
+    // Do not evict a survivor before import. The owner can freeze a coalesced tick while import
+    // is in flight. Receive into independent vacant headroom; store trims the survivor set only
+    // after inspecting the record under the same guard as that clock transaction.
+    auto free =
+        std::find_if(subscriber.slots.begin(), subscriber.slots.end(), [](const auto& slot) {
+          return !slot.occupied && !slot.typed_ingress_reserved;
+        });
+    if (free == subscriber.slots.end()) {
+      return std::nullopt;
+    }
+    free->typed_ingress_reserved = true;
+    return TypedIngressReservation{subscriber, *free, true};
+  }
+  const bool tick_staged = subscriber.input->tick_reconciled;
+  SampleSlot* destination =
+      tick_staged ? nullptr : writable_slot(subscriber, WritableSlotIntent::kClaim);
   bool staged = false;
   // A pinned typed slot must not stop the pump draining the transport, or the newer sample stays
   // where no query can observe it and drop-oldest freshness cannot apply. Staging holds it until
@@ -701,7 +832,9 @@ RuntimeChannelSession::Impl::reserve_typed_ingress_destination(
 [[nodiscard]] expected<std::uint32_t, Error> RuntimeChannelSession::Impl::promote_direct_ingress(
     SubscriberState& subscriber, DeferredSampleReleases& releases,
     std::optional<std::uint64_t> first_arrival_order, SampleSlot* freshness_refill,
-    std::int64_t* promoted_capture_ns, SampleSlot* released_typed_capacity) noexcept {
+    std::int64_t* promoted_capture_ns, SampleSlot* released_typed_capacity,
+    const ClockTickRetention::Guard* tick_guard) noexcept {
+  ClockTickRetention::Guard local_guard;
   if (subscriber.direct_ingress_capacity == 0U) {
     return 0U;
   }
@@ -815,7 +948,11 @@ RuntimeChannelSession::Impl::reserve_typed_ingress_destination(
         is_strictly_newer_sample(pending->temporal, destination->temporal)) {
       // A long-parked owner witnesses this input only at its tick. Keep the newest record at or
       // before that tick; one whose coordinate is past it waits in staging for the next tick.
-      const std::int64_t fence = input.tick_fence_ns.load(std::memory_order_acquire);
+      if (tick_guard == nullptr) {
+        local_guard = protect_tick(subscriber);
+        tick_guard = &local_guard;
+      }
+      const std::int64_t fence = tick_guard->fence_ns;
       const auto kept = tick_fence_coordinate(input, *destination);
       const auto incoming = tick_fence_coordinate(input, *pending);
       if (kept && incoming && *kept <= fence && *incoming > fence) {
@@ -915,8 +1052,10 @@ RuntimeChannelSession::Impl::reserve_typed_ingress_destination(
 
 [[nodiscard]] expected<std::optional<std::uint64_t>, Error>
 RuntimeChannelSession::Impl::reserve_immediate_direct_ingress_promotion(
-    SubscriberState& subscriber, DeferredSampleReleases& releases) noexcept {
-  auto promoted = promote_direct_ingress(subscriber, releases);
+    SubscriberState& subscriber, DeferredSampleReleases& releases,
+    const ClockTickRetention::Guard* tick_guard) noexcept {
+  auto promoted =
+      promote_direct_ingress(subscriber, releases, {}, nullptr, nullptr, nullptr, tick_guard);
   if (!promoted) {
     return make_unexpected(std::move(promoted).error());
   }
@@ -933,6 +1072,52 @@ RuntimeChannelSession::Impl::reserve_immediate_direct_ingress_promotion(
   return std::optional<std::uint64_t>{*arrival_order};
 }
 
+namespace {
+
+// Ingress rejections are cold: the message is formatted and logged only on failure, and an
+// allocation failure leaves the code without its message.
+template <typename... Args>
+[[nodiscard]] Error ingress_rejection(fmt::format_string<Args...> format, Args&&... args) noexcept {
+  Error error{ErrorCode::kProtocolError};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+#endif
+    error.message = fmt::format(format, std::forward<Args>(args)...);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  } catch (...) {
+    error.message.clear();
+  }
+#endif
+  HOLOSCAN_LOG_AUTOMATIC_ERROR("{}",
+                               error.message.empty()
+                                   ? std::string_view{"Channel ingress rejected a sample"}
+                                   : std::string_view{error.message});
+  return error;
+}
+
+// Preserve each ingress path's existing port-versus-connection diagnostic scope.
+[[nodiscard]] Error schema_field_ingress_rejection(const auto& subscriber,
+                                                   const TensorContractMismatchCapture& mismatch,
+                                                   bool include_connection = false) noexcept {
+  if (include_connection && !subscriber.tensor_edge_label.empty()) {
+    return ingress_rejection(
+        "Schema sample on connection {} violated its field requirement: {} provided={}, "
+        "required={}",
+        subscriber.tensor_edge_label,
+        mismatch.field.data(),
+        mismatch.provided.data(),
+        mismatch.required.data());
+  }
+  return ingress_rejection(
+      "Schema sample on port {} violated its field requirement: {} provided={}, required={}",
+      subscriber.target.value(),
+      mismatch.field.data(),
+      mismatch.provided.data(),
+      mismatch.required.data());
+}
+
+}  // namespace
+
 [[nodiscard]] expected<void, Error>
 RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     const SubscriberState& subscriber, SampleMetadata& metadata,
@@ -941,58 +1126,266 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     terminal_diagnostic->reset();
   }
   if (metadata.publish_clock_id.valid() || metadata.publish_timestamp_ns != 0) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
-        "External Channel sample on port {} carried a noncanonical publication coordinate",
-        subscriber.target.value());
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+    return make_unexpected(ingress_rejection(
+        "External Channel sample on port {} carried publication clock {} at {}; imports carry none",
+        subscriber.target.value(),
+        metadata.publish_clock_id.value,
+        metadata.publish_timestamp_ns));
   }
 
   const bool catalog_capture_present = subscriber.catalog_capture_clock.valid();
   const bool plan_capture_present = subscriber.plan_capture_clock.valid();
   if (catalog_capture_present != plan_capture_present) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
+    return make_unexpected(ingress_rejection(
         "External Channel binding on port {} carried inconsistent catalog and plan capture "
         "clocks {} and {}",
         subscriber.target.value(),
         subscriber.catalog_capture_clock.value,
-        subscriber.plan_capture_clock.value);
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+        subscriber.plan_capture_clock.value));
   }
   if (!catalog_capture_present) {
     if (metadata.source_clock_id.valid() || metadata.capture_timestamp_ns != 0) {
-      HOLOSCAN_LOG_AUTOMATIC_ERROR(
-          "External Channel sample on port {} carried a capture coordinate for an uncaptured "
+      return make_unexpected(ingress_rejection(
+          "External Channel sample on port {} carried capture clock {} at {} for an uncaptured "
           "endpoint",
-          subscriber.target.value());
-      return make_unexpected(Error{ErrorCode::kProtocolError});
+          subscriber.target.value(),
+          metadata.source_clock_id.value,
+          metadata.capture_timestamp_ns));
     }
     return {};
   }
   if (!metadata.source_clock_id.valid()) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
-        "External Channel sample on port {} omitted promised capture clock {}",
-        subscriber.target.value(),
-        subscriber.catalog_capture_clock.value);
     if (terminal_diagnostic != nullptr) {
       *terminal_diagnostic = StructuralDiagnosticId::kTemporalCaptureTimeRequired;
     }
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+    return make_unexpected(
+        ingress_rejection("External Channel sample on port {} omitted promised capture clock {}",
+                          subscriber.target.value(),
+                          subscriber.catalog_capture_clock.value));
   }
   if (metadata.source_clock_id != subscriber.catalog_capture_clock) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
+    return make_unexpected(ingress_rejection(
         "External Channel sample on port {} carried catalog capture clock {}; expected {} "
         "before translation to plan clock {}",
         subscriber.target.value(),
         metadata.source_clock_id.value,
         subscriber.catalog_capture_clock.value,
-        subscriber.plan_capture_clock.value);
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+        subscriber.plan_capture_clock.value));
   }
 
   // Endpoint catalogs and execution plans own independently dense clock namespaces. Translate
   // only the metadata copy at the typed-retention boundary so every retained temporal identity
   // belongs to the enclosing plan.
   metadata.source_clock_id = subscriber.plan_capture_clock;
+  return {};
+}
+
+Error RuntimeChannelSession::Impl::ingress_header_rejection(
+    const SubscriberState& subscriber, const SampleMetadata& metadata, const IngressFamily family,
+    const PayloadKind expected_kind, const std::uint64_t size_bound) noexcept {
+  const std::string_view label = ingress_family_label(family);
+  if (metadata.version.major != 1U || metadata.version.minor != 0U) {
+    return ingress_rejection("{} on port {} carried metadata version {}.{}; expected 1.0",
+                             label,
+                             subscriber.target.value(),
+                             metadata.version.major,
+                             metadata.version.minor);
+  }
+  if (metadata.sequence == 0U) {
+    return ingress_rejection(
+        "{} on port {} carried producer sequence 0", label, subscriber.target.value());
+  }
+  const auto flags = static_cast<std::uint32_t>(metadata.flags);
+  if ((flags & ~0x3U) != 0U) {
+    return ingress_rejection(
+        "{} on port {} carried undefined flags {:#x}", label, subscriber.target.value(), flags);
+  }
+  if (metadata.payload_kind != expected_kind) {
+    return ingress_rejection("{} on port {} carried payload kind {}; expected {}",
+                             label,
+                             subscriber.target.value(),
+                             static_cast<std::uint32_t>(metadata.payload_kind),
+                             static_cast<std::uint32_t>(expected_kind));
+  }
+  return ingress_rejection("{} on port {} declared {} payload bytes; its frozen payload admits {}",
+                           label,
+                           subscriber.target.value(),
+                           metadata.byte_size,
+                           size_bound);
+}
+
+Error RuntimeChannelSession::Impl::ingress_clock_rejection(
+    const SubscriberState& subscriber, const SampleMetadata& metadata, const IngressFamily family,
+    const bool externally_imported) const noexcept {
+  const std::string_view label = ingress_family_label(family);
+  if (!metadata.source_clock_id.valid() && metadata.capture_timestamp_ns != 0) {
+    return ingress_rejection("{} on port {} carried capture timestamp {} without a clock",
+                             label,
+                             subscriber.target.value(),
+                             metadata.capture_timestamp_ns);
+  }
+  if (!publication_coordinate_admitted(metadata, externally_imported)) {
+    return ingress_rejection(
+        "{} on port {} carried publication clock {} at {}; this input admits clock {}",
+        label,
+        subscriber.target.value(),
+        metadata.publish_clock_id.value,
+        metadata.publish_timestamp_ns,
+        externally_imported ? 0U : publish_clock_.id().value);
+  }
+  return ingress_rejection(
+      "{} on port {} carried capture clock {}; the input's capture clock is {}",
+      label,
+      subscriber.target.value(),
+      metadata.source_clock_id.value,
+      subscriber.input->capture_clock.value);
+}
+
+expected<RuntimeChannelSession::Impl::IngressDestination, Error>
+RuntimeChannelSession::Impl::reserve_ingress_destination(
+    SubscriberState& subscriber, DeferredSampleReleases& releases, const SampleMetadata& metadata,
+    const IngressFamily family, SampleSlot* const reserved_destination,
+    const bool reserved_destination_staged) noexcept {
+  const bool direct_ingress =
+      subscriber.direct_process_local && subscriber.direct_ingress_capacity != 0U;
+  if (direct_ingress && reserved_destination != nullptr) {
+    return make_unexpected(Error{ErrorCode::kProtocolError});
+  }
+  IngressDestination destination;
+  // Which population this slot belongs to, which is what the rest of the store needs. It
+  // coincides with direct_ingress on the direct path, where the two cannot diverge, and differs
+  // for a transported sample the pump staged because the typed slot was pinned. The pump reserves
+  // through one shared entry point, so every payload family reaches staging on the same fallback.
+  // Reading the delivery mode instead would hand a staged sample a typed slot's readiness
+  // accounting even though its stable arrival identity is assigned here for both populations.
+  destination.staged =
+      reserved_destination != nullptr ? reserved_destination_staged : direct_ingress;
+  // A transported subscriber stages or claims a typed slot per sample, by live occupancy, and its
+  // producer sequence is monotonic across both. So, as for end of stream, a sample must follow
+  // every sequence either population accepted, and the cutover floor.
+  const std::uint64_t prior_sequence = std::max({subscriber.cutover_sequence_floor,
+                                                 subscriber.last_producer_sequence,
+                                                 subscriber.last_direct_ingress_sequence});
+  if (prior_sequence != 0U && metadata.sequence <= prior_sequence) {
+    return make_unexpected(
+        ingress_rejection("{} on port {} carried non-monotonic producer sequence {} after {}",
+                          ingress_family_label(family),
+                          subscriber.target.value(),
+                          metadata.sequence,
+                          prior_sequence));
+  }
+  if (destination.staged) {
+    destination.tick_guard = protect_tick(subscriber);
+    auto reserved =
+        reserve_immediate_direct_ingress_promotion(subscriber, releases, &destination.tick_guard);
+    if (!reserved) {
+      return make_unexpected(std::move(reserved).error());
+    }
+    destination.immediate_arrival_order = *reserved;
+  }
+  destination.slot =
+      reserved_destination != nullptr
+          ? reserved_destination
+          : (direct_ingress ? writable_direct_ingress_slot(subscriber, &destination.tick_guard)
+                            : writable_slot(subscriber, WritableSlotIntent::kClaim));
+  if (destination.slot == nullptr) {
+    return make_unexpected(Error{ErrorCode::kBackpressured});
+  }
+  if (subscriber.next_arrival_sequence == std::numeric_limits<std::uint64_t>::max()) {
+    return make_unexpected(Error{ErrorCode::kResourceExhausted});
+  }
+  destination.reserved_staged =
+      reserved_destination == destination.slot && reserved_destination_staged;
+  if (!destination.staged) {
+    auto reserved = reserve_arrival_order();
+    if (!reserved) {
+      return make_unexpected(std::move(reserved).error());
+    }
+    destination.arrival_order = *reserved;
+  } else {
+    const TemporalSampleRecord incoming{
+        .capture_time = metadata.capture_time(),
+        .source_sequence = metadata.sequence,
+        .producer_epoch = subscriber.producer_epoch,
+        .arrival_sequence = subscriber.next_arrival_sequence,
+    };
+    auto reserved = reserve_staged_arrival_evidence_order_if_eligible(
+        subscriber, *destination.slot, incoming, destination.reserved_staged);
+    if (!reserved) {
+      return make_unexpected(std::move(reserved).error());
+    }
+    destination.staged_evidence_arrival_order = *reserved;
+  }
+  [[maybe_unused]] const SampleSlot& slot = *destination.slot;
+  assert(!slot.occupied || slot.subscriber == &subscriber);
+  assert(!slot.occupied || slot.sample.data() != nullptr);
+  assert(!slot.occupied || reserved_destination == nullptr || &slot == reserved_destination);
+  assert(!slot.occupied || !slot.owed_to_released_claim);
+  assert(!slot.occupied || !slot.refill_reserved);
+  assert(!slot.occupied || !slot.refill_prefix_reserved);
+  assert(!slot.occupied || !slot.staged_arrival_evidence);
+  return destination;
+}
+
+expected<void, Error> RuntimeChannelSession::Impl::commit_ingress_slot(
+    SubscriberState& subscriber, DeferredSampleReleases& releases,
+    const IngressDestination& destination, const SampleMetadata& metadata,
+    const EndpointClockHealthDisposition clock_health_disposition,
+    const std::uint64_t clock_health_generation) noexcept {
+  SampleSlot& slot = *destination.slot;
+  slot.temporal = TemporalSampleRecord{
+      .capture_time = metadata.capture_time(),
+      .source_sequence = metadata.sequence,
+      .producer_epoch = subscriber.producer_epoch,
+      .arrival_sequence = subscriber.next_arrival_sequence,
+  };
+  slot.capture_absent_reference = stored_capture_absent_reference(*subscriber.input, metadata);
+  ++subscriber.next_arrival_sequence;
+  slot.readiness_sequence = 0U;
+  slot.arrival_order = destination.arrival_order;
+  slot.clock_health_disposition = clock_health_disposition;
+  slot.clock_health_generation = clock_health_generation;
+  slot.occupied = true;
+  slot.event_emitted = false;
+  slot.witness_retired = false;
+  slot.active_selected = false;
+  slot.reuse_retained = false;
+  slot.temporal_retained = false;
+  slot.retirement_selected = false;
+  slot.direct_ingress_unread = destination.staged;
+  if (destination.staged) {
+    subscriber.last_direct_ingress_sequence = metadata.sequence;
+    subscriber.publish_admitted_sequence();
+    if (subscriber.input->clock_tick_retention && destination.reserved_staged &&
+        !normalize_direct_ingress(
+            subscriber, releases, DirectIngressNormalization::kReceive, &destination.tick_guard)) {
+      return make_unexpected(Error{ErrorCode::kProtocolError});
+    }
+    auto promoted = promote_direct_ingress(subscriber,
+                                           releases,
+                                           destination.immediate_arrival_order,
+                                           nullptr,
+                                           nullptr,
+                                           nullptr,
+                                           &destination.tick_guard);
+    if (!promoted) {
+      return make_unexpected(std::move(promoted).error());
+    }
+    if (*promoted == 0U) {
+      auto published = publish_staged_arrival_evidence_if_eligible(
+          subscriber, slot, destination.reserved_staged, destination.staged_evidence_arrival_order);
+      if (!published) {
+        return make_unexpected(std::move(published).error());
+      }
+    }
+  } else {
+    subscriber.last_producer_sequence = metadata.sequence;
+    subscriber.publish_admitted_sequence();
+    count_phase(phase_counters_, RuntimePhaseCounter::kChannelSamplesReceived);
+    trace_phase(
+        phase_counters_, RuntimePhaseTracePoint::kChannelIngressRetained, metadata.sequence);
+    static_cast<void>(subscriber.input->publish_readiness_change());
+  }
   return {};
 }
 
@@ -1028,12 +1421,12 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     }
     return received.byte_size == type_ops.wire_capacity;
   }();
-  if (received.version.major != 1U || received.version.minor != 0U || received.sequence == 0U ||
-      (static_cast<std::uint32_t>(received.flags) & ~0x3U) != 0U || !payload_size_valid ||
-      received.payload_kind != type_ops.payload_kind) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR("Channel sample on port {} carried malformed semantic metadata",
-                                 subscriber.target.value());
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+  if (!ingress_header_admitted(received, type_ops.payload_kind, payload_size_valid)) [[unlikely]] {
+    return make_unexpected(ingress_header_rejection(subscriber,
+                                                    received,
+                                                    IngressFamily::kScalar,
+                                                    type_ops.payload_kind,
+                                                    type_ops.wire_capacity));
   }
   if (subscriber.externally_driven_import) {
     auto validated =
@@ -1041,89 +1434,25 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     if (!validated) {
       return make_unexpected(std::move(validated).error());
     }
-  } else {
-    const bool capture_coordinate_coherent =
-        received.source_clock_id.valid() || received.capture_timestamp_ns == 0;
-    const bool publish_coordinate_admitted = publication_coordinate_admitted(received, false);
-    const bool capture_domain_admitted =
-        !received.source_clock_id.valid() || !subscriber.input->capture_clock.valid() ||
-        received.source_clock_id == subscriber.input->capture_clock;
-    if (!capture_coordinate_coherent || !publish_coordinate_admitted || !capture_domain_admitted) {
-      HOLOSCAN_LOG_AUTOMATIC_ERROR(
-          "Process-local channel sample on port {} carried an invalid clock "
-          "coordinate",
-          subscriber.target.value());
-      return make_unexpected(Error{ErrorCode::kProtocolError});
-    }
+  }
+  // Materialization binds an import's input capture clock to its plan capture clock, so a
+  // translated import sample passes the capture-domain check by construction.
+  if (!ingress_clocks_admitted(subscriber, received, subscriber.externally_driven_import))
+      [[unlikely]] {
+    return make_unexpected(ingress_clock_rejection(
+        subscriber, received, IngressFamily::kScalar, subscriber.externally_driven_import));
   }
   withdraw_foreign_publication_coordinate(subscriber, received);
-  const bool direct_ingress =
-      subscriber.direct_process_local && subscriber.direct_ingress_capacity != 0U;
-  if (direct_ingress && reserved_destination != nullptr) {
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+  auto reserved = reserve_ingress_destination(subscriber,
+                                              releases,
+                                              received,
+                                              IngressFamily::kScalar,
+                                              reserved_destination,
+                                              reserved_destination_staged);
+  if (!reserved) {
+    return make_unexpected(std::move(reserved).error());
   }
-  // Which population this slot belongs to, which is what the rest of this function needs. It
-  // coincides with direct_ingress on the direct path, where the two cannot diverge, and differs
-  // for a transported sample the pump staged because the typed slot was pinned. Reading the
-  // delivery mode instead would hand a staged sample a typed slot's readiness accounting even
-  // though its stable arrival identity is assigned here for both populations.
-  const bool staged =
-      reserved_destination != nullptr ? reserved_destination_staged : direct_ingress;
-  const std::uint64_t prior_sequence =
-      staged ? subscriber.last_direct_ingress_sequence : subscriber.last_producer_sequence;
-  if (prior_sequence != 0U && received.sequence <= prior_sequence) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
-        "Channel subscriber received non-monotonic producer sequence {} after {} on port {}",
-        received.sequence,
-        prior_sequence,
-        subscriber.target.value());
-    return make_unexpected(Error{ErrorCode::kProtocolError});
-  }
-  std::optional<std::uint64_t> immediate_arrival_order;
-  if (staged) {
-    auto reserved = reserve_immediate_direct_ingress_promotion(subscriber, releases);
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    immediate_arrival_order = *reserved;
-  }
-  SampleSlot* const destination =
-      reserved_destination != nullptr
-          ? reserved_destination
-          : (direct_ingress ? writable_direct_ingress_slot(subscriber)
-                            : writable_slot(subscriber, WritableSlotIntent::kClaim));
-  if (destination == nullptr) {
-    return make_unexpected(Error{ErrorCode::kBackpressured});
-  }
-  if (subscriber.next_arrival_sequence == std::numeric_limits<std::uint64_t>::max()) {
-    return make_unexpected(Error{ErrorCode::kResourceExhausted});
-  }
-  std::uint64_t arrival_order = 0U;
-  if (!staged) {
-    auto reserved = reserve_arrival_order();
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    arrival_order = *reserved;
-  }
-  std::optional<std::uint64_t> staged_evidence_arrival_order;
-  if (staged) {
-    const TemporalSampleRecord incoming{
-        .capture_time = received.capture_time(),
-        .source_sequence = received.sequence,
-        .producer_epoch = subscriber.producer_epoch,
-        .arrival_sequence = subscriber.next_arrival_sequence,
-    };
-    auto reserved = reserve_staged_arrival_evidence_order_if_eligible(
-        subscriber,
-        *destination,
-        incoming,
-        reserved_destination == destination && reserved_destination_staged);
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    staged_evidence_arrival_order = *reserved;
-  }
+  SampleSlot* const destination = reserved->slot;
   std::span<const std::byte> materialized_payload;
   if (!borrowed_payload.empty()) {
     if (borrowed_payload.size() != received.byte_size) {
@@ -1163,14 +1492,7 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     materialized_payload = subscriber.native_scratch;
   }
   const bool replacing = destination->occupied;
-  assert(!replacing || destination->subscriber == &subscriber);
-  assert(!replacing || destination->sample.data() != nullptr);
   assert(!replacing || subscriber.replacement_sample.data() != nullptr);
-  assert(!replacing || reserved_destination == nullptr || destination == reserved_destination);
-  assert(!replacing || !destination->owed_to_released_claim);
-  assert(!replacing || !destination->refill_reserved);
-  assert(!replacing || !destination->refill_prefix_reserved);
-  assert(!replacing || !destination->staged_arrival_evidence);
   if (replacing && subscriber.replacement_sample_constructed) {
     return make_unexpected(Error{ErrorCode::kProtocolError});
   }
@@ -1205,6 +1527,24 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     }
     return make_unexpected(std::move(error));
   }
+  if (!subscriber.field_requirements.empty()) {
+    std::int64_t field_value = -1;
+    if (const auto* field =
+            first_unadmitted_schema_field(type_ops,
+                                          type_ops.sample_payload(construction_storage),
+                                          subscriber.field_requirements,
+                                          field_value);
+        field != nullptr) [[unlikely]] {
+      TensorContractMismatchCapture mismatch;
+      capture_schema_field_mismatch(*field, field_value, mismatch);
+      if (type_ops.persistent_sample_storage) {
+        type_ops.reset_sample_storage(construction_storage);
+      } else {
+        type_ops.destroy_sample(construction_storage);
+      }
+      return make_unexpected(schema_field_ingress_rejection(subscriber, mismatch));
+    }
+  }
   if (replacing) {
     std::swap(destination->sample, subscriber.replacement_sample);
     releases.retain(subscriber.replacement_sample.data());
@@ -1216,53 +1556,8 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
       subscriber.replacement_sample_constructed = false;
     }
   }
-  destination->temporal = TemporalSampleRecord{
-      .capture_time = received.capture_time(),
-      .source_sequence = received.sequence,
-      .producer_epoch = subscriber.producer_epoch,
-      .arrival_sequence = subscriber.next_arrival_sequence,
-  };
-  destination->capture_absent_reference =
-      stored_capture_absent_reference(*subscriber.input, received);
-  ++subscriber.next_arrival_sequence;
-  destination->readiness_sequence = 0U;
-  destination->arrival_order = arrival_order;
-  destination->clock_health_disposition = clock_health_disposition;
-  destination->clock_health_generation = clock_health_generation;
-  destination->occupied = true;
-  destination->event_emitted = false;
-  destination->witness_retired = false;
-  destination->active_selected = false;
-  destination->reuse_retained = false;
-  destination->temporal_retained = false;
-  destination->retirement_selected = false;
-  destination->direct_ingress_unread = staged;
-  if (staged) {
-    subscriber.last_direct_ingress_sequence = received.sequence;
-    subscriber.publish_admitted_sequence();
-    auto promoted = promote_direct_ingress(subscriber, releases, immediate_arrival_order);
-    if (!promoted) {
-      return make_unexpected(std::move(promoted).error());
-    }
-    if (*promoted == 0U) {
-      auto published = publish_staged_arrival_evidence_if_eligible(
-          subscriber,
-          *destination,
-          reserved_destination == destination && reserved_destination_staged,
-          staged_evidence_arrival_order);
-      if (!published) {
-        return make_unexpected(std::move(published).error());
-      }
-    }
-  } else {
-    subscriber.last_producer_sequence = received.sequence;
-    subscriber.publish_admitted_sequence();
-    count_phase(phase_counters_, RuntimePhaseCounter::kChannelSamplesReceived);
-    trace_phase(
-        phase_counters_, RuntimePhaseTracePoint::kChannelIngressRetained, received.sequence);
-    static_cast<void>(subscriber.input->publish_readiness_change());
-  }
-  return {};
+  return commit_ingress_slot(
+      subscriber, releases, *reserved, received, clock_health_disposition, clock_health_generation);
 }
 
 // Preserve Tensor backing ownership and typed-slot publication across every ingress mode.
@@ -1270,10 +1565,7 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
 [[nodiscard]] bool RuntimeChannelSession::Impl::tensor_recipient_admits(
     const SubscriberState& subscriber, const Tensor& tensor, const TensorAccessSnapshot& snapshot,
     const SampleMetadata& metadata) noexcept {
-  const bool capture_domain_admitted = !metadata.source_clock_id.valid() ||
-                                       !subscriber.input->capture_clock.valid() ||
-                                       metadata.source_clock_id == subscriber.input->capture_clock;
-  return capture_domain_admitted &&
+  return capture_domain_admitted(subscriber, metadata) &&
          tensor_snapshot_matches_plan(snapshot,
                                       subscriber.tensor_max_byte_span,
                                       subscriber.tensor_memory_kind,
@@ -1287,6 +1579,60 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
           tensor_matches_logical_requirements(tensor, *subscriber.tensor_logical_requirements));
 }
 
+void RuntimeChannelSession::Impl::capture_recipient_mismatch(
+    const SubscriberState& subscriber, const Tensor& tensor, const TensorAccessSnapshot& snapshot,
+    const SampleMetadata& metadata, TensorContractMismatchCapture& mismatch) noexcept {
+  // Each check records only the first mismatch, in the same order tensor_recipient_admits() uses.
+  static_cast<void>((!capture_domain_admitted(subscriber, metadata) &&
+                     !capture_tensor_mismatch(
+                         &mismatch, "capture_clock", "other clock", "input capture clock")) ||
+                    !tensor_snapshot_matches_plan(snapshot,
+                                                  subscriber.tensor_max_byte_span,
+                                                  subscriber.tensor_memory_kind,
+                                                  subscriber.tensor_device,
+                                                  &mismatch) ||
+                    (subscriber.pass_through_tensor_contract &&
+                     !tensor_matches_port_contract(
+                         tensor, snapshot, *subscriber.pass_through_tensor_contract, &mismatch)) ||
+                    (!subscriber.pass_through_tensor_contract &&
+                     subscriber.pass_through_tensor_layout &&
+                     !tensor_matches_port_layout(
+                         tensor, snapshot, *subscriber.pass_through_tensor_layout, &mismatch)) ||
+                    (subscriber.tensor_logical_requirements &&
+                     !tensor_matches_logical_requirements(
+                         tensor, *subscriber.tensor_logical_requirements, &mismatch)));
+}
+
+[[nodiscard]] Error RuntimeChannelSession::Impl::tensor_recipient_rejection(
+    const SubscriberState& subscriber, const Tensor& tensor, const TensorAccessSnapshot& snapshot,
+    const SampleMetadata& metadata) noexcept {
+  TensorContractMismatchCapture mismatch;
+  capture_recipient_mismatch(subscriber, tensor, snapshot, metadata, mismatch);
+  if (mismatch.field[0] == '\0') {
+    return ingress_rejection("Tensor Channel sample on port {} violated its frozen Tensor contract",
+                             subscriber.target.value());
+  }
+  const std::string_view truncated = mismatch.truncated ? " [truncated]" : "";
+  if (subscriber.tensor_edge_label.empty()) {
+    return ingress_rejection(
+        "Tensor Channel sample on port {} violated its frozen Tensor contract: {} provided={}, "
+        "required={}{}",
+        subscriber.target.value(),
+        mismatch.field.data(),
+        mismatch.provided.data(),
+        mismatch.required.data(),
+        truncated);
+  }
+  return ingress_rejection(
+      "Tensor Channel sample on connection {} violated its frozen Tensor contract: {} provided={}, "
+      "required={}{}",
+      subscriber.tensor_edge_label,
+      mismatch.field.data(),
+      mismatch.provided.data(),
+      mismatch.required.data(),
+      truncated);
+}
+
 [[nodiscard]] bool RuntimeChannelSession::Impl::tensor_schema_recipient_admits(
     const SubscriberState& subscriber, const std::span<const Tensor> tensors,
     const SampleMetadata& metadata) noexcept {
@@ -1298,6 +1644,15 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
   }
   for (std::size_t index = 0U; index < tensors.size(); ++index) {
     const TensorAccessSnapshot snapshot = TensorAccess::snapshot(tensors[index]);
+    for (const auto& field : subscriber.tensor_field_contracts) {
+      if (field.tensor_index == index &&
+          ((field.tensor_contract &&
+            !tensor_matches_port_contract(tensors[index], snapshot, *field.tensor_contract)) ||
+           (field.tensor_layout &&
+            !tensor_matches_port_layout(tensors[index], snapshot, *field.tensor_layout)))) {
+        return false;
+      }
+    }
     const bool matches = subscriber.tensor_fields.empty()
                              ? tensor_snapshot_matches_plan(snapshot,
                                                             subscriber.tensor_max_byte_span,
@@ -1315,9 +1670,6 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
       return false;
     }
   }
-  const bool capture_domain_admitted = !metadata.source_clock_id.valid() ||
-                                       !subscriber.input->capture_clock.valid() ||
-                                       metadata.source_clock_id == subscriber.input->capture_clock;
   const bool pass_through_layout_matches =
       subscriber.pass_through_tensor_contract
           ? tensors.size() == 1U &&
@@ -1329,7 +1681,7 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
                  tensor_matches_port_layout(tensors.front(),
                                             TensorAccess::snapshot(tensors.front()),
                                             *subscriber.pass_through_tensor_layout));
-  return capture_domain_admitted && pass_through_layout_matches;
+  return capture_domain_admitted(subscriber, metadata) && pass_through_layout_matches;
 }
 
 // Keep payload validation, destination reservation, and replacement preparation before slot
@@ -1343,6 +1695,17 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     const std::uint64_t clock_health_generation) noexcept {
   const TensorAccessSnapshot snapshot = TensorAccess::snapshot(received.data);
   SampleMetadata metadata = received.metadata;
+  const std::uint64_t wire_byte_size =
+      subscriber.catalog_tensor_import ? snapshot.byte_span : snapshot.byte_size;
+  if (!ingress_header_admitted(
+          metadata, PayloadKind::kDescriptorBacked, metadata.byte_size == wire_byte_size))
+      [[unlikely]] {
+    return make_unexpected(ingress_header_rejection(subscriber,
+                                                    metadata,
+                                                    IngressFamily::kTensor,
+                                                    PayloadKind::kDescriptorBacked,
+                                                    wire_byte_size));
+  }
   if (subscriber.catalog_tensor_import) {
     auto validated =
         validate_and_translate_catalog_capture(subscriber, metadata, terminal_diagnostic);
@@ -1350,99 +1713,31 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
       return make_unexpected(std::move(validated).error());
     }
   }
-  const bool capture_coordinate_coherent =
-      metadata.source_clock_id.valid() || metadata.capture_timestamp_ns == 0;
-  const bool publish_coordinate_admitted =
-      publication_coordinate_admitted(metadata, subscriber.catalog_tensor_import);
-  if (metadata.version.major != 1U || metadata.version.minor != 0U || metadata.sequence == 0U ||
-      (static_cast<std::uint32_t>(metadata.flags) & ~0x3U) != 0U ||
-      metadata.payload_kind != PayloadKind::kDescriptorBacked ||
-      metadata.byte_size != snapshot.byte_size || !capture_coordinate_coherent ||
-      !publish_coordinate_admitted ||
-      !tensor_recipient_admits(subscriber, received.data, snapshot, metadata)) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
-        "Tensor Channel sample on port {} violated its frozen payload contract",
-        subscriber.target.value());
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+  if (!ingress_clocks_admitted(subscriber, metadata, subscriber.catalog_tensor_import))
+      [[unlikely]] {
+    return make_unexpected(ingress_clock_rejection(
+        subscriber, metadata, IngressFamily::kTensor, subscriber.catalog_tensor_import));
   }
+  if (!tensor_recipient_admits(subscriber, received.data, snapshot, metadata)) {
+    return make_unexpected(
+        tensor_recipient_rejection(subscriber, received.data, snapshot, metadata));
+  }
+  // Raw catalog descriptors count the addressed span; internal Graph samples count logical bytes.
+  metadata.byte_size = snapshot.byte_size;
   withdraw_foreign_publication_coordinate(subscriber, metadata);
   received.metadata = metadata;
-  const bool direct_ingress =
-      subscriber.direct_process_local && subscriber.direct_ingress_capacity != 0U;
-  if (direct_ingress && reserved_destination != nullptr) {
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+  auto reserved = reserve_ingress_destination(subscriber,
+                                              releases,
+                                              metadata,
+                                              IngressFamily::kTensor,
+                                              reserved_destination,
+                                              reserved_destination_staged);
+  if (!reserved) {
+    return make_unexpected(std::move(reserved).error());
   }
-  // Population of the slot actually written, exactly as store_received computes it. The pump
-  // reserves through one shared entry point, so a tensor or schema sample reaches staging on the
-  // same fallback a POD sample does, and inferring population from the delivery mode here would
-  // record a staged slot as typed.
-  const bool staged =
-      reserved_destination != nullptr ? reserved_destination_staged : direct_ingress;
-  const std::uint64_t prior_sequence =
-      staged ? subscriber.last_direct_ingress_sequence : subscriber.last_producer_sequence;
-  if (prior_sequence != 0U && metadata.sequence <= prior_sequence) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
-        "Tensor Channel subscriber received non-monotonic producer sequence {} after {} on "
-        "port {}",
-        metadata.sequence,
-        prior_sequence,
-        subscriber.target.value());
-    return make_unexpected(Error{ErrorCode::kProtocolError});
-  }
-  std::optional<std::uint64_t> immediate_arrival_order;
-  if (staged) {
-    auto reserved = reserve_immediate_direct_ingress_promotion(subscriber, releases);
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    immediate_arrival_order = *reserved;
-  }
-  SampleSlot* const destination =
-      reserved_destination != nullptr
-          ? reserved_destination
-          : (direct_ingress ? writable_direct_ingress_slot(subscriber)
-                            : writable_slot(subscriber, WritableSlotIntent::kClaim));
-  if (destination == nullptr) {
-    return make_unexpected(Error{ErrorCode::kBackpressured});
-  }
-  if (subscriber.next_arrival_sequence == std::numeric_limits<std::uint64_t>::max()) {
-    return make_unexpected(Error{ErrorCode::kResourceExhausted});
-  }
-  std::uint64_t arrival_order = 0U;
-  if (!staged) {
-    auto reserved = reserve_arrival_order();
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    arrival_order = *reserved;
-  }
-  std::optional<std::uint64_t> staged_evidence_arrival_order;
-  if (staged) {
-    const TemporalSampleRecord incoming{
-        .capture_time = metadata.capture_time(),
-        .source_sequence = metadata.sequence,
-        .producer_epoch = subscriber.producer_epoch,
-        .arrival_sequence = subscriber.next_arrival_sequence,
-    };
-    auto reserved = reserve_staged_arrival_evidence_order_if_eligible(
-        subscriber,
-        *destination,
-        incoming,
-        reserved_destination == destination && reserved_destination_staged);
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    staged_evidence_arrival_order = *reserved;
-  }
+  SampleSlot* const destination = reserved->slot;
   const bool replacing = destination->occupied;
-  assert(!replacing || destination->subscriber == &subscriber);
-  assert(!replacing || destination->sample.data() != nullptr);
   assert(!replacing || subscriber.replacement_sample.data() != nullptr);
-  assert(!replacing || reserved_destination == nullptr || destination == reserved_destination);
-  assert(!replacing || !destination->owed_to_released_claim);
-  assert(!replacing || !destination->refill_reserved);
-  assert(!replacing || !destination->refill_prefix_reserved);
-  assert(!replacing || !destination->staged_arrival_evidence);
   if (replacing && subscriber.replacement_sample_constructed) {
     return make_unexpected(Error{ErrorCode::kProtocolError});
   }
@@ -1455,51 +1750,8 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     subscriber.input->type_ops->destroy_sample(subscriber.replacement_sample.data());
     subscriber.replacement_sample_constructed = false;
   }
-  destination->temporal = TemporalSampleRecord{
-      .capture_time = metadata.capture_time(),
-      .source_sequence = metadata.sequence,
-      .producer_epoch = subscriber.producer_epoch,
-      .arrival_sequence = subscriber.next_arrival_sequence,
-  };
-  destination->capture_absent_reference =
-      stored_capture_absent_reference(*subscriber.input, metadata);
-  ++subscriber.next_arrival_sequence;
-  destination->readiness_sequence = 0U;
-  destination->arrival_order = arrival_order;
-  destination->clock_health_disposition = clock_health_disposition;
-  destination->clock_health_generation = clock_health_generation;
-  destination->occupied = true;
-  destination->event_emitted = false;
-  destination->witness_retired = false;
-  destination->active_selected = false;
-  destination->reuse_retained = false;
-  destination->temporal_retained = false;
-  destination->retirement_selected = false;
-  destination->direct_ingress_unread = staged;
-  if (staged) {
-    subscriber.last_direct_ingress_sequence = metadata.sequence;
-    subscriber.publish_admitted_sequence();
-    auto promoted = promote_direct_ingress(subscriber, releases, immediate_arrival_order);
-    if (!promoted) {
-      return make_unexpected(std::move(promoted).error());
-    }
-    if (*promoted == 0U) {
-      auto published = publish_staged_arrival_evidence_if_eligible(
-          subscriber,
-          *destination,
-          reserved_destination == destination && reserved_destination_staged,
-          staged_evidence_arrival_order);
-      if (!published) {
-        return make_unexpected(std::move(published).error());
-      }
-    }
-  } else {
-    subscriber.last_producer_sequence = metadata.sequence;
-    subscriber.publish_admitted_sequence();
-    count_phase(phase_counters_, RuntimePhaseCounter::kChannelSamplesReceived);
-    static_cast<void>(subscriber.input->publish_readiness_change());
-  }
-  return {};
+  return commit_ingress_slot(
+      subscriber, releases, *reserved, metadata, clock_health_disposition, clock_health_generation);
 }
 
 // Validate all descriptor fields before publishing one schema-backed Tensor sample.
@@ -1513,11 +1765,40 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     const std::uint64_t clock_health_generation,
     std::optional<StructuralDiagnosticId>* const terminal_diagnostic) noexcept {
   const RuntimePortTypeOps& ops = *subscriber.input->type_ops;
+  if (ops.assign_descriptor_tensors_sample == nullptr) {
+    return make_unexpected(ingress_rejection(
+        "Tensor-bearing schema sample on port {} has no descriptor Tensor assignment",
+        subscriber.target.value()));
+  }
   if (received.empty() || received.size() != ops.descriptor_tensor_static_count ||
       (!subscriber.tensor_fields.empty() && subscriber.tensor_fields.size() != received.size()) ||
       (!subscriber.tensor_logical_fields.empty() &&
        subscriber.tensor_logical_fields.size() != received.size())) {
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+    return make_unexpected(
+        ingress_rejection("Tensor-bearing schema sample on port {} carried {} Tensors; its schema "
+                          "declares {}",
+                          subscriber.target.value(),
+                          received.size(),
+                          ops.descriptor_tensor_static_count));
+  }
+  std::uint64_t aggregate_byte_size = 0U;
+  for (const Tensor& tensor : received) {
+    const std::uint64_t byte_size = TensorAccess::snapshot(tensor).byte_size;
+    if (byte_size > std::numeric_limits<std::uint64_t>::max() - aggregate_byte_size) {
+      return make_unexpected(ingress_rejection(
+          "Tensor-bearing schema sample on port {} carried Tensor sizes that overflow 64 bits",
+          subscriber.target.value()));
+    }
+    aggregate_byte_size += byte_size;
+  }
+  if (!ingress_header_admitted(
+          metadata, PayloadKind::kDescriptorBacked, metadata.byte_size == aggregate_byte_size))
+      [[unlikely]] {
+    return make_unexpected(ingress_header_rejection(subscriber,
+                                                    metadata,
+                                                    IngressFamily::kTensorSchema,
+                                                    PayloadKind::kDescriptorBacked,
+                                                    aggregate_byte_size));
   }
   const SampleMetadata wire_metadata = metadata;
   if (subscriber.catalog_tensor_import) {
@@ -1527,116 +1808,34 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
       return make_unexpected(std::move(validated).error());
     }
   }
-  std::uint64_t aggregate_byte_size = 0U;
-  for (const Tensor& tensor : received) {
-    const std::uint64_t byte_size = TensorAccess::snapshot(tensor).byte_size;
-    if (byte_size > std::numeric_limits<std::uint64_t>::max() - aggregate_byte_size) {
-      return make_unexpected(Error{ErrorCode::kProtocolError});
-    }
-    aggregate_byte_size += byte_size;
+  if (!ingress_clocks_admitted(subscriber, metadata, subscriber.catalog_tensor_import))
+      [[unlikely]] {
+    return make_unexpected(ingress_clock_rejection(
+        subscriber, metadata, IngressFamily::kTensorSchema, subscriber.catalog_tensor_import));
   }
   if (!tensor_schema_recipient_admits(subscriber, received, metadata)) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
-        "Tensor-bearing schema sample on port {} violated its frozen payload contract",
-        subscriber.target.value());
-    return make_unexpected(Error{ErrorCode::kProtocolError});
-  }
-  const bool capture_coordinate_coherent =
-      metadata.source_clock_id.valid() || metadata.capture_timestamp_ns == 0;
-  const bool publish_coordinate_admitted =
-      publication_coordinate_admitted(metadata, subscriber.catalog_tensor_import);
-  if (metadata.version.major != 1U || metadata.version.minor != 0U || metadata.sequence == 0U ||
-      (static_cast<std::uint32_t>(metadata.flags) & ~0x3U) != 0U ||
-      metadata.payload_kind != PayloadKind::kDescriptorBacked ||
-      metadata.byte_size != aggregate_byte_size || !capture_coordinate_coherent ||
-      !publish_coordinate_admitted || ops.assign_descriptor_tensors_sample == nullptr) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
-        "Tensor-bearing schema sample on port {} violated its frozen payload contract",
-        subscriber.target.value());
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+    return make_unexpected(ingress_rejection(
+        "Tensor-bearing schema sample on port {} violated its frozen Tensor field contract",
+        subscriber.target.value()));
   }
   withdraw_foreign_publication_coordinate(subscriber, metadata);
-  const bool direct_ingress =
-      subscriber.direct_process_local && subscriber.direct_ingress_capacity != 0U;
-  if (direct_ingress && reserved_destination != nullptr) {
-    return make_unexpected(Error{ErrorCode::kProtocolError});
+  auto reserved = reserve_ingress_destination(subscriber,
+                                              releases,
+                                              metadata,
+                                              IngressFamily::kTensorSchema,
+                                              reserved_destination,
+                                              reserved_destination_staged);
+  if (!reserved) {
+    return make_unexpected(std::move(reserved).error());
   }
-  // Population of the slot actually written, exactly as store_received computes it. The pump
-  // reserves through one shared entry point, so a tensor or schema sample reaches staging on the
-  // same fallback a POD sample does, and inferring population from the delivery mode here would
-  // record a staged slot as typed.
-  const bool staged =
-      reserved_destination != nullptr ? reserved_destination_staged : direct_ingress;
-  const std::uint64_t prior_sequence =
-      staged ? subscriber.last_direct_ingress_sequence : subscriber.last_producer_sequence;
-  if (prior_sequence != 0U && metadata.sequence <= prior_sequence) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR(
-        "Tensor-bearing schema subscriber received non-monotonic producer sequence {} after {} "
-        "on port {}",
-        metadata.sequence,
-        prior_sequence,
-        subscriber.target.value());
-    return make_unexpected(Error{ErrorCode::kProtocolError});
-  }
-  std::optional<std::uint64_t> immediate_arrival_order;
-  if (staged) {
-    auto reserved = reserve_immediate_direct_ingress_promotion(subscriber, releases);
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    immediate_arrival_order = *reserved;
-  }
-  SampleSlot* const destination =
-      reserved_destination != nullptr
-          ? reserved_destination
-          : (direct_ingress ? writable_direct_ingress_slot(subscriber)
-                            : writable_slot(subscriber, WritableSlotIntent::kClaim));
-  if (destination == nullptr) {
-    return make_unexpected(Error{ErrorCode::kBackpressured});
-  }
-  if (subscriber.next_arrival_sequence == std::numeric_limits<std::uint64_t>::max()) {
-    return make_unexpected(Error{ErrorCode::kResourceExhausted});
-  }
-  std::uint64_t arrival_order = 0U;
-  if (!staged) {
-    auto reserved = reserve_arrival_order();
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    arrival_order = *reserved;
-  }
-  std::optional<std::uint64_t> staged_evidence_arrival_order;
-  if (staged) {
-    const TemporalSampleRecord incoming{
-        .capture_time = metadata.capture_time(),
-        .source_sequence = metadata.sequence,
-        .producer_epoch = subscriber.producer_epoch,
-        .arrival_sequence = subscriber.next_arrival_sequence,
-    };
-    auto reserved = reserve_staged_arrival_evidence_order_if_eligible(
-        subscriber,
-        *destination,
-        incoming,
-        reserved_destination == destination && reserved_destination_staged);
-    if (!reserved) {
-      return make_unexpected(std::move(reserved).error());
-    }
-    staged_evidence_arrival_order = *reserved;
-  }
+  SampleSlot* const destination = reserved->slot;
   // Generated assignment hooks may mutate ordinary fields before rejecting malformed Tensor
   // metadata. Stage occupied-slot replacements in a cold-prepared sample, then swap block
   // ownership only after the complete assignment succeeds. This preserves the incumbent and
   // keeps the steady-state receive path allocation-free.
   const bool replacing = destination->occupied;
-  assert(!replacing || destination->subscriber == &subscriber);
-  assert(!replacing || destination->sample.data() != nullptr);
   assert(!replacing || subscriber.descriptor_replacement_sample.data() != nullptr);
   assert(!replacing || subscriber.descriptor_replacement_sample_prepared);
-  assert(!replacing || reserved_destination == nullptr || destination == reserved_destination);
-  assert(!replacing || !destination->owed_to_released_claim);
-  assert(!replacing || !destination->refill_reserved);
-  assert(!replacing || !destination->refill_prefix_reserved);
-  assert(!replacing || !destination->staged_arrival_evidence);
   void* const assignment_storage =
       replacing ? subscriber.descriptor_replacement_sample.data() : destination->sample.data();
   if (assignment_storage == nullptr ||
@@ -1652,55 +1851,23 @@ RuntimeChannelSession::Impl::validate_and_translate_catalog_capture(
     ops.reset_sample_storage(assignment_storage);
     return make_unexpected(std::move(assigned).error());
   }
+  // The consumer's enum field requirements that the producer did not promise are read from the
+  // decoded value; a rejected value never replaces the incumbent.
+  std::int64_t field_value = -1;
+  if (const auto* field = first_unadmitted_schema_field(
+          ops, ops.sample_payload(assignment_storage), subscriber.field_requirements, field_value);
+      field != nullptr) [[unlikely]] {
+    TensorContractMismatchCapture mismatch;
+    capture_schema_field_mismatch(*field, field_value, mismatch);
+    ops.reset_sample_storage(assignment_storage);
+    return make_unexpected(schema_field_ingress_rejection(subscriber, mismatch, true));
+  }
   if (replacing) {
     std::swap(destination->sample, subscriber.descriptor_replacement_sample);
     ops.reset_sample_storage(subscriber.descriptor_replacement_sample.data());
   }
-  destination->temporal = TemporalSampleRecord{
-      .capture_time = metadata.capture_time(),
-      .source_sequence = metadata.sequence,
-      .producer_epoch = subscriber.producer_epoch,
-      .arrival_sequence = subscriber.next_arrival_sequence,
-  };
-  destination->capture_absent_reference =
-      stored_capture_absent_reference(*subscriber.input, metadata);
-  ++subscriber.next_arrival_sequence;
-  destination->readiness_sequence = 0U;
-  destination->arrival_order = arrival_order;
-  destination->clock_health_disposition = clock_health_disposition;
-  destination->clock_health_generation = clock_health_generation;
-  destination->occupied = true;
-  destination->event_emitted = false;
-  destination->witness_retired = false;
-  destination->active_selected = false;
-  destination->reuse_retained = false;
-  destination->temporal_retained = false;
-  destination->retirement_selected = false;
-  destination->direct_ingress_unread = staged;
-  if (staged) {
-    subscriber.last_direct_ingress_sequence = metadata.sequence;
-    subscriber.publish_admitted_sequence();
-    auto promoted = promote_direct_ingress(subscriber, releases, immediate_arrival_order);
-    if (!promoted) {
-      return make_unexpected(std::move(promoted).error());
-    }
-    if (*promoted == 0U) {
-      auto published = publish_staged_arrival_evidence_if_eligible(
-          subscriber,
-          *destination,
-          reserved_destination == destination && reserved_destination_staged,
-          staged_evidence_arrival_order);
-      if (!published) {
-        return make_unexpected(std::move(published).error());
-      }
-    }
-  } else {
-    subscriber.last_producer_sequence = metadata.sequence;
-    subscriber.publish_admitted_sequence();
-    count_phase(phase_counters_, RuntimePhaseCounter::kChannelSamplesReceived);
-    static_cast<void>(subscriber.input->publish_readiness_change());
-  }
-  return {};
+  return commit_ingress_slot(
+      subscriber, releases, *reserved, metadata, clock_health_disposition, clock_health_generation);
 }
 
 [[nodiscard]] bool RuntimeChannelSession::Impl::owner_progress_wake_enabled() const noexcept {
@@ -2271,15 +2438,16 @@ RuntimeChannelSession::Impl::receive_one_with_transport_held(
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::drain_monitored_inputs(
     const ActivationOwnerState& owner) noexcept {
-  // Monitored external imports have no background pump to establish thread-local CUDA import
-  // state. Initialize it on the serialized controller before any catalog BufferHandle is read.
+  // The event bridge does not decode catalog payloads. Initialize CUDA import state on this
+  // receiving owner before it reads a catalog BufferHandle.
   if (!initialize_controller_descriptor_import()) {
     return make_unexpected(Error{ErrorCode::kNotSupported});
   }
   std::optional<CudaDeviceCursor> controller_device;
   for (SubscriberState* const subscriber_pointer : owner.subscribers) {
     SubscriberState& subscriber = *subscriber_pointer;
-    if (!subscriber.externally_driven_import) {
+    if (!subscriber.externally_driven_import ||
+        (subscriber.transport_inventory && armed_.load(std::memory_order_acquire))) {
       continue;
     }
     const bool monitored = static_cast<bool>(subscriber.clock_health_endpoint);
@@ -2303,12 +2471,19 @@ RuntimeChannelSession::Impl::receive_one_with_transport_held(
     if (!transport_lock.owns_lock()) {
       return make_unexpected(Error{ErrorCode::kNotReady});
     }
+    bool rearm = true;
+    // Set once this pass has released its activity mask for a final receive.
+    bool unmasked = false;
+    // Set once full typed storage has been checked again with the activity mask held, for the
+    // current head only.
+    bool capacity_rechecked = false;
     std::uint32_t data_count = 0U;
     while (data_count < subscriber.drain_capacity) {
       std::optional<TypedIngressReservation> reservation;
       {
         const std::scoped_lock cache_lock{subscriber.mutex};
         if (subscriber.end_of_stream_received) {
+          rearm = false;
           break;
         }
         auto selected = reserve_typed_ingress_destination_locked(subscriber);
@@ -2321,20 +2496,45 @@ RuntimeChannelSession::Impl::receive_one_with_transport_held(
         return make_unexpected(std::move(operation).error());
       }
       if (operation->kind == channel_internal::CatalogReceivedOperationKind::kNone) {
+        if (!unmasked && release_catalog_activity(subscriber)) {
+          // Unmask, then receive once more instead of waking the pump. A publication whose
+          // notification the masked pump already consumed is visible to this receive; a later
+          // publication notifies the unmasked pump.
+          std::atomic_thread_fence(std::memory_order_seq_cst);
+          unmasked = true;
+          continue;
+        }
+        rearm = !unmasked;
         break;
+      }
+      if (unmasked) {
+        // The final receive found work. Mask again so the pump stays quiet for the rest of this
+        // pass; if the pump masked first, it has already announced another owner pass.
+        unmasked = false;
+        subscriber.catalog_activity_mask->store(true, std::memory_order_seq_cst);
       }
       if (operation->kind == channel_internal::CatalogReceivedOperationKind::kDataPending) {
         // The catalog subscriber retains this contiguous head in its bounded staging slot. Leave
         // its sequence uncommitted until activation retirement makes typed storage writable.
+        // Another input's revision can start this pass before the pump masks the import, and a
+        // storage release announces a retry only to a masked import. Hold the mask, then reserve
+        // once more: a release before the mask is visible to that reservation, and a later one
+        // sees the mask.
+        if (subscriber.catalog_activity_mask && !capacity_rechecked) {
+          subscriber.catalog_activity_mask->store(true, std::memory_order_seq_cst);
+          capacity_rechecked = true;
+          continue;
+        }
         count_phase(phase_counters_, RuntimePhaseCounter::kChannelReceiveBackpressured);
+        rearm = false;
         break;
       }
       if (operation->kind ==
           channel_internal::CatalogReceivedOperationKind::kPeerIncarnationChanged) {
-        // The catalog subscriber fenced traffic from another producer incarnation: it delivered
-        // no payload, kept EOS state unchanged, and mutated no receiver state. Keep the accepted
-        // old-generation state fail-closed; only an explicit generation-fenced rebind (a reset
-        // form) may cut over to the new incarnation.
+        count_phase(phase_counters_, RuntimePhaseCounter::kChannelCatalogIncarnationFences);
+        // The endpoint discarded only foreign staged heads. Its next ordered receive can
+        // accept a retained legitimate head even when all transport queues are empty.
+        announce_catalog_activity(subscriber);
         break;
       }
 
@@ -2390,6 +2590,7 @@ RuntimeChannelSession::Impl::receive_one_with_transport_held(
               applied ? Error{ErrorCode::kProtocolError}
                       : Error{applied.error().code, std::string{applied.error().token}});
         }
+        subscriber.input->readiness_revision.fetch_add(1U, std::memory_order_release);
         // The baseline scalar plan admits one report per Dispatcher pass. Stop after applying it so
         // report bursts cannot starve data, expiry, lifecycle, or stop work; the next lane poll
         // resumes from the catalog subscriber's two retained service heads.
@@ -2398,9 +2599,15 @@ RuntimeChannelSession::Impl::receive_one_with_transport_held(
 
       if (operation->kind == channel_internal::CatalogReceivedOperationKind::kEndOfStream) {
         const std::scoped_lock cache_lock{subscriber.mutex};
+        rearm = false;
         auto stored_end_of_stream = store_end_of_stream(subscriber, operation->metadata.sequence);
         if (!stored_end_of_stream) {
           return make_unexpected(std::move(stored_end_of_stream).error());
+        }
+        if (subscriber.endpoint != nullptr && subscriber.input->side_only) {
+          // Scalar catalog EOS is decoded from an attributed payload. Preserve its terminal
+          // wake even when no dedicated terminal-handle announcement reached this owner.
+          announce_catalog_activity(subscriber, true);
         }
         break;
       }
@@ -2478,6 +2685,18 @@ RuntimeChannelSession::Impl::receive_one_with_transport_held(
         return make_unexpected(std::move(stored).error());
       }
       ++data_count;
+      // A later head may be reserved while the pass has released its mask for a final receive,
+      // so it needs its own recheck.
+      capacity_rechecked = false;
+    }
+    if (data_count == subscriber.drain_capacity) {
+      // The endpoint can already own a staged next head. Keep a controller pass pending
+      // even if all underlying transport queues are now empty.
+      announce_catalog_activity(subscriber);
+      rearm = false;
+    }
+    if (rearm) {
+      rearm_catalog_activity(subscriber);
     }
   }
   return {};
@@ -2648,9 +2867,8 @@ void RuntimeChannelSession::Impl::signal_received_progress(
   return true;
 }
 
-void RuntimeChannelSession::Impl::materialize_experimental_publication(
-    const DrainScope scope, const std::span<SubscriberState* const> recipients,
-    const std::uint64_t publication_sequence) noexcept {
+void RuntimeChannelSession::Impl::admit_emit_recipients(
+    const DrainScope scope, const std::span<SubscriberState* const> recipients) noexcept {
   if (!emit_admission_) {
     return;
   }
@@ -2658,14 +2876,10 @@ void RuntimeChannelSession::Impl::materialize_experimental_publication(
     fail(ErrorCode::kProtocolError);
     return;
   }
-  // The backend submission and publication accounting have already finished. Never hold this
-  // lock across send: retirement on a consumer lane may need it to release transport pressure.
-  // Without it, each recipient's probe and receive still serialize on that subscriber's transport
-  // mutex; the retry latch, delivery accounting, and wake publication are atomic.
-  std::unique_lock<std::timed_mutex> lock;
-  if (!concurrent_admission_) {
-    lock = acquire_pump_scan_lock(PumpScanLockSite::kEmit);
-  }
+  // The backend submission and publication accounting have already finished. Admission runs
+  // without the channel scan lock: retirement on a consumer lane may need it to release transport
+  // pressure. Each recipient's probe and receive serialize on that subscriber's transport mutex;
+  // the retry latch, delivery accounting, and wake publication are atomic.
   std::optional<CudaDeviceCursor> import_device;
   if (!prepare_lane_descriptor_import(scope == DrainScope::kInventory
                                           ? std::span<SubscriberState* const>{pump_subscribers_}
@@ -2763,10 +2977,8 @@ RuntimeChannelSession::Impl::retry_blocked_process_local_transport(
   // A running pump owns retries of the heads it scans: after its bounded wait, or at once when
   // this release wakes it for a head it hides. Only the emit-admitted subscribers it never scans,
   // and the pump-free eventless path, need retirement to establish the follow-up cut synchronously.
-  const bool pump_serves_others = background_pump_required();
-  if (pump_serves_others) {
-    wake_pump_for_blocked_heads(released, unknown_release);
-  }
+  const bool pump_serves_others = process_local_pump_required();
+  wake_pump_for_blocked_heads(released, unknown_release);
   if (pump_serves_others && !emit_admission_) {
     return {};
   }
@@ -2947,19 +3159,37 @@ RuntimeChannelSession::Impl::wait_for_transport_activity() noexcept {
     }
   }
   mark_pump_reported_ready(std::span<const std::uint64_t>{ready_handles_.data(), *ready});
+  for (std::size_t index = 0U; index < *ready; ++index) {
+    SubscriberState& subscriber = *wait_subscriber_by_handle_.at(ready_handles_[index]);
+    if (subscriber.catalog_activity_mask &&
+        !subscriber.catalog_activity_mask->exchange(true, std::memory_order_seq_cst)) {
+      // A co-ready terminal must still wake a side-only owner, regardless of handle order.
+      const bool terminal_activity =
+          subscriber.input->side_only &&
+          std::find(ready_handles_.begin(),
+                    ready_handles_.begin() + *ready,
+                    subscriber.terminal_wait_handle) != ready_handles_.begin() + *ready;
+      announce_catalog_activity(subscriber, terminal_activity);
+    }
+  }
   trace_phase(phase_counters_, RuntimePhaseTracePoint::kChannelTransportWaitReturned);
   return {};
 }
 
-[[nodiscard]] bool RuntimeChannelSession::Impl::enter_pump_support_thread() noexcept {
+[[nodiscard]] bool RuntimeChannelSession::Impl::enter_channel_support_thread(
+    const bool publisher_maintenance) noexcept {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   try {
 #endif
-    auto placement = apply_support_thread_affinity(support_thread_affinities_,
-                                                   SupportThreadRole::kChannelPump,
-                                                   &support_thread_placement_failure_);
+    auto placement = apply_support_thread_affinity(
+        support_thread_affinities_,
+        SupportThreadRole::kChannelPump,
+        &support_thread_placement_failure_,
+        nullptr,
+        publisher_maintenance && unbound_maintenance_affinity_ ? &*unbound_maintenance_affinity_
+                                                               : nullptr);
     if (!placement) {
-      HOLOSCAN_LOG_AUTOMATIC_ERROR("Channel pump thread placement failed with {}: {}",
+      HOLOSCAN_LOG_AUTOMATIC_ERROR("Channel support thread placement failed with {}: {}",
                                    error_code_name(placement.error().code),
                                    placement.error().message);
       fail(placement.error(), {}, StructuralDiagnosticId::kRuntimeStartupFailed);
@@ -2968,9 +3198,11 @@ RuntimeChannelSession::Impl::wait_for_transport_activity() noexcept {
     if (support_thread_control_ == nullptr) {
       return true;
     }
-    auto entered = support_thread_control_->enter(SupportThreadRole::kChannelPump);
+    auto entered = publisher_maintenance
+                       ? support_thread_control_->enter_publisher_maintenance()
+                       : support_thread_control_->enter(SupportThreadRole::kChannelPump);
     if (!entered) {
-      HOLOSCAN_LOG_AUTOMATIC_ERROR("Channel pump thread setup failed with {}: {}",
+      HOLOSCAN_LOG_AUTOMATIC_ERROR("Channel support thread setup failed with {}: {}",
                                    error_code_name(entered.error().code),
                                    entered.error().message);
       fail(entered.error(), {}, StructuralDiagnosticId::kRuntimeStartupFailed);
@@ -2981,7 +3213,7 @@ RuntimeChannelSession::Impl::wait_for_transport_activity() noexcept {
     fail(Error{ErrorCode::kResourceExhausted}, {}, StructuralDiagnosticId::kRuntimeStartupFailed);
     return false;
   } catch (...) {
-    HOLOSCAN_LOG_AUTOMATIC_ERROR("Channel pump thread setup raised an exception");
+    HOLOSCAN_LOG_AUTOMATIC_ERROR("Channel support thread setup raised an exception");
     fail(Error{ErrorCode::kFailure}, {}, StructuralDiagnosticId::kRuntimeStartupFailed);
     return false;
   }
@@ -3105,7 +3337,7 @@ void RuntimeChannelSession::Impl::freeze_descriptor_import_inventory() {
 }
 
 void RuntimeChannelSession::Impl::pump() noexcept {
-  if (!enter_pump_support_thread()) {
+  if (!enter_channel_support_thread(false)) {
     pump_startup_.release();
     return;
   }
@@ -3129,6 +3361,9 @@ void RuntimeChannelSession::Impl::pump() noexcept {
     if (!waited) {
       fail(waited.error().code);
       return;
+    }
+    if (!process_local_pump_required()) {
+      continue;  // catalog-only bridges leave eventless local delivery on the owner
     }
     bool readiness_published = false;
     {
@@ -3189,18 +3424,19 @@ expected<void, Error> RuntimeChannelSession::arm() noexcept {
   if (!current) {
     return make_unexpected(std::move(current).error());
   }
-  if (impl_->armed_.exchange(true, std::memory_order_acq_rel) || impl_->pump_thread_.joinable()) {
+  if (impl_->armed_.exchange(true, std::memory_order_acq_rel) || impl_->support_thread_joinable()) {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
+  impl_->update_process_local_pump_mode();
   impl_->cancel_requested_.store(false, std::memory_order_release);
   impl_->closed_.store(false, std::memory_order_release);
   impl_->terminal_owner_.store(0U, std::memory_order_relaxed);
   impl_->terminal_diagnostic_.store(0U, std::memory_order_relaxed);
   impl_->terminal_error_.store(ErrorCode::kSuccess, std::memory_order_release);
   impl_->terminal_failure_claimed_.store(false, std::memory_order_release);
-  // Keep a session with no autonomous pump work logically armed without starting a worker.
-  // Direct-retained inputs need no transport drain, externally driven imports are controller
-  // owned, and an all-eventless process-local inventory is drained by the successful-compute cut.
+  // Ingress and publisher maintenance have independent worker predicates. Direct-retained
+  // inputs need no transport drain. Event-capable imports use the pump as a wake bridge,
+  // and an all-eventless local inventory is drained by the successful-compute cut.
   impl_->concurrent_admission_ = false;
   // Delivery inside emit() admits on producer lanes without the scan lock whenever any service is
   // emit-admitted, whether or not a pump serves the others.
@@ -3217,7 +3453,13 @@ expected<void, Error> RuntimeChannelSession::arm() noexcept {
     }
 #endif
   }
-  if (!impl_->background_pump_required()) {
+  auto maintenance = impl_->arm_publisher_maintenance();
+  if (!maintenance) {
+    impl_->armed_.store(false, std::memory_order_release);
+    return maintenance;
+  }
+  impl_->activation_cut_index_enabled_ = false;
+  if (!impl_->process_local_pump_required()) {
     impl_->activation_cut_pending_subscribers_.clear();
     // Keep the mutable exact-cut scratch on the single serialized owner. Multi-partition
     // sessions retain the thread-safe complete-inventory scan; owner-progress routing is
@@ -3229,12 +3471,14 @@ expected<void, Error> RuntimeChannelSession::arm() noexcept {
     // startup barrier. Preserve that fail-fast behavior on the controller thread before any
     // eventless source callback can publish a descriptor for the synchronous cut.
     if (!impl_->initialize_controller_descriptor_import()) {
+      impl_->quiesce_publisher_maintenance();
       impl_->armed_.store(false, std::memory_order_release);
       return make_unexpected(Error{ErrorCode::kNotSupported});
     }
+  }
+  if (!impl_->background_pump_required()) {
     return {};
   }
-  impl_->activation_cut_index_enabled_ = false;
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   try {
 #endif
@@ -3249,12 +3493,14 @@ expected<void, Error> RuntimeChannelSession::arm() noexcept {
     auto started = impl_->status();
     if (!started) {
       impl_->pump_thread_.join();
+      impl_->quiesce_publisher_maintenance();
       impl_->armed_.store(false, std::memory_order_release);
       return make_unexpected(std::move(started).error());
     }
     return started;
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   } catch (...) {
+    impl_->quiesce_publisher_maintenance();
     impl_->armed_.store(false, std::memory_order_release);
     impl_->closed_.store(true, std::memory_order_release);
     return make_unexpected(Error{ErrorCode::kResourceExhausted});
@@ -3288,8 +3534,6 @@ expected<void, Error> RuntimeChannelSession::flush_process_local_activation_cut(
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::retain_direct_inline_payload(
     SubscriberState& subscriber, std::span<const std::byte> payload,
     SampleMetadata metadata) noexcept {
-  // REQ: CHAN-096
-  // REQ: CHAN-097
   const bool generated_schema =
       subscriber.input->type_ops->codec_family == RuntimePayloadCodecFamily::kGeneratedSchema;
   const bool payload_size_valid = generated_schema ? payload.size() >= kSchemaEnvelopeHeaderSize &&
@@ -3366,7 +3610,6 @@ expected<void, Error> RuntimeChannelSession::flush_process_local_activation_cut(
 
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::retain_direct_tensor_sample(
     SubscriberState& subscriber, Sample<Tensor> received) noexcept {
-  // REQ: CHAN-098
   if (!subscriber.direct_process_local || subscriber.endpoint != nullptr ||
       subscriber.tensor_endpoint.has_value() || subscriber.tensor_schema_endpoint != nullptr ||
       subscriber.input->type_ops != runtime_port_type_ops<Tensor>()) {
@@ -3385,7 +3628,6 @@ expected<void, Error> RuntimeChannelSession::flush_process_local_activation_cut(
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::retain_direct_tensor_schema_sample(
     SubscriberState& subscriber, const std::span<const std::byte> encoded,
     const std::span<const Tensor> received) noexcept {
-  // REQ: CHAN-099
   const RuntimePortTypeOps& ops = *subscriber.input->type_ops;
   if (!subscriber.direct_process_local || subscriber.endpoint != nullptr ||
       subscriber.tensor_endpoint.has_value() || subscriber.tensor_schema_endpoint != nullptr ||
@@ -3416,6 +3658,230 @@ expected<void, Error> RuntimeChannelSession::flush_process_local_activation_cut(
         subscriber, releases, encoded, std::span<Tensor>{retained}, std::move(*metadata));
   }
   return stored;
+}
+
+expected<bool, Error> RuntimeChannelSession::Impl::direct_capacity_ready(
+    const OutputState& output, bool* publication_stopped) noexcept {
+  if (publication_stopped != nullptr)
+    *publication_stopped = false;
+  if (output.direct_attempt_claims.empty() || output.has_endpoints()) {
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  }
+  if (output.direct_attempt_error != ErrorCode::kSuccess) {
+    return make_unexpected(Error{output.direct_attempt_error});
+  }
+  if (auto current = status(); !current) {
+    return make_unexpected(current.error());
+  }
+  // Preserve sticky and session failures before identifying an accepted Stop as the cause.
+  // Other closed routes remain errors even if the caller observes Stop concurrently afterward.
+  if (publication_stop_requested()) {
+    if (publication_stopped != nullptr)
+      *publication_stopped = true;
+    return make_unexpected(Error{ErrorCode::kClosed});
+  }
+  if (output.terminal_close_started()) {
+    return make_unexpected(Error{ErrorCode::kClosed});
+  }
+  bool ready = true;
+  for (const DirectSlotClaim& claim : output.direct_attempt_claims) {
+    const auto& subscriber = *claim.subscriber;
+    const std::scoped_lock lock{subscriber.mutex};
+    if (subscriber.end_of_stream_received) {
+      return make_unexpected(Error{ErrorCode::kClosed});
+    }
+    ready = blocking_typed_capacity_locked(subscriber) != 0U && ready;
+  }
+  return ready;
+}
+
+expected<bool, Error> RuntimeChannelSession::Impl::reserve_direct_attempt(
+    OutputState& output, DirectPublicationAttempt& attempt) noexcept {
+  if (output.direct_attempt_claims.empty() || output.has_endpoints() ||
+      output.direct_attempt_failure_sink.state == nullptr ||
+      output.direct_attempt_failure_sink.poison == nullptr) {
+    return make_unexpected(Error{ErrorCode::kNotSupported});
+  }
+  if (attempt.reserved != 0U ||
+      output.next_direct_attempt == std::numeric_limits<std::uint64_t>::max()) {
+    return make_unexpected(Error{ErrorCode::kResourceExhausted});
+  }
+  if (auto current = status(); !current) {
+    return make_unexpected(current.error());
+  }
+  attempt.identity = output.next_direct_attempt++;
+  for (const std::size_t index : output.direct_attempt_reservation_order) {
+    auto& claim = output.direct_attempt_claims[index];
+    auto& subscriber = *claim.subscriber;
+    ErrorCode error = ErrorCode::kSuccess;
+    bool full = false;
+    {
+      const std::scoped_lock lock{subscriber.mutex};
+      if (publication_stop_requested() || output.terminal_close_started() ||
+          subscriber.end_of_stream_received) {
+        error = ErrorCode::kClosed;
+      } else if (claim.attempt != 0U || !subscriber.direct_process_local ||
+                 subscriber.queue_policy != QueuePolicy::kBlocking ||
+                 subscriber.active_direct_ingress_capacity != 0U) {
+        error = ErrorCode::kProtocolError;
+      } else {
+        auto* slot = writable_slot(subscriber, WritableSlotIntent::kClaim);
+        if (slot == nullptr) {
+          full = true;
+        } else if (slot->occupied) {
+          error = ErrorCode::kProtocolError;
+        } else {
+          claim.slot_index = static_cast<std::size_t>(slot - subscriber.slots.data());
+          claim.producer_epoch = subscriber.producer_epoch;
+          claim.attempt = attempt.identity;
+          slot->direct_attempt = attempt.identity;
+          slot->typed_ingress_reserved = true;
+          ++attempt.reserved;
+        }
+      }
+    }
+    if (full || error != ErrorCode::kSuccess) {
+      auto released = rollback_direct_attempt(attempt);
+      if (!released) {
+        output.poison_direct_attempt(released.error().code);
+        return make_unexpected(released.error());
+      }
+      if (error != ErrorCode::kSuccess) {
+        return make_unexpected(Error{error});
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+expected<void, Error> RuntimeChannelSession::Impl::rollback_direct_attempt(
+    DirectPublicationAttempt& attempt) noexcept {
+  bool mismatch = false;
+  while (attempt.reserved != 0U) {
+    const auto index = attempt.output.direct_attempt_reservation_order[--attempt.reserved];
+    auto& claim = attempt.output.direct_attempt_claims[index];
+    if (claim.attempt == 0U) {
+      continue;  // This recipient already committed.
+    }
+    auto& subscriber = *claim.subscriber;
+    bool released = false;
+    {
+      const std::scoped_lock lock{subscriber.mutex};
+      if (claim.producer_epoch == subscriber.producer_epoch &&
+          claim.slot_index < subscriber.slots.size()) {
+        auto& slot = subscriber.slots[claim.slot_index];
+        if (claim.attempt == attempt.identity && slot.typed_ingress_reserved &&
+            slot.direct_attempt == attempt.identity && !slot.occupied) {
+          slot.typed_ingress_reserved = false;
+          slot.direct_attempt = 0U;
+          released = true;
+        }
+      }
+      mismatch |= !released;
+      if (claim.attempt == attempt.identity) {
+        claim.attempt = 0U;
+      }
+    }
+    if (released) {
+      signal_owner_progress(subscriber.source_owner);
+    }
+  }
+  return mismatch ? expected<void, Error>{make_unexpected(Error{ErrorCode::kProtocolError})}
+                  : expected<void, Error>{};
+}
+
+template <typename Store>
+expected<void, Error> RuntimeChannelSession::Impl::store_reserved_direct(
+    DirectPublicationAttempt& attempt, const std::size_t recipient, Store&& store) noexcept {
+  auto& output = attempt.output;
+  if (attempt.run != run_generation_ || !output.active ||
+      output.active_generation != attempt.activation_generation ||
+      recipient >= output.direct_attempt_claims.size()) {
+    return make_unexpected(Error{ErrorCode::kStaleEndpoint});
+  }
+  auto& claim = output.direct_attempt_claims[recipient];
+  auto& subscriber = *claim.subscriber;
+  const std::scoped_lock lock{subscriber.mutex};
+  if (claim.attempt != attempt.identity || claim.producer_epoch != subscriber.producer_epoch ||
+      claim.slot_index >= subscriber.slots.size()) {
+    return make_unexpected(Error{ErrorCode::kStaleEndpoint});
+  }
+  auto& slot = subscriber.slots[claim.slot_index];
+  if (!slot.typed_ingress_reserved || slot.direct_attempt != attempt.identity || slot.occupied) {
+    return make_unexpected(Error{ErrorCode::kStaleEndpoint});
+  }
+  if (publication_stop_requested() || subscriber.end_of_stream_received) {
+    return make_unexpected(Error{ErrorCode::kClosed});
+  }
+  // The storage routines require this lock and never reacquire it. No outer retain helper here.
+  auto stored = std::forward<Store>(store)(subscriber, slot);
+  if (!stored) {
+    return stored;
+  }
+  slot.typed_ingress_reserved = false;
+  slot.direct_attempt = 0U;
+  claim.attempt = 0U;
+  return {};
+}
+
+expected<void, Error> RuntimeChannelSession::Impl::store_reserved_inline(
+    DirectPublicationAttempt& attempt, const std::size_t recipient,
+    std::span<const std::byte> payload, SampleMetadata metadata,
+    DeferredSampleReleases& releases) noexcept {
+  return store_reserved_direct(
+      attempt, recipient, [&](SubscriberState& subscriber, SampleSlot& slot) {
+        const bool schema =
+            subscriber.input->type_ops->codec_family == RuntimePayloadCodecFamily::kGeneratedSchema;
+        if (schema) {
+          if (!subscriber.process_local_schema_identity) {
+            return expected<void, Error>{make_unexpected(Error{ErrorCode::kProtocolError})};
+          }
+          auto decoded =
+              channel_internal::decode_schema_envelope(payload,
+                                                       *subscriber.process_local_schema_identity,
+                                                       subscriber.input->type_ops->wire_capacity);
+          if (!decoded || *decoded != payload.size() - kSchemaEnvelopeHeaderSize) {
+            return expected<void, Error>{make_unexpected(Error{ErrorCode::kProtocolError})};
+          }
+          payload = payload.subspan(kSchemaEnvelopeHeaderSize, *decoded);
+        }
+        return store_received(subscriber,
+                              releases,
+                              metadata,
+                              EndpointClockHealthDisposition::kNotApplicable,
+                              0U,
+                              payload,
+                              nullptr,
+                              &slot,
+                              false);
+      });
+}
+
+expected<void, Error> RuntimeChannelSession::Impl::store_reserved_object(
+    DirectPublicationAttempt& attempt, const std::size_t recipient, const void* payload,
+    SampleMetadata metadata, DeferredSampleReleases& releases) noexcept {
+  return store_reserved_direct(
+      attempt, recipient, [&](SubscriberState& subscriber, SampleSlot& slot) {
+        return store_received(subscriber,
+                              releases,
+                              metadata,
+                              EndpointClockHealthDisposition::kNotApplicable,
+                              0U,
+                              {},
+                              nullptr,
+                              &slot,
+                              false,
+                              payload);
+      });
+}
+
+expected<void, Error> RuntimeChannelSession::Impl::store_reserved_tensor(
+    DirectPublicationAttempt& attempt, const Sample<Tensor>& sample,
+    DeferredSampleReleases& releases) noexcept {
+  return store_reserved_direct(attempt, 0U, [&](SubscriberState& subscriber, SampleSlot& slot) {
+    return store_received_tensor(subscriber, releases, sample, nullptr, &slot, false);
+  });
 }
 
 }  // namespace holoscan::detail

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -23,6 +24,14 @@
 #include "detail/image_payload.hpp"
 
 namespace holoscan::vision {
+
+const void* BayerDemosaicOp::graph_operator_type_token(
+    std::type_identity<BayerDemosaicOp>) noexcept {
+  // Writable storage keeps distinct concrete identities separate under data folding.
+  static constinit std::byte token{};
+  return &token;
+}
+
 namespace {
 
 constexpr TensorRepresentation kCudaTensorRepresentation{
@@ -128,20 +137,41 @@ void BayerDemosaicOp::setup(OperatorSpec& spec) {
       .expects_tensor(TensorInputSpec{
           .representation = kCudaTensorRepresentation,
           .bounds = TensorBounds{.max_rank = 3U},
-      });
+      })
+      // A mosaic's encoding names its phase; a single-channel or uninterpreted image is read with
+      // the configured phase.
+      .expects_field(schema::ImageFields::encoding,
+                     {schema::ImageEncoding_BAYER_RGGB,
+                      schema::ImageEncoding_BAYER_BGGR,
+                      schema::ImageEncoding_BAYER_GRBG,
+                      schema::ImageEncoding_BAYER_GBRG,
+                      schema::ImageEncoding_MONO8,
+                      schema::ImageEncoding_MONO16,
+                      schema::ImageEncoding_CUSTOM});
   spec.output(output, "output")
       .tensor_field(schema::ImageTensorFields::data)
       .produces_tensor(
           TensorOutputSpec{
               .representation = {.memory_kind = MemoryKind::kCudaDevice,
-                                 .strides = TensorStridePolicy::kContiguousOnly},
+                                 .rank = 3U,
+                                 .strides = TensorStridePolicy::kContiguousOnly,
+                                 .axis_layout = TensorAxisLayout::kHWC},
               .bounds = TensorBounds{.max_rank = 3U},
               .storage = TensorOutputStorage::kRuntimePool,
           },
           // Output has up to 4 channels (RGBA) versus the single-channel Bayer input; setup()
           // runs before params() is available, so bound for the worst case (generate_alpha=true)
           // regardless of the configured value.
-          input_max_byte_span(input).multiplied_by(tensor_byte_span(4)));
+          input_max_byte_span(input).multiplied_by(tensor_byte_span(4)))
+      .preserves(input)
+      // The element type and generate_alpha choose among the four; interpolated values carry no
+      // color space claim.
+      .produces_field(schema::ImageFields::encoding,
+                      {schema::ImageEncoding_RGB8,
+                       schema::ImageEncoding_RGBA8,
+                       schema::ImageEncoding_RGB16,
+                       schema::ImageEncoding_RGBA16})
+      .produces_field(schema::ImageFields::color_space, {schema::ColorSpace_UNSPECIFIED});
 }
 
 Contract BayerDemosaicOp::contract() const {

@@ -8,6 +8,7 @@
 #include <fmt/format.h>
 
 #include <array>
+#include <cassert>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -22,12 +23,22 @@
 #include <holoscan/holoscan_schema_export.h>
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/schema/tensor_materialization.hpp>
+#include "core/domain/dlpack_metadata_cache.hpp"
 #include "core/domain/tensor_access.hpp"
 #include "core/domain/tensor_layout_validation.hpp"
 
 #include "tensor_generated.h"
 
 namespace {
+
+#if defined(_WIN32)
+// Keep TLS private: MSVC forbids a DLL interface on thread-storage data. Exported scope methods
+// provide one schema-library-owned instance per thread to callers and codecs in other modules.
+constinit thread_local bool tensor_materialization_enabled = false;
+constinit thread_local bool tensor_gather_enabled = false;
+constinit thread_local std::size_t tensor_gather_size_threshold_bytes = 0;
+constinit thread_local int tensor_gather_nesting_level = 0;
+#endif
 
 class SharedOwnerMemoryReference final : public holoscan::TensorMemoryReference {
  public:
@@ -46,6 +57,31 @@ void throw_if_cuda_failed(cudaError_t result, const char* message) {
     throw std::runtime_error(fmt::format("{}: {}", message, cudaGetErrorString(result)));
   }
 }
+
+// Select the encoded allocation device without changing the caller's ambient device on return.
+class TensorUnpackDeviceScope {
+ public:
+  explicit TensorUnpackDeviceScope(const int device) {
+    throw_if_cuda_failed(cudaGetDevice(&previous_),
+                         "failed to read CUDA device for FlatBuffer Tensor unpack");
+    if (device != previous_) {
+      throw_if_cuda_failed(cudaSetDevice(device),
+                           "failed to select CUDA device for FlatBuffer Tensor unpack");
+      changed_ = true;
+    }
+  }
+  ~TensorUnpackDeviceScope() {
+    if (changed_) {
+      (void)cudaSetDevice(previous_);
+    }
+  }
+  TensorUnpackDeviceScope(const TensorUnpackDeviceScope&) = delete;
+  TensorUnpackDeviceScope& operator=(const TensorUnpackDeviceScope&) = delete;
+
+ private:
+  int previous_{};
+  bool changed_{};
+};
 
 bool should_materialize_tensor(const holoscan::Tensor& tensor) {
   if (holoscan::schema::WithTensorMaterialization::enabled()) {
@@ -122,6 +158,45 @@ std::shared_ptr<void> make_cuda_host_owner(void* ptr) {
 
 namespace holoscan::schema {
 
+#if defined(_WIN32)
+WithTensorMaterialization::WithTensorMaterialization() {
+  assert(!tensor_materialization_enabled);
+  tensor_materialization_enabled = true;
+}
+
+WithTensorMaterialization::~WithTensorMaterialization() {
+  tensor_materialization_enabled = false;
+}
+
+bool WithTensorMaterialization::enabled() noexcept {
+  return tensor_materialization_enabled;
+}
+
+WithTensorGather::WithTensorGather(std::size_t size_threshold_bytes)
+    : previous_threshold_bytes_(tensor_gather_size_threshold_bytes) {
+  ++tensor_gather_nesting_level;
+  tensor_gather_enabled = true;
+  tensor_gather_size_threshold_bytes = size_threshold_bytes;
+}
+
+WithTensorGather::~WithTensorGather() {
+  tensor_gather_size_threshold_bytes = previous_threshold_bytes_;
+  --tensor_gather_nesting_level;
+  if (tensor_gather_nesting_level == 0) {
+    tensor_gather_enabled = false;
+    tensor_gather_size_threshold_bytes = 0;
+  }
+}
+
+bool WithTensorGather::enabled() noexcept {
+  return tensor_gather_enabled;
+}
+
+std::size_t WithTensorGather::size_threshold_bytes() noexcept {
+  return tensor_gather_size_threshold_bytes;
+}
+#endif
+
 expected<flatbuffers::Offset<Tensor>, Error> create_tensor_metadata(
     flatbuffers::FlatBufferBuilder& builder, const holoscan::Tensor& tensor) noexcept {
   auto valid = validate_tensor_metadata(tensor);
@@ -154,9 +229,13 @@ expected<flatbuffers::Offset<Tensor>, Error> create_tensor_metadata(
                         static_cast<std::uint32_t>(tensor.ndim()),
                         strides_offset);
   } catch (const std::bad_alloc&) {
+    // FlatBuffers updates reserved capacity before a failed allocator growth. Discard that
+    // allocation state rather than letting Clear() retain capacity beyond a bounded span.
+    builder.Reset();
     return make_unexpected(
         Error{ErrorCode::kResourceExhausted, "Tensor metadata exceeds bounded storage"});
   } catch (...) {
+    builder.Reset();
     return make_unexpected(Error{ErrorCode::kCodecError, "Tensor metadata encoding failed"});
   }
 }
@@ -215,6 +294,12 @@ expected<TensorViewMetadata, Error> tensor_view_metadata(const Tensor& tensor) n
   if (metadata.device.device_id < 0) {
     return make_unexpected(Error{ErrorCode::kCodecError, "Tensor metadata device id is negative"});
   }
+  if ((metadata.device.device_type == kDLCUDAHost ||
+       metadata.device.device_type == kDLCUDAManaged) &&
+      metadata.device.device_id != 0) {
+    return make_unexpected(
+        Error{ErrorCode::kCodecError, "Tensor metadata host or managed device id must be zero"});
+  }
 
   for (std::uint32_t index = 0U; index < rank; ++index) {
     const auto dimension_value = shape->Get(index);
@@ -268,10 +353,8 @@ HOLOSCAN_SCHEMA_EXPORT ::flatbuffers::Offset<Tensor> Tensor::Pack(
   }
 
   const auto shape = value->shape_span();
-  ::flatbuffers::Offset<::flatbuffers::Vector<std::int64_t>> shape_offset = 0;
-  if (!shape.empty()) {
-    shape_offset = builder.CreateVector(shape.data(), shape.size());
-  }
+  // An empty vector describes a rank-zero scalar; an absent vector is malformed metadata.
+  const auto shape_offset = builder.CreateVector(shape.data(), shape.size());
 
   const auto strides = value->dlpack_strides_span();
   ::flatbuffers::Offset<::flatbuffers::Vector<std::int64_t>> strides_offset = 0;
@@ -291,6 +374,14 @@ HOLOSCAN_SCHEMA_EXPORT ::flatbuffers::Offset<Tensor> Tensor::Pack(
   // source would under-copy relative to the storage span UnPackTo requires.
   if (should_materialize_tensor(*value) && value->data() != nullptr && value->nbytes() > 0 &&
       value->is_contiguous()) {
+    // Pinned/managed storage is host-addressable while a CUDA producer may still be writing it.
+    // The snapshot must honor that Tensor's readiness before any CPU or CUDA copy reads bytes.
+    const auto ready = value->synchronize_for_host();
+    if (!ready) {
+      throw std::runtime_error(
+          fmt::format("failed to synchronize Tensor for FlatBuffer snapshot: {}",
+                      holoscan::runtime_error_message(ready.error())));
+    }
     const auto total_bytes = static_cast<std::size_t>(value->nbytes());
     std::uint8_t* destination = nullptr;
     data_offset = builder.CreateUninitializedVector<std::uint8_t>(total_bytes, &destination);
@@ -370,6 +461,10 @@ HOLOSCAN_SCHEMA_EXPORT void Tensor::UnPackTo(holoscan::Tensor* value,
   if (dl_device.device_id < 0) {
     throw_schema_error("cannot unpack FlatBuffer Tensor with negative device id");
   }
+  if ((dl_device.device_type == kDLCUDAHost || dl_device.device_type == kDLCUDAManaged) &&
+      dl_device.device_id != 0) {
+    throw_schema_error("cannot unpack FlatBuffer Tensor with nonzero host or managed device id");
+  }
 
   // Mirror tensor_view_metadata / image_tensor_metadata: reject malformed shape/stride products
   // before allocating or exposing a DLPack view whose nbytes()/strides disagree with the payload.
@@ -414,6 +509,12 @@ HOLOSCAN_SCHEMA_EXPORT void Tensor::UnPackTo(holoscan::Tensor* value,
   }
 
   if (packed_data != nullptr && packed_data->size() > 0U) {
+    std::optional<TensorUnpackDeviceScope> device_scope;
+    if (dl_device.device_type == kDLCUDA) {
+      // Metadata-only views may describe a remote ordinal. Only owned local allocations require
+      // a locally available device, and CUDA validates the ordinal before the destination commits.
+      device_scope.emplace(dl_device.device_id);
+    }
     const auto byte_count = packed_data->size();
     switch (context->tensor.dl_tensor.device.device_type) {
       case kDLCPU: {
@@ -447,12 +548,13 @@ HOLOSCAN_SCHEMA_EXPORT void Tensor::UnPackTo(holoscan::Tensor* value,
         void* device_ptr = nullptr;
         throw_if_cuda_failed(cudaMalloc(&device_ptr, byte_count),
                              "failed to allocate CUDA memory for FlatBuffer Tensor unpack");
+        // Retain the allocation before the fallible copy so a copy error cannot leak it.
+        auto owner = make_cuda_owner(device_ptr);
         throw_if_cuda_failed(
             cudaMemcpy(device_ptr, packed_data->data(), byte_count, cudaMemcpyHostToDevice),
             "failed to copy FlatBuffer Tensor bytes to CUDA memory");
         context->tensor.dl_tensor.data = device_ptr;
-        context->memory_reference =
-            std::make_shared<SharedOwnerMemoryReference>(make_cuda_owner(device_ptr));
+        context->memory_reference = std::make_shared<SharedOwnerMemoryReference>(std::move(owner));
         break;
       }
       default:
@@ -463,6 +565,7 @@ HOLOSCAN_SCHEMA_EXPORT void Tensor::UnPackTo(holoscan::Tensor* value,
     context->tensor.dl_tensor.data = nullptr;
   }
 
+  holoscan::detail::cache_implicit_dlpack_strides(*context);
   holoscan::detail::TensorAccess::replace_context(
       *value, std::move(context), holoscan::detail::TensorAuthority::kLocalWritable);
 }

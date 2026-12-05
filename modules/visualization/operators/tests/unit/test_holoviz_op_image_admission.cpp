@@ -17,11 +17,14 @@
 // only); the whole suite skips otherwise, like the windowed WSI present backend tests.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -32,6 +35,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <holomq/cuda/stream_lifetime.hpp>
+#include <holoscan/core/domain/dlpack.hpp>
 #include <holoscan/core/errors.hpp>
 #include <holoscan/memory/tensor_storage.hpp>
 #include <holoscan/memory/unbounded_allocator.hpp>
@@ -39,8 +44,18 @@
 #include <holoscan/visualization/holoviz_op.hpp>
 #include <holoviz/holoviz.hpp>
 
+#if defined(HOLOSCAN_TEST_VISION)
+#include <holoscan/core/compile.hpp>
+#include <holoscan/core/execution_context.hpp>
+#include <holoscan/core/graph.hpp>
+#include <holoscan/core/run.hpp>
+#include <holoscan/time/realtime_clock.hpp>
+#include <holoscan/vision/resize_op.hpp>
+#endif
+
 #include <gtest/gtest.h>
 
+#include "core/domain/tensor_access.hpp"
 #include "holoviz_op/backends/image_layout.hpp"
 #include "holoviz_op/backends/window_surface.hpp"
 #include "holoviz_op/holoviz_op_impl.hpp"
@@ -883,33 +898,152 @@ TEST_F(HolovizOpImageAdmissionFixture, NamedRgba16EncodingIsAdmitted) {
   EXPECT_EQ(reason_under_test(), ImageRejectReason::kEncodingMismatch);
 }
 
-// ImageEncoding_CUSTOM defers to the tensor-level shape/dtype check instead of the encoding
-// cross-check (see check_image_semantics()'s doc comment) -- but a CUSTOM frame with non-empty
-// plane_layouts is asserting a multi-plane organization this operator's single-plane HWC upload
-// path never consults, and must still be rejected rather than silently read as the wrong plane.
-TEST_F(HolovizOpImageAdmissionFixture, CustomEncodingWithPlaneLayoutsIsRejected) {
+// REQ: COMPILE-119
+TEST_F(HolovizOpImageAdmissionFixture, CustomPlaneMustMatchTheInterleavedUploadView) {
   ASSERT_NO_FATAL_FAILURE(make_operator(ImageFormat::kR16G16B16A16Unorm));
-
-  schema::ImageT sample = make_image_sample(ImageFormat::kR16G16B16A16Unorm,
-                                            make_host_tensor(kU16, {kHeight, kWidth, 4}),
-                                            schema::ImageEncoding_CUSTOM);
-  sample.plane_layouts.push_back(
-      schema::ImagePlaneLayout{0U,
-                               static_cast<std::uint32_t>(kWidth) * 8U,
-                               static_cast<std::uint64_t>(kHeight) * kWidth * 8U});
+  auto sample = make_image_sample(ImageFormat::kR16G16B16A16Unorm,
+                                  make_host_tensor(kU16, {kHeight, kWidth, 4}),
+                                  schema::ImageEncoding_CUSTOM);
+  const auto pitch = static_cast<std::uint32_t>(kWidth) * 8U;
+  const auto span = static_cast<std::uint64_t>(kHeight) * pitch;
+  sample.plane_layouts.emplace_back(0U, pitch, span);
   ASSERT_NO_FATAL_FAILURE(activate(sample));
-  EXPECT_TRUE(cache_under_test().bytes.empty())
-      << "CUSTOM frame with non-empty plane_layouts must be rejected";
-  EXPECT_EQ(reason_under_test(), ImageRejectReason::kPlaneLayoutsOnCustom);
-
-  // A CUSTOM frame with no plane_layouts (a producer that does not classify its layout) defers to
-  // the dtype/shape check and resumes the layer.
-  ASSERT_NO_FATAL_FAILURE(activate(make_image_sample(ImageFormat::kR16G16B16A16Unorm,
-                                                     make_host_tensor(kU16, {kHeight, kWidth, 4}),
-                                                     schema::ImageEncoding_CUSTOM)));
   EXPECT_FALSE(cache_under_test().bytes.empty());
   EXPECT_EQ(reason_under_test(), ImageRejectReason::kAccepted);
+
+  for (const auto& invalid : {schema::ImagePlaneLayout{1U, pitch, span},
+                              schema::ImagePlaneLayout{0U, pitch + 1U, span},
+                              schema::ImagePlaneLayout{0U, pitch, span - 1U},
+                              schema::ImagePlaneLayout{0U, pitch, span + 1U}}) {
+    sample.plane_layouts = {invalid};
+    ASSERT_NO_FATAL_FAILURE(activate(sample));
+    EXPECT_EQ(reason_under_test(), ImageRejectReason::kPlaneLayoutsInvalid);
+  }
+  sample.plane_layouts = {{0U, pitch, span}, {0U, pitch, span}};
+  ASSERT_NO_FATAL_FAILURE(activate(sample));
+  EXPECT_EQ(reason_under_test(), ImageRejectReason::kPlaneLayoutsOnCustom);
+  sample.plane_layouts.clear();
+  ASSERT_NO_FATAL_FAILURE(activate(sample));
+  EXPECT_EQ(reason_under_test(), ImageRejectReason::kAccepted);
 }
+
+#if defined(HOLOSCAN_TEST_VISION)
+class CustomResizeSource final : public Operator<> {
+ public:
+  void setup(OperatorSpec& spec) override {
+    spec.output(output, "output")
+        .produces_field(schema::ImageFields::encoding, {schema::ImageEncoding_CUSTOM})
+        .tensor_field(schema::ImageTensorFields::data)
+        .produces_tensor(
+            TensorOutputSpec{.representation = {.memory_kind = MemoryKind::kCudaDevice,
+                                                .dtype = kU8,
+                                                .axis_layout = TensorAxisLayout::kHWC},
+                             .bounds = TensorBounds{.max_rank = 3U, .max_byte_span = 24U},
+                             .storage = TensorOutputStorage::kRuntimePool});
+  }
+  Contract contract() const override {
+    Contract result;
+    result.trigger(OnClock{.period = std::chrono::milliseconds{1}})
+        .complete_after(ComputeCalls{1U});
+    return result;
+  }
+  holoscan::expected<void, holoscan::Error> compute(ExecutionContext& context) override {
+    constexpr std::array<std::int64_t, 3> shape{2, 4, 3};
+    auto loan = output.allocate_tensor(TensorLoanRequest{.shape = shape, .dtype = kU8});
+    if (!loan)
+      return holoscan::make_unexpected(loan.error());
+    auto writer = loan->write(context.cuda_stream());
+    if (!writer)
+      return holoscan::make_unexpected(writer.error());
+    if (cudaMemsetAsync(writer->data(), 0, writer->byte_size(), context.cuda_stream().get()) !=
+        cudaSuccess)
+      return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
+    auto committed = std::move(*writer).commit();
+    if (!committed)
+      return holoscan::make_unexpected(committed.error());
+    schema::ImageT metadata;
+    metadata.width = 4;
+    metadata.height = 2;
+    metadata.encoding = schema::ImageEncoding_CUSTOM;
+    return output.emit_tensor(std::move(*loan), metadata);
+  }
+  Output<schema::ImageT> output;
+};
+
+struct ResizedImageResult {
+  std::mutex mutex;
+  std::condition_variable ready;
+  schema::ImageT image;
+  bool received{};
+};
+
+class ResizedImageCapture final : public Operator<> {
+ public:
+  explicit ResizedImageCapture(std::shared_ptr<ResizedImageResult> result)
+      : result_(std::move(result)) {}
+  void setup(OperatorSpec& spec) override { spec.input(input, "input"); }
+  holoscan::expected<void, holoscan::Error> compute(ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample)
+      return holoscan::make_unexpected(sample.error());
+    {
+      const std::lock_guard lock(result_->mutex);
+      result_->image = sample->data;
+      result_->received = true;
+    }
+    result_->ready.notify_all();
+    return {};
+  }
+  Input<schema::ImageT> input;
+
+ private:
+  std::shared_ptr<ResizedImageResult> result_;
+};
+
+// REQ: COMPILE-119
+// REQ: VISION-019
+TEST_F(HolovizOpImageAdmissionFixture, ResizeCustomCubeRetainsItsRenderablePlane) {
+  ASSERT_NO_FATAL_FAILURE(make_operator(ImageFormat::kR8G8B8Unorm));
+  auto result = std::make_shared<ResizedImageResult>();
+  Graph graph{"resize-custom-cube-to-holoviz"};
+  const auto source = graph.op<CustomResizeSource>("source");
+  auto resize = graph.op<vision::ResizeOp>("resize");
+  resize.set_params(vision::ResizeOpParams{.width = 3, .height = 3});
+  const auto capture = graph.op<ResizedImageCapture>("capture", result);
+  graph.add_flow(source->output, resize->input);
+  graph.add_flow(resize->output, capture->input);
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"));
+  CompileOptions options;
+  for (const auto* path : {"source", "resize"}) {
+    options.deployment.bind_tensor_output_device(TensorOutputDevicePlacement{
+        .operator_path = path, .output_port = "output", .device = DeviceId{0}});
+  }
+  const auto plan = compile(graph, options);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto session = run_async(plan);
+  bool received{};
+  {
+    std::unique_lock lock(result->mutex);
+    received =
+        result->ready.wait_for(lock, std::chrono::seconds{5}, [&] { return result->received; });
+  }
+  session.request_stop();
+  session.wait();
+  ASSERT_TRUE(received);
+  // The source is finite, so the run may complete before the stop arrives; both end successfully.
+  const auto termination = session.termination();
+  ASSERT_TRUE(termination == RunTermination::kStopped || termination == RunTermination::kCompleted);
+  const auto* image = &result->image;
+  ASSERT_TRUE(image->data);
+  ASSERT_EQ(image->width, 3);
+  ASSERT_EQ(image->height, 3);
+  ASSERT_EQ(image->plane_layouts.size(), 1U);
+  EXPECT_EQ(image->plane_layouts.front().row_stride_bytes(), 9U);
+  EXPECT_EQ(image->plane_layouts.front().size_bytes(), 27U);
+  ASSERT_NO_FATAL_FAILURE(activate(*image));
+  EXPECT_EQ(reason_under_test(), ImageRejectReason::kAccepted);
+}
+#endif
 
 // Layer-budget and mixed-order compile coverage lives in test_holoviz_op_contract.cpp (no
 // window needed there); this fixture covers the runtime side of slot assignment.
@@ -958,6 +1092,203 @@ TEST_F(HolovizOpImageAdmissionFixture, SlotAssignmentIsByKindNotDeclarationOrder
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   FAIL() << "image layer declared after a geometry layer never admitted its sample";
+}
+
+// ---- Stream-ordered release of direct CUDA images -------------------------------------------
+
+/// CUDA device backing that records every stream-ordered release registration instead of
+/// enforcing it. It implements the same optional lifetime-aware interface as the runtime output
+/// pool and the HoloMQ buffer references, so it observes exactly what those backings would store.
+class RecordingCudaStorage final : public TensorMemoryReference,
+                                   public holoscan::detail::TensorStreamLifetimeConsumer {
+ public:
+  struct Registration {
+    cudaStream_t stream;
+    std::shared_ptr<const holomq::cuda::StreamLifetime> lifetime;
+  };
+
+  explicit RecordingCudaStorage(std::size_t bytes) {
+    if (cudaMalloc(&data, bytes) != cudaSuccess) {
+      data = nullptr;
+    }
+  }
+  RecordingCudaStorage(const RecordingCudaStorage&) = delete;
+  RecordingCudaStorage& operator=(const RecordingCudaStorage&) = delete;
+  ~RecordingCudaStorage() override {
+    if (data != nullptr) {
+      (void)cudaFree(data);
+    }
+  }
+
+  bool set_deallocation_stream(cudaStream_t stream) override {
+    return register_consumer_stream(stream, nullptr);
+  }
+  [[nodiscard]] bool tracks_deallocation_stream() const noexcept override { return true; }
+  bool register_consumer_stream(
+      cudaStream_t stream,
+      const std::shared_ptr<const holomq::cuda::StreamLifetime>& lifetime) noexcept override {
+    const std::lock_guard lock(mutex);
+    registrations.push_back({stream, lifetime});
+    return true;
+  }
+
+  [[nodiscard]] std::vector<Registration> snapshot() const {
+    const std::lock_guard lock(mutex);
+    return registrations;
+  }
+
+  void* data = nullptr;
+
+ private:
+  mutable std::mutex mutex;
+  std::vector<Registration> registrations;
+};
+
+/// An RGBA8 kDLCUDA Tensor on \p device whose backing is \p storage.
+Tensor make_recording_cuda_tensor(const std::shared_ptr<RecordingCudaStorage>& storage,
+                                  int device) {
+  auto context = std::make_shared<DLManagedTensorContext>();
+  context->memory_reference = storage;
+  context->dl_shape = {kHeight, kWidth, 4};
+  context->dl_strides = {kWidth * 4, 4, 1};
+  DLTensor& dl = context->tensor.dl_tensor;
+  dl.data = storage->data;
+  dl.device = DLDevice{kDLCUDA, device};
+  dl.ndim = 3;
+  dl.dtype = kU8;
+  dl.shape = context->dl_shape.data();
+  dl.strides = context->dl_strides.data();
+  dl.byte_offset = 0;
+  return Tensor{std::move(context)};
+}
+
+// Regression for a teardown SIGSEGV seen in an HSB nightly: HolovizOp registered its private
+// image_upload_stream_ (with no StreamLifetime) as the deallocation stream of direct CUDA image
+// inputs, then destroyed that stream in stop(). A backing whose last handle outlived stop() --
+// for example a runtime output-pool slot retired during session teardown -- then recorded its
+// release event on the destroyed stream inside libcuda.
+//
+// HolovizOp must instead register the activation stream, within the runtime's callback scope, so
+// the backing receives the session's StreamLifetime for that stream. The runtime retires that
+// lifetime before destroying the stream, and a late release sees kRetired instead of a dangling
+// handle. The callback scope below mirrors OperatorRuntimeAccess::invoke().
+// REQ: TENSOR-STORAGE-015
+TEST_F(HolovizOpImageAdmissionFixture, DirectCudaImageReleaseUsesTheActivationStreamLifetime) {
+  ASSERT_NO_FATAL_FAILURE(make_operator(ImageFormat::kR8G8B8A8Unorm));
+
+  std::shared_ptr<RecordingCudaStorage> storage;
+  std::shared_ptr<const holomq::cuda::StreamLifetime> lifetime;
+  std::int64_t peer_height = 0;
+  std::int64_t peer_width = 0;
+  bool frame_built = false;
+  for (int attempt = 0; attempt < 200 && !frame_built; ++attempt) {
+    const cudaStream_t stream = activation_stream();
+    ASSERT_NE(stream, nullptr);
+    if (storage == nullptr) {
+      ASSERT_EQ(cudaSetDevice(device_ordinal_), cudaSuccess);
+      storage =
+          std::make_shared<RecordingCudaStorage>(static_cast<std::size_t>(kHeight * kWidth * 4));
+      ASSERT_NE(storage->data, nullptr);
+      lifetime = std::make_shared<const holomq::cuda::StreamLifetime>(stream, device_ordinal_);
+    }
+    const schema::ImageT sample = make_image_sample(
+        ImageFormat::kR8G8B8A8Unorm, make_recording_cuda_tensor(storage, device_ordinal_));
+    const schema::ImageT peer = next_peer_sample(peer_height, peer_width);
+    ASSERT_TRUE(
+        fixture_->bind_value(HolovizOp::Impl::of(*op_).image_layer_input(0), sample).has_value());
+    ASSERT_TRUE(
+        fixture_->bind_value(HolovizOp::Impl::of(*op_).image_layer_input(1), peer).has_value());
+
+    holoscan::expected<void, holoscan::Error> result;
+    {
+      const holoscan::detail::TensorConsumerScope scope{std::optional{stream}, &lifetime};
+      result = fixture_->invoke_once(
+          holoscan::detail::SyntheticActivationOptions{.cuda_stream = stream});
+    }
+    if (!result && result.error().code == holoscan::ErrorCode::kIncompatible &&
+        result.error().message.find("cross-device") != std::string::npos && select_next_device()) {
+      storage.reset();  // reallocate on the next device with a lifetime for its stream
+      lifetime.reset();
+      continue;
+    }
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    frame_built = peer_cache().height == static_cast<std::uint32_t>(peer_height) &&
+                  peer_cache().width == static_cast<std::uint32_t>(peer_width);
+    if (!frame_built) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  ASSERT_TRUE(frame_built) << "no frame was built with the CUDA sample";
+  EXPECT_EQ(reason_under_test(), ImageRejectReason::kAccepted);
+
+  const auto registrations = storage->snapshot();
+  ASSERT_FALSE(registrations.empty()) << "the direct CUDA image never registered its release";
+  for (const auto& registration : registrations) {
+    EXPECT_EQ(registration.stream, activation_stream())
+        << "release must be ordered on the activation stream, never on the operator's private "
+           "upload stream, which stop() destroys";
+    EXPECT_EQ(registration.lifetime, lifetime)
+        << "release must carry the runtime's StreamLifetime for the activation stream";
+  }
+
+  // The activation stream was made to wait for the uploads, so draining it proves the upload
+  // reads that the registration protects have completed.
+  ASSERT_EQ(cudaStreamSynchronize(activation_stream()), cudaSuccess);
+  EXPECT_EQ(cuEventQuery(HolovizOp::Impl::of(*op_).image_upload_done_event_), CUDA_SUCCESS);
+
+  // HolovizOp dropped its handle after the registration: the backing is not parked in the
+  // frame-slot retention fallback.
+  for (const auto& slot : HolovizOp::Impl::of(*op_).retained_image_tensors_) {
+    for (const Tensor& retained : slot) {
+      EXPECT_NE(retained.data(), storage->data);
+    }
+  }
+
+  // stop() destroys the upload stream; the registered stream must survive it.
+  release_operator();
+  EXPECT_EQ(cudaStreamQuery(activation_stream()), cudaSuccess);
+}
+
+// A start() that fails after the upload stream, event, renderer, and present backend exist must
+// release them itself: the runtime does not call stop() for a start that never succeeded. A
+// zero-extent image
+// layer passes construction and port declaration but fails render_->allocate(), which runs after
+// the swapchain is created. The failed start must also leave the caller's CUDA context current
+// and allow another attempt.
+TEST_F(HolovizOpImageAdmissionFixture, FailedStartReleasesUploadStreamAndEventAndCanRetry) {
+  // Wider than any device's largest 2D image, and small enough in bytes to allocate elsewhere.
+  constexpr std::uint32_t kOversizedImageWidth = 1U << 20U;
+  LayerStack stack;
+  // The constructor accepts this declaration; only the device can reject the image width, which
+  // it does when start() allocates the layer.
+  stack.add_image_layer(
+      "oversized",
+      ImageLayerDesc{
+          .format = ImageFormat::kR8Unorm, .max_width = kOversizedImageWidth, .max_height = 1});
+  op_ = std::make_unique<HolovizOp>(
+      std::move(stack),
+      WindowSinkDesc{.title = "holoviz op failed start", .width = 160, .height = 120});
+  fixture_ = std::make_unique<holoscan::test::SyntheticOperatorFixture<HolovizOp>>(*op_);
+  ASSERT_TRUE(fixture_->declare_ports().has_value());
+
+  CUcontext caller_context = nullptr;
+  ASSERT_EQ(cuCtxGetCurrent(&caller_context), CUDA_SUCCESS);
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    SCOPED_TRACE(attempt);
+    EXPECT_THROW(op_->start(), holoscan::RuntimeError);
+
+    const HolovizOp::Impl& impl = HolovizOp::Impl::of(*op_);
+    EXPECT_EQ(impl.render_, nullptr);
+    EXPECT_EQ(impl.present_, nullptr);
+    EXPECT_EQ(impl.image_upload_done_event_, nullptr);
+    EXPECT_EQ(impl.image_upload_stream_, nullptr);
+    EXPECT_FALSE(impl.terminal_failed_);
+
+    CUcontext current = nullptr;
+    ASSERT_EQ(cuCtxGetCurrent(&current), CUDA_SUCCESS);
+    EXPECT_EQ(current, caller_context);
+  }
 }
 
 }  // namespace

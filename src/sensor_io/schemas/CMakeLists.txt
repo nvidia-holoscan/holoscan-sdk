@@ -67,6 +67,31 @@ holoscan_add_flatbuffer_schema(
     BFBS_EMBED
     ${_SENSOR_IO_IMU_PYTHON_ARGS}
 )
+# The health record a source publishes about itself. Not a payload: nothing downstream processes
+# it, and a graph that drops every one of these still produces correct pixels. It lives here anyway
+# because the counters it carries -- lost, degraded, invalid, regressions, dropped, timeouts --
+# describe acquiring from a device rather than any one device, so a monitor that understands this
+# table understands every source the module can produce.
+#
+# COMPATIBILITY_EPOCH is spelled out rather than left at its default because the schema's own
+# comment instructs a maintainer to bump it on any semantic field change, and a knob that is only
+# mentioned in prose is one nobody finds. Compatibility here is exact-match with no negotiation, so
+# that bump is the whole migration story.
+#
+# No Python arguments, so this release supports native consumers only. Nothing authors a health
+# record by hand -- HealthMonitor produces it from counters it already keeps -- but a Python
+# monitoring operator would still need the generated binding to decode one. Registry
+# discoverability alone does not provide it, so adding Python monitoring means adding PYTHON here
+# and a receive test.
+holoscan_add_flatbuffer_schema(
+    TARGET sensor_io_acquisition_health_schema_generated
+    SCHEMA acquisition_health.fbs
+    OUTPUT_DIR "${SENSOR_IO_SCHEMA_GENERATED_DIR}"
+    TRAITS_HEADER holoscan/sensor_io/schemas/acquisition_health_schema_traits.hpp
+    MAX_SERIALIZED_SIZE 256
+    COMPATIBILITY_EPOCH 1
+    BFBS_EMBED
+)
 unset(_SENSOR_IO_IMAGE_PYTHON_ARGS)
 unset(_SENSOR_IO_IMU_PYTHON_ARGS)
 unset(_SENSOR_IO_SCHEMA_PYTHON_ARGS)
@@ -75,9 +100,13 @@ add_custom_target(sensor_io_sensor_schemas_generated)
 add_dependencies(sensor_io_sensor_schemas_generated
     sensor_io_image_schema_generated
     sensor_io_imu_schema_generated
+    sensor_io_acquisition_health_schema_generated
 )
 set(sensor_io_sensor_schemas_generated_GENERATED_HEADERS)
-foreach(schema_target IN ITEMS sensor_io_image_schema_generated sensor_io_imu_schema_generated)
+foreach(schema_target IN ITEMS
+    sensor_io_image_schema_generated
+    sensor_io_imu_schema_generated
+    sensor_io_acquisition_health_schema_generated)
     get_target_property(schema_headers
         "${schema_target}" HOLOSCAN_FLATBUFFER_GENERATED_HEADERS)
     list(APPEND sensor_io_sensor_schemas_generated_GENERATED_HEADERS ${schema_headers})
@@ -97,6 +126,11 @@ target_include_directories(sensor_io_schemas
         $<BUILD_INTERFACE:${SENSOR_IO_SCHEMA_GENERATED_DIR}>
         $<INSTALL_INTERFACE:include>
         $<INSTALL_INTERFACE:include/holoscan/sensor_io/schemas>
+)
+target_include_directories(sensor_io_schemas SYSTEM
+    INTERFACE
+        "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:$<BUILD_INTERFACE:${SENSOR_IO_SCHEMA_GENERATED_DIR}>>"
+        "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:$<INSTALL_INTERFACE:include/holoscan/sensor_io/schemas>>"
 )
 # holoscan::schema rather than holoscan::core, because image_generated.h includes the generated
 # header.fbs and tensor.fbs code and only holoscan::schema puts Core's generated directory on the
@@ -119,6 +153,7 @@ install(FILES
     COMPONENT holoscan-sensor-io
 )
 install(FILES
+    "${SENSOR_IO_SCHEMA_DIR}/acquisition_health.fbs"
     "${SENSOR_IO_SCHEMA_DIR}/image.fbs"
     "${SENSOR_IO_SCHEMA_DIR}/imu.fbs"
     "${SENSOR_IO_SCHEMA_DIR}/imu_native_bounds.json"

@@ -63,6 +63,12 @@ if(CMAKE_CXX_CLANG_TIDY AND NOT "${CMAKE_CXX_CLANG_TIDY}" MATCHES
 endif()
 
 add_subdirectory(core_hello)
+if(TARGET vision AND DEFINED holoscan_SOURCE_DIR)
+    add_subdirectory(vision)
+endif()
+if(TARGET holoinfer AND DEFINED holoscan_SOURCE_DIR)
+    add_subdirectory(inference)
+endif()
 # The baseline clock registry is intentionally private. Build its measurement harness only when the
 # benchmark project has the local SDK source tree; installed packages must remain self-contained.
 if(TARGET core AND DEFINED holoscan_SOURCE_DIR)

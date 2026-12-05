@@ -22,9 +22,17 @@
 #include <holoscan/vision/remap_op.hpp>
 
 #include "detail/cvcuda_tensor.hpp"
+#include "detail/image_filter.hpp"
 #include "detail/image_payload.hpp"
 
 namespace holoscan::vision {
+
+const void* RemapOp::graph_operator_type_token(std::type_identity<RemapOp>) noexcept {
+  // Writable storage keeps distinct concrete identities separate under data folding.
+  static constinit std::byte token{};
+  return &token;
+}
+
 namespace {
 
 constexpr TensorRepresentation kCudaTensorRepresentation{
@@ -127,13 +135,7 @@ void RemapOp::setup(OperatorSpec& spec) {
       param_ref<&RemapOpParams::height>(),
       param_ref<&RemapOpParams::max_batch_size>());
 
-  spec.input(input, "input")
-      .queue_depth(1U)
-      .tensor_field(schema::ImageTensorFields::data)
-      .expects_tensor(TensorInputSpec{
-          .representation = kCudaTensorRepresentation,
-          .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
-      });
+  detail::setup_image_filter_input(spec, input);
   // A retained map must leave a second slot available for a newer publication. Queue depth is
   // authored port shape, so it cannot vary with map_synchronization.
   spec.input(map, "map")
@@ -142,16 +144,8 @@ void RemapOp::setup(OperatorSpec& spec) {
           .representation = kCudaTensorRepresentation,
           .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
       });
-  spec.output(output, "output")
-      .tensor_field(schema::ImageTensorFields::data)
-      .produces_tensor(
-          TensorOutputSpec{
-              .representation = {.memory_kind = MemoryKind::kCudaDevice,
-                                 .strides = TensorStridePolicy::kContiguousOnly},
-              .bounds = TensorBounds{.max_rank = detail::ImageTensorView::kMaxRank},
-              .storage = TensorOutputStorage::kRuntimePool,
-          },
-          capacity);
+  detail::setup_image_filter_output(
+      spec, input, output, capacity, {.change = detail::ImageFieldChange::kWarp});
 }
 
 Contract RemapOp::contract() const {

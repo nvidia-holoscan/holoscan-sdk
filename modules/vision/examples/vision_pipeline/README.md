@@ -1,7 +1,7 @@
 # Holoscan Vision sample pipeline
 
-This example composes every Holoscan Vision operator into one compiled CUDA
-graph. A single source emits `schema::ImageT` images and Tensor remap maps, bounding
+The C++ and Python variants compose the eight CV-CUDA-backed Holoscan Vision operators into one
+compiled CUDA graph. A single source emits `schema::ImageT` images and Tensor remap maps, bounding
 boxes, and scores with aligned capture times and frame IDs across three
 deterministic frames. Each image carries its CUDA Tensor in `ImageT::data`
 alongside dimensions, encoding, and sensor metadata. The
@@ -10,8 +10,10 @@ static remap map is published with the first frame and reused by `RemapOp`'s
 through independent image and detection branches, then verifies every image,
 mask, capture time, clock domain, and frame ID on the host.
 
-The complete implementation is in
-[`cpp/vision_pipeline.cpp`](cpp/vision_pipeline.cpp).
+The implementations are in [`cpp/vision_pipeline.cpp`](cpp/vision_pipeline.cpp) and
+[`python/vision_pipeline.py`](python/vision_pipeline.py). Both generate the same known RGB8,
+remap-map, bounding-box, and score fixtures; no input files or downloads are required.
+`BayerDemosaicOp` is outside this example because its input must be a Bayer mosaic.
 
 ```mermaid
 flowchart LR
@@ -58,8 +60,9 @@ flowchart LR
 - Declaring the image tensor field with
   `.tensor_field(schema::ImageTensorFields::data)`, allocating it from a finite
   runtime tensor pool, and publishing it with `output.emit_tensor(loan, descriptor,
-  metadata)`. Every tensor-producing output is bound to CUDA device 0 during
-  compilation.
+  metadata)`. In Python, declare the field with `produces_tensor(..., field="data")`
+  and allocate it with `allocate_tensors(...)`; leaving the loan context publishes
+  the image. Every tensor-producing output is bound to CUDA device 0 during compilation.
 - Converting interleaved U8 image data to normalized planar F32 data while a
   parallel detection branch produces an NMS mask.
 - Copying only the final tensors to the host to verify every frame's image
@@ -73,29 +76,52 @@ flowchart LR
 
 ## Build and test
 
-From the repository root:
+From the SDK source root:
 
 ```bash
-./public/run build --config \
-  "-DHOLOSCAN_BUILD_VISION=ON -DHOLOSCAN_BUILD_EXAMPLES=ON -DHOLOSCAN_BUILD_TESTS=ON"
-./public/run test --name '^VISION_PIPELINE_EXAMPLE$' --verbose
+./run build --config \
+  "-DHOLOSCAN_BUILD_VISION=ON -DHOLOSCAN_BUILD_PYTHON=ON -DHOLOSCAN_BUILD_EXAMPLES=ON -DHOLOSCAN_BUILD_TESTS=ON"
+./run test --name '^VISION_PIPELINE_(PYTHON_)?EXAMPLE$' --verbose
 ```
 
 On success, the example prints:
 
 ```text
 vision_pipeline: image and detection branches passed
+vision_pipeline_python: image and detection branches passed
 ```
 
-To build the example against an installed SDK that includes Holoscan Vision,
-configure the `cpp/` directory from this example directory:
+The Python driver requires the matching Holoscan Core and Vision bindings, NumPy, CuPy,
+CUDA, and CV-CUDA. The SDK development container supplies these dependencies. It uses the
+runtime CUDA stream to fill finite tensor-pool loans and copies only the final tensors to
+the host for validation. Image descriptors and Tensor samples carry the same capture times
+and frame IDs in both branches. The map is published once and reused across all three frames.
+
+To build both variants against an installed SDK that includes Holoscan Vision and its Python
+bindings, configure this example directory:
 
 ```bash
-cmake -S cpp -B build
+cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The test requires a usable CUDA device. If none is available, the executable
-prints `vision_pipeline skipped: no usable CUDA device`, returns code 77, and
-CTest reports the test as skipped.
+Standalone builds enable Python examples by default when the selected SDK provides
+Vision Python bindings. If the bindings are installed as a wheel in the selected Python
+interpreter, pass `-DHOLOSCAN_BUILD_PYTHON_EXAMPLES=ON` to enable the Python example.
+Pass `-DHOLOSCAN_BUILD_PYTHON_EXAMPLES=OFF` for C++ only, or configure `cpp/` directly as before.
+In SDK builds, `HOLOSCAN_BUILD_PYTHON=OFF` omits the Python example.
+
+The installed Python driver is under `${CMAKE_INSTALL_LIBDIR}/holoscan/examples/vision_pipeline/python`
+on Unix and `${CMAKE_INSTALL_BINDIR}/holoscan/examples/vision_pipeline/python` on Windows, in the
+`holoscan-vision-examples` component. From the installed `vision_pipeline` directory, run:
+
+```bash
+python3 python/vision_pipeline.py
+```
+
+Both CTest entries use a 30-second timeout and a shared GPU resource lock. They require a
+usable CUDA device; absent devices or an insufficient driver return code 77, and CTest reports
+a skip. Missing Python dependencies, backend errors, numerical mismatches, and metadata failures
+fail the Python test.
+GPU qualification requires both entries to pass without skips.

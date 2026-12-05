@@ -2,8 +2,8 @@
   "$schema": "urn:holoscan:module:v2",
   "module": {
     "name": "holoscan-vision",
-    "version": "5.0.0",
-    "description": "Holoscan SDK vision operators backed by CV-CUDA",
+    "version": "5.1.0",
+    "description": "Holoscan SDK vision operators backed by CV-CUDA, NPP, and dedicated CUDA kernels",
     "authors": [
       {
         "name": "Holoscan Team",
@@ -20,9 +20,9 @@
       "python": "holoscan.vision"
     },
     "holoscan_sdk": {
-      "minimum_required_version": "5.0.0",
+      "minimum_required_version": "5.1.0",
       "tested_versions": [
-        "5.0.0"
+        "5.1.0"
       ]
     },
     "platforms": [
@@ -37,6 +37,7 @@
     ],
     "source_repository": "https://github.com/nvidia-holoscan/holoscan-sdk",
     "operator_names": [
+      "bayer_demosaic_op",
       "resize_op",
       "custom_crop_op",
       "copy_make_border_op",
@@ -44,7 +45,9 @@
       "normalize_op",
       "convert_to_op",
       "reformat_op",
-      "non_maximum_suppression_op"
+      "non_maximum_suppression_op",
+      "pixel_format_converter_op",
+      "color_space_converter_op"
     ],
     "binary_packages": {
       "debian": "holoscan-vision",

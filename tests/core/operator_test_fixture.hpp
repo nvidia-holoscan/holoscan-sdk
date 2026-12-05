@@ -117,6 +117,11 @@ class SyntheticOperatorFixture {
     return binding_.take_captured(port);
   }
 
+  template <PublishedPayload T>
+  [[nodiscard]] std::uint32_t live_read_claims(const Input<T>& port) const noexcept {
+    return binding_.live_read_claims(port);
+  }
+
  private:
   Op& op_;
   detail::SyntheticOperatorBinding binding_;

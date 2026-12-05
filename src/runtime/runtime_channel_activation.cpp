@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include <holoscan/profiler/nvtx3.hpp>
 
 namespace holoscan::detail {
@@ -251,24 +253,10 @@ void RuntimeChannelSession::Impl::cache_direct_continuation_candidate(
 
   SubscriberState& subscriber = *destination_state->subscribers.front();
   ActivationOwnerState* const producer_state = find_activation_owner(subscriber.source_owner);
-  if (producer_state == nullptr || !subscriber.direct_process_local ||
-      subscriber.cross_process_transport || subscriber.externally_driven_import ||
-      subscriber.service.empty() ||
-      (subscriber.queue_policy != QueuePolicy::kBlocking &&
-       subscriber.queue_policy != QueuePolicy::kDropOldest)) {
+  if (producer_state == nullptr || !subscriber_admits_continuation(subscriber)) {
     return;
   }
-
-  OutputState* output = nullptr;
-  for (OutputState* const candidate : producer_state->outputs) {
-    if (candidate->direct_subscriber == nullptr) {
-      continue;
-    }
-    if (output != nullptr) {
-      return;
-    }
-    output = candidate;
-  }
+  OutputState* const output = sole_direct_output(*producer_state);
   // A direct fanout output stores into several recipients, and a mixed-locality one also has
   // transported legs; only a causal chain picks one of them (enable_chain_continuation).
   if (output == nullptr || !output->direct_fanout.empty() || output->has_endpoints() ||
@@ -278,6 +266,21 @@ void RuntimeChannelSession::Impl::cache_direct_continuation_candidate(
   }
   output->direct_continuation_subscriber = &subscriber;
   producer_state->direct_continuation_output = output;
+}
+
+RuntimeChannelSession::Impl::OutputState* RuntimeChannelSession::Impl::sole_direct_output(
+    const ActivationOwnerState& owner) noexcept {
+  OutputState* output = nullptr;
+  for (OutputState* const candidate : owner.outputs) {
+    if (candidate->direct_subscriber == nullptr) {
+      continue;
+    }
+    if (output != nullptr) {
+      return nullptr;
+    }
+    output = candidate;
+  }
+  return output;
 }
 
 [[nodiscard]] bool RuntimeChannelSession::Impl::enable_chain_continuation(
@@ -291,23 +294,10 @@ void RuntimeChannelSession::Impl::cache_direct_continuation_candidate(
     return false;
   }
   SubscriberState& subscriber = *input->subscribers.front();
-  if (subscriber.source_owner != producer || !subscriber.direct_process_local ||
-      subscriber.cross_process_transport || subscriber.externally_driven_import ||
-      subscriber.service.empty() ||
-      (subscriber.queue_policy != QueuePolicy::kBlocking &&
-       subscriber.queue_policy != QueuePolicy::kDropOldest)) {
+  if (subscriber.source_owner != producer || !subscriber_admits_continuation(subscriber)) {
     return false;
   }
-  OutputState* output = nullptr;
-  for (OutputState* const candidate : producer_state->outputs) {
-    if (candidate->direct_subscriber == nullptr) {
-      continue;
-    }
-    if (output != nullptr) {
-      return false;
-    }
-    output = candidate;
-  }
+  OutputState* const output = sole_direct_output(*producer_state);
   if (output == nullptr || output->owner != producer || output->port != subscriber.source) {
     return false;
   }
@@ -322,9 +312,9 @@ void RuntimeChannelSession::Impl::cache_direct_continuation_candidate(
 
 [[nodiscard]] std::optional<RuntimeChannelDirectContinuationTarget>
 RuntimeChannelSession::Impl::direct_continuation_target(
-    const VertexId producer, const std::uint32_t execution_lane, const bool require_clean_revision,
+    const ActivationOwnerState* const producer_state, const VertexId producer,
+    const std::uint32_t execution_lane, const bool require_clean_revision,
     const bool require_empty_binding) const noexcept {
-  const ActivationOwnerState* const producer_state = find_activation_owner(producer);
   const OutputState* const output =
       producer_state == nullptr ? nullptr : producer_state->direct_continuation_output;
   if (output == nullptr || output->direct_continuation_subscriber == nullptr) {
@@ -438,7 +428,7 @@ RuntimeChannelSession::Impl::poll_direct_continuation(const VertexId producer,
     return std::nullopt;
   }
   const std::uint64_t prior_source_sequence = binding->next_source_sequence_;
-  auto polled = binding->poll(observed_at);
+  auto polled = binding->poll(observed_at, nullptr);
   if (!polled) {
     return make_unexpected(std::move(polled).error());
   }
@@ -477,18 +467,16 @@ RuntimeChannelSession::Impl::poll_direct_continuation(const VertexId producer,
 
 [[nodiscard]] bool RuntimeChannelSession::Impl::validate_direct_continuation_receipt(
     const RuntimeChannelDirectContinuationReceipt& receipt) const noexcept {
+  const ActivationOwnerState* const owner = find_activation_owner(receipt.producer);
   const auto target =
-      direct_continuation_target(receipt.producer, receipt.execution_lane, false, false);
+      direct_continuation_target(owner, receipt.producer, receipt.execution_lane, false, false);
+  // The match compares the receipt's source output with the target's, which names the owner's
+  // continuation output.
   if (!target || !runtime_channel_direct_continuation_matches(receipt, *target)) {
     return false;
   }
-  const ActivationOwnerState* const owner = find_activation_owner(receipt.producer);
-  const OutputState* const output = owner == nullptr ? nullptr : owner->direct_continuation_output;
-  if (output == nullptr || output->port != receipt.source_output ||
-      output->direct_continuation_subscriber == nullptr) {
-    return false;
-  }
-  const SubscriberState& subscriber = *output->direct_continuation_subscriber;
+  const SubscriberState& subscriber =
+      *owner->direct_continuation_output->direct_continuation_subscriber;
   const InputPortState* const input = subscriber.input;
   const ReadinessBinding* const binding = input != nullptr ? input->readiness_binding : nullptr;
   return binding != nullptr && subscriber.producer_epoch == receipt.producer_epoch &&
@@ -668,18 +656,18 @@ RuntimeChannelSession::Impl::ReadinessBinding::~ReadinessBinding() {
 }
 
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::ReadinessBinding::poll(
-    TimePoint observed_at) noexcept {
+    TimePoint observed_at, detail::ReadinessErrorOrigin*) noexcept {
   return poll_with_acquisition(observed_at, RuntimeChannelIncompletePollKind::kNonblocking);
 }
 
 [[nodiscard]] expected<void, Error> RuntimeChannelSession::Impl::ReadinessBinding::poll_blocking(
-    TimePoint observed_at) noexcept {
+    TimePoint observed_at, detail::ReadinessErrorOrigin*) noexcept {
   return poll_with_acquisition(observed_at, RuntimeChannelIncompletePollKind::kBlocking);
 }
 
 [[nodiscard]] expected<void, Error>
 RuntimeChannelSession::Impl::ReadinessBinding::poll_after_contention(
-    TimePoint observed_at) noexcept {
+    TimePoint observed_at, detail::ReadinessErrorOrigin*) noexcept {
   return poll_with_acquisition(observed_at, RuntimeChannelIncompletePollKind::kContentionRetry);
 }
 
@@ -714,6 +702,7 @@ RuntimeChannelSession::Impl::ReadinessBinding::poll_with_acquisition(
     count_phase(owner_->phase_counters_, RuntimePhaseCounter::kChannelPollIncomplete);
   }
   if (*polled) {
+    force_catalog_poll_ = false;
     for (InputRevision& revision : input_revisions_) {
       revision.observed = revision.pending;
     }
@@ -723,6 +712,21 @@ RuntimeChannelSession::Impl::ReadinessBinding::poll_with_acquisition(
 
 [[nodiscard]] SourceId RuntimeChannelSession::Impl::ReadinessBinding::source() const noexcept {
   return request_.source;
+}
+
+void RuntimeChannelSession::Impl::ReadinessBinding::probe_stalled_progress() noexcept {
+  if (closed() || polls_external_transport_ || poll_target().has_value()) {
+    return;
+  }
+  const auto* activation_owner = owner_->find_activation_owner(vertex_);
+  if (activation_owner != nullptr &&
+      std::ranges::any_of(activation_owner->subscribers, [](const auto* subscriber) {
+        return subscriber->catalog_activity_mask && !subscriber->end_of_stream_received &&
+               subscriber->catalog_activity_mask->load(std::memory_order_acquire);
+      })) {
+    force_catalog_poll_ = true;
+    count_phase(owner_->phase_counters_, RuntimePhaseCounter::kChannelCatalogRecoveryPolls);
+  }
 }
 
 [[nodiscard]] std::optional<PortBindingPollTarget>
@@ -735,11 +739,12 @@ RuntimeChannelSession::Impl::ReadinessBinding::poll_target() const noexcept {
         return revision.input->readiness_revision.load(std::memory_order_acquire) !=
                revision.observed;
       });
-  if (!polls_external_transport_ && !local_input_changed) {
+  if (!polls_external_transport_ && !force_catalog_poll_ && !local_input_changed) {
     return std::nullopt;
   }
-  // External imports merge transport and clock-health heads inside poll(), before a typed
-  // cache revision exists, so they retain their compiler-selected polling lane.
+  // Transport events announce catalog work through the input revision. External temporal
+  // selections also reconcile staged heads on independent trigger scans, so they retain
+  // polling alongside imports without event support.
   return PortBindingPollTarget{
       .execution_lane = request_.execution_lane,
       .reference_clock = request_.reference_clock,
@@ -855,7 +860,7 @@ RuntimeChannelSession::Impl::ReadinessBinding::advance_source_generation() noexc
 }
 
 [[nodiscard]] expected<std::size_t, Error> RuntimeChannelSession::Impl::ReadinessBinding::drain(
-    std::span<RuntimeEvent> destination) noexcept {
+    std::span<RuntimeEvent> destination, detail::ReadinessErrorOrigin*) noexcept {
   const std::size_t count = std::min(destination.size(), size_);
   for (std::size_t index = 0U; index < count; ++index) {
     destination[index] = storage_[head_];
@@ -1026,6 +1031,55 @@ void RuntimeChannelSession::Impl::detach_readiness_bindings() noexcept {
   }
 }
 
+namespace {
+
+// Formatting runs only on the failure path; the conversion itself allocates nothing.
+[[nodiscard]] Error capture_reference_unavailable(const ClockId capture,
+                                                  const ClockId bound_capture,
+                                                  const ClockId reference,
+                                                  const ErrorCode code) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+#endif
+    if (capture != bound_capture) {
+      return Error{code,
+                   fmt::format("RUNTIME_CLOCK_BINDING_UNAVAILABLE: sample capture clock {} differs "
+                               "from input capture clock {}",
+                               capture.value,
+                               bound_capture.value)};
+    }
+    return Error{code,
+                 fmt::format("RUNTIME_CLOCK_BINDING_UNAVAILABLE: input capture clock {} has no "
+                             "conversion to reference clock {}",
+                             capture.value,
+                             reference.value)};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  } catch (...) {
+    return Error{code, "RUNTIME_CLOCK_BINDING_UNAVAILABLE"};
+  }
+#endif
+}
+
+}  // namespace
+
+expected<TimePoint, Error> RuntimeChannelSession::Impl::capture_reference(
+    const InputPortState& input, const TimePoint capture) noexcept {
+  if (!capture.valid() || !input.reference_clock.valid() ||
+      capture.clock_id != input.capture_clock) {
+    return make_unexpected(capture_reference_unavailable(
+        capture.clock_id, input.capture_clock, input.reference_clock, ErrorCode::kProtocolError));
+  }
+  auto reference = convert_identical_or_direct(
+      capture,
+      input.reference_clock,
+      input.capture_to_reference ? &*input.capture_to_reference : nullptr);
+  if (!reference && reference.error().code == ErrorCode::kNotFound) {
+    return make_unexpected(capture_reference_unavailable(
+        capture.clock_id, input.capture_clock, input.reference_clock, ErrorCode::kNotFound));
+  }
+  return reference;
+}
+
 // Translate and validate both event coordinates before publishing any readiness witness.
 [[nodiscard]] expected<std::pair<TimePoint, TimePoint>, Error>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -1051,15 +1105,7 @@ RuntimeChannelSession::Impl::event_coordinates(const SampleSlot& slot,
   }
 
   if (input.reference_clock.valid()) {
-    if (capture.clock_id != input.capture_clock) {
-      return make_unexpected(Error{
-          ErrorCode::kProtocolError,
-          "RUNTIME_CLOCK_BINDING_UNAVAILABLE: sample capture clock differs from input clock"});
-    }
-    auto reference = convert_identical_or_direct(
-        capture,
-        input.reference_clock,
-        input.capture_to_reference ? &*input.capture_to_reference : nullptr);
+    auto reference = capture_reference(input, capture);
     if (!reference) {
       return make_unexpected(std::move(reference).error());
     }
@@ -1560,9 +1606,14 @@ expected<std::unique_ptr<PortBinding>, Error> RuntimeChannelSession::create_read
         candidate_capacity,
         activation_owner->subscribers.size(),
         activation_owner->inputs,
-        std::any_of(activation_owner->subscribers.begin(),
-                    activation_owner->subscribers.end(),
-                    [](const auto* subscriber) { return subscriber->externally_driven_import; }));
+        std::any_of(
+            activation_owner->subscribers.begin(),
+            activation_owner->subscribers.end(),
+            [busy_poll = request.busy_poll](const auto* subscriber) {
+              return subscriber->externally_driven_import &&
+                     (busy_poll || subscriber->input->temporal_selection ||
+                      (!subscriber->catalog_activity_mask && !subscriber->transport_inventory));
+            }));
     for (auto* input : activation_owner->inputs) {
       input->readiness_binding = binding.get();
     }
@@ -1603,16 +1654,12 @@ RuntimeChannelSession::arm_direct_continuation(const VertexId producer,
   if (!impl_) {
     return std::nullopt;
   }
-  auto target = impl_->direct_continuation_target(producer, execution_lane, true, true);
+  auto* const owner = impl_->find_activation_owner(producer);
+  auto target = impl_->direct_continuation_target(owner, producer, execution_lane, true, true);
   if (!target) {
     return std::nullopt;
   }
-  auto* const owner = impl_->find_activation_owner(producer);
-  auto* const output = owner == nullptr ? nullptr : owner->direct_continuation_output;
-  if (output == nullptr || output->port != target->source_output) {
-    return std::nullopt;
-  }
-  output->direct_continuation_capture = true;
+  owner->direct_continuation_output->direct_continuation_capture = true;
   owner->armed_continuation = target;
   return target;
 }
@@ -1899,6 +1946,13 @@ expected<void, Error> RuntimeChannelSession::prepare_activation(
     return views;
   }
   Impl::commit_activation_prepare(*transaction);
+  if (activation_owner->clock_tick_retention != nullptr &&
+      std::all_of(
+          activation_owner->inputs.begin(), activation_owner->inputs.end(), [](const auto* input) {
+            return !input->clock_tick_retention || input->selection_prepared;
+          })) {
+    activation_owner->clock_tick_retention->release();
+  }
   count_phase(impl_->phase_counters_, RuntimePhaseCounter::kChannelPrepareCalls);
   return {};
 }
@@ -2192,13 +2246,8 @@ expected<bool, Error> RuntimeChannelSession::has_freshness_refill_candidate(
       return false;
     }
     retained_subscriber = subscriber;
-    const bool reuse_exact = retained_slot->reuse_retained &&
-                             input->reuse_slot.load(std::memory_order_acquire) == &*retained_slot;
     const bool reclaimable =
-        retained_slot->temporal_retained && !retained_slot->retirement_selected &&
-        !retained_slot->typed_ingress_reserved && !retained_slot->active_selected &&
-        (!retained_slot->reuse_retained || reuse_exact) &&
-        (!retained_slot->event_emitted || retained_slot->witness_retired);
+        Impl::freshness_retained_slot_reclaimable(*input, *retained_slot, retained);
     candidate =
         reclaimable &&
         std::any_of(subscriber->slots.begin(), subscriber->slots.end(), [&](const auto& slot) {
@@ -2238,13 +2287,7 @@ RuntimeChannelSession::staged_reuse_replacement_candidate(
     const std::scoped_lock cache_lock{subscriber->mutex};
     const auto slot = std::find_if(
         subscriber->slots.begin(), subscriber->slots.end(), [&](const auto& candidate) {
-          return candidate.occupied && !candidate.direct_ingress_unread &&
-                 candidate.temporal == retained && candidate.temporal_retained &&
-                 (!candidate.reuse_retained ||
-                  input->reuse_slot.load(std::memory_order_acquire) == &candidate) &&
-                 !candidate.active_selected && !candidate.retirement_selected &&
-                 !candidate.typed_ingress_reserved &&
-                 (!candidate.event_emitted || candidate.witness_retired);
+          return Impl::freshness_retained_slot_reclaimable(*input, candidate, retained);
         });
     if (slot == subscriber->slots.end()) {
       continue;
@@ -2262,14 +2305,7 @@ RuntimeChannelSession::staged_reuse_replacement_candidate(
         }
         normalized.clock_id = subscriber->plan_capture_clock;
       }
-      if (!input->capture_clock.valid() || !input->reference_clock.valid() ||
-          normalized.clock_id != input->capture_clock) {
-        return make_unexpected(Error{ErrorCode::kProtocolError});
-      }
-      auto converted = convert_identical_or_direct(
-          normalized,
-          input->reference_clock,
-          input->capture_to_reference ? &*input->capture_to_reference : nullptr);
+      auto converted = Impl::capture_reference(*input, normalized);
       if (!converted) {
         return make_unexpected(std::move(converted).error());
       }
@@ -2461,10 +2497,14 @@ expected<bool, Error> RuntimeChannelSession::enable_tick_reconciled_staging(
   const bool provisioned =
       !input->subscribers.empty() &&
       std::all_of(input->subscribers.begin(), input->subscribers.end(), [](auto* subscriber) {
-        // Only direct promotion applies the tick fence; a transported receive claims its typed
-        // destination before it knows the incoming record.
+        // A local Tensor transport receives into staging before fence-aware promotion. External
+        // and cross-process transport do not provision this survivor or share publication clocks.
         return subscriber != nullptr && subscriber->queue_policy == QueuePolicy::kDropOldest &&
-               subscriber->tick_staging_reserve && subscriber->direct_process_local;
+               subscriber->tick_staging_reserve &&
+               (subscriber->direct_process_local ||
+                (subscriber->process_local_transport &&
+                 (subscriber->tensor_endpoint.has_value() ||
+                  subscriber->tensor_schema_endpoint != nullptr)));
       });
   if (!provisioned) {
     return false;
@@ -2480,18 +2520,30 @@ expected<bool, Error> RuntimeChannelSession::enable_tick_reconciled_staging(
   return true;
 }
 
-void RuntimeChannelSession::set_tick_fence(const PortId port, const TimePoint next_tick) noexcept {
-  if (!impl_ || !port) {
-    return;
+expected<void, Error> RuntimeChannelSession::bind_clock_tick_retention(
+    const PortId port, std::shared_ptr<ClockTickRetention> retention) noexcept {
+  auto* input = impl_ ? impl_->find_input(port) : nullptr;
+  if (input == nullptr || !input->tick_reconciled || !retention ||
+      input->reference_clock != retention->clock_id()) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
-  Impl::InputPortState* const input = impl_->find_input(port);
-  if (input == nullptr || !input->tick_reconciled) {
-    return;
+  if (input->clock_tick_retention) {
+    return input->clock_tick_retention == retention
+               ? expected<void, Error>{}
+               : make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
-  const bool comparable = next_tick.valid() && next_tick.clock_id == input->reference_clock;
-  input->tick_fence_ns.store(
-      comparable ? next_tick.timestamp_ns : std::numeric_limits<std::int64_t>::max(),
-      std::memory_order_release);
+  auto* owner = impl_->find_activation_owner(input->owner);
+  if (owner == nullptr ||
+      (owner->clock_tick_retention != nullptr && owner->clock_tick_retention != retention.get())) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  for (auto* subscriber : input->subscribers) {
+    const std::scoped_lock lock{subscriber->mutex};
+    ++subscriber->active_direct_ingress_capacity;
+  }
+  owner->clock_tick_retention = retention.get();
+  input->clock_tick_retention = std::move(retention);
+  return {};
 }
 
 expected<bool, Error> RuntimeChannelSession::recover_abandoned_freshness_reservation(
@@ -2535,7 +2587,8 @@ expected<bool, Error> RuntimeChannelSession::recover_abandoned_freshness_reserva
                                       !input->freshness_refill_prefix_committed;
     const bool preserve_target = input->freshness_refill_prefix_committed || keep_recovery_marker;
     if (!preserve_target &&
-        !Impl::normalize_direct_ingress_after_freshness_release(*subscriber, releases)) {
+        !Impl::normalize_direct_ingress(
+            *subscriber, releases, Impl::DirectIngressNormalization::kRelease)) {
       return false;
     }
     if (input->freshness_reservation_successor != nullptr &&
@@ -2741,12 +2794,8 @@ RuntimeChannelSession::reserve_freshness_refill(
       retained_subscriber->slots.begin(), retained_subscriber->slots.end(), [&](const auto& slot) {
         return slot.occupied && !slot.direct_ingress_unread && slot.temporal == retained;
       });
-  if (retained_slot == retained_subscriber->slots.end() || !retained_slot->temporal_retained ||
-      retained_slot->retirement_selected || retained_slot->typed_ingress_reserved ||
-      retained_slot->active_selected ||
-      (retained_slot->reuse_retained &&
-       input->reuse_slot.load(std::memory_order_acquire) != &*retained_slot) ||
-      (retained_slot->event_emitted && !retained_slot->witness_retired)) {
+  if (retained_slot == retained_subscriber->slots.end() ||
+      !Impl::freshness_retained_slot_reclaimable(*input, *retained_slot, retained)) {
     return std::optional<RuntimeChannelFreshnessReservation>{};
   }
 
@@ -2819,14 +2868,7 @@ RuntimeChannelSession::reserve_freshness_refill(
         }
         return read_capture_absent_clock();
       }
-      if (!capture.valid() || !input->capture_clock.valid() || !input->reference_clock.valid() ||
-          capture.clock_id != input->capture_clock) {
-        return make_unexpected(Error{ErrorCode::kProtocolError});
-      }
-      auto converted = convert_identical_or_direct(
-          capture,
-          input->reference_clock,
-          input->capture_to_reference ? &*input->capture_to_reference : nullptr);
+      auto converted = Impl::capture_reference(*input, capture);
       if (!converted) {
         return make_unexpected(std::move(converted).error());
       }
@@ -2909,7 +2951,8 @@ RuntimeChannelSession::reserve_freshness_refill(
   const auto decline = [&]() noexcept {
     if (prior_target != nullptr) {
       prior_target->refill_reserved = false;
-      if (!Impl::normalize_direct_ingress_after_freshness_release(*retained_subscriber, releases)) {
+      if (!Impl::normalize_direct_ingress(
+              *retained_subscriber, releases, Impl::DirectIngressNormalization::kRelease)) {
         prior_target->refill_reserved = true;
         return std::optional<RuntimeChannelFreshnessReservation>{};
       }
@@ -2978,14 +3021,7 @@ RuntimeChannelSession::reserve_freshness_refill(
       if (!capture.valid() && drain_cut) {
         reference = slot.capture_absent_reference;
       } else {
-        if (!capture.valid() || !input->capture_clock.valid() || !input->reference_clock.valid() ||
-            capture.clock_id != input->capture_clock) {
-          return make_unexpected(Error{ErrorCode::kProtocolError});
-        }
-        auto converted = convert_identical_or_direct(
-            capture,
-            input->reference_clock,
-            input->capture_to_reference ? &*input->capture_to_reference : nullptr);
+        auto converted = Impl::capture_reference(*input, capture);
         if (!converted) {
           return make_unexpected(std::move(converted).error());
         }
@@ -3060,7 +3096,8 @@ void RuntimeChannelSession::release_freshness_reservation(
     return;
   }
   if (!input->freshness_refill_prefix_committed &&
-      !Impl::normalize_direct_ingress_after_freshness_release(subscriber, releases)) {
+      !Impl::normalize_direct_ingress(
+          subscriber, releases, Impl::DirectIngressNormalization::kRelease)) {
     count_phase(impl_->phase_counters_,
                 RuntimePhaseCounter::kChannelFreshnessReservationReleaseDeferred);
     return;
@@ -3221,8 +3258,8 @@ expected<void, Error> RuntimeChannelSession::Impl::OutputState::close_tensor_end
     // A terminal close runs outside the owner's activation, so no owner cut settles it.
     Impl::ProcessLocalPublicationScope publication{
         *session, endpoint.process_local_transport, VertexId{}, endpoint.emit_admitted};
-    auto closed =
-        channel_internal::TensorPublishLoanAccess::emit_end_of_stream(endpoint.publisher, metadata);
+    auto closed = channel_internal::TensorPublishLoanAccess::emit_end_of_stream(
+        *endpoint.publisher.lock(), metadata);
     if (!closed) {
       return reject_terminal_publication(
           publication, std::move(closed).error(), endpoint.terminal_resolved);
@@ -3231,9 +3268,7 @@ expected<void, Error> RuntimeChannelSession::Impl::OutputState::close_tensor_end
       publication.invalidate();
       resolve_terminal_publication(endpoint.terminal_resolved);
       return make_unexpected(
-          *closed < endpoint.expected_recipient_count
-              ? make_publication_partial_error(*closed, endpoint.expected_recipient_count)
-              : Error{ErrorCode::kProtocolError, "RUNTIME_PUBLICATION_RECIPIENT_COUNT_EXCESS"});
+          publication_recipient_count_error(*closed, endpoint.expected_recipient_count));
     }
     publication.accept(*closed, endpoint.activation_cut_subscribers, endpoint.emit_recipients);
     resolve_terminal_publication(endpoint.terminal_resolved);
@@ -3247,13 +3282,14 @@ RuntimeChannelSession::Impl::OutputState::close_catalog_tensor_endpoints() noexc
     if (endpoint.terminal_resolved) {
       continue;
     }
-    if (!endpoint.peer_required && !endpoint.terminal_obligated &&
-        !endpoint.publisher.has_subscribers()) {
+    const auto publisher = endpoint.publisher.lock();
+    const bool has_subscribers = publisher->has_subscribers();
+    if (!endpoint.peer_required && !endpoint.terminal_obligated && !has_subscribers) {
       endpoint.terminal_resolved = true;
       continue;
     }
     if (required_export_peer_vanished(
-            true, endpoint.peer_required, next_sequence, endpoint.publisher.has_subscribers())) {
+            true, endpoint.peer_required, next_sequence, has_subscribers)) {
       return fail_vanished_required_export(endpoint.terminal_resolved);
     }
     if (next_sequence == std::numeric_limits<std::uint64_t>::max()) {
@@ -3263,7 +3299,7 @@ RuntimeChannelSession::Impl::OutputState::close_catalog_tensor_endpoints() noexc
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
 #endif
-      closed = endpoint.publisher.close();
+      closed = channel_internal::TensorPublishLoanAccess::close_stream(*publisher);
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     } catch (...) {
       resolve_terminal_publication(endpoint.terminal_resolved);
@@ -3294,46 +3330,55 @@ RuntimeChannelSession::Impl::OutputState::close_tensor_schema_endpoints() noexce
     if (endpoint.terminal_resolved) {
       continue;
     }
-    if (!endpoint.peer_required && !endpoint.terminal_obligated &&
-        !endpoint.publisher->has_subscribers()) {
-      endpoint.terminal_resolved = true;
-      continue;
-    }
-    if (required_export_peer_vanished(endpoint.refresh_before_emit,
-                                      endpoint.peer_required,
-                                      next_sequence,
-                                      endpoint.publisher->has_subscribers())) {
-      return fail_vanished_required_export(endpoint.terminal_resolved);
-    }
-    if (next_sequence == std::numeric_limits<std::uint64_t>::max()) {
-      return make_unexpected(Error{ErrorCode::kResourceExhausted});
-    }
-    const auto endpoint_sequence = endpoint.refresh_before_emit
-                                       ? endpoint.publisher->next_operation_sequence()
-                                       : expected<std::uint64_t, Error>{next_sequence};
-    if (!endpoint_sequence) {
-      return make_unexpected(std::move(endpoint_sequence).error());
-    }
-    const SampleMetadata metadata{.sequence = *endpoint_sequence,
-                                  .byte_size = 0U,
-                                  .payload_kind = PayloadKind::kDescriptorBacked};
-    // A terminal close runs outside the owner's activation, so no owner cut settles it.
-    Impl::ProcessLocalPublicationScope publication{
-        *session, endpoint.process_local_transport, VertexId{}, endpoint.emit_admitted};
+    std::optional<Impl::ProcessLocalPublicationScope> publication;
     channel_internal::InlinePublicationResult closed;
+    bool close_threw = false;
+    {
+      const auto publisher = endpoint.publisher.lock();
+      const bool has_subscribers = publisher->has_subscribers();
+      if (!endpoint.peer_required && !endpoint.terminal_obligated && !has_subscribers) {
+        endpoint.terminal_resolved = true;
+        continue;
+      }
+      if (required_export_peer_vanished(endpoint.refresh_before_emit,
+                                        endpoint.peer_required,
+                                        next_sequence,
+                                        has_subscribers)) {
+        return fail_vanished_required_export(endpoint.terminal_resolved);
+      }
+      if (next_sequence == std::numeric_limits<std::uint64_t>::max()) {
+        return make_unexpected(Error{ErrorCode::kResourceExhausted});
+      }
+      const auto endpoint_sequence = endpoint.refresh_before_emit
+                                         ? publisher->next_operation_sequence()
+                                         : expected<std::uint64_t, Error>{next_sequence};
+      if (!endpoint_sequence) {
+        return make_unexpected(std::move(endpoint_sequence).error());
+      }
+      const SampleMetadata metadata{.sequence = *endpoint_sequence,
+                                    .byte_size = 0U,
+                                    .payload_kind = PayloadKind::kDescriptorBacked};
+      // A terminal close runs outside the owner's activation, so no owner cut settles it.
+      publication.emplace(
+          *session, endpoint.process_local_transport, VertexId{}, endpoint.emit_admitted);
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-    try {
+      try {
 #endif
-      closed = endpoint.publisher->close_stream(metadata);
+        closed = publisher->close_stream(metadata);
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-    } catch (...) {
-      publication.invalidate();
+      } catch (...) {
+        close_threw = true;
+      }
+#endif
+    }
+    // Terminal materialization may visit subscriber state only after this gate is released.
+    if (close_threw) {
+      publication->invalidate();
       resolve_terminal_publication(endpoint.terminal_resolved);
       return make_unexpected(Error{ErrorCode::kPublicationIndeterminate});
     }
-#endif
     if (closed.phase == channel_internal::InlinePublicationPhase::kPreSubmitRejected) {
-      publication.reject();
+      publication->reject();
       if (endpoint.refresh_before_emit && endpoint.peer_required && next_sequence > 1U &&
           closed.error.code == ErrorCode::kNotReady) {
         return fail_vanished_required_export(endpoint.terminal_resolved);
@@ -3341,20 +3386,17 @@ RuntimeChannelSession::Impl::OutputState::close_tensor_schema_endpoints() noexce
       return make_unexpected(normalize_terminal_pre_submit_error(std::move(closed.error)));
     }
     if (closed.phase == channel_internal::InlinePublicationPhase::kPostSubmitUncertain) {
-      publication.invalidate();
+      publication->invalidate();
       resolve_terminal_publication(endpoint.terminal_resolved);
       return make_unexpected(std::move(closed.error));
     }
     if (closed.recipient_count != endpoint.expected_recipient_count) {
-      publication.invalidate();
+      publication->invalidate();
       resolve_terminal_publication(endpoint.terminal_resolved);
-      return make_unexpected(
-          closed.recipient_count < endpoint.expected_recipient_count
-              ? make_publication_partial_error(closed.recipient_count,
-                                               endpoint.expected_recipient_count)
-              : Error{ErrorCode::kProtocolError, "RUNTIME_PUBLICATION_RECIPIENT_COUNT_EXCESS"});
+      return make_unexpected(publication_recipient_count_error(closed.recipient_count,
+                                                               endpoint.expected_recipient_count));
     }
-    publication.accept(
+    publication->accept(
         closed.recipient_count, endpoint.activation_cut_subscribers, endpoint.emit_recipients);
     resolve_terminal_publication(endpoint.terminal_resolved);
   }
@@ -3780,14 +3822,8 @@ expected<void, Error> RuntimeChannelSession::retire_samples_impl(
       const bool successor_is_target = successor == target;
       const bool reservation_live =
           input->freshness_reservation_generation == freshness_reservation->generation &&
-          retained->occupied && !retained->direct_ingress_unread &&
-          retained->temporal == samples[0] && retained->temporal_retained &&
-          !retained->retirement_selected && !retained->typed_ingress_reserved &&
-          !retained->active_selected &&
-          (!retained->reuse_retained ||
-           input->reuse_slot.load(std::memory_order_acquire) == retained) &&
-          (!retained->event_emitted || retained->witness_retired) && successor->occupied &&
-          successor->direct_ingress_unread &&
+          Impl::freshness_retained_slot_reclaimable(*input, *retained, samples[0]) &&
+          successor->occupied && successor->direct_ingress_unread &&
           (successor_is_target ? successor->refill_reserved : successor->refill_prefix_reserved) &&
           !successor->typed_ingress_reserved &&
           successor->temporal == freshness_reservation->successor &&

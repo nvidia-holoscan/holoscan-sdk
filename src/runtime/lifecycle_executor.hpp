@@ -22,12 +22,17 @@
 #include "../core/lifecycle_kernel.hpp"
 #include "runtime_materialization.hpp"
 #include "runtime_rate_state.hpp"
+#include "runtime_tensor_fact_state.hpp"
 
 namespace holoscan::detail {
 
 struct RuntimeOperatorInstance;
+struct RunReadinessIdentity;
 class GraphExec;
 class RuntimeNotificationSourceRegistry;
+class RuntimeReadinessRegistry;
+class RuntimeLifecycleProgress;
+struct RunReadinessAttachment;
 class ExecutionLaneSet;
 class RuntimeLifecycleExecutorTestAccess;
 
@@ -73,6 +78,7 @@ static_assert(std::is_trivially_copyable_v<LifecycleRestartExecutionOutcome>);
 
 struct RuntimeLifecycleFailure {
   VertexId vertex{};
+  SourceId source{};
   LifecycleExecutionFailure failure;
   DiagnosticCapture capture;
   std::string_view component_path;
@@ -94,7 +100,8 @@ class RuntimeLifecycleExecutor {
       RunGenerationId run_generation, const std::atomic_bool* cancellation, GraphExec* exec,
       ExecutionLaneSet* lanes, const RuntimePackageCapabilityMatchReport& package,
       RuntimeNotificationSourceRegistry* notifications = nullptr, RuntimeRateState* rates = nullptr,
-      RuntimeRateMaterializationBinding rate_materialization = {});
+      RuntimeRateMaterializationBinding rate_materialization = {},
+      RuntimeReadinessRegistry* readiness = nullptr, RuntimeLifecycleProgress* progress = nullptr);
 
   void clear_failure_evidence() noexcept {
     failure_count_ = 0U;
@@ -110,6 +117,12 @@ class RuntimeLifecycleExecutor {
   [[nodiscard]] bool shutdown() noexcept;
   [[nodiscard]] std::string_view failure_token() const noexcept;
   [[nodiscard]] const LifecycleExecutionResult& result() const noexcept { return result_; }
+  /// Return the Tensor contracts bound during a lifecycle stage and published by its barrier.
+  [[nodiscard]] std::span<const RuntimeBoundTensorContract> bound_tensor_contracts()
+      const noexcept {
+    return tensor_facts_ != nullptr ? tensor_facts_->published()
+                                    : std::span<const RuntimeBoundTensorContract>{};
+  }
   [[nodiscard]] std::span<const RuntimeLifecycleFailure> failures() const noexcept {
     return {failures_.data(), failure_count_};
   }
@@ -122,6 +135,12 @@ class RuntimeLifecycleExecutor {
   friend class RuntimeLifecycleExecutorTestAccess;
 
   struct CallbackReceiver;
+  LifecycleExecutionFailure cleanup_pending_defaults(
+      LifecycleTransitionPhase,
+      LifecycleTransitionPhase created_phase = LifecycleTransitionPhase::kNone,
+      const LifecycleExecutionFailure& primary = {}) noexcept;
+  DiagnosticCapture cleanup_cause_;
+  LifecycleTransitionPhase cleanup_creation_phase_{LifecycleTransitionPhase::kNone};
   struct RestartRuntime;
   struct RestartTargetBinding;
 
@@ -141,11 +160,28 @@ class RuntimeLifecycleExecutor {
   static void report_callback_failure(void* receiver, Error error) noexcept;
   [[nodiscard]] static expected<NotificationSender, Error> resolve_notification_sender(
       void* receiver, NotificationSource& source) noexcept;
+  [[nodiscard]] static expected<std::shared_ptr<NativeResource>, Error> resolve_resource(
+      void*, const void*, const std::type_info&) noexcept;
+  [[nodiscard]] static expected<BindingOrigin, Error> resolve_binding_origin(
+      void* receiver, SourceId source, ReadinessSourceKind kind, std::uint64_t provenance) noexcept;
+  [[nodiscard]] static expected<bool, Error> preflight_readiness(void*, const void*,
+                                                                 ReadinessBindingFamily) noexcept;
+  [[nodiscard]] static expected<void, Error> attach_readiness(
+      void* receiver, const void* declaration, ReadinessBindingFamily family,
+      expected<std::shared_ptr<RunReadinessAttachment>, Error> attachment) noexcept;
+  [[nodiscard]] static expected<std::shared_ptr<RunReadinessIdentity>, Error>
+  resolve_readiness_identity(void*, const void*, ReadinessBindingFamily) noexcept;
   [[nodiscard]] static expected<ClockRef, Error> resolve_clock(void* receiver,
                                                                const ClockKey& key) noexcept;
   [[nodiscard]] static expected<void, Error> bind_nominal_rate(void* receiver,
                                                                const void* declaration,
                                                                Rate value) noexcept;
+  [[nodiscard]] static expected<void, Error> reject_tensor_binding(void* receiver,
+                                                                   Error error) noexcept;
+  [[nodiscard]] static expected<void, Error> bind_tensor_facts(
+      void* receiver, const void* declaration, bool output,
+      const TensorRepresentation& representation,
+      const std::optional<TensorBounds>& bounds) noexcept;
   [[nodiscard]] static expected<PortRateView, Error> resolve_rate(void* receiver,
                                                                   const void* declaration,
                                                                   bool output) noexcept;
@@ -154,7 +190,8 @@ class RuntimeLifecycleExecutor {
   [[nodiscard]] static expected<LifecycleStageGraph, Error> build_graph(
       const ExecutionPlanState& plan, std::span<const OperatorInstanceId> members,
       std::span<const CallbackReceiver> receivers,
-      const RuntimeMaterializationState* materialization, const RuntimeRateState* rates);
+      const RuntimeMaterializationState* materialization, const RuntimeRateState* rates,
+      const RuntimeTensorFactState* tensor_facts);
   [[nodiscard]] static std::vector<LifecycleCallbackBinding> bindings_for(
       std::span<CallbackReceiver> receivers, std::span<const OperatorInstanceId> members,
       bool include_materialization, bool include_rate_barriers);
@@ -168,7 +205,10 @@ class RuntimeLifecycleExecutor {
   GraphExec* exec_{};
   ExecutionLaneSet* lanes_{};
   RuntimeNotificationSourceRegistry* notifications_{};
+  RuntimeReadinessRegistry* readiness_{};
+  RuntimeLifecycleProgress* progress_{};
   RuntimeRateState* rates_{};
+  std::unique_ptr<RuntimeTensorFactState> tensor_facts_;
   RuntimeRateMaterializationBinding rate_materialization_{};
   RunGenerationId run_generation_{};
   const std::atomic_bool* cancellation_{};

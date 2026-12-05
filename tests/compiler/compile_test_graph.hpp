@@ -15,6 +15,11 @@
 
 namespace holoscan::test {
 
+inline CompileOptions strict_port_contract_options() {
+  return CompileOptions{.missing_tensor_evidence = MissingEvidencePolicy::kReject,
+                        .missing_field_evidence = MissingEvidencePolicy::kReject};
+}
+
 class CompileTestOperator : public Operator<> {
  public:
   void setup(OperatorSpec& spec) override {

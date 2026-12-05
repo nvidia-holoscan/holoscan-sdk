@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
 import json
 import os
 import subprocess
@@ -28,6 +29,182 @@ from build_holoscan_docs import (  # noqa: E402
     _public_python_api_input,
     _tokenless_fern_project,
 )
+
+
+class LibraryGenerationSelectionTestCase(TestCase):
+    def setUp(self) -> None:
+        original = {
+            name: getattr(docs_builder, name)
+            for name in ("REPO", "DOCS_ROOT", "SOURCE", "DOCKERFILE", "BUILD_CONTEXT_PREFIX")
+        }
+
+        def restore() -> None:
+            for name, value in original.items():
+                setattr(docs_builder, name, value)
+
+        self.addCleanup(restore)
+
+    def _args(self, *flags: str) -> argparse.Namespace:
+        with (
+            patch.object(sys, "argv", ["build_holoscan_docs.py", "--no-docker", *flags]),
+            patch.object(docs_builder, "run_pipeline", return_value=0) as pipeline,
+        ):
+            assert docs_builder.main() == 0
+        return pipeline.call_args.args[0]
+
+    def test_modes_depend_on_explicit_flags_instead_of_credentials(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".fern").mkdir()
+            for credential in ("absent", "environment", "cached"):
+                token_file = home / ".fern/token"
+                if credential == "cached":
+                    token_file.write_text("cached-test-token")
+                else:
+                    token_file.unlink(missing_ok=True)
+                with (
+                    self.subTest(credential=credential),
+                    patch.dict(
+                        os.environ,
+                        {"FERN_TOKEN": "test-token" if credential == "environment" else ""},
+                    ),
+                    patch.object(Path, "home", return_value=home),
+                    patch.object(
+                        docs_builder,
+                        "_fern_auth_token",
+                        side_effect=AssertionError("selection read auth"),
+                    ),
+                ):
+                    for flags, generate in (
+                        ([], False),
+                        (["--preview"], False),
+                        (["--with-library-mdx"], True),
+                        (["--with-library-mdx", "--preview"], True),
+                        (["--with-library-mdx", "--skip-library-mdx"], False),
+                        (["--skip-library-mdx", "--with-library-mdx"], False),
+                    ):
+                        with self.subTest(flags=flags):
+                            assert self._args(*flags).with_library_mdx is generate
+
+    def test_explicit_generation_runs_local_parser_without_auth(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            docs = Path(tmpdir)
+            (docs / "fern").mkdir()
+            args = self._args(
+                "--docs-root",
+                str(docs),
+                "--with-library-mdx",
+                "--skip-link-check",
+                "--skip-fern-check",
+            )
+            observed = []
+
+            def run(command, **_kwargs):
+                observed.append(command)
+                if command == ["/test/fern", "docs", "md", "generate", "--local"]:
+                    for language in ("cpp", "python"):
+                        page = docs / "fern/generated/api-reference" / language / "index.mdx"
+                        page.parent.mkdir(parents=True)
+                        page.write_text("## API\n")
+                return SimpleNamespace(returncode=0)
+
+            with (
+                patch.object(
+                    docs_builder,
+                    "_fern_auth_token",
+                    side_effect=AssertionError("generation read auth"),
+                ),
+                patch.object(docs_builder, "_fern_exe", return_value="/test/fern"),
+                patch.object(docs_builder, "_local_library_runtime_error", return_value=None),
+                patch.object(
+                    docs_builder, "_public_python_api_input", return_value=docs / "python-input"
+                ),
+                patch.object(docs_builder, "_run", side_effect=run),
+            ):
+                assert docs_builder.run_pipeline(args) == 0
+            assert ["/test/fern", "docs", "md", "generate", "--local"] in observed
+
+    def test_remote_actions_keep_authentication_with_reused_api_output(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            docs = Path(tmpdir)
+            for language in ("cpp", "python"):
+                page = docs / "fern/generated/api-reference" / language / "index.mdx"
+                page.parent.mkdir(parents=True)
+                page.write_text("## API\n")
+            for flags in (
+                ["--publish"],
+                ["--publish-preview", "--preview-id", "branch"],
+                ["--delete-preview-id", "branch"],
+            ):
+                args = self._args(
+                    "--docs-root", str(docs), "--skip-library-mdx", "--skip-link-check", *flags
+                )
+                with (
+                    self.subTest(flags=flags),
+                    patch.object(
+                        docs_builder, "_fern_auth_token", return_value=None
+                    ) as authenticate,
+                    patch.object(
+                        docs_builder, "_public_python_api_input", return_value=docs / "python-input"
+                    ),
+                    patch.object(docs_builder, "_run", return_value=SimpleNamespace(returncode=0)),
+                    patch.object(docs_builder, "_publish_production") as publish,
+                    patch.object(docs_builder, "_publish_remote_preview") as preview,
+                    patch.object(docs_builder, "_delete_remote_preview") as delete,
+                    redirect_stderr(StringIO()) as errors,
+                ):
+                    assert docs_builder.run_pipeline(args) == 1
+                    assert "requires Fern auth" in errors.getvalue()
+                    authenticate.assert_called_once()
+                    publish.assert_not_called()
+                    preview.assert_not_called()
+                    delete.assert_not_called()
+
+    def test_publication_requires_api_output_even_when_link_checks_are_skipped(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            docs = Path(tmpdir)
+            (docs / "fern").mkdir()
+            for flags in (["--publish"], ["--publish-preview", "--preview-id", "branch"]):
+                args = self._args("--docs-root", str(docs), "--skip-link-check", *flags)
+                with (
+                    self.subTest(flags=flags),
+                    patch.object(docs_builder, "_require_fern_auth") as authenticate,
+                    redirect_stderr(StringIO()) as errors,
+                ):
+                    assert docs_builder.run_pipeline(args) == 1
+                    assert (
+                        "requires non-empty generated C++ and Python API MDX trees"
+                        in errors.getvalue()
+                    )
+                    authenticate.assert_not_called()
+
+
+class ExampleListingStagingTestCase(TestCase):
+    def test_builder_checks_staged_docs_against_checkout_sources(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk_docs = root / "sdk" / "docs"
+            sdk_docs.mkdir(parents=True)
+            examples = sdk_docs.parent / "examples"
+            examples.mkdir()
+            (examples / "hello.py").write_text("print('hello')\n")
+            staged_docs = root / "rendered-docs"
+            staged_docs.mkdir()
+            (staged_docs / "page.mdx").write_text(
+                "{/* example-source: examples/hello.py */}\n```python\nprint('hello')\n```\n"
+            )
+            with (
+                patch.object(docs_builder, "SOURCE", staged_docs),
+                patch.object(docs_builder, "_find_docs_root", return_value=sdk_docs),
+            ):
+                docs_builder._check_example_listings(verbose=False)
+                (examples / "hello.py").write_text("print('changed')\n")
+                try:
+                    docs_builder._check_example_listings(verbose=False)
+                except subprocess.CalledProcessError:
+                    pass
+                else:
+                    self.fail("staged listing drift must fail validation")
 
 
 class ExternalGitMetadataMountsTestCase(TestCase):
@@ -103,6 +280,61 @@ class DockerHomeTestCase(TestCase):
             allowed_source_ref=[],
         )
 
+    def test_one_step_production_validates_fern_before_publication(self) -> None:
+        for validation_fails in (False, True):
+            with self.subTest(validation_fails=validation_fails), TemporaryDirectory() as tmpdir:
+                docs = Path(tmpdir)
+                args = self._args()
+                args.fern_dir = docs / "fern"
+                args.fern_dir.mkdir()
+                args.preview = False
+                args.publish = True
+                args.with_library_mdx = True
+                args.skip_library_mdx = False
+                commands = []
+
+                def run_command(
+                    command,
+                    *,
+                    args=args,
+                    validation_fails=validation_fails,
+                    commands=commands,
+                    **_kwargs,
+                ):
+                    commands.append(command)
+                    if command[:5] == ["fern", "docs", "md", "generate", "--local"]:
+                        for name in ("cpp", "python"):
+                            api = args.fern_dir / "generated/api-reference" / name
+                            api.mkdir(parents=True)
+                            (api / "index.mdx").write_text("Generated API.\n")
+                    if command == ["fern", "check", "--local", "--warnings"] and validation_fails:
+                        raise subprocess.CalledProcessError(1, command)
+                    return SimpleNamespace(returncode=0)
+
+                with (
+                    patch.object(docs_builder, "DOCS_ROOT", docs),
+                    patch.object(docs_builder, "SOURCE", docs),
+                    patch.object(docs_builder, "_fern_exe", return_value="fern"),
+                    patch.object(docs_builder, "_local_library_runtime_error", return_value=None),
+                    patch.object(docs_builder, "_public_python_api_input", return_value=docs),
+                    patch.object(docs_builder, "_require_fern_auth", return_value=None),
+                    patch.object(docs_builder, "_fern_assets_ok", return_value=True),
+                    patch.object(docs_builder, "_run", side_effect=run_command),
+                ):
+                    if validation_fails:
+                        with self.assertRaises(subprocess.CalledProcessError):  # noqa: PT027
+                            docs_builder.run_pipeline(args)
+                    else:
+                        assert docs_builder.run_pipeline(args) == 0
+
+                local_check = ["fern", "check", "--local", "--warnings"]
+                publication = ["fern", "generate", "--docs"]
+                assert local_check in commands
+                if validation_fails:
+                    assert publication not in commands
+                else:
+                    assert commands.index(local_check) < commands.index(publication)
+
     def test_sdk_path_prefix_is_forwarded_into_docker_and_source_audit(self):
         args = self._args()
         args.allow_rendered_source_links = True
@@ -130,20 +362,51 @@ class DockerHomeTestCase(TestCase):
             args.publish_preview = True
             args.preview_id = "test-preview"
 
-            def check_command(command: list[str], **_kwargs: object) -> SimpleNamespace:
-                if str(docs_builder.CHECK_DOC_LINKS) in command:
-                    assert "--require-generated" in command
-                    return SimpleNamespace(returncode=2)
-                return SimpleNamespace(returncode=0)
-
             with (
-                patch.object(docs_builder, "_run", side_effect=check_command),
+                patch.object(docs_builder, "_run") as run,
                 patch.object(docs_builder, "_require_fern_auth") as authenticate,
                 patch.object(docs_builder, "_publish_remote_preview") as publish,
             ):
-                assert docs_builder.run_pipeline(args) == 2
+                assert docs_builder.run_pipeline(args) == 1
+                run.assert_not_called()
                 authenticate.assert_not_called()
                 publish.assert_not_called()
+
+    def test_listing_drift_blocks_publication_but_not_standalone_preview_deletion(self) -> None:
+        drift = subprocess.CalledProcessError(1, ["check_example_listings.py"])
+        for mode in ("check", "delete_only", "delete_and_publish_preview"):
+            with self.subTest(mode=mode), TemporaryDirectory() as tmpdir:
+                args = self._args()
+                args.fern_dir = Path(tmpdir) / "fern"
+                for name in ("cpp", "python"):
+                    api = args.fern_dir / "generated/api-reference" / name
+                    api.mkdir(parents=True)
+                    (api / "index.mdx").write_text("Generated API.\n")
+                args.preview = False
+                args.skip_link_check = True
+                if mode != "check":
+                    args.delete_preview_id = "old-preview"
+                args.publish_preview = mode == "delete_and_publish_preview"
+                args.preview_id = "new-preview" if args.publish_preview else None
+
+                with (
+                    patch.object(docs_builder, "_run", return_value=SimpleNamespace(returncode=0)),
+                    patch.object(docs_builder, "_public_python_api_input", return_value=None),
+                    patch.object(docs_builder, "_check_example_listings", side_effect=drift),
+                    patch.object(docs_builder, "_require_fern_auth", return_value=None),
+                    patch.object(docs_builder, "_fern_exe", return_value="fern"),
+                    patch.object(docs_builder, "_fern_assets_ok", return_value=True),
+                    patch.object(docs_builder, "_delete_remote_preview") as delete,
+                    patch.object(docs_builder, "_publish_remote_preview") as publish,
+                ):
+                    if mode == "delete_only":
+                        assert docs_builder.run_pipeline(args) == 0
+                        delete.assert_called_once()
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):  # noqa: PT027
+                            docs_builder.run_pipeline(args)
+                        delete.assert_not_called()
+                    publish.assert_not_called()
 
     def test_module_overlay_keeps_sdk_source_audit_separate_from_combined_links(self) -> None:
         args = self._args()
@@ -340,7 +603,7 @@ class DockerHomeTestCase(TestCase):
     def test_module_manifest_rejects_unsupported_module_and_conflicting_source(self) -> None:
         manifest = self.fern_state_dir / "modules.json"
         for modules, flags in (
-            ({"multimedia": str(self.fern_state_dir)}, []),
+            ({"unregistered": str(self.fern_state_dir)}, []),
             ({"camera": str(self.fern_state_dir)}, ["--camera-ref", "a" * 40]),
         ):
             manifest.write_text(json.dumps(modules))
@@ -354,6 +617,50 @@ class DockerHomeTestCase(TestCase):
             ):
                 docs_builder.main()
             assert failure.exception.code == 2
+
+    def test_multimedia_fetch_requires_source_pair_and_rejects_local_conflicts(self) -> None:
+        for flags in (
+            ["--with-multimedia-docs"],
+            ["--multimedia-ref", "a" * 40],
+            ["--multimedia-repository", "https://example.com/multimedia.git"],
+            [
+                "--multimedia-ref",
+                "a" * 40,
+                "--multimedia-repository",
+                "https://example.com/multimedia.git",
+                "--module-source",
+                f"multimedia={self.fern_state_dir}",
+            ],
+        ):
+            with (
+                patch.object(sys, "argv", ["build_holoscan_docs.py", *flags]),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit) as failure,  # noqa: PT027 - stdlib-only CI
+            ):
+                docs_builder.main()
+            assert failure.exception.code == 2
+
+    def test_multimedia_fetch_is_forwarded_to_docker_without_camera_selection(self) -> None:
+        flags = [
+            "--multimedia-ref",
+            "a" * 40,
+            "--multimedia-repository",
+            "https://example.com/multimedia.git",
+        ]
+        with (
+            patch.object(sys, "argv", ["build_holoscan_docs.py", *flags]),
+            patch.object(docs_builder, "_run_in_docker", return_value=0) as docker,
+        ):
+            assert docs_builder.main() == 0
+        args = docker.call_args.args[0]
+        selected = docs_builder._selected_modules(args)
+        assert set(selected) == {"multimedia"}
+        assert selected["multimedia"].revision == "a" * 40
+        _, command = self._run_and_capture_home(interrupt=False, args=args)
+        assert "--with-multimedia-docs" in command[-1]
+        assert "--multimedia-ref " + "a" * 40 in command[-1]
+        assert "--multimedia-repository https://example.com/multimedia.git" in command[-1]
+        assert "--with-camera-docs" not in command[-1]
 
     def test_camera_checkout_is_mounted_read_only_and_forwarded(self) -> None:
         args = self._args()

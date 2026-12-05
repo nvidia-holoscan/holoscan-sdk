@@ -13,8 +13,10 @@
 #include <holoscan/core/temporal_contract.hpp>
 #include <holoscan/time/realtime_clock.hpp>
 
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -744,6 +746,7 @@ TEST(AuthoringConstructorHandles, EmbeddingKeepsTheBindingRecordAndForkGuard) {
     plan.emplace(holoscan::compile(graph));
     ASSERT_TRUE(plan->ok()) << plan->json();
 
+#if !defined(_WIN32)
     // A forked child inherits the parent Graph, including the embedded receiver's factory copy.
     const pid_t child = fork();
     ASSERT_GE(child, 0);
@@ -766,10 +769,11 @@ TEST(AuthoringConstructorHandles, EmbeddingKeepsTheBindingRecordAndForkGuard) {
     ASSERT_EQ(waitpid(child, &status, 0), child);
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), 0);
+#endif
   }
 
-  // Key assertion: The embedded copy kept the record: the fork guard refused replay in the child,
-  // the plan keeps both owners alive after the Graph is gone, and retiring it releases them.
+  // Key assertion: The plan keeps both owners alive after the Graph is gone, and retiring it
+  // releases them. On POSIX, the fork guard also refuses replay in the inherited embedded factory.
   EXPECT_FALSE(channel_observer.expired());
   EXPECT_FALSE(sensor_observer.expired());
   plan.reset();
@@ -779,6 +783,10 @@ TEST(AuthoringConstructorHandles, EmbeddingKeepsTheBindingRecordAndForkGuard) {
 
 // REQ: AUTHOR-024
 TEST(AuthoringConstructorHandles, ForkedChildCannotReplayOrReuseInheritedHandles) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "This case requires fork-inherited in-memory Graph factories and constructor "
+                  "handles; CreateProcess starts a fresh address space.";
+#else
   // Graph:
   //
   // receiver --> sink
@@ -831,6 +839,7 @@ TEST(AuthoringConstructorHandles, ForkedChildCannotReplayOrReuseInheritedHandles
   ASSERT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0);
   EXPECT_TRUE(holoscan::compile(graph).ok());
+#endif
 }
 
 // REQ: AUTHOR-027

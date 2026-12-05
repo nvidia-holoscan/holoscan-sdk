@@ -22,12 +22,7 @@
 #include <holoscan/core/port.hpp>
 #include <holoscan/core/temporal_contract.hpp>
 
-// Native MSVC preserves its stable ABI by ignoring the standard attribute unless the
-// vendor-qualified spelling is used. Keep the workaround local to this header so the public
-// macro namespace does not become part of the API.
-#if defined(_MSC_VER)
-#define HOLOSCAN_DETAIL_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
-#else
+#if !defined(_MSC_VER)
 #define HOLOSCAN_DETAIL_NO_UNIQUE_ADDRESS [[no_unique_address]]
 #endif
 
@@ -76,6 +71,19 @@ class GraphOperatorAccess;
 class OperatorParameterBinding;
 class OperatorRuntimeAccess;
 class SyntheticOperatorBinding;
+
+#if defined(_MSC_VER)
+// MSVC does not overlap an empty no_unique_address member with a polymorphic base,
+// including with its qualified attribute. A separate empty base supplies the required
+// NoParams layout without changing other compilers' existing member storage.
+template <typename ParamsT>
+struct OperatorParameterStorage {
+  ParamsT params_{};
+};
+
+template <>
+struct OperatorParameterStorage<NoParams> {};
+#endif
 }  // namespace detail
 
 /// @brief Define the non-templated lifecycle and compute extension points for an Operator.
@@ -117,8 +125,9 @@ class HOLOSCAN_CORE_EXPORT OperatorBase {
   virtual void setup(OperatorSpec& spec) { (void)spec; }
 
   /// @brief Return this Operator type's complete cold temporal contract.
-  /// @return Fresh deep-owning descriptor; an empty value requests the inputful
-  /// compile-time \ref OnAnyInput default and is invalid for a zero-input Operator.
+  /// @return Fresh deep-owning descriptor; an empty value requests the
+  /// compile-time default: \ref OnEach for one connected input, \ref OnAnyInput
+  /// for multiple connected inputs, and inert behavior for zero connected inputs.
   /// @note Runtime does not retain this authoring object's address. Compilation
   /// calls this operation while replaying an owning Operator factory and freezes
   /// the validated descriptor into pointer-free plan records.
@@ -170,6 +179,9 @@ class HOLOSCAN_CORE_EXPORT OperatorBase {
 /// @brief Define a typed Operator with one immutable parameter aggregate.
 /// @tparam ParamsT Complete unqualified parameter type, or `NoParams` for no configuration.
 ///
+/// A constructor taking Params as its sole Graph capture must bind that aggregate unchanged;
+/// Graph also uses the capture as the explicit generation-zero baseline for compilation.
+///
 /// The concrete Operator remains noncopyable and nonmovable through `OperatorBase`. During normal
 /// execution, `ExecutionContext::params<ParamsT>()` provides the callback-pinned generation. This
 /// object's `params()` accessor exposes its authoring default before session binding. On a
@@ -182,16 +194,29 @@ class HOLOSCAN_CORE_EXPORT OperatorBase {
 /// later compiler-selected materialization strategies own broader replacement support.
 template <typename ParamsT = NoParams>
   requires ParameterAggregate<ParamsT>
+#if defined(_MSC_VER)
+class Operator : public OperatorBase, private detail::OperatorParameterStorage<ParamsT> {
+#else
 class Operator : public OperatorBase {
+#endif
+
  public:
   /// @brief Name the exact immutable parameter aggregate type.
   using Params = ParamsT;
 
   /// @brief Construct an Operator with its default authoring parameter aggregate.
+#if defined(_MSC_VER) && !defined(HOLOSCAN_CORE_STATIC_DEFINE)
+  Operator();
+#else
   Operator() = default;
+#endif
 
   /// @brief Destroy the typed Operator after inherited runtime bindings have retired.
+#if defined(_MSC_VER) && !defined(HOLOSCAN_CORE_STATIC_DEFINE)
+  ~Operator() override;
+#else
   ~Operator() override = default;
+#endif
 
   /// @brief Return this Operator instance's currently stored parameter aggregate.
   /// @return Process-static shared `NoParams` value, or a stable reference to this instance's
@@ -207,7 +232,7 @@ class Operator : public OperatorBase {
     if constexpr (std::same_as<Params, NoParams>) {
       return detail::kNoParams;
     } else {
-      return params_;
+      return this->params_;
     }
   }
 
@@ -224,7 +249,7 @@ class Operator : public OperatorBase {
     if constexpr (std::same_as<Params, NoParams>) {
       return &detail::kNoParams;
     } else {
-      return &params_;
+      return &this->params_;
     }
   }
 
@@ -235,8 +260,8 @@ class Operator : public OperatorBase {
       // callbacks observe their exact phase view without exposing a second public lifecycle
       // context.
       if constexpr (std::is_trivially_copyable_v<Params>) {
-        if (value != &params_) {
-          std::memcpy(&params_, value, sizeof(Params));
+        if (value != &this->params_) {
+          std::memcpy(&this->params_, value, sizeof(Params));
         }
       }
     }
@@ -248,16 +273,40 @@ class Operator : public OperatorBase {
 
   void bind_initial_params(Params& value) noexcept {
     static_assert(std::is_nothrow_swappable_v<Params>);
-    using std::swap;
-    swap(params_, value);
+    if constexpr (!std::same_as<Params, NoParams>) {
+      using std::swap;
+      swap(this->params_, value);
+    }
   }
 
+#if !defined(_MSC_VER)
   HOLOSCAN_DETAIL_NO_UNIQUE_ADDRESS Params params_{};
+#endif
 
   friend class detail::OperatorParameterBinding;
   friend class detail::GraphOperatorAccess;
 };
 
+#if defined(_MSC_VER) && !defined(HOLOSCAN_CORE_STATIC_DEFINE)
+// Exported concrete Operators can implicitly export their NoParams template base on MSVC.
+// Give construction and destruction one Core definition instead of competing consumer definitions.
+template <>
+HOLOSCAN_CORE_EXPORT Operator<NoParams>::Operator();
+
+template <>
+HOLOSCAN_CORE_EXPORT Operator<NoParams>::~Operator();
+
+template <typename ParamsT>
+  requires ParameterAggregate<ParamsT>
+inline Operator<ParamsT>::Operator() = default;
+
+template <typename ParamsT>
+  requires ParameterAggregate<ParamsT>
+inline Operator<ParamsT>::~Operator() = default;
+#endif
+
 }  // namespace holoscan
 
+#if !defined(_MSC_VER)
 #undef HOLOSCAN_DETAIL_NO_UNIQUE_ADDRESS
+#endif

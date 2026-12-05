@@ -5,12 +5,21 @@
 
 #include <holoscan/core/lifecycle.hpp>
 
+#include <holoscan/core/hosted_parameter_snapshot.hpp>
 #include <utility>
 
 #include "diagnostic_context.hpp"
 #include "lifecycle_context_internal.hpp"
 
 namespace holoscan {
+
+expected<std::shared_ptr<NativeResource>, Error> LifecycleContext::resource_slot(
+    const void* slot, const std::type_info& type) const noexcept {
+  if (state_ == nullptr || state_->resource == nullptr) {
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  }
+  return state_->resource(state_->service_state, slot, type);
+}
 
 void LifecycleContext::report_error(ErrorCode code, std::string_view message) noexcept {
   if (state_ != nullptr && state_->diagnostic_capture != nullptr &&
@@ -48,6 +57,14 @@ expected<ClockRef, Error> LifecycleContext::resolve_clock(
     return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
   }
   return state_->resolve_clock(state_->service_state, key);
+}
+
+expected<BindingOrigin, Error> LifecycleContext::binding_origin_source(
+    SourceId source, ReadinessSourceKind kind, std::uint64_t provenance) const noexcept {
+  if (state_ == nullptr || state_->binding_origin == nullptr) {
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  }
+  return state_->binding_origin(state_->service_state, source, kind, provenance);
 }
 
 expected<NotificationSender, Error> LifecycleContext::notification_sender(
@@ -103,4 +120,51 @@ expected<PortRateView, Error> LifecycleContext::rate_port(const void* declaratio
   return state_->resolve_rate(state_->rate_state, declaration, output);
 }
 
+expected<void, Error> LifecycleContext::reject_tensor_binding(Error error) noexcept {
+  if (state_ == nullptr || state_->reject_tensor_binding == nullptr) {
+    return make_unexpected(std::move(error));
+  }
+  return state_->reject_tensor_binding(state_->service_state, std::move(error));
+}
+
+expected<void, Error> LifecycleContext::bind_tensor_facts_port(
+    const void* declaration, bool output, const TensorRepresentation& representation,
+    const std::optional<TensorBounds>& bounds) noexcept {
+  if (state_ == nullptr || state_->bind_tensor_facts == nullptr) {
+    return make_unexpected(
+        Error{ErrorCode::kLifecycleInvalidCallingContext, "PORT_TENSOR_BIND_NOT_AUTHORIZED"});
+  }
+  if (declaration == nullptr) {
+    return reject_tensor_binding(
+        Error{ErrorCode::kInvalidArgument, "PORT_TENSOR_BIND_NOT_AUTHORIZED"});
+  }
+  return state_->bind_tensor_facts(
+      state_->service_state, declaration, output, representation, bounds);
+}
+
 }  // namespace holoscan
+
+namespace holoscan::detail {
+expected<const HostedParameterSnapshot*, Error> HostedResourceFactoryAccess::params(
+    const LifecycleContext& context) noexcept {
+  if (context.state_ == nullptr || context.state_->params == nullptr)
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  const auto* descriptor = context.state_->params_descriptor;
+  // The selected generation store and defining Operator share this local token. Compare it
+  // before using the descriptor's cross-DSO C++ identity; Core's own token may be different.
+  if (descriptor == nullptr || descriptor->local_type_token == nullptr ||
+      descriptor->local_type_token != context.state_->params_type ||
+      descriptor->local_type_info == nullptr)
+    return make_unexpected(Error{ErrorCode::kIncompatible});
+  const auto matches = [&](const ParamTypeDescriptor& expected) noexcept {
+    return *descriptor->local_type_info == *expected.local_type_info &&
+           descriptor->object_size == expected.object_size &&
+           descriptor->object_alignment == expected.object_alignment;
+  };
+  if (matches(param_type_descriptor<NoParams>()))
+    return static_cast<const HostedParameterSnapshot*>(nullptr);
+  if (matches(param_type_descriptor<HostedParameterSnapshot>()))
+    return static_cast<const HostedParameterSnapshot*>(context.state_->params);
+  return make_unexpected(Error{ErrorCode::kIncompatible});
+}
+}  // namespace holoscan::detail

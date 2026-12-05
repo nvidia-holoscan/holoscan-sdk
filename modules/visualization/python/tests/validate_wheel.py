@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -26,6 +28,62 @@ PACKAGE = "holoscan_visualization"
 EXTENSION = PurePosixPath(PACKAGE, "_visualization.abi3.so")
 HOLOVIZ = PurePosixPath(PACKAGE, "lib", "libholoviz.so.5")
 OP_HOLOVIZ = PurePosixPath(PACKAGE, "lib", "libholoscan_op_holoviz.so.5")
+# Operator libraries beyond HolovizOp, one per holoscan_visualization_add_operator_library() call:
+# <name> -> the libraries op_<name> must NEED. Adding an operator adds one entry here.
+OPERATOR_LIBRARIES = {
+    "direct_display": ("libholoviz.so", "libholoscan_core.so"),
+    "window_display": ("libholoviz.so", "libholoscan_core.so"),
+    "fullscreen_window_display": ("libholoviz.so", "libholoscan_core.so"),
+    "compositor": ("libholoscan_core.so", "libholoscan_sensor_io.so"),
+}
+
+
+def _operator_library(name: str) -> PurePosixPath:
+    return PurePosixPath(PACKAGE, "lib", f"libholoscan_op_{name}.so.5")
+
+
+# Operator libraries built on the image presenter: each compiles its own copy of the helpers it
+# shares with HolovizOp, so none may link HolovizOp's library.
+IMAGE_PRESENTER_OPERATORS = ("direct_display", "window_display", "fullscreen_window_display")
+
+
+def validate_presenter_operators_independent_of_holoviz_op(wheel_path: Path) -> None:
+    """Reject an image presenter operator library that links HolovizOp's library."""
+
+    with tempfile.TemporaryDirectory() as temp_dir, zipfile.ZipFile(wheel_path) as wheel:
+        for name in IMAGE_PRESENTER_OPERATORS:
+            path = _operator_library(name)
+            member = next(
+                member
+                for member in wheel.namelist()
+                if _installed_path(PurePosixPath(member)) == path
+            )
+            library = wheel.extract(member, temp_dir)
+            dynamic = subprocess.run(
+                ["readelf", "--dynamic", library], check=True, capture_output=True, text=True
+            ).stdout
+            if "libholoscan_op_holoviz" in dynamic:
+                raise WheelValidationError(f"{path} must not link libholoscan_op_holoviz")
+
+
+OP_COMPOSITOR = _operator_library("compositor")
+
+
+def validate_compositor_independent_of_holoviz(wheel_path: Path) -> None:
+    """Reject a CompositorOp library that links HoloViz: it is the module's Vulkan-free DSO."""
+
+    with tempfile.TemporaryDirectory() as temp_dir, zipfile.ZipFile(wheel_path) as wheel:
+        member = next(
+            name
+            for name in wheel.namelist()
+            if _installed_path(PurePosixPath(name)) == OP_COMPOSITOR
+        )
+        library = wheel.extract(member, temp_dir)
+        dynamic = subprocess.run(
+            ["readelf", "--dynamic", library], check=True, capture_output=True, text=True
+        ).stdout
+    if "libholoviz" in dynamic:
+        raise WheelValidationError(f"{OP_COMPOSITOR} must not link libholoviz")
 
 
 def main() -> int:
@@ -59,7 +117,7 @@ def main() -> int:
         for member in installed
         if member.parent == PurePosixPath(PACKAGE, "lib") and ".so" in member.name
     }
-    expected_libraries = {HOLOVIZ, OP_HOLOVIZ}
+    expected_libraries = {HOLOVIZ, OP_HOLOVIZ, *map(_operator_library, OPERATOR_LIBRARIES)}
     if actual_libraries != expected_libraries:
         raise WheelValidationError(
             f"Visualization native ownership mismatch: {sorted(map(str, actual_libraries))}"
@@ -73,13 +131,23 @@ def main() -> int:
             EXTENSION: ("$ORIGIN/lib", "$ORIGIN/../holoscan/lib"),
             HOLOVIZ: ("$ORIGIN", "$ORIGIN/../../holoscan/lib"),
             OP_HOLOVIZ: ("$ORIGIN", "$ORIGIN/../../holoscan/lib"),
+            **{
+                _operator_library(name): ("$ORIGIN", "$ORIGIN/../../holoscan/lib")
+                for name in OPERATOR_LIBRARIES
+            },
         },
         required_linkage={
-            EXTENSION: ("libholoscan_op_holoviz.so",),
+            EXTENSION: (
+                "libholoscan_op_holoviz.so",
+                *(f"libholoscan_op_{name}.so" for name in OPERATOR_LIBRARIES),
+            ),
             OP_HOLOVIZ: ("libholoviz.so", "libholoscan_core.so"),
+            **{_operator_library(name): needed for name, needed in OPERATOR_LIBRARIES.items()},
         },
         companion_members=core_members,
     )
+    validate_presenter_operators_independent_of_holoviz_op(args.wheel)
+    validate_compositor_independent_of_holoviz(args.wheel)
     print(f"Validated {args.wheel}")
     return 0
 

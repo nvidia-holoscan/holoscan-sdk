@@ -273,8 +273,9 @@ int main() {
       "visualizer",
       std::move(layers),
       sink,
-      holoscan::visualization::ClockTrigger{.period = std::chrono::milliseconds{20}},
-      std::chrono::milliseconds{40});
+      holoscan::visualization::HolovizOpOptions{
+          .trigger = holoscan::visualization::ClockTrigger{.period = std::chrono::milliseconds{20}},
+          .max_input_age = std::chrono::milliseconds{40}});
   graph.add_flow(video.output(),
                  visualizer->image_layer_input(0U),
                  holoscan::ConnectionOptions{.queue_depth = 8U});

@@ -995,6 +995,42 @@ TEST(RuntimeInlinePartitionExecution,
   EXPECT_EQ(count(detail::RuntimePhaseCounter::kActivationsCompleted), 1U);
 }
 
+// A successor binding may hold a staged witness back, as a CUDA graph region does while its fixed
+// output slot awaits downstream retirement. The causal frontier has consumed nothing then, so it
+// must leave the receipt for the ordinary READY-set path instead of failing the run.
+// REQ: RUNTIME-041
+TEST(RuntimeInlinePartitionExecution, CausalFrontierFallsBackWhenTheSuccessorDefersItsWitness) {
+  constexpr std::size_t kFrameCount = 3U;
+  InlinePartitionProbeState::reset();
+  // Key setup: make the first causal-frontier ingest drain nothing, as a deferring binding does.
+  ExecutionPlan plan = make_pod_chain_plan(QueuePolicy::kBlocking, false, kFrameCount, 1ns);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto state = detail::ExecutionPlanAccess::retain(plan);
+  ASSERT_TRUE(state);
+  ASSERT_TRUE(state->inline_partition_execution.has_value()) << plan.json();
+  const auto control = std::make_shared<detail::RuntimeDirectContinuationTestControl>();
+  control->force_causal_ingest_deferral();
+  plan = detail::RuntimeTestPlanAccess::with_direct_continuation_test_control(plan, control);
+  ASSERT_TRUE(plan.ok()) << plan.json();
+
+  const InlinePartitionRunEvidence evidence = run_and_observe(plan, kFrameCount);
+
+  // Key assertion: the deferred witness reaches the sink through the ordinary path, and every
+  // frame completes without a diagnostic. Later frontiers may also fall back while that path
+  // holds pending events, so only the first fallback is fixed.
+  EXPECT_TRUE(control->causal_ingest_deferral_consumed());
+  ASSERT_TRUE(evidence.observed);
+  EXPECT_EQ(evidence.termination, RunTermination::kStopped);
+  EXPECT_EQ(evidence.diagnostic_count, 0U);
+  ASSERT_EQ(evidence.sink_values, (std::vector<std::uint32_t>{44U, 44U, 44U}));
+  const auto fallbacks =
+      phase_count(evidence, detail::RuntimePhaseCounter::kPartitionCausalFrontierFallbacks);
+  EXPECT_GE(fallbacks, 1U);
+  EXPECT_EQ(phase_count(evidence, detail::RuntimePhaseCounter::kPartitionCausalFrontierAccepted) +
+                fallbacks,
+            phase_count(evidence, detail::RuntimePhaseCounter::kPartitionCausalFrontierAttempts));
+}
+
 INSTANTIATE_TEST_SUITE_P(QueuePolicies, InlinePodChainTest,
                          testing::Values(QueuePolicy::kBlocking, QueuePolicy::kDropOldest),
                          [](const testing::TestParamInfo<QueuePolicy>& info) {

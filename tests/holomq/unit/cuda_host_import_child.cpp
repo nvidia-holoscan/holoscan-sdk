@@ -2,8 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Standalone import helper for cross-process host buffer pool tests. Executed via exec after fork
- * so CUDA initializes in a process that never inherited a prior cuInit from gtest.
+ * Standalone import helper for cross-process host buffer pool tests. Launched as a fresh process
+ * so CUDA initializes without inheriting a prior cuInit from gtest.
  */
 
 #include <holomq/buffer_handle.hpp>
@@ -21,41 +21,26 @@
 #include <string>
 #include <utility>
 
-#include <unistd.h>
+#include "support/subprocess.hpp"
 
 namespace {
 
 constexpr std::uint32_t kPatternSeed = 0xA5A50000U;
 
-[[nodiscard]] bool read_exact(const int fd, void* const buffer, const std::size_t length) {
-  auto* out = static_cast<std::uint8_t*>(buffer);
-  std::size_t done = 0U;
-  while (done < length) {
-    const ssize_t n = ::read(fd, out + done, length - done);
-    if (n <= 0) {
-      return false;
-    }
-    done += static_cast<std::size_t>(n);
-  }
-  return true;
+[[nodiscard]] bool read_exact(const holoscan::test::subprocess::PipeHandle fd, void* const buffer,
+                              const std::size_t length) {
+  return holoscan::test::subprocess::read_exact(fd, buffer, length);
 }
 
-[[nodiscard]] bool write_exact(const int fd, const void* const buffer, const std::size_t length) {
-  const auto* in = static_cast<const std::uint8_t*>(buffer);
-  std::size_t done = 0U;
-  while (done < length) {
-    const ssize_t n = ::write(fd, in + done, length - done);
-    if (n <= 0) {
-      return false;
-    }
-    done += static_cast<std::size_t>(n);
-  }
-  return true;
+[[nodiscard]] bool write_exact(const holoscan::test::subprocess::PipeHandle fd,
+                               const void* const buffer, const std::size_t length) {
+  return holoscan::test::subprocess::write_exact(fd, buffer, length);
 }
 
 [[nodiscard]] std::string make_socket_path() {
-  std::string path =
-      "/tmp/holomq_host_pool_test_" + std::to_string(static_cast<long>(::getpid())) + ".sock";
+  std::string path = "/tmp/holomq_host_pool_test_" +
+                     std::to_string(static_cast<long>(holoscan::test::subprocess::process_id())) +
+                     ".sock";
   if (path.size() > holomq::fd_pass::endpoint_max_length()) {
     return {};
   }
@@ -84,35 +69,34 @@ constexpr std::uint32_t kPatternSeed = 0xA5A50000U;
 
 [[nodiscard]] auto make_context(const std::string& socket_path, const bool vmm_fd_export) {
   holomq::ContextBuilder builder;
+  builder.with_vmm_fd_export(vmm_fd_export);
   if (vmm_fd_export) {
-    builder.with_vmm_fd_export(true).with_fd_pass_socket(socket_path);
+    builder.with_fd_pass_socket(socket_path);
   }
   return builder.create();
 }
 
-void fail_with_code(const int result_fd, const std::uint8_t code) {
+void fail_with_code(const holoscan::test::subprocess::PipeHandle result_fd,
+                    const std::uint8_t code) {
   static_cast<void>(write_exact(result_fd, &code, 1U));
-  ::close(result_fd);
-  _exit(1);
+  holoscan::test::subprocess::close_pipe(result_fd);
+  std::_Exit(1);
 }
 
-[[nodiscard]] int env_fd(const char* const name) {
-  const char* const value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') {
-    return -1;
-  }
-  return std::atoi(value);
+[[nodiscard]] holoscan::test::subprocess::PipeHandle env_fd(const char* const name) {
+  return holoscan::test::subprocess::pipe_from_environment(name);
 }
 
 }  // namespace
 
 int main() {
-  const int handle_fd = env_fd("HOLOMQ_IMPORT_HANDLE_FD");
-  const int result_fd = env_fd("HOLOMQ_IMPORT_RESULT_FD");
+  const holoscan::test::subprocess::PipeHandle handle_fd = env_fd("HOLOMQ_IMPORT_HANDLE_FD");
+  const holoscan::test::subprocess::PipeHandle result_fd = env_fd("HOLOMQ_IMPORT_RESULT_FD");
   const char* const vmm_fd_export_env = std::getenv("HOLOMQ_IMPORT_VMM_FD_EXPORT");
   const bool vmm_fd_export = vmm_fd_export_env != nullptr && vmm_fd_export_env[0] == '1';
 
-  if (handle_fd < 0 || result_fd < 0) {
+  if (!holoscan::test::subprocess::valid_pipe(handle_fd) ||
+      !holoscan::test::subprocess::valid_pipe(result_fd)) {
     return 1;
   }
 
@@ -120,7 +104,7 @@ int main() {
   if (!read_exact(handle_fd, &handle, sizeof(handle))) {
     fail_with_code(result_fd, 10U);
   }
-  ::close(handle_fd);
+  holoscan::test::subprocess::close_pipe(handle_fd);
 
   if (!holomq::is_host_buffer_memory_type(handle.memory_type())) {
     fail_with_code(result_fd, 19U);
@@ -172,10 +156,10 @@ int main() {
   const std::uint8_t ok =
       verify_host_pattern(view.ptr(), view.size_bytes(), kPatternSeed) ? 1U : 2U;
   if (!write_exact(result_fd, &ok, 1U)) {
-    ::close(result_fd);
-    _exit(1);
+    holoscan::test::subprocess::close_pipe(result_fd);
+    std::_Exit(1);
   }
-  ::close(result_fd);
+  holoscan::test::subprocess::close_pipe(result_fd);
   static_cast<void>(cuStreamDestroy(stream));
-  _exit(static_cast<int>(ok == 1U ? 0 : 2));
+  std::_Exit(static_cast<int>(ok == 1U ? 0 : 2));
 }

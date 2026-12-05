@@ -48,7 +48,7 @@ namespace detail {
 // header. Reserving 4 KiB per sample and per segment keeps all intermediate layouts representable.
 inline constexpr std::uint64_t kByteSliceGeometryReserve = 4096U;
 inline constexpr std::uint64_t kByteSliceGeometryLimit =
-    static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    static_cast<std::uint64_t>((std::numeric_limits<std::ptrdiff_t>::max)());
 static_assert(kByteSliceAlignment <= kByteSliceGeometryReserve);
 
 // Options may cross aggregate, deserialization, or test-injection boundaries where an explicit
@@ -228,7 +228,7 @@ struct PublisherPubSubOptions {
     const std::uint64_t fixed_capacity =
         static_cast<std::uint64_t>(service_options.publisher_history_depth) +
         effective_max_loaned_samples(service_options);
-    constexpr std::uint64_t kMaximum = std::numeric_limits<std::size_t>::max();
+    constexpr std::uint64_t kMaximum = (std::numeric_limits<std::size_t>::max)();
     if (fixed_capacity > kMaximum ||
         (queue_and_borrow_capacity != 0U &&
          subscriber_capacity > (kMaximum - fixed_capacity) / queue_and_borrow_capacity)) {
@@ -280,7 +280,7 @@ namespace detail {
           true, service.byte_slice_capacity, service.byte_slice_profile)) {
     return false;
   }
-  constexpr std::uint64_t kMaximumSamples = std::numeric_limits<std::uint32_t>::max() - 1U;
+  constexpr std::uint64_t kMaximumSamples = (std::numeric_limits<std::uint32_t>::max)() - 1U;
   const std::uint64_t queue_and_borrow =
       static_cast<std::uint64_t>(service.max_subscriber_queue_depth) +
       service.effective_max_subscriber_borrowed_samples();

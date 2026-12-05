@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include <holoscan/core/condition.hpp>
+#include <holoscan/core/parameter_schema.hpp>
 #include <holoscan/time/manual_clock.hpp>
 
 #include "../support/optional_assertions.hpp"
@@ -25,6 +27,7 @@
 #include "compiler/compile_internal.hpp"
 #include "compiler/cuda_execution_plan_validation.hpp"
 #include "compiler/cuda_graph_execution_lowering.hpp"
+#include "compiler/cuda_graph_region_lowering.hpp"
 #include "compiler/execution_plan_identity.hpp"
 #include "compiler/execution_plan_lookup.hpp"
 #include "compiler/execution_plan_state.hpp"
@@ -42,6 +45,13 @@ namespace holoscan {
 struct CUDAGraphFastPathPod {
   std::uint32_t value{};
 };
+
+struct GPUResidentPolicyParams {
+  std::chrono::milliseconds budget{1};
+};
+HOLOSCAN_PARAM_SCHEMA(GPUResidentPolicyParams,
+                      param_schema("holoscan.test.GPUResidentPolicyParams", 1),
+                      field<&GPUResidentPolicyParams::budget>("budget").recompile_required());
 
 template <>
 struct ChannelTypeIdentity<CUDAGraphFastPathPod> {
@@ -112,7 +122,7 @@ class FusedRegionTensorOperator final : public Operator<> {
   TensorOutputStorage output_storage_{TensorOutputStorage::kRuntimePool};
 };
 
-class FusedRegionTensorSourceOperator final : public Operator<> {
+class FusedRegionTensorSourceOperator : public Operator<> {
  public:
   explicit FusedRegionTensorSourceOperator(
       MemoryKind output_memory_kind = MemoryKind::kCudaDevice,
@@ -148,6 +158,191 @@ class FusedRegionTensorSourceOperator final : public Operator<> {
  private:
   MemoryKind output_memory_kind_{MemoryKind::kCudaDevice};
   TensorOutputStorage output_storage_{TensorOutputStorage::kRuntimePool};
+};
+
+void compiler_cuda_ready(CUDAConditionResult*) {}
+
+enum class GPUHostPolicy {
+  kNone,
+  kLiteralDeadline,
+  kParameterDeadline,
+  kExact,
+  kLatest,
+  kDrainAll,
+  kWindow,
+  kSkip,
+  kSafeDefault,
+  kReuseLast,
+  kClock,
+  kCPUCondition,
+  kRisingEdge,
+  kBudget,
+  kOverruns,
+  kPollPeriod,
+  kFinite,
+  kHistory,
+};
+
+class GPUResidentPolicyOperator final : public Operator<GPUResidentPolicyParams> {
+ public:
+  GPUResidentPolicyOperator(unsigned role, GPUHostPolicy policy = GPUHostPolicy::kNone,
+                            OnViolation violation = OnViolation::kFailRun)
+      : role_(role), policy_(policy), violation_(violation) {}
+  void setup(OperatorSpec& spec) override {
+    const TensorRepresentation representation{.memory_kind = MemoryKind::kCudaDevice,
+                                              .dtype = DLDataType{kDLUInt, 8U, 1U},
+                                              .rank = 1U,
+                                              .strides = TensorStridePolicy::kContiguousOnly};
+    if (role_ != 0) {
+      spec.input(input, "input")
+          .queue_depth(1U)
+          .expects_tensor(TensorInputSpec{.representation = representation});
+    }
+    if (role_ != 2) {
+      spec.output(output, "output")
+          .max_emits_per_compute(1U)
+          .produces_tensor(TensorOutputSpec{.representation = representation,
+                                            .bounds = tensor_bounds(kFusedRegionTensorShape),
+                                            .storage = TensorOutputStorage::kRuntimePool})
+          .late_joiner_history_depth(policy_ == GPUHostPolicy::kHistory ? 1U : 0U);
+    }
+    spec.cuda_graph_capture_eligible();
+  }
+  bool ready() const noexcept { return true; }
+  Contract contract() const override {
+    Contract result;
+    if (policy_ == GPUHostPolicy::kClock) {
+      result.trigger(OnClock{.period = 1ms});
+    } else if (policy_ == GPUHostPolicy::kCPUCondition) {
+      result.trigger(OnCondition{condition("ready",
+                                           &GPUResidentPolicyOperator::ready,
+                                           ConditionOptions{.invocation_budget = 1ms}),
+                                 ConditionFiring::kLevelTriggered});
+    } else if (role_ == 0) {
+      ConditionOptions options;
+      if (policy_ == GPUHostPolicy::kBudget) {
+        options.invocation_budget = 1ms;
+      }
+      if (policy_ == GPUHostPolicy::kOverruns) {
+        options.max_consecutive_overruns = 2;
+      }
+      if (policy_ == GPUHostPolicy::kPollPeriod) {
+        options.poll_period = 1ms;
+      }
+      result.trigger(OnCondition{condition("ready", bind_condition(&compiler_cuda_ready), options),
+                                 policy_ == GPUHostPolicy::kRisingEdge
+                                     ? ConditionFiring::kRisingEdge
+                                     : ConditionFiring::kLevelTriggered});
+    } else if (policy_ >= GPUHostPolicy::kExact && policy_ <= GPUHostPolicy::kReuseLast) {
+      // OnEach pins its driver and forbids reselecting it before region lowering is reached.
+      result.trigger(OnAnyInput{});
+    } else {
+      result.trigger(OnEach{input});
+    }
+    switch (policy_) {
+      case GPUHostPolicy::kLiteralDeadline:
+        result.max_start_delay(1ms).on_violation(violation_);
+        break;
+      case GPUHostPolicy::kParameterDeadline:
+        result.max_start_delay(param_ref<&GPUResidentPolicyParams::budget>())
+            .on_violation(violation_);
+        break;
+      case GPUHostPolicy::kExact:
+        result.input(input, Exact{}).on_missing(input, Skip{});
+        break;
+      case GPUHostPolicy::kLatest:
+        result.input(input, LatestWithin{1ms}).on_missing(input, Skip{});
+        break;
+      case GPUHostPolicy::kDrainAll:
+        result.input(input, DrainAll{});
+        break;
+      case GPUHostPolicy::kWindow:
+        result.input(input, BracketedWindow{.lookbehind = 1U, .lookahead = 1U, .max_samples = 4U})
+            .on_missing(input, Skip{});
+        break;
+      case GPUHostPolicy::kSkip:
+        result.input(input, Exact{}).on_missing(input, Skip{});
+        break;
+      case GPUHostPolicy::kSafeDefault:
+        result.input(input, Exact{}).on_missing(input, SafeDefault{});
+        break;
+      case GPUHostPolicy::kReuseLast:
+        result.input(input, Exact{}).on_missing(input, ReuseLast{1ms});
+        break;
+      case GPUHostPolicy::kFinite:
+        result.complete_after(ComputeCalls{.limit = 7U});
+        break;
+      default:
+        break;
+    }
+    return result;
+  }
+  expected<void, Error> compute(ExecutionContext&) override { return {}; }
+  Input<Tensor> input;
+  Output<Tensor> output;
+
+ private:
+  unsigned role_;
+  GPUHostPolicy policy_;
+  OnViolation violation_;
+};
+
+[[nodiscard]] std::vector<detail::TensorDeviceBindingRecord> cuda_device_bindings(
+    const detail::GraphSnapshotData& snapshot);
+
+ExecutionPlan compile_gpu_policy(GPUHostPolicy policy = GPUHostPolicy::kNone, unsigned target = 0,
+                                 OnViolation violation = OnViolation::kFailRun,
+                                 ConnectionOptions connection = {.queue_depth = 1U},
+                                 bool overlapping_latency = false) {
+  Graph graph{"gpu-resident-policy"};
+  graph.set_default_clock(graph.add_clock<ManualClock>("clock", std::int64_t{0}));
+  auto source = graph.op<GPUResidentPolicyOperator>(
+      "source", 0U, target == 0 ? policy : GPUHostPolicy::kNone, violation);
+  auto middle = graph.op<GPUResidentPolicyOperator>(
+      "middle", 1U, target == 1 ? policy : GPUHostPolicy::kNone, violation);
+  auto sink = graph.op<GPUResidentPolicyOperator>(
+      "sink", 2U, target == 2 ? policy : GPUHostPolicy::kNone, violation);
+  graph.add_flow(source->output, middle->input, connection);
+  graph.add_flow(middle->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+  graph.partition("pipeline").add(source, middle, sink);
+  graph.region("capture").add(source).add(middle).add(sink).constrain(
+      RegionConstraint::cuda_graph());
+  if (overlapping_latency) {
+    graph.region("latency").add(middle).constrain(RegionConstraint::latency_budget(1ms));
+  }
+  const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
+  if (!snapshot) {
+    return {};
+  }
+  const auto devices = cuda_device_bindings(*snapshot);
+  auto evidence = detail::runtime_compile_evidence_view();
+  evidence.tensor_device_bindings = devices;
+  CompileOptions options;
+  options.deployment.bind_thread_placement("pipeline",
+                                           ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  return detail::compile_with_runtime_evidence(graph, options, evidence);
+}
+
+class FusedCUDAConditionSource final : public FusedRegionTensorSourceOperator {
+ public:
+  explicit FusedCUDAConditionSource(bool periodic = false, bool cpu = false)
+      : periodic_(periodic), cpu_(cpu) {}
+  bool ready() const noexcept { return true; }
+  Contract contract() const override {
+    ConditionOptions options;
+    if (periodic_) {
+      options.poll_period = 1ms;
+    }
+    auto binding = cpu_ ? condition("ready",
+                                    &FusedCUDAConditionSource::ready,
+                                    ConditionOptions{.invocation_budget = 1ms})
+                        : condition("ready", bind_condition(&compiler_cuda_ready), options);
+    return Contract{}.trigger(OnCondition{binding, ConditionFiring::kLevelTriggered});
+  }
+
+ private:
+  bool periodic_{};
+  bool cpu_{};
 };
 
 class FusedRegionRelaxedTensorOperator final : public Operator<> {
@@ -564,6 +759,68 @@ class FastPathSinkOperator final : public Operator<> {
   auto evidence = detail::runtime_compile_evidence_view();
   evidence.tensor_device_bindings = devices;
   return detail::compile_with_runtime_evidence(graph, {}, evidence);
+}
+
+[[nodiscard]] ExecutionPlan compile_gpu_resident_restart_partition(
+    std::optional<LifecycleRestartOrigin> origin = std::nullopt, std::size_t target_index = 0U) {
+  Graph graph{"gpu-resident-restart-partition"};
+  graph.set_default_clock(graph.add_clock<ManualClock>("clock", std::int64_t{0}));
+  auto source = graph.op<FusedCUDAConditionSource>("source");
+  auto middle = graph.op<FusedRegionTensorOperator>("middle");
+  auto sink = graph.op<FusedRegionTensorSinkOperator>("sink");
+  graph.add_flow(source->output, middle->input, ConnectionOptions{.queue_depth = 1U});
+  graph.add_flow(middle->output, sink->input, ConnectionOptions{.queue_depth = 1U});
+  graph.partition("pipeline").add(source).add(middle).add(sink);
+  graph.region("capture").add(source).add(middle).add(sink).constrain(
+      RegionConstraint::cuda_graph());
+  if (origin) {
+    const auto allow = [&](const auto& target) {
+      switch (*origin) {
+        case LifecycleRestartOrigin::kSelf:
+          graph.lifecycle().allow_self_restart(target);
+          break;
+        case LifecycleRestartOrigin::kExternal:
+          graph.lifecycle().allow_external_restart(target);
+          break;
+        case LifecycleRestartOrigin::kOperatorRequest:
+          if (target_index == 0U) {
+            graph.lifecycle().allow_restart_request(middle, target);
+          } else {
+            graph.lifecycle().allow_restart_request(source, target);
+          }
+          break;
+      }
+    };
+    if (target_index == 0U) {
+      allow(source);
+    } else if (target_index == 1U) {
+      allow(middle);
+    } else {
+      allow(sink);
+    }
+  }
+  const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
+  if (!snapshot) {
+    return {};
+  }
+  const auto devices = cuda_device_bindings(*snapshot);
+  auto evidence = detail::runtime_compile_evidence_view();
+  evidence.tensor_device_bindings = devices;
+  CompileOptions options;
+  options.deployment.bind_thread_placement("pipeline",
+                                           ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+  options.lifecycle_transactions = LifecycleTransactionOptions{
+      .max_pending_requests = 64U,
+      .max_pending_transactions = 64U,
+      .max_receipts = 128U,
+      .max_fenced_operators = 64U,
+      .max_candidate_generations = 64U,
+      .max_events = 1024U,
+      .max_audit_records = 128U,
+      .max_quiesce_records = 256U,
+      .max_rollback_records = 256U,
+  };
+  return detail::compile_with_runtime_evidence(graph, options, evidence);
 }
 
 [[nodiscard]] ExecutionPlan compile_fused_region_with_boundaries(
@@ -3369,6 +3626,520 @@ TEST(CUDAGraphExecutionLowering, RunnerValidationRejectsChangedFusedRegionGraph)
   HOLOSCAN_ASSERT_HAS_VALUE(fused_region);
   fused_region->graph = GraphId{fused_region->graph.value + 1U};
   EXPECT_FALSE(detail::valid_partition_runner_plan(malformed));
+}
+
+// REQ: COMPILE-139
+TEST(CUDAGraphExecutionLowering, GPUResidentInitialDeviceLimitConservativelySpansProcessGroups) {
+  for (const bool separate_processes : {false, true}) {
+    Graph graph{"two-gpu-condition-regions"};
+    graph.set_default_clock(graph.add_clock<ManualClock>("clock", std::int64_t{0}));
+    auto first = graph.op<FusedCUDAConditionSource>("source-a", false, false);
+    auto first_sink = graph.op<FusedRegionTensorSinkOperator>("sink-a");
+    auto second = graph.op<FusedCUDAConditionSource>("source-b", false, false);
+    auto second_sink = graph.op<FusedRegionTensorSinkOperator>("sink-b");
+    graph.add_flow(first->output, first_sink->input, ConnectionOptions{.queue_depth = 1U});
+    graph.add_flow(second->output, second_sink->input, ConnectionOptions{.queue_depth = 1U});
+    graph.partition("a").add(first, first_sink);
+    graph.partition("b").add(second, second_sink);
+    graph.region("graph-a").add(first).add(first_sink).constrain(RegionConstraint::cuda_graph());
+    graph.region("graph-b").add(second).add(second_sink).constrain(RegionConstraint::cuda_graph());
+    CompileOptions options;
+    options.deployment.bind_thread_placement("a", {.wake_mode = WakeMode::kBusyPoll});
+    options.deployment.bind_thread_placement("b", {.wake_mode = WakeMode::kBusyPoll});
+    const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
+    ASSERT_TRUE(snapshot);
+    const auto devices = cuda_device_bindings(*snapshot);
+    auto evidence = detail::runtime_compile_evidence_view();
+    evidence.tensor_device_bindings = devices;
+    constexpr std::array first_members{detail::GraphObjectSelector{.graph_path = "source-a"},
+                                       detail::GraphObjectSelector{.graph_path = "sink-a"}};
+    constexpr std::array second_members{detail::GraphObjectSelector{.graph_path = "source-b"},
+                                        detail::GraphObjectSelector{.graph_path = "sink-b"}};
+    detail::ProcessPlacementBinding placement;
+    placement.bind_process_role("first", {.members = first_members, .launch_group = "first"});
+    placement.bind_process_role(
+        "second",
+        {.members = second_members, .launch_group = separate_processes ? "second" : "first"});
+    const auto plan = detail::compile_with_runtime_evidence_and_process_placement(
+        graph, options, evidence, std::move(placement));
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    const auto* state = detail::ExecutionPlanAccess::state(plan);
+    ASSERT_EQ(state->cuda_graph_execution_regions.size(), 2U);
+    EXPECT_EQ(std::ranges::count(state->cuda_graph_execution_regions,
+                                 true,
+                                 &detail::CUDAGraphExecutionRegionPlanRecord::gpu_resident),
+              1);
+    EXPECT_EQ(std::ranges::count(
+                  state->cuda_graph_execution_regions,
+                  std::string{"one_gpu_resident_partition_per_device"},
+                  &detail::CUDAGraphExecutionRegionPlanRecord::gpu_resident_selection_reason),
+              1);
+  }
+}
+
+// REQ: COMPILE-139
+TEST(CUDAGraphExecutionLowering, CUDAConditionSelectsOnlyClosedExplicitWholePartitions) {
+  const auto check = [](bool explicit_partition, bool whole_partition, bool periodic, bool cpu) {
+    Graph graph{"cuda-condition-region"};
+    graph.set_default_clock(graph.add_clock<ManualClock>("clock", std::int64_t{0}));
+    auto source =
+        graph.op<FusedCUDAConditionSource>("source", periodic || !explicit_partition, cpu);
+    auto sink = graph.op<FusedRegionTensorSinkOperator>("sink");
+    const ConnectionOptions one_slot{.queue_depth = 1U};
+    graph.add_flow(source->output, sink->input, one_slot);
+    graph.region("capture").add(source).add(sink).constrain(RegionConstraint::cuda_graph());
+    if (explicit_partition) {
+      if (!whole_partition) {
+        static_cast<void>(graph.op<FastPathSourceOperator>("outside"));
+      }
+      graph.partition("pipeline").include_all();
+    }
+    const auto snapshot = detail::GraphCompilerAccess::canonical_snapshot(graph);
+    if (!snapshot) {
+      return ExecutionPlan{};
+    }
+    const auto devices = cuda_device_bindings(*snapshot);
+    auto evidence = detail::runtime_compile_evidence_view();
+    evidence.tensor_device_bindings = devices;
+    CompileOptions options;
+    if (explicit_partition) {
+      options.deployment.bind_thread_placement("pipeline",
+                                               ThreadPlacement{.wake_mode = WakeMode::kBusyPoll});
+    }
+    return detail::compile_with_runtime_evidence(graph, options, evidence);
+  };
+  for (const auto [explicit_partition, whole_partition, periodic, cpu, selected] :
+       {std::array{true, true, false, false, true},
+        std::array{false, true, false, false, false},
+        std::array{true, false, false, false, false},
+        std::array{true, false, true, false, false},
+        std::array{true, true, true, false, false},
+        std::array{true, true, false, true, false}}) {
+    auto plan = check(explicit_partition, whole_partition, periodic, cpu);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    const auto& state = detail::ExecutionPlanAccess::state(plan);
+    ASSERT_EQ(state->cuda_graph_execution_regions.size(), 1U);
+    const auto& region = state->cuda_graph_execution_regions.front();
+    EXPECT_EQ(region.gpu_resident, selected) << region.gpu_resident_selection_reason;
+    const auto expected_reason = cpu ? "host_condition"
+                                 : !explicit_partition || !whole_partition
+                                     ? "region_must_cover_explicit_partition"
+                                 : periodic ? "poll_period_requires_host"
+                                            : "closed_whole_partition_cuda_condition";
+    EXPECT_EQ(region.gpu_resident_selection_reason, expected_reason);
+    const auto warning = std::ranges::find_if(state->diagnostics, [](const auto& diagnostic) {
+      return diagnostic.token == "CUDA_GRAPH_GPU_RESIDENT_FALLBACK";
+    });
+    if (expected_reason == std::string_view{"poll_period_requires_host"}) {
+      ASSERT_NE(warning, state->diagnostics.end());
+      EXPECT_EQ(warning->severity, DiagnosticSeverity::kWarning);
+      EXPECT_EQ(warning->json_pointer, "/graphs/0/regions/0");
+      EXPECT_NE(warning->provided.find("condition=ready"), std::string::npos);
+      EXPECT_NE(warning->provided.find("option=poll_period"), std::string::npos);
+      EXPECT_NE(warning->provided.find("backend=cpu_driven_cuda_graph"), std::string::npos);
+      if (explicit_partition) {
+        EXPECT_NE(warning->provided.find("partition=pipeline"), std::string::npos);
+      }
+    } else {
+      EXPECT_EQ(warning, state->diagnostics.end());
+    }
+    EXPECT_TRUE(detail::valid_cuda_graph_execution_regions(*state));
+    EXPECT_NE(plan.json().find("gpu_resident_selection_reason"), std::string::npos);
+  }
+}
+
+// REQ: COMPILE-139
+TEST(CUDAGraphExecutionLowering, GPUResidentRecordsEveryStructuralSelectionReason) {
+  const auto plan = compile_gpu_policy();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto baseline = *detail::ExecutionPlanAccess::state(plan);
+  ASSERT_EQ(baseline.cuda_graph_capture_plans.size(), 1U);
+  for (unsigned scenario = 0; scenario < 13; ++scenario) {
+    auto state = baseline;
+    auto capture = state.cuda_graph_capture_plans.front();
+    auto partition = state.execution_partitions.front();
+    auto stream = state.cuda_compute_streams.front();
+    partition.members.clear();
+    for (const auto& member : capture.members) {
+      partition.members.push_back(member.vertex);
+    }
+    const auto source = capture.members.front().vertex;
+    auto readiness = std::ranges::find_if(
+        state.readiness, [&](const auto& row) { return row.owner == source && row.condition; });
+    ASSERT_NE(readiness, state.readiness.end());
+    const char* reason = "closed_whole_partition_cuda_condition";
+    switch (scenario) {
+      case 1:
+        readiness->condition->cuda_kernel = false;
+        reason = "host_condition";
+        break;
+      case 2:
+        readiness->condition->options.poll_period = 1ms;
+        reason = "poll_period_requires_host";
+        break;
+      case 3:
+        partition.authored_name.reset();
+        reason = "region_must_cover_explicit_partition";
+        break;
+      case 4:
+        capture.ingress.emplace();
+        reason = "outside_graph_connection";
+        break;
+      case 5:
+        state.schedule_edges.push_back({.source = partition.id});
+        reason = "cpu_scheduling_dependency";
+        break;
+      case 6:
+        state.ports.push_back({.owner = source, .direction = PortDirection::kInput});
+        reason = "source_has_input";
+        break;
+      case 7:
+        std::erase_if(state.ports, [&](const auto& port) { return port.owner == source; });
+        reason = "source_requires_output";
+        break;
+      case 8:
+        state.interface_port_bindings.push_back({.internal_port = state.ports.front().id});
+        reason = "external_topic_dependency";
+        break;
+      case 9: {
+        auto port = state.ports.front();
+        port.id = PortId{999U};
+        port.owner = VertexId{999U};
+        state.ports.push_back(port);
+        state.payload_edges.push_back({.source = state.ports.front().id, .target = port.id});
+        reason = "outside_graph_connection";
+        break;
+      }
+      case 10:
+        stream.partition.reset();
+        reason = "dedicated_partition_stream_required";
+        break;
+      case 11:
+        stream.partition = ExecutionPartitionId{999U};
+        reason = "dedicated_partition_stream_required";
+        break;
+      case 12:
+        state.operator_cuda_stream_bindings.push_back(
+            {.operator_vertex = VertexId{999U}, .stream_id = stream.stream_id});
+        reason = "stream_shared_with_other_operators";
+        break;
+      default:
+        break;
+    }
+    EXPECT_EQ(detail::gpu_resident_selection_reason(state, capture, partition, stream), reason)
+        << "scenario " << scenario;
+    if (scenario >= 3) {
+      readiness->condition->options.poll_period = 1ms;
+      EXPECT_EQ(detail::gpu_resident_selection_reason(state, capture, partition, stream), reason)
+          << "structural reason must precede period: scenario " << scenario;
+    }
+  }
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentRejectsEveryMemberDeadlineAndViolationAction) {
+  for (unsigned member = 0; member < 3; ++member) {
+    for (auto policy : {GPUHostPolicy::kLiteralDeadline, GPUHostPolicy::kParameterDeadline}) {
+      for (auto action :
+           {OnViolation::kSafeDefault, OnViolation::kEmitWitness, OnViolation::kFailRun}) {
+        SCOPED_TRACE(member);
+        SCOPED_TRACE(static_cast<unsigned>(policy));
+        SCOPED_TRACE(static_cast<unsigned>(action));
+        const auto plan = compile_gpu_policy(policy, member, action);
+        EXPECT_FALSE(plan.ok()) << plan.json();
+        EXPECT_TRUE(detail::ExecutionPlanAccess::state(plan)->cuda_graph_execution_regions.empty());
+        EXPECT_TRUE(std::ranges::any_of(plan.diagnostics(), [](const auto& diagnostic) {
+          return diagnostic.required == detail::cuda_graph_region_rule::kNoMemberMaxStartDelay;
+        })) << plan.json();
+      }
+    }
+  }
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentRejectsSelectorsFreshnessAndMissingPolicies) {
+  for (unsigned member : {1U, 2U}) {
+    for (auto policy : {GPUHostPolicy::kExact,
+                        GPUHostPolicy::kLatest,
+                        GPUHostPolicy::kDrainAll,
+                        GPUHostPolicy::kWindow,
+                        GPUHostPolicy::kSkip,
+                        GPUHostPolicy::kSafeDefault,
+                        GPUHostPolicy::kReuseLast}) {
+      SCOPED_TRACE(member);
+      SCOPED_TRACE(static_cast<unsigned>(policy));
+      const auto plan = compile_gpu_policy(policy, member);
+      EXPECT_FALSE(plan.ok()) << plan.json();
+      EXPECT_TRUE(detail::ExecutionPlanAccess::state(plan)->cuda_graph_execution_regions.empty());
+      // Every case authors an explicit selector, rejected before physical backend selection.
+      EXPECT_TRUE(std::ranges::any_of(plan.diagnostics(), [](const auto& diagnostic) {
+        return diagnostic.required == detail::cuda_graph_region_rule::kSupportedMemberContract &&
+               diagnostic.provided.find("input_selectors=1") != std::string::npos;
+      })) << plan.json();
+    }
+  }
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentRejectsHostTriggerPoliciesOnDownstreamMembers) {
+  for (unsigned member : {1U, 2U}) {
+    for (auto policy :
+         {GPUHostPolicy::kClock, GPUHostPolicy::kCPUCondition, GPUHostPolicy::kFinite}) {
+      SCOPED_TRACE(member);
+      SCOPED_TRACE(static_cast<unsigned>(policy));
+      const auto plan = compile_gpu_policy(policy, member);
+      EXPECT_FALSE(plan.ok()) << plan.json();
+      EXPECT_TRUE(detail::ExecutionPlanAccess::state(plan)->cuda_graph_execution_regions.empty());
+    }
+  }
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentAllowsOnlyCUDAConditionOptionsAndDeviceCompletion) {
+  for (auto policy :
+       {GPUHostPolicy::kRisingEdge, GPUHostPolicy::kBudget, GPUHostPolicy::kOverruns}) {
+    SCOPED_TRACE(static_cast<unsigned>(policy));
+    EXPECT_FALSE(compile_gpu_policy(policy).ok());
+  }
+  for (auto policy : {GPUHostPolicy::kNone, GPUHostPolicy::kFinite}) {
+    const auto plan = compile_gpu_policy(policy);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    const auto* state = detail::ExecutionPlanAccess::state(plan);
+    ASSERT_EQ(state->cuda_graph_execution_regions.size(), 1U);
+    EXPECT_TRUE(state->cuda_graph_execution_regions.front().gpu_resident);
+    EXPECT_FALSE(
+        detail::gpu_resident_policy_violation(*state, state->cuda_graph_capture_plans.front()));
+  }
+  // Legal host-driven alternatives remain available to the same partition.
+  for (auto policy :
+       {GPUHostPolicy::kPollPeriod, GPUHostPolicy::kClock, GPUHostPolicy::kCPUCondition}) {
+    const auto plan = compile_gpu_policy(policy);
+    ASSERT_TRUE(plan.ok()) << plan.json();
+    EXPECT_FALSE(detail::ExecutionPlanAccess::state(plan)
+                     ->cuda_graph_execution_regions.front()
+                     .gpu_resident);
+  }
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentRejectsQueueDropRetentionAndLatencyPolicies) {
+  const auto host = compile_gpu_policy(
+      GPUHostPolicy::kCPUCondition,
+      0U,
+      OnViolation::kFailRun,
+      ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 1U});
+  ASSERT_TRUE(host.ok()) << host.json();
+  EXPECT_FALSE(
+      detail::ExecutionPlanAccess::state(host)->cuda_graph_execution_regions.front().gpu_resident);
+  for (const auto connection :
+       {ConnectionOptions{.queue_policy = QueuePolicy::kDropOldest, .queue_depth = 1U},
+        ConnectionOptions{.queue_depth = 2U},
+        ConnectionOptions{.queue_depth = 1U, .max_inflight_samples = 2U}}) {
+    const auto plan =
+        compile_gpu_policy(GPUHostPolicy::kNone, 0U, OnViolation::kFailRun, connection);
+    EXPECT_FALSE(plan.ok()) << plan.json();
+    EXPECT_TRUE(detail::ExecutionPlanAccess::state(plan)->cuda_graph_execution_regions.empty());
+  }
+  for (unsigned member : {0U, 1U}) {
+    EXPECT_FALSE(compile_gpu_policy(GPUHostPolicy::kHistory, member).ok());
+  }
+  const auto latency = compile_gpu_policy(
+      GPUHostPolicy::kNone, 0U, OnViolation::kFailRun, ConnectionOptions{.queue_depth = 1U}, true);
+  EXPECT_FALSE(latency.ok()) << latency.json();
+  EXPECT_TRUE(std::ranges::any_of(latency.diagnostics(), [](const auto& diagnostic) {
+    return diagnostic.required == detail::cuda_graph_execution_rule::kGPUResidentDeviceOnlyPolicy &&
+           diagnostic.provided.find("region_latency_budget") != std::string::npos;
+  })) << latency.json();
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentRevalidatesEveryMemberHostTemporalRecord) {
+  const auto plan = compile_gpu_policy();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto* compiled = detail::ExecutionPlanAccess::state(plan);
+  for (const auto& member : compiled->cuda_graph_capture_plans.front().members) {
+    expect_lowering_rejection_after_plan_change(
+        plan,
+        detail::cuda_graph_execution_rule::kGPUResidentDeviceOnlyPolicy,
+        "capture_trigger_mismatch",
+        [&](auto& state) {
+          auto& contracts = state.cuda_graph_capture_plans.front().contracts;
+          auto contract = std::ranges::find(
+              contracts, member.operator_ref, &detail::CUDAGraphCaptureMemberContractRecord::owner);
+          if (contract == contracts.end()) {
+            return false;
+          }
+          contract->trigger = TemporalRecordTriggerKind::kClock;
+          EXPECT_FALSE(detail::valid_cuda_graph_execution_regions(state));
+          return true;
+        },
+        {},
+        {},
+        member.vertex);
+    for (unsigned policy = 0; policy < 8; ++policy) {
+      SCOPED_TRACE(member.vertex.value);
+      SCOPED_TRACE(policy);
+      expect_lowering_rejection_after_plan_change(
+          plan,
+          detail::cuda_graph_execution_rule::kGPUResidentDeviceOnlyPolicy,
+          "reason=",
+          [&](auto& state) {
+            switch (policy) {
+              case 0:
+                state.max_start_delays.push_back({.owner = member.operator_ref});
+                break;
+              case 1:
+                state.clock_triggers.push_back({.owner = member.operator_ref});
+                break;
+              case 2:
+                state.readable_triggers.push_back({.owner = member.operator_ref});
+                break;
+              case 3:
+                state.aligned_triggers.push_back({.owner = member.operator_ref});
+                break;
+              case 4:
+                state.window_triggers.push_back({.owner = member.operator_ref});
+                break;
+              case 5:
+                state.bracketed_windows.push_back({.owner = member.operator_ref});
+                break;
+              case 6:
+                state.predicate_triggers.push_back({.owner = member.operator_ref});
+                break;
+              case 7:
+                state.missing_aggregates.push_back(
+                    {.owner = member.operator_ref, .inputs = {MissingAggregateInputPlanRecord{}}});
+                break;
+            }
+            EXPECT_FALSE(detail::valid_cuda_graph_execution_regions(state));
+            EXPECT_FALSE(detail::finalize_plan_artifact(state));
+            return true;
+          },
+          {},
+          {},
+          member.vertex);
+    }
+    for (const auto kind : {TemporalRecordTriggerKind::kClock,
+                            TemporalRecordTriggerKind::kAligned,
+                            TemporalRecordTriggerKind::kWindow,
+                            TemporalRecordTriggerKind::kPredicate,
+                            TemporalRecordTriggerKind::kReadable,
+                            TemporalRecordTriggerKind::kNotified,
+                            TemporalRecordTriggerKind::kDoorbell,
+                            TemporalRecordTriggerKind::kSpin}) {
+      expect_lowering_rejection_after_plan_change(
+          plan,
+          detail::cuda_graph_execution_rule::kGPUResidentDeviceOnlyPolicy,
+          "host_scheduled_trigger",
+          [&](auto& state) {
+            auto trigger = std::ranges::find(
+                state.temporal_triggers, member.operator_ref, &TemporalTriggerPlanRecord::owner);
+            if (trigger == state.temporal_triggers.end()) {
+              return false;
+            }
+            trigger->kind = kind;
+            EXPECT_FALSE(detail::valid_cuda_graph_execution_regions(state));
+            return true;
+          },
+          {},
+          {},
+          member.vertex);
+    }
+  }
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentPartitionRejectsEveryMemberRestartOriginAtCompile) {
+  const auto baseline = compile_gpu_resident_restart_partition();
+  ASSERT_TRUE(baseline.ok()) << baseline.json();
+  const auto* state = detail::ExecutionPlanAccess::state(baseline);
+  ASSERT_EQ(state->cuda_graph_execution_regions.size(), 1U);
+  ASSERT_TRUE(state->cuda_graph_execution_regions.front().gpu_resident);
+  const auto& members = state->cuda_graph_capture_plans.front().members;
+  ASSERT_EQ(members.size(), 3U);
+  for (std::size_t member = 0U; member < members.size(); ++member) {
+    for (const auto origin : {LifecycleRestartOrigin::kSelf,
+                              LifecycleRestartOrigin::kExternal,
+                              LifecycleRestartOrigin::kOperatorRequest}) {
+      SCOPED_TRACE(member);
+      SCOPED_TRACE(static_cast<unsigned>(origin));
+      const auto rejected = compile_gpu_resident_restart_partition(origin, member);
+      EXPECT_FALSE(rejected.ok()) << rejected.json();
+      const auto diagnostic = std::ranges::find_if(rejected.diagnostics(), [](const auto& row) {
+        return row.token == "CUDA_GRAPH_EXECUTION_REGION_INVALID" &&
+               row.required == detail::cuda_graph_execution_rule::kImmutableCaptureState;
+      });
+      ASSERT_NE(diagnostic, rejected.diagnostics().end()) << rejected.json();
+      EXPECT_NE(diagnostic->provided.find("reason=lifecycle_restart_enabled"), std::string::npos);
+      EXPECT_EQ(diagnostic->source.vertex, members[member].vertex);
+      EXPECT_TRUE(
+          detail::ExecutionPlanAccess::state(rejected)->cuda_graph_execution_regions.empty());
+    }
+  }
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentPartitionRejectsParameterRestartForEveryMember) {
+  const auto plan = compile_gpu_resident_restart_partition();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto* compiled = detail::ExecutionPlanAccess::state(plan);
+  ASSERT_TRUE(compiled->cuda_graph_execution_regions.front().gpu_resident);
+  for (const auto& member : compiled->cuda_graph_capture_plans.front().members) {
+    SCOPED_TRACE(member.vertex.value);
+    expect_lowering_rejection_after_plan_change(
+        plan,
+        detail::cuda_graph_execution_rule::kImmutableCaptureState,
+        "reason=lifecycle_restart_enabled",
+        [&](auto& state) {
+          auto target = std::ranges::find(state.lifecycle_restart_targets,
+                                          member.operator_ref,
+                                          &LifecycleRestartTargetPlanRecord::target);
+          if (target == state.lifecycle_restart_targets.end()) {
+            return false;
+          }
+          target->parameter_origin_allowed = true;
+          target->disposition = LifecycleRestartTargetDisposition::kAdmitted;
+          EXPECT_FALSE(detail::valid_cuda_graph_execution_regions(state));
+          EXPECT_FALSE(detail::finalize_plan_artifact(state));
+          return true;
+        },
+        {},
+        {},
+        member.vertex);
+  }
+}
+
+// REQ: COMPILE-140
+TEST(CUDAGraphExecutionLowering, GPUResidentPartitionRejectsRestartClosuresContainingAnyMember) {
+  const auto plan = compile_gpu_resident_restart_partition();
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  const auto* compiled = detail::ExecutionPlanAccess::state(plan);
+  ASSERT_TRUE(compiled->cuda_graph_execution_regions.front().gpu_resident);
+  for (const auto& member : compiled->cuda_graph_capture_plans.front().members) {
+    SCOPED_TRACE(member.vertex.value);
+    expect_lowering_rejection_after_plan_change(
+        plan,
+        detail::cuda_graph_execution_rule::kImmutableCaptureState,
+        "reason=lifecycle_restart_enabled",
+        [&](auto& state) {
+          auto target = member.operator_ref;
+          target.id += 1000U;
+          state.lifecycle_restart_targets.push_back(LifecycleRestartTargetPlanRecord{
+              .target = target,
+              .external_control_allowed = true,
+              .disposition = LifecycleRestartTargetDisposition::kAdmitted,
+          });
+          state.lifecycle_restart_closures.push_back(LifecycleRestartClosurePlanRecord{
+              .target = target,
+              .closure = {member.operator_ref, target},
+          });
+          EXPECT_FALSE(detail::valid_cuda_graph_execution_regions(state));
+          return true;
+        },
+        {},
+        {},
+        member.vertex);
+  }
 }
 
 }  // namespace

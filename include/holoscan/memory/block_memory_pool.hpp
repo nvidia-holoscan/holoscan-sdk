@@ -49,21 +49,27 @@ class HOLOSCAN_CORE_EXPORT BlockMemoryPool final : public CudaStreamAllocator {
   };
 
   BlockMemoryPool() = default;
-  HOLOSCAN_CORE_EXPORT explicit BlockMemoryPool(Config config);
-  HOLOSCAN_CORE_EXPORT BlockMemoryPool(MemoryStorageType storage_type, uint64_t block_size,
-                                       uint64_t num_blocks, int32_t device_id = 0);
-  HOLOSCAN_CORE_EXPORT ~BlockMemoryPool() override;
+  explicit BlockMemoryPool(Config config);
+  BlockMemoryPool(MemoryStorageType storage_type, uint64_t block_size, uint64_t num_blocks,
+                  int32_t device_id = 0);
+  ~BlockMemoryPool() override;
 
   BlockMemoryPool(const BlockMemoryPool&) = delete;
   BlockMemoryPool& operator=(const BlockMemoryPool&) = delete;
   BlockMemoryPool(BlockMemoryPool&&) = delete;
   BlockMemoryPool& operator=(BlockMemoryPool&&) = delete;
 
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> initialize_pool();
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> deinitialize_pool();
+  [[nodiscard]] expected<void, Error> initialize_pool();
+  [[nodiscard]] expected<void, Error> deinitialize_pool();
 
+  /// @brief Check a fixed-block request without reserving storage or recording an acquisition.
+  /// @return Success if a block is reusable; \c kResourceExhausted if all blocks are claimed or
+  /// deferred; \c kInvalidArgument for a storage mismatch or size above one block; \c kFailure
+  /// if the pool is not initialized or its backing storage is unavailable.
   [[nodiscard]] expected<void, Error> is_available(uint64_t size,
                                                    MemoryStorageType storage_type) override;
+  /// @brief Acquire one fixed block, counting failed requests when stats are enabled.
+  /// @return A block pointer or the same error categories as \ref is_available.
   [[nodiscard]] expected<std::byte*, Error> allocate(uint64_t size,
                                                      MemoryStorageType storage_type) override;
   [[nodiscard]] expected<void, Error> free(std::byte* pointer) override;
@@ -72,7 +78,7 @@ class HOLOSCAN_CORE_EXPORT BlockMemoryPool final : public CudaStreamAllocator {
   [[nodiscard]] MemoryStorageType storage_type() const noexcept { return config_.storage_type; }
   [[nodiscard]] uint64_t num_blocks() const noexcept { return config_.num_blocks; }
   [[nodiscard]] const Config& config() const noexcept { return config_; }
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT Stats stats();
+  [[nodiscard]] Stats stats();
 
   // Reports the device ordinal that should appear in DLPack metadata. Only device-resident
   // (kDLCUDA) allocations carry a meaningful ordinal; CUDA pinned host memory is kDLCUDAHost with
@@ -112,13 +118,13 @@ class HOLOSCAN_CORE_EXPORT BlockMemoryPool final : public CudaStreamAllocator {
     explicit DeferredBlock(uint64_t block_index) : index(block_index) {}
   };
 
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT int64_t pointer_to_index(std::byte* pointer) const;
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> initialize_block_events();
-  HOLOSCAN_CORE_EXPORT void destroy_block_events();
-  HOLOSCAN_CORE_EXPORT void reclaim_completed_deferred_blocks();
-  [[nodiscard]] HOLOSCAN_CORE_EXPORT uint64_t checked_out_blocks_locked() const;
-  HOLOSCAN_CORE_EXPORT void update_high_water_locked();
-  HOLOSCAN_CORE_EXPORT void record_failed_acquisition();
+  [[nodiscard]] int64_t pointer_to_index(std::byte* pointer) const;
+  [[nodiscard]] expected<void, Error> initialize_block_events();
+  void destroy_block_events();
+  void reclaim_completed_deferred_blocks();
+  [[nodiscard]] uint64_t checked_out_blocks_locked() const;
+  void update_high_water_locked();
+  void record_failed_acquisition();
   static const char* allocator_stage_str(AllocatorStage stage);
 
   Config config_;

@@ -20,7 +20,9 @@ HoloMQ, ABI/export behavior, tests, or stable-identity declarations and examples
 Read [.ai-rules/hsdk5-design-principles.md](.ai-rules/hsdk5-design-principles.md)
 before designing or reviewing public APIs, runtime behavior, or operators.
 Read [.ai-rules/hsdk5-fern-documentation.md](.ai-rules/hsdk5-fern-documentation.md)
-before editing the Fern guide, navigation, assets, or documentation tooling.
+before editing the Fern guide, navigation, assets, documentation tooling, or
+shared SDK claims in `README.md`. The README retains Markdown formatting and
+repository-relative links.
 Public-header Doxygen follows the coding conventions instead of Fern syntax.
 Read [.ai-rules/hsdk5-git-commit-rule.md](.ai-rules/hsdk5-git-commit-rule.md)
 when creating, rewriting, or reviewing commit messages.
@@ -57,3 +59,14 @@ re-signed before they are published here.
 
 See [.ai-rules/README.md](.ai-rules/README.md) before changing rule storage or
 tool-specific entrypoints.
+
+## Prose
+
+Use plain, precise American English in documentation, skills, agent prompts,
+and comments. Prefer familiar words and short, complete sentences. In
+procedural steps, give one action per sentence. State a condition before the
+action it controls. Use connected paragraphs to explain concepts and tradeoffs.
+Use numbered lists for ordered steps. Use tables or bullets when they make
+information easier to find. Preserve exact API names, technical terms, units,
+preconditions, supported behavior, and quoted output. Distinguish observed
+results from unverified expectations.

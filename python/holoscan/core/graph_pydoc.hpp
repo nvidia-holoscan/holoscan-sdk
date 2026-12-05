@@ -19,9 +19,43 @@ arguments there and create Graph objects in this method.
 constexpr const char* kGraphHandle =
     R"doc(A weak, read-only handle to a reusable Graph instance embedded in a parent Graph.)doc";
 constexpr const char* kInputDescriptor =
-    R"doc(Declare a typed input on a reusable Graph subclass.)doc";
+    R"doc(Declare a typed input on an Operator or reusable Graph subclass.
+
+Omit the name to infer it from the class attribute. Operator declarations may
+carry tensor_spec=holoscan.tensor.InputSpec(...) for a Tensor or a schema with one Tensor field,
+discover_facts= (Tensor facts
+this input's requirement binds at Discover), and field_values= (a mapping of schema
+field names to accepted values). They are applied after setup() returns, as if
+setup() had called expects_tensor(), lifecycle_tensor_requirement() and
+expects_field(). For a schema with multiple Tensor fields, use
+spec.input(self.port).expects_tensor(requirement, field="name") in setup().)doc";
 constexpr const char* kOutputDescriptor =
-    R"doc(Declare a typed output on a reusable Graph subclass.)doc";
+    R"doc(Declare a typed output on an Operator or reusable Graph subclass.
+
+Omit the name to infer it from the class attribute. Operator declarations may
+carry tensor_spec=holoscan.tensor.OutputSpec(...), preserves= (a holoscan.Preserve
+or an iterable of them), discover_facts= (Tensor facts bound at Discover), and field_values=
+(a mapping of schema field names to promised values or ParameterField selections). They are applied after
+setup() returns, as if setup() had called produces_tensor(), preserves(),
+preserves_field(), preserves_fields(), lifecycle_tensor_facts() and produces_field(). A port with
+discover_facts and no Discover stage registered in setup() uses the class's
+discover() method.)doc";
+constexpr const char* kPreserve =
+    R"doc(Declare that an output passes Tensor facts or schema fields of one input through.
+
+``input`` is the input's class attribute (the ``holoscan.Input`` descriptor) or its
+attribute name. ``facts`` combines ``holoscan.tensor.TensorFact`` flags;
+``axis_layouts`` maps an input axis layout to the output's; ``fields`` names
+preserved schema fields. Use holoscan.ALL_FIELDS for the whole-schema default,
+an iterable for individual names, or a mapping from a field name to an
+``{input value: output values}`` mapping. With no facts or fields, the Tensor
+facts the output leaves unstated are preserved. A fields-only entry preserves
+only those fields. ALL_FIELDS preserves every enum field left unstated by an
+output promise or explicit field map, independently of declaration order.
+Explicit facts and fields preserve both selections. A layout map without
+facts uses the Tensor default. Explicitly empty fields or axis_layouts raise ValueError;
+omit the keyword to request its default. Tensor preservation requires a Tensor or a
+schema with exactly one Tensor field.)doc";
 constexpr const char* kGraphOp = R"doc(
 Add a registered C++ operator by registry name.
 
@@ -73,6 +107,45 @@ authored output port in either case.
 )doc";
 constexpr const char* kPortConfigurator =
     R"doc(Configure one live Graph port through the Core authoring API.)doc";
+constexpr const char* kPortConfiguratorExpectsTensor = R"doc(
+Override this input's Tensor requirements.
+
+Args:
+    spec: Requirements that replace the Operator's own for this input.
+
+Returns:
+    This configurator.
+)doc";
+constexpr const char* kPortConfiguratorProducesTensor = R"doc(
+State Tensor facts for this output as a trusted application declaration.
+
+The facts may fill in what the Operator leaves unstated or narrow what it states, but never
+contradict or widen it; a conflict raises ``GRAPH_TENSOR_OVERRIDE_CONFLICT``. Supplied facts count
+toward compile-time proof, are checked on every emit, and are reported as application-declared.
+A later call replaces an earlier one; each refines the Operator's own declaration.
+
+Args:
+    spec: Facts for every Tensor this output emits.
+
+Returns:
+    This configurator.
+)doc";
+
+constexpr const char* kPortConfiguratorProducesField = R"doc(
+State the values an enum field of this schema output takes, as a trusted application declaration.
+
+The values may state a field the Operator leaves unstated or narrow the values it promises, but
+never add a value; a conflict raises ``GRAPH_FIELD_OVERRIDE_CONFLICT``. The values count toward
+compile-time proof, are checked on every emit, and are reported as application-declared.
+
+Args:
+    field: Schema field name, such as ``"encoding"`` for an Image.
+    values: One value or several, as ints or members of the field's enum, such as
+        ``holoscan.schema.image.ImageEncoding.RGB8``.
+
+Returns:
+    This configurator.
+)doc";
 constexpr const char* kFlowConfigurator =
     R"doc(Configure one live Graph flow through the Core authoring API.)doc";
 constexpr const char* kPayloadType = R"doc(A registered payload identity token.)doc";

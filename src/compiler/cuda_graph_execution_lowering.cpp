@@ -713,6 +713,9 @@ struct RegionDeviceResolution {
 
 // Captured callbacks cannot observe a new Parameter generation or be reconstructed by a lifecycle
 // restart. Require immutable member state before producing a reusable executable graph plan.
+// A GPU-resident region covers its whole partition, so this also forbids restart of every operator
+// in that partition, including members reached through another target's restart closure. Perform
+// this admission before backend selection; device-specific host replay cannot grant restart rights.
 [[nodiscard]] bool validate_immutable_capture_state(
     CUDAGraphExecutionLoweringResult& result, GraphGeneration graph_generation,
     const ExecutionPlanState& state, const CUDAGraphCapturePlanRecord& capture_plan) {
@@ -967,6 +970,201 @@ lower_fixed_tensor_buffers(CUDAGraphExecutionLoweringResult& result,
 
 }  // namespace
 
+std::string gpu_resident_selection_reason(const ExecutionPlanState& state,
+                                          const CUDAGraphCapturePlanRecord& capture,
+                                          const ExecutionPartitionRecord& partition,
+                                          const CudaComputeStreamPlanRecord& stream) {
+  const auto readiness = std::ranges::find_if(state.readiness, [&](const auto& row) {
+    return row.owner == capture.members.front().vertex && row.referenced && row.condition;
+  });
+  if (readiness == state.readiness.end() || !readiness->condition ||
+      !readiness->condition->cuda_kernel) {
+    return "host_condition";
+  }
+  if (!partition.authored_name || partition.members.size() != capture.members.size()) {
+    return "region_must_cover_explicit_partition";
+  }
+  if (capture.ingress || capture.egress) {
+    return "outside_graph_connection";
+  }
+  if (std::ranges::any_of(state.schedule_edges, [&](const auto& edge) {
+        return edge.source == partition.id || edge.destination == partition.id;
+      })) {
+    return "cpu_scheduling_dependency";
+  }
+  const auto member = [&](VertexId vertex) {
+    return std::ranges::any_of(capture.members,
+                               [&](const auto& row) { return row.vertex == vertex; });
+  };
+  bool source_output{};
+  for (const auto& port : state.ports) {
+    if (port.owner != capture.members.front().vertex) {
+      continue;
+    }
+    if (port.direction == PortDirection::kInput) {
+      return "source_has_input";
+    }
+    source_output = true;
+  }
+  if (!source_output) {
+    return "source_requires_output";
+  }
+  for (const auto& alias : state.interface_port_bindings) {
+    const auto port = std::ranges::find(state.ports, alias.internal_port, &PortPlanRecord::id);
+    if (port != state.ports.end() && member(port->owner)) {
+      return "external_topic_dependency";
+    }
+  }
+  for (const auto& edge : state.payload_edges) {
+    const auto source = std::ranges::find(state.ports, edge.source, &PortPlanRecord::id);
+    const auto target = std::ranges::find(state.ports, edge.target, &PortPlanRecord::id);
+    if (source != state.ports.end() && target != state.ports.end() &&
+        member(source->owner) != member(target->owner)) {
+      return "outside_graph_connection";
+    }
+  }
+  if (state.cuda_compute_stream_policy != CudaComputeStreamPolicy::kPerExecutionPartition ||
+      !stream.partition || *stream.partition != partition.id) {
+    return "dedicated_partition_stream_required";
+  }
+  for (const auto& binding : state.operator_cuda_stream_bindings) {
+    if (binding.stream_id == stream.stream_id && !member(binding.operator_vertex)) {
+      return "stream_shared_with_other_operators";
+    }
+  }
+  // Report a polling-period fallback only for an otherwise structurally eligible partition.
+  if (readiness->condition->options.poll_period) {
+    return "poll_period_requires_host";
+  }
+  return "closed_whole_partition_cuda_condition";
+}
+
+std::optional<GPUResidentPolicyViolation> gpu_resident_policy_violation(
+    const ExecutionPlanState& state, const CUDAGraphCapturePlanRecord& capture) {
+  if (capture.members.empty()) {
+    return GPUResidentPolicyViolation{{}, {}, "missing_members"};
+  }
+  if (capture.contracts.size() != capture.members.size()) {
+    return GPUResidentPolicyViolation{
+        capture.members.front().vertex, {}, "capture_trigger_mismatch"};
+  }
+  const auto port_member = [&](PortId id) -> const PortPlanRecord* {
+    const auto port = std::ranges::find(state.ports, id, &PortPlanRecord::id);
+    if (port == state.ports.end()) {
+      return nullptr;
+    }
+    return std::ranges::any_of(capture.members,
+                               [&](const auto& member) { return member.vertex == port->owner; })
+               ? &*port
+               : nullptr;
+  };
+  for (std::size_t index = 0; index < capture.members.size(); ++index) {
+    const auto& member = capture.members[index];
+    const auto owns = [&](const auto& row) { return row.owner == member.operator_ref; };
+    const auto has = [&](const auto& rows) { return std::ranges::any_of(rows, owns); };
+    if (has(state.max_start_delays)) {
+      return GPUResidentPolicyViolation{member.vertex, {}, "max_start_delay"};
+    }
+    const auto trigger = std::ranges::find_if(state.temporal_triggers, owns);
+    if (trigger == state.temporal_triggers.end() ||
+        std::ranges::count_if(state.temporal_triggers, owns) != 1) {
+      return GPUResidentPolicyViolation{member.vertex, {}, "missing_or_duplicate_trigger"};
+    }
+    if (trigger->max_start_delay_ns || trigger->violation) {
+      return GPUResidentPolicyViolation{member.vertex, {}, "max_start_delay_or_on_violation"};
+    }
+    const bool supported = index == 0 ? trigger->kind == TemporalRecordTriggerKind::kCondition
+                                      : trigger->kind == TemporalRecordTriggerKind::kEach ||
+                                            trigger->kind == TemporalRecordTriggerKind::kAnyInput;
+    if (!supported || trigger->period_ns != 0 || trigger->phase || trigger->conversion_id != 0) {
+      return GPUResidentPolicyViolation{member.vertex, {}, "host_scheduled_trigger"};
+    }
+    const auto contract = std::ranges::find(
+        capture.contracts, member.operator_ref, &CUDAGraphCaptureMemberContractRecord::owner);
+    if (contract == capture.contracts.end() || contract->trigger != trigger->kind ||
+        contract->trigger_input != trigger->trigger_input) {
+      return GPUResidentPolicyViolation{member.vertex, {}, "capture_trigger_mismatch"};
+    }
+    if (index != 0 && (index > capture.internal_edges.size() ||
+                       (trigger->kind == TemporalRecordTriggerKind::kEach &&
+                        trigger->trigger_input != capture.internal_edges[index - 1].target_port))) {
+      return GPUResidentPolicyViolation{member.vertex, {}, "non_chain_trigger_input"};
+    }
+    if (has(state.clock_triggers) || has(state.readable_triggers) || has(state.aligned_triggers) ||
+        has(state.window_triggers) || has(state.bracketed_windows) ||
+        has(state.predicate_triggers)) {
+      return GPUResidentPolicyViolation{member.vertex, {}, "host_temporal_state"};
+    }
+    for (const auto& aggregate : state.missing_aggregates) {
+      if (owns(aggregate) && !aggregate.inputs.empty()) {
+        return GPUResidentPolicyViolation{member.vertex, {}, "missing_input_policy"};
+      }
+    }
+    if (index == 0) {
+      const auto readiness = std::ranges::find_if(state.readiness, [&](const auto& row) {
+        return row.owner == member.vertex && row.referenced && row.condition;
+      });
+      if (readiness == state.readiness.end() || !readiness->condition->cuda_kernel ||
+          readiness->condition->firing != ConditionFiring::kLevelTriggered ||
+          readiness->condition->options.poll_period ||
+          readiness->condition->options.invocation_budget.count() != 0 ||
+          readiness->condition->options.max_consecutive_overruns !=
+              ConditionOptions{}.max_consecutive_overruns) {
+        return GPUResidentPolicyViolation{member.vertex, {}, "cuda_level_condition_only"};
+      }
+    }
+    for (const auto& completion : state.operator_completion_rules) {
+      if (completion.owner == member.operator_ref && index != 0) {
+        return GPUResidentPolicyViolation{member.vertex, {}, "non_source_completion"};
+      }
+    }
+  }
+  for (const auto& selection : state.input_selections) {
+    if (const auto* port = port_member(selection.input)) {
+      return GPUResidentPolicyViolation{port->owner, port->id, "input_selector"};
+    }
+  }
+  for (const auto& input : state.predicate_inputs) {
+    if (const auto* port = port_member(input.input)) {
+      return GPUResidentPolicyViolation{port->owner, port->id, "predicate_input"};
+    }
+  }
+  for (const auto& port : state.ports) {
+    if (port.late_joiner_history_depth != 0 &&
+        std::ranges::any_of(capture.members,
+                            [&](const auto& member) { return member.vertex == port.owner; })) {
+      return GPUResidentPolicyViolation{port.owner, port.id, "output_history"};
+    }
+  }
+  for (const auto& edge : state.payload_edges) {
+    const auto* source = port_member(edge.source);
+    const auto* target = port_member(edge.target);
+    if (!source && !target) {
+      continue;
+    }
+    if (!source || !target || edge.queue_policy != QueuePolicy::kBlocking ||
+        edge.queue_depth != 1 || edge.max_inflight_samples != 1 || edge.cache_capacity != 0 ||
+        edge.producer_max_emits_per_compute != 1 || edge.fanout != 1) {
+      return GPUResidentPolicyViolation{source ? source->owner : target->owner,
+                                        source ? source->id : target->id,
+                                        "single_slot_blocking_connection_only"};
+    }
+  }
+  for (const auto& region : state.graph.regions()) {
+    if (std::ranges::any_of(region.constraints, [](const auto& constraint) {
+          return constraint.kind() == RegionConstraintKind::kLatencyBudget;
+        })) {
+      for (const auto vertex : region.members) {
+        if (std::ranges::any_of(capture.members,
+                                [&](const auto& member) { return member.vertex == vertex; })) {
+          return GPUResidentPolicyViolation{vertex, {}, "region_latency_budget"};
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 CUDAGraphExecutionLoweringResult finalize_cuda_graph_execution_regions(
     GraphGeneration graph_generation, const ExecutionPlanState& state) {
   CUDAGraphExecutionLoweringResult result;
@@ -1031,6 +1229,29 @@ CUDAGraphExecutionLoweringResult finalize_cuda_graph_execution_regions(
 
     // The accepted record contains every physical identity needed to construct the fused operator
     // during RunSession startup.
+    std::string selection = gpu_resident_selection_reason(state, capture_plan, *partition, *stream);
+    bool gpu_resident = selection == "closed_whole_partition_cuda_condition";
+    if (gpu_resident) {
+      if (const auto violation = gpu_resident_policy_violation(state, capture_plan)) {
+        reject(result,
+               graph_generation,
+               capture_plan,
+               cuda_graph_execution_rule::kGPUResidentDeviceOnlyPolicy,
+               "reason=" + std::string{violation->reason},
+               violation->owner,
+               violation->port);
+        continue;
+      }
+    }
+    // Initial conservative limit across compiled process groups: equal ordinals may refer to
+    // distinct physical GPUs. Keep the one-per-device constraint until deployment supplies a
+    // cross-process physical identity mapping; retain this host demotion in the plan reason.
+    if (gpu_resident && std::ranges::any_of(result.regions, [&](const auto& row) {
+          return row.gpu_resident && row.device == *device;
+        })) {
+      gpu_resident = false;
+      selection = "one_gpu_resident_partition_per_device";
+    }
     result.regions.push_back(CUDAGraphExecutionRegionPlanRecord{
         .graph = capture_plan.graph,
         .region = capture_plan.region,
@@ -1044,6 +1265,8 @@ CUDAGraphExecutionLoweringResult finalize_cuda_graph_execution_regions(
         .ingress = capture_plan.ingress,
         .egress = capture_plan.egress,
         .buffers = std::move(*buffers),
+        .gpu_resident = gpu_resident,
+        .gpu_resident_selection_reason = std::move(selection),
     });
   }
   canonicalize_plan_lowering_diagnostics(result.errors);

@@ -18,11 +18,18 @@ add_library(op_holoviz_backends OBJECT
     src/holoviz_op/backends/holoviz_lut_layer.cpp
     src/holoviz_op/backends/holoviz_render_backend.cpp
     src/holoviz_op/backends/holoviz_text_layer.cpp
+    src/holoviz_op/backends/lut_index.cu
     src/holoviz_op/backends/rgb_to_rgba.cu
     src/holoviz_op/backends/swap_red_blue.cu
     src/holoviz_op/backends/swapchain_present_backend.cpp
     src/holoviz_op/backends/window_surface.cpp
+    src/holoviz_op/layer_stack.cpp
 )
+# LayerStack::next_declaration_id() is public, exported API of op_holoviz. It lives in this object
+# library so that the operator unit tests, which link these objects instead of the DSO, also
+# define it. The export definition makes the DSO export the symbol.
+set_source_files_properties(src/holoviz_op/layer_stack.cpp
+    PROPERTIES COMPILE_DEFINITIONS op_holoviz_EXPORTS)
 
 # The layer shaders are Slang sources compiled to SPIR-V at build time (see
 # cmake/HolovizShaderHeader.cmake); each generated header exposes a make_shader_blob() factory per
@@ -229,3 +236,147 @@ install(FILES
 # The module's own headers are installed by the module itself (src/CMakeLists.txt) for operators
 # built directly on holoscan::visualization::holoviz; the layer renderer is compiled into the
 # operator DSO and its private holoviz_op/ headers are not installed.
+
+# Operators added after HolovizOp each ship as their own library through the helper below; see
+# "Adding an operator library" in the module DEVELOPER.md.
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/VisualizationOperatorLibrary.cmake")
+
+# The image presenter shared by DirectDisplayOp and WindowDisplayOp: per-frame admission, the
+# texture cache, the CUDA upload, and the fullscreen draw on any HoloViz surface. Like the display
+# resolver and error bridge, it is compiled once and linked into each operator library as private,
+# hidden objects, so no operator library links another's. The present-mode conversion and RGB
+# expansion kernel it calls are op_holoviz_backends sources; each operator library compiles its own
+# copy of those two (the backends object library also carries HolovizOp's renderer).
+add_library(op_image_presenter_objects OBJECT
+    src/image_presenter/frame_plan.cpp
+    src/image_presenter/image_presenter.cpp
+    src/image_presenter/presenter_window.cpp
+)
+set(_image_presenter_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/image_presenter_generated")
+holoviz_generate_shader_header(
+    OUTPUT "${_image_presenter_generated_dir}/image_presenter/image_presenter.slang.hpp"
+    SLANG src/image_presenter/image_presenter.slang
+    NAMESPACE holoscan::visualization::image_presenter::detail::shader
+    PAIRS main=vertex_main:fragment_main
+    PUSH_CONSTANTS_TYPE holoscan::visualization::image_presenter::detail::shader::PushConstants
+    PUSH_CONSTANTS_INCLUDE image_presenter/image_presenter_interface.hpp
+)
+target_sources(op_image_presenter_objects PRIVATE
+    "${_image_presenter_generated_dir}/image_presenter/image_presenter.slang.hpp"
+)
+target_include_directories(op_image_presenter_objects PRIVATE "${_image_presenter_generated_dir}")
+unset(_image_presenter_generated_dir)
+target_link_libraries(op_image_presenter_objects
+    PUBLIC op_holoviz_backends
+    PRIVATE fmt::fmt-header-only magic_enum::magic_enum
+)
+set_target_properties(op_image_presenter_objects PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    POSITION_INDEPENDENT_CODE ON
+    VISIBILITY_INLINES_HIDDEN YES
+)
+
+# DirectDisplayOp: one image stream on an exclusive display, shown through the image presenter.
+# The display resolver and error bridge it shares with HolovizOp are hidden in op_holoviz, so this
+# library compiles a private copy of them instead of linking op_holoviz.
+holoscan_visualization_add_operator_library(direct_display
+    SOURCES
+        src/common/holoviz_conversions.cpp
+        src/direct_display_op/direct_display_op.cpp
+        src/direct_display_op/direct_display_op_impl.cpp
+        src/direct_display_op/operator_catalog.cpp
+        src/holoviz_op/backends/rgb_to_rgba.cu
+        $<TARGET_OBJECTS:op_image_presenter_objects>
+        $<TARGET_OBJECTS:op_holoviz_display_objects>
+    PRIVATE_LINKS
+        holoscan::visualization::holoviz
+        CUDA::cuda_driver
+        CUDA::cudart
+        fmt::fmt-header-only
+        magic_enum::magic_enum
+)
+target_include_directories(op_direct_display PRIVATE
+    "${holoscan_visualization_SOURCE_DIR}/include"
+    "${holoscan_visualization_BINARY_DIR}/include"
+)
+
+# WindowDisplayOp: one image stream in a resizable OS window, shown through the image presenter.
+# Like DirectDisplayOp, it compiles private copies of the helpers it shares with HolovizOp instead
+# of linking op_holoviz.
+holoscan_visualization_add_operator_library(window_display
+    SOURCES
+        src/common/holoviz_conversions.cpp
+        src/holoviz_op/backends/rgb_to_rgba.cu
+        src/window_display_op/operator_catalog.cpp
+        src/window_display_op/window_display_op.cpp
+        src/window_display_op/window_display_op_impl.cpp
+        $<TARGET_OBJECTS:op_image_presenter_objects>
+        $<TARGET_OBJECTS:op_holoviz_display_objects>
+    PRIVATE_LINKS
+        holoscan::visualization::holoviz
+        CUDA::cuda_driver
+        CUDA::cudart
+        fmt::fmt-header-only
+        magic_enum::magic_enum
+)
+target_include_directories(op_window_display PRIVATE
+    "${holoscan_visualization_SOURCE_DIR}/include"
+    "${holoscan_visualization_BINARY_DIR}/include"
+)
+
+# FullscreenWindowDisplayOp: one image stream in an undecorated fullscreen window on one monitor,
+# shown through the image presenter; the output operator for G-SYNC and other variable refresh.
+holoscan_visualization_add_operator_library(fullscreen_window_display
+    SOURCES
+        src/common/holoviz_conversions.cpp
+        src/holoviz_op/backends/rgb_to_rgba.cu
+        src/fullscreen_window_display_op/fullscreen_window_display_op.cpp
+        src/fullscreen_window_display_op/fullscreen_window_display_op_impl.cpp
+        src/fullscreen_window_display_op/operator_catalog.cpp
+        $<TARGET_OBJECTS:op_image_presenter_objects>
+        $<TARGET_OBJECTS:op_holoviz_display_objects>
+    PRIVATE_LINKS
+        holoscan::visualization::holoviz
+        CUDA::cuda_driver
+        CUDA::cudart
+        fmt::fmt-header-only
+        magic_enum::magic_enum
+)
+target_include_directories(op_fullscreen_window_display PRIVATE
+    "${holoscan_visualization_SOURCE_DIR}/include"
+    "${holoscan_visualization_BINARY_DIR}/include"
+)
+
+# ImGuiOp: WindowDisplayOp plus a Dear ImGui overlay built by a C++ callback. The callback cannot
+# travel through the authoring registry, so the library is C++ only: no registry row, no Python.
+holoscan_visualization_add_operator_library(imgui CXX_ONLY
+    SOURCES
+        src/common/holoviz_conversions.cpp
+        src/holoviz_op/backends/rgb_to_rgba.cu
+        src/imgui_op/imgui_op.cpp
+        src/imgui_op/imgui_op_impl.cpp
+        $<TARGET_OBJECTS:op_image_presenter_objects>
+        $<TARGET_OBJECTS:op_holoviz_display_objects>
+    PRIVATE_LINKS
+        holoscan::visualization::holoviz
+        CUDA::cuda_driver
+        CUDA::cudart
+        fmt::fmt-header-only
+        magic_enum::magic_enum
+)
+target_include_directories(op_imgui PRIVATE
+    "${holoscan_visualization_SOURCE_DIR}/include"
+    "${holoscan_visualization_BINARY_DIR}/include"
+)
+
+# CompositorOp: CUDA-only N-layer alpha compositing. Its library links neither HoloViz nor Vulkan,
+# only Holoscan Core, sensor_io and the CUDA runtime.
+holoscan_visualization_add_operator_library(compositor
+    SOURCES
+        src/compositor_op/composite_kernel.cu
+        src/compositor_op/compositor_op.cpp
+        src/compositor_op/operator_catalog.cpp
+    PRIVATE_LINKS
+        CUDA::cudart
+        fmt::fmt-header-only
+)

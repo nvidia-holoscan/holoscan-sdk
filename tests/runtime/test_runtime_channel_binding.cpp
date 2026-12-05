@@ -34,6 +34,7 @@
 #include "compiler/execution_plan_state.hpp"
 #include "core/operator_spec_compiler_access.hpp"
 #include "core/source_id_internal.hpp"
+#include "core/tensor_contract_resolution_internal.hpp"
 #include "runtime/endpoint_clock_health_runtime.hpp"
 #include "runtime/graph_exec.hpp"
 #include "runtime/runtime_channel_binding.hpp"
@@ -92,6 +93,52 @@ class RateObservedQueueSink final : public Operator<> {
  private:
   bool on_each_{};
 };
+
+// A teardown observer must not depend on when unique_ptr clears the session's owning pointer.
+// REQ: RUNTIME-092
+TEST(RuntimeChannelBinding, PumpInventoryReaderSurvivesClearedSessionOwner) {
+  SessionFixture fixture;
+  struct TeardownProbe {
+    RuntimeChannelSession* session{};
+    RuntimeChannelSessionTestAccess::PumpIndexReader reader;
+    RuntimeChannelPumpIndexState initial;
+    bool observed{};
+  } probe;
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  auto reader = RuntimeChannelSessionTestAccess::pump_index_reader(**session);
+  ASSERT_TRUE(reader);
+  probe.session = session->get();
+  probe.reader = std::move(*reader);
+  probe.initial = probe.reader();
+  ASSERT_TRUE(probe.initial.exact);
+  ASSERT_GT(probe.initial.drain_subscriber_count, 0U);
+  ASSERT_TRUE(RuntimeChannelSessionTestAccess::set_teardown_observer(
+      **session, &probe, +[](void* opaque, RuntimeChannelTeardownPhase phase) noexcept {
+        if (phase != RuntimeChannelTeardownPhase::kPumpJoined) {
+          return;
+        }
+        auto& state = *static_cast<TeardownProbe*>(opaque);
+        // Confirm that looking through the session would fail, as it does with libc++'s deleter.
+        const auto closed = RuntimeChannelSessionTestAccess::pump_index_state(*state.session);
+        EXPECT_FALSE(closed);
+        if (!closed) {
+          EXPECT_EQ(closed.error().code, ErrorCode::kClosed);
+        }
+        const auto final = state.reader();
+        EXPECT_TRUE(final.exact);
+        EXPECT_EQ(final.wait_handle_count, state.initial.wait_handle_count);
+        EXPECT_EQ(final.drain_subscriber_count, state.initial.drain_subscriber_count);
+        EXPECT_EQ(final.background_thread_required, state.initial.background_thread_required);
+        EXPECT_FALSE(final.background_thread_running);
+        state.observed = true;
+      }));
+  RuntimeChannelSessionTestAccess::reset_session_with_cleared_owner(**session);
+  EXPECT_TRUE(probe.observed);
+  const auto closed = RuntimeChannelSessionTestAccess::pump_index_reader(**session);
+  ASSERT_FALSE(closed);
+  EXPECT_EQ(closed.error().code, ErrorCode::kClosed);
+}
 
 // Process ids and per-process session ordinals repeat across PID namespaces that share IPC, so
 // they alone cannot keep two sessions' HoloMQ names apart; the incarnation token must. Two
@@ -329,6 +376,139 @@ TEST(RuntimeChannelBinding, InvalidTensorSnapshotsFailClosedBeforePortContractVa
   EXPECT_FALSE(tensor_matches_port_contract(tensor, invalid, contract));
 }
 
+// A Tensor that no declared form admits is reported against the form that came closest, with the
+// concrete bound that failed, rather than only the number of forms.
+// REQ: COMPILE-114
+TEST(RuntimeChannelBinding, RejectedAlternativeNamesTheClosestFormsFailedFact) {
+  std::array<std::uint8_t, 16U> data{};
+  auto context = std::make_shared<DLManagedTensorContext>();
+  context->dl_shape = {4, 4};
+  context->tensor.dl_tensor = DLTensor{.data = data.data(),
+                                       .device = {kDLCPU, 0},
+                                       .ndim = 2,
+                                       .dtype = {kDLUInt, 8U, 1U},
+                                       .shape = context->dl_shape.data(),
+                                       .strides = nullptr,
+                                       .byte_offset = 0U};
+  const Tensor tensor{std::move(context)};
+  const TensorAccessSnapshot snapshot = TensorAccess::snapshot(tensor);
+  ASSERT_TRUE(snapshot.valid);
+
+  // Key setup: the uint16 form fails on dtype, the uint8 form only on its byte bound.
+  TensorContractRecord contract{.role = TensorContractRole::kOutput};
+  contract.alternatives = {
+      TensorAlternativeRecord{.representation = {.memory_kind = MemoryKind::kHost,
+                                                 .dtype = DLDataType{kDLUInt, 16U, 1U},
+                                                 .rank = 2U}},
+      TensorAlternativeRecord{.representation = {.memory_kind = MemoryKind::kHost,
+                                                 .dtype = DLDataType{kDLUInt, 8U, 1U},
+                                                 .rank = 2U},
+                              .max_byte_span = 8U},
+  };
+  summarize_tensor_alternatives(contract);
+
+  // Key assertion: the capture names the closer form's failed bound.
+  TensorContractMismatchCapture mismatch;
+  EXPECT_FALSE(tensor_matches_port_contract(tensor, snapshot, contract, &mismatch));
+  EXPECT_STREQ(mismatch.field.data(), "alternative[1].max_byte_span");
+  EXPECT_STREQ(mismatch.provided.data(), "16");
+  EXPECT_STREQ(mismatch.required.data(), "8 (closest of 2 declared forms)");
+  EXPECT_FALSE(tensor_matches_port_contract(tensor, snapshot, contract));
+}
+
+// REQ: COMPILE-111
+TEST(RuntimeChannelBinding, BoundedExternalLayoutChecksActualStridesAndPreservesContiguousPolicy) {
+  // Key setup: twelve logical bytes occupy sixteen addressed bytes with row stride ten.
+  std::array<std::uint16_t, 10U> data{};
+  const auto view = [&](std::int64_t row_stride, bool implicit = false) {
+    auto context = std::make_shared<DLManagedTensorContext>();
+    context->dl_shape = {2, 3};
+    context->dl_strides = {row_stride, 1};
+    context->tensor.dl_tensor = DLTensor{.data = data.data(),
+                                         .device = {kDLCPU, 0},
+                                         .ndim = 2,
+                                         .dtype = {kDLUInt, 16U, 1U},
+                                         .shape = context->dl_shape.data(),
+                                         .strides = implicit ? nullptr : context->dl_strides.data(),
+                                         .byte_offset = 0U};
+    return Tensor{std::move(context)};
+  };
+  const Tensor tensor = view(5);
+  TensorBoundaryContractRecord requirements;
+  requirements.dtype = DLDataType{kDLUInt, 16U, 1U};
+  requirements.rank = 2U;
+  requirements.max_rank = 2U;
+  requirements.max_byte_span = sizeof(data);
+  requirements.axes = {{.max_extent = 2U, .max_abs_stride_bytes = 10U},
+                       {.max_extent = 3U, .max_abs_stride_bytes = 2U}};
+  requirements.strides = TensorStridePolicy::kBoundedStrided;
+  EXPECT_TRUE(tensor_matches_logical_requirements(tensor, requirements));
+
+  // Key assertion: dense stride six would fit the bound, but actual stride twelve must reject
+  // even though its eighteen-byte span fits the backing and total byte bound.
+  const Tensor excessive_stride = view(6);
+  TensorContractMismatchCapture mismatch;
+  EXPECT_FALSE(tensor_matches_logical_requirements(excessive_stride, requirements, &mismatch));
+  EXPECT_STREQ(mismatch.field.data(), "axes[0].max_abs_stride_bytes");
+  EXPECT_STREQ(mismatch.provided.data(), "12");
+  EXPECT_STREQ(mismatch.required.data(), "10");
+  const Tensor negative_stride = view(-5);
+  EXPECT_FALSE(tensor_matches_logical_requirements(negative_stride, requirements));
+  requirements.strides = TensorStridePolicy::kContiguousOnly;
+  EXPECT_FALSE(tensor_matches_logical_requirements(tensor, requirements));
+  const Tensor contiguous = view(3, true);
+  EXPECT_TRUE(tensor_matches_logical_requirements(contiguous, requirements));
+}
+
+// REQ: COMPILE-111
+TEST(RuntimeChannelBinding, VariableRankExternalLayoutBoundsOnlyPresentAxes) {
+  // Key setup: without an exact rank, a max_rank-two contract carries one bound per possible axis.
+  std::array<std::uint8_t, 8U> data{};
+  const auto view = [&](std::vector<std::int64_t> shape, std::vector<std::int64_t> strides) {
+    auto context = std::make_shared<DLManagedTensorContext>();
+    context->dl_shape = std::move(shape);
+    context->dl_strides = std::move(strides);
+    context->tensor.dl_tensor =
+        DLTensor{.data = data.data(),
+                 .device = {kDLCPU, 0},
+                 .ndim = static_cast<std::int32_t>(context->dl_shape.size()),
+                 .dtype = {kDLUInt, 8U, 1U},
+                 .shape = context->dl_shape.data(),
+                 .strides = context->dl_strides.data(),
+                 .byte_offset = 0U};
+    return Tensor{std::move(context)};
+  };
+  TensorBoundaryContractRecord requirements;
+  requirements.dtype = DLDataType{kDLUInt, 8U, 1U};
+  requirements.max_rank = 2U;
+  requirements.max_byte_span = 5U;
+  requirements.axes = {{.max_extent = 2U, .max_abs_stride_bytes = 3U},
+                       {.max_extent = 2U, .max_abs_stride_bytes = 1U}};
+  requirements.strides = TensorStridePolicy::kBoundedStrided;
+
+  // Key assertion: a rank-one view is checked against its one present axis, as rank two is.
+  EXPECT_TRUE(tensor_matches_logical_requirements(view({2}, {1}), requirements));
+  EXPECT_TRUE(tensor_matches_logical_requirements(view({2, 2}, {3, 1}), requirements));
+
+  // The present axis still enforces its own extent and stride bounds.
+  TensorContractMismatchCapture extent;
+  EXPECT_FALSE(tensor_matches_logical_requirements(view({3}, {1}), requirements, &extent));
+  EXPECT_STREQ(extent.field.data(), "axes[0].max_extent");
+  TensorContractMismatchCapture stride;
+  EXPECT_FALSE(tensor_matches_logical_requirements(view({2}, {4}), requirements, &stride));
+  EXPECT_STREQ(stride.field.data(), "axes[0].max_abs_stride_bytes");
+  TensorContractMismatchCapture above_max_rank;
+  EXPECT_FALSE(tensor_matches_logical_requirements(
+      view({1, 1, 1}, {1, 1, 1}), requirements, &above_max_rank));
+  EXPECT_STREQ(above_max_rank.field.data(), "max_rank");
+
+  // An exact rank still rejects the lower-rank view.
+  requirements.rank = 2U;
+  TensorContractMismatchCapture exact_rank;
+  EXPECT_FALSE(tensor_matches_logical_requirements(view({2}, {1}), requirements, &exact_rank));
+  EXPECT_STREQ(exact_rank.field.data(), "rank");
+}
+
 // The private runtime constructors consume exact frozen plan relations. Reject corrupt records
 // before ChannelRuntime or either transport family can create a service, publisher, or subscriber.
 // REQ: CHAN-087
@@ -515,7 +695,7 @@ TEST(RuntimeChannelBinding, ReadinessBindingOutlivesSessionWithoutDanglingState)
   auto terminal = binding->terminal_status();
   ASSERT_FALSE(terminal);
   EXPECT_EQ(terminal.error().code, ErrorCode::kClosed);
-  auto polled = binding->poll(TimePoint{1, ClockId{1U}});
+  auto polled = binding->poll(TimePoint{1, ClockId{1U}}, nullptr);
   ASSERT_FALSE(polled);
   EXPECT_EQ(polled.error().code, ErrorCode::kClosed);
 }
@@ -540,8 +720,8 @@ TEST(RuntimeChannelBinding, ReadinessBindingRejectsInvalidObservedAtCoordinates)
   ASSERT_TRUE(binding) << runtime_error_message(binding.error());
 
   // Key setup: poll with an absent coordinate and then with the wrong clock identity.
-  const auto absent = (*binding)->poll({});
-  const auto wrong_clock = (*binding)->poll(TimePoint{1, ClockId{2U}});
+  const auto absent = (*binding)->poll({}, nullptr);
+  const auto wrong_clock = (*binding)->poll(TimePoint{1, ClockId{2U}}, nullptr);
 
   // Key assertion: both malformed coordinates fail without changing readiness state.
   ASSERT_FALSE(absent);
@@ -575,7 +755,7 @@ TEST(RuntimeChannelBinding, CancelledReadinessBindingRejectsPoll) {
 
   EXPECT_TRUE((*binding)->closed());
   EXPECT_TRUE((*binding)->terminal_status());
-  auto polled = (*binding)->poll(TimePoint{1, ClockId{1U}});
+  auto polled = (*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr);
   ASSERT_FALSE(polled);
   EXPECT_EQ(polled.error().code, ErrorCode::kClosed);
 }
@@ -608,6 +788,157 @@ TEST(RuntimeChannelBinding, DirectContinuationTargetOwnsServiceIdentity) {
   // The fatal assertion above proves the optional is engaged.
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   EXPECT_EQ(target->service, expected_service);
+}
+
+// An unrelated lifecycle restart has no Channel depth candidate. Its publication must be a
+// no-op even while a live direct-retained Channel owns a sample and remains armed.
+// REQ: LIFECYCLE-012
+// REQ: CHAN-141
+TEST(RuntimeChannelBinding, ArmedEmptyDepthCommitPreservesLiveDelivery) {
+  SessionFixture fixture;
+  fixture.use_one_slot_direct_retained_delivery();
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  const ScopeExit cleanup{[&] {
+    (*session)->cancel();
+    EXPECT_TRUE((*session)->join());
+  }};
+  auto binding =
+      (*session)->create_readiness_binding(VertexId{2U},
+                                           RuntimePortBindingRequest{
+                                               .plan_generation = fixture.plan.plan_generation,
+                                               .run_generation = 1U,
+                                               .kind = RuntimeEventKind::kInputArrival,
+                                               .source = make_source_id(1U),
+                                               .source_clock = ClockId{1U},
+                                               .reference_clock = ClockId{1U},
+                                               .capacity = 1U,
+                                           });
+  ASSERT_TRUE(binding) << runtime_error_message(binding.error());
+  ASSERT_TRUE((*session)->refresh_connections());
+  ASSERT_TRUE((*session)->arm());
+  ASSERT_TRUE((*session)->prepare_activation(VertexId{1U}, 1U, {}));
+  ASSERT_TRUE(fixture.source.output.emit(std::int32_t{42}));
+
+  const auto empty_commit = (*session)->commit_rate_candidate_active_depths();
+  EXPECT_TRUE(empty_commit) << runtime_error_message(empty_commit.error());
+  auto active = RuntimeChannelSessionTestAccess::active_queue_depth(**session, EdgeId{1U});
+  ASSERT_TRUE(active) << runtime_error_message(active.error());
+  EXPECT_EQ(*active, 1U);
+  const auto full = fixture.source.output.emit(std::int32_t{43});
+  ASSERT_FALSE(full);
+  EXPECT_EQ(full.error().code, ErrorCode::kBackpressured);
+
+  auto event = wait_for_event(**session, **binding);
+  ASSERT_TRUE(event) << runtime_error_message(event.error());
+  auto temporal = (*session)->temporal_sample(event->port, event->source_sequence);
+  ASSERT_TRUE(temporal) << runtime_error_message(temporal.error());
+  const std::array selected{*temporal};
+  const std::array selection{RuntimeChannelActivationSelection{
+      .port = PortId{2U},
+      .selection = {InputState::kSelected, SelectionReason::kNone},
+      .samples = selected,
+      .batch = false,
+      .destructive = true,
+  }};
+  ASSERT_TRUE((*session)->prepare_activation(VertexId{2U}, 1U, selection));
+  {
+    auto received = fixture.sink.input.receive();
+    ASSERT_TRUE(received) << runtime_error_message(received.error());
+    EXPECT_EQ(received->data, 42);
+    EXPECT_EQ(received->metadata.sequence, 1U);
+  }
+  ASSERT_TRUE((*binding)->retire(event->source_sequence));
+  ASSERT_TRUE((*session)->retire_activation(VertexId{2U}, 1U, true));
+  ASSERT_TRUE((*session)->retire_samples(PortId{2U}, selected));
+  ASSERT_TRUE(fixture.source.output.emit(std::int32_t{43}));
+  ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
+}
+
+// A valid output-only Channel session has no subscribers to inspect or mutate.
+// REQ: LIFECYCLE-012
+TEST(RuntimeChannelBinding, ArmedEmptyDepthCommitAcceptsZeroSubscribers) {
+  Graph graph{"empty-channel-depth-commit"};
+  graph.op<RateObservedQueueSource>("source");
+  graph.set_default_clock(graph.add_clock<RealtimeClock>("runtime-clock"));
+  const ExecutionPlan accepted_plan = compile(graph);
+  ASSERT_TRUE(accepted_plan.ok()) << accepted_plan.json();
+  const auto plan = ExecutionPlanAccess::retain(accepted_plan);
+  ASSERT_NE(plan, nullptr);
+  ASSERT_EQ(plan->ports.size(), 1U);
+  ASSERT_TRUE(plan->process_local_channel_subscribers.empty());
+  ASSERT_TRUE(plan->cross_process_channel_subscribers.empty());
+  constexpr RunGenerationId kRunGeneration{993U};
+  auto exec = GraphExec::reconstruct(plan, kRunGeneration);
+  ASSERT_TRUE(exec) << runtime_error_message(exec.error());
+  ASSERT_EQ((*exec)->operators().size(), 1U);
+  const auto& instance = (*exec)->operators().front();
+  ASSERT_NE(instance.replay_spec, nullptr);
+  ASSERT_EQ(OperatorSpecCompilerAccess::port_count(*instance.replay_spec), 1U);
+  const auto replay = OperatorSpecCompilerAccess::port(*instance.replay_spec, 0U);
+  const auto& port = plan->ports.front();
+  ASSERT_EQ(port.owner, instance.vertex);
+  ASSERT_EQ(port.direction, replay.direction);
+  ASSERT_EQ(port.local_name, replay.name);
+  const std::array replay_ports{RuntimeChannelPortReplayRecord{
+      .port = port.id,
+      .owner = instance.vertex,
+      .direction = replay.direction,
+      .declaration = const_cast<void*>(replay.declaration),
+      .type_ops = replay.runtime_type_ops,
+  }};
+  auto session =
+      RuntimeChannelSession::create(*plan, replay_ports, {}, {}, nullptr, {}, kRunGeneration);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  const ScopeExit cleanup{[&] {
+    (*session)->cancel();
+    EXPECT_TRUE((*session)->join());
+  }};
+  ASSERT_TRUE((*session)->refresh_connections());
+  ASSERT_TRUE((*session)->arm());
+  const auto empty_commit = (*session)->commit_rate_candidate_active_depths();
+  EXPECT_TRUE(empty_commit) << runtime_error_message(empty_commit.error());
+}
+
+// A real pending update cannot use the armed-empty no-op. Rejection must preserve both the
+// published depth and the candidate, so ordinary unarmed publication can still commit it.
+// REQ: LIFECYCLE-012
+// REQ: CHAN-141
+TEST(RuntimeChannelBinding, ArmedPreparedDepthCommitRejectsAndPreservesCandidate) {
+  for (const auto [direct, candidate_depth] :
+       {std::pair{true, 2U}, std::pair{true, 8U}, std::pair{false, 8U}}) {
+    SCOPED_TRACE(fmt::format("direct={} candidate_depth={}", direct, candidate_depth));
+    SessionFixture fixture;
+    if (direct)
+      fixture.use_direct_retained_delivery();
+    fixture.expect_queue_depth(0U, 8U);
+    auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+    ASSERT_TRUE(session) << runtime_error_message(session.error());
+    const ScopeExit cleanup{[&] {
+      (*session)->cancel();
+      EXPECT_TRUE((*session)->join());
+    }};
+    ASSERT_TRUE((*session)->prepare_rate_candidate_active_depth(EdgeId{1U}, candidate_depth));
+    ASSERT_TRUE((*session)->refresh_connections());
+    ASSERT_TRUE((*session)->arm());
+    const auto rejected = (*session)->commit_rate_candidate_active_depths();
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kLifecycleRunState);
+    EXPECT_EQ(rejected.error().message, "QUEUE_ACTIVE_DEPTH_NOT_ENFORCEABLE");
+    const auto prepare_rejected = (*session)->prepare_rate_candidate_active_depth(EdgeId{1U}, 3U);
+    ASSERT_FALSE(prepare_rejected);
+    EXPECT_EQ(prepare_rejected.error().code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(prepare_rejected.error().message, "QUEUE_ACTIVE_DEPTH_NOT_ENFORCEABLE");
+    auto active = RuntimeChannelSessionTestAccess::active_queue_depth(**session, EdgeId{1U});
+    ASSERT_TRUE(active) << runtime_error_message(active.error());
+    EXPECT_EQ(*active, 8U);
+    (*session)->cancel();
+    ASSERT_TRUE((*session)->join());
+    ASSERT_TRUE((*session)->commit_rate_candidate_active_depths());
+    active = RuntimeChannelSessionTestAccess::active_queue_depth(**session, EdgeId{1U});
+    ASSERT_TRUE(active) << runtime_error_message(active.error());
+    EXPECT_EQ(*active, candidate_depth);
+  }
 }
 
 // A lifecycle-selected nominal rate may lower the active logical queue depth while retaining a
@@ -1161,6 +1492,7 @@ TEST(RuntimeChannelBinding, DirectRetainedScalarBypassesTransportAndPreservesBou
 // timeout is needed to notice the release. Each retirement step may post the wake; the owner's
 // wake state coalesces them.
 // REQ: RUNTIME-025
+// REQ: RUNTIME-105
 TEST(RuntimeChannelBinding, DropOldestRetirementWakesTheProducerOnlyOnceItIsClosing) {
   SessionFixture fixture;
   fixture.use_one_slot_drop_oldest_queue();
@@ -1291,9 +1623,9 @@ TEST(RuntimeChannelBinding, DirectDropOldestScalarReplacesOldestWithoutDoubleCou
   EXPECT_EQ(records[0].source_sequence, 2U);
   EXPECT_EQ(records[1].source_sequence, 3U);
 
-  ASSERT_TRUE((*binding)->poll(TimePoint{100, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{100, ClockId{1U}}, nullptr));
   RuntimeEvent duplicate;
-  auto duplicate_count = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U});
+  auto duplicate_count = (*binding)->drain(std::span<RuntimeEvent>{&duplicate, 1U}, nullptr);
   ASSERT_TRUE(duplicate_count) << runtime_error_message(duplicate_count.error());
   EXPECT_EQ(*duplicate_count, 0U);
 
@@ -1556,9 +1888,9 @@ TEST(RuntimeChannelBinding, DropOldestPromotionKeepsNewerTypedSampleWhenStagedAr
       **session, PortId{2U}, false, false, false, false));
 
   ASSERT_TRUE((*session)->arm());
-  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
   RuntimeEvent event;
-  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 1U);
   const auto merged = RuntimeChannelSessionTestAccess::input_reset_state(**session, PortId{2U});
@@ -1566,7 +1898,7 @@ TEST(RuntimeChannelBinding, DropOldestPromotionKeepsNewerTypedSampleWhenStagedAr
   EXPECT_EQ(merged->occupied_samples, 1U);
   EXPECT_EQ(merged->pending_direct_ingress_samples, 0U);
   RuntimeEvent unexpected_event;
-  auto unexpected = (*binding)->drain(std::span<RuntimeEvent>{&unexpected_event, 1U});
+  auto unexpected = (*binding)->drain(std::span<RuntimeEvent>{&unexpected_event, 1U}, nullptr);
   ASSERT_TRUE(unexpected) << runtime_error_message(unexpected.error());
   EXPECT_EQ(*unexpected, 0U);
   const auto phase = counters->snapshot();
@@ -1650,16 +1982,16 @@ TEST(RuntimeChannelBinding, DropOldestStagedReservationDefersToNewerTypedOvertak
                                                .capacity = 1U,
                                            });
   ASSERT_TRUE(binding) << runtime_error_message(binding.error());
-  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
   RuntimeEvent event;
-  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 1U);
   auto record = (*session)->temporal_sample(event.port, event.source_sequence);
   ASSERT_TRUE(record) << runtime_error_message(record.error());
   EXPECT_EQ(record->source_sequence, 2U);
   RuntimeEvent unexpected_event;
-  auto unexpected = (*binding)->drain(std::span<RuntimeEvent>{&unexpected_event, 1U});
+  auto unexpected = (*binding)->drain(std::span<RuntimeEvent>{&unexpected_event, 1U}, nullptr);
   ASSERT_TRUE(unexpected) << runtime_error_message(unexpected.error());
   EXPECT_EQ(*unexpected, 0U);
   const auto phase = counters->snapshot();
@@ -1752,9 +2084,9 @@ TEST(RuntimeChannelBinding, CommittedRefillTargetWinsNewerTypedOvertake) {
                                                .capacity = 1U,
                                            });
   ASSERT_TRUE(binding) << runtime_error_message(binding.error());
-  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
   RuntimeEvent event;
-  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 1U);
   auto record = (*session)->temporal_sample(event.port, event.source_sequence);
@@ -2104,10 +2436,10 @@ TEST(RuntimeChannelBinding, PollsProcessLocalReadinessOnlyAfterInputRevisionChan
   EXPECT_TRUE((*binding)->poll_target().has_value());
 
   // A complete poll publishes the witness and acknowledges exactly the captured revision.
-  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}));
+  ASSERT_TRUE((*binding)->poll(TimePoint{1, ClockId{1U}}, nullptr));
   EXPECT_FALSE((*binding)->poll_target().has_value());
   RuntimeEvent event;
-  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+  auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 1U);
   auto sample = (*session)->temporal_sample(event.port, event.source_sequence);
@@ -2129,11 +2461,14 @@ TEST(RuntimeChannelBinding, MalformedTransportMetadataFailsBeforeTypedStoreMutat
   const auto before = RuntimeChannelSessionTestAccess::input_reset_state(**session, input);
   ASSERT_TRUE(before) << runtime_error_message(before.error());
 
-  const auto expect_rejected_without_mutation = [&](const SampleMetadata metadata) {
+  // Each cause carries its own message, naming the port and the offending value.
+  const auto expect_rejected_without_mutation = [&](const SampleMetadata metadata,
+                                                    const std::string_view message) {
     auto rejected =
         RuntimeChannelSessionTestAccess::inject_received_metadata(**session, input, metadata);
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error().code, ErrorCode::kProtocolError);
+    EXPECT_EQ(rejected.error().message, message);
     const auto after = RuntimeChannelSessionTestAccess::input_reset_state(**session, input);
     ASSERT_TRUE(after) << runtime_error_message(after.error());
     EXPECT_EQ(after->active_generation, before->active_generation);
@@ -2151,34 +2486,86 @@ TEST(RuntimeChannelBinding, MalformedTransportMetadataFailsBeforeTypedStoreMutat
   };
   auto malformed = canonical;
   malformed.sequence = 0U;
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(malformed,
+                                   "Channel sample on port 2 carried producer sequence 0");
   malformed = canonical;
   malformed.version.major = 2U;
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(
+      malformed, "Channel sample on port 2 carried metadata version 2.0; expected 1.0");
   malformed = canonical;
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   malformed.flags = static_cast<SampleFlags>(4U);
   // The analyzer reports the intentionally malformed enum when the lambda reads the copy.
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(malformed,
+                                   "Channel sample on port 2 carried undefined flags 0x4");
   malformed = canonical;
   malformed.byte_size = sizeof(std::int16_t);
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(
+      malformed, "Channel sample on port 2 declared 2 payload bytes; its frozen payload admits 4");
   malformed = canonical;
   malformed.payload_kind = PayloadKind::kSerializedBytes;
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(malformed,
+                                   "Channel sample on port 2 carried payload kind 1; expected 0");
   malformed = canonical;
   malformed.publish_timestamp_ns = 1;
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(malformed,
+                                   "External Channel sample on port 2 carried publication clock "
+                                   "0 at 1; imports carry none");
   malformed = canonical;
   malformed.publish_clock_id = ClockId{1U};
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(malformed,
+                                   "External Channel sample on port 2 carried publication clock "
+                                   "1 at 0; imports carry none");
   malformed = canonical;
   malformed.capture_timestamp_ns = 1;
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(malformed,
+                                   "External Channel sample on port 2 carried capture clock 0 at "
+                                   "1 for an uncaptured endpoint");
   malformed = canonical;
   malformed.source_clock_id = ClockId{1U};
-  expect_rejected_without_mutation(malformed);
+  expect_rejected_without_mutation(malformed,
+                                   "External Channel sample on port 2 carried capture clock 1 at "
+                                   "0 for an uncaptured endpoint");
+}
+
+// A transported subscriber retains each sample in a typed slot or in staging, by live occupancy,
+// so the producer sequence must advance past what either population accepted.
+// REQ: RUNTIME-017
+TEST(RuntimeChannelBinding, IngressSequenceAdvancesPastBothRetainedPopulations) {
+  SessionFixture fixture;
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  const PortId input{2U};
+  const SampleMetadata canonical{
+      .sequence = 5U,
+      .byte_size = sizeof(std::int32_t),
+      .payload_kind = PayloadKind::kInlineTyped,
+  };
+  for (const bool staged_ahead : {true, false}) {
+    SCOPED_TRACE(staged_ahead ? "staging ahead" : "typed slots ahead");
+    // Key setup: one population accepted sequence 10 and the other none.
+    ASSERT_TRUE(RuntimeChannelSessionTestAccess::set_ingress_sequence_trackers(
+        **session, input, staged_ahead ? 0U : 10U, staged_ahead ? 10U : 0U));
+    const auto before = RuntimeChannelSessionTestAccess::input_reset_state(**session, input);
+    ASSERT_TRUE(before) << runtime_error_message(before.error());
+
+    // Key assertion: a typed sample behind the other population's sequence is rejected unchanged.
+    auto rejected =
+        RuntimeChannelSessionTestAccess::inject_received_metadata(**session, input, canonical);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kProtocolError);
+    EXPECT_EQ(rejected.error().message,
+              "Channel sample on port 2 carried non-monotonic producer sequence 5 after 10");
+    const auto after = RuntimeChannelSessionTestAccess::input_reset_state(**session, input);
+    ASSERT_TRUE(after) << runtime_error_message(after.error());
+    EXPECT_EQ(after->next_arrival_sequence, before->next_arrival_sequence);
+    EXPECT_EQ(after->occupied_samples, before->occupied_samples);
+  }
+  auto advanced = canonical;
+  advanced.sequence = 11U;
+  EXPECT_TRUE(
+      RuntimeChannelSessionTestAccess::inject_received_metadata(**session, input, advanced));
 }
 
 // The sibling case above covers an incoherent coordinate arriving at a session with no publish
@@ -2220,11 +2607,13 @@ TEST(RuntimeChannelBinding, ForeignProcessLocalPublishClockFailsBeforeTypedStore
   const auto before = RuntimeChannelSessionTestAccess::input_reset_state(**session, input);
   ASSERT_TRUE(before) << runtime_error_message(before.error());
 
-  const auto expect_rejected_without_mutation = [&](const SampleMetadata metadata) {
+  const auto expect_rejected_without_mutation = [&](const SampleMetadata metadata,
+                                                    const std::string& message) {
     auto rejected =
         RuntimeChannelSessionTestAccess::inject_received_metadata(**session, input, metadata);
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error().code, ErrorCode::kProtocolError);
+    EXPECT_EQ(rejected.error().message, message);
     const auto after = RuntimeChannelSessionTestAccess::input_reset_state(**session, input);
     ASSERT_TRUE(after) << runtime_error_message(after.error());
     EXPECT_EQ(after->next_arrival_sequence, before->next_arrival_sequence);
@@ -2241,9 +2630,62 @@ TEST(RuntimeChannelBinding, ForeignProcessLocalPublishClockFailsBeforeTypedStore
   auto foreign = canonical;
   foreign.publish_timestamp_ns = 7;
   foreign.publish_clock_id = ClockId{bound.value + 1U};
-  expect_rejected_without_mutation(foreign);
+  expect_rejected_without_mutation(
+      foreign,
+      fmt::format("Channel sample on port 2 carried publication clock {} at 7; this input admits "
+                  "clock {}",
+                  bound.value + 1U,
+                  bound.value));
   // The stamp is mandatory once a publish clock is bound, so absence is a dropped stamp.
-  expect_rejected_without_mutation(canonical);
+  expect_rejected_without_mutation(
+      canonical,
+      fmt::format("Channel sample on port 2 carried publication clock 0 at 0; this input admits "
+                  "clock {}",
+                  bound.value));
+}
+
+// A process-local capture time must be on the input's capture clock, which the compiler binds to
+// the input's reference clock. A timestamp without a clock, or on another clock, has no reference
+// coordinate. Each is rejected before the typed store with a message naming the clocks.
+// REQ: RUNTIME-017
+TEST(RuntimeChannelBinding, ForeignProcessLocalCaptureClockFailsBeforeTypedStoreMutation) {
+  SessionFixture fixture;
+  fixture.require_direct_capture_conversion();
+  auto session = RuntimeChannelSession::create(fixture.plan, fixture.replay);
+  ASSERT_TRUE(session) << runtime_error_message(session.error());
+  const PortId input{2U};
+  const auto before = RuntimeChannelSessionTestAccess::input_reset_state(**session, input);
+  ASSERT_TRUE(before) << runtime_error_message(before.error());
+
+  const auto expect_rejected_without_mutation = [&](const SampleMetadata metadata,
+                                                    const std::string_view message) {
+    auto rejected =
+        RuntimeChannelSessionTestAccess::inject_received_metadata(**session, input, metadata);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::kProtocolError);
+    EXPECT_EQ(rejected.error().message, message);
+    const auto after = RuntimeChannelSessionTestAccess::input_reset_state(**session, input);
+    ASSERT_TRUE(after) << runtime_error_message(after.error());
+    EXPECT_EQ(after->next_arrival_sequence, before->next_arrival_sequence);
+    EXPECT_EQ(after->next_global_arrival_order, before->next_global_arrival_order);
+    EXPECT_EQ(after->occupied_samples, before->occupied_samples);
+  };
+
+  const SampleMetadata canonical{
+      .sequence = 1U,
+      .capture_timestamp_ns = 10,
+      .source_clock_id = ClockId{1U},
+      .byte_size = sizeof(std::int32_t),
+      .payload_kind = PayloadKind::kInlineTyped,
+  };
+  auto foreign = canonical;
+  foreign.source_clock_id = ClockId{3U};
+  expect_rejected_without_mutation(
+      foreign, "Channel sample on port 2 carried capture clock 3; the input's capture clock is 1");
+  auto clockless = canonical;
+  clockless.source_clock_id = ClockId{};
+  expect_rejected_without_mutation(
+      clockless, "Channel sample on port 2 carried capture timestamp 10 without a clock");
 }
 
 // This session-level test selects cross-process transport within one OS process and checks
@@ -2475,10 +2917,10 @@ TEST(RuntimeChannelBinding, PublicationOrderedCaptureAbsentArrivalTakesItsPublic
     ASSERT_TRUE(fixture.source.output.emit(std::int32_t{5}));
     ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
 
-    ASSERT_TRUE(
-        (*binding)->poll(TimePoint{.timestamp_ns = vector.poll_instant, .clock_id = bound}));
+    ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = vector.poll_instant, .clock_id = bound},
+                                 nullptr));
     RuntimeEvent event;
-    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U});
+    auto drained = (*binding)->drain(std::span<RuntimeEvent>{&event, 1U}, nullptr);
     ASSERT_TRUE(drained) << runtime_error_message(drained.error());
     ASSERT_EQ(*drained, 1U);
     // Key assertion: an ordered input publishes the publication coordinate, not the poll time,
@@ -2550,9 +2992,10 @@ TEST(RuntimeChannelBinding, PublicationOrderedArrivalsStayOnTheirSideOfATrigger)
   ASSERT_TRUE((*session)->retire_activation(VertexId{1U}, 1U, true));
 
   // The owner read its clock before either publication, then polled after both.
-  ASSERT_TRUE((*binding)->poll(TimePoint{.timestamp_ns = kPollSnapshot, .clock_id = bound}));
+  ASSERT_TRUE(
+      (*binding)->poll(TimePoint{.timestamp_ns = kPollSnapshot, .clock_id = bound}, nullptr));
   std::array<RuntimeEvent, 2> events{};
-  auto drained = (*binding)->drain(std::span<RuntimeEvent>{events});
+  auto drained = (*binding)->drain(std::span<RuntimeEvent>{events}, nullptr);
   ASSERT_TRUE(drained) << runtime_error_message(drained.error());
   ASSERT_EQ(*drained, 2U);
   // Key assertion: the witnesses keep their publication coordinates, one on each side of the

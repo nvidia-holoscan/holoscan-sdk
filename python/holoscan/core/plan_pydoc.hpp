@@ -25,12 +25,18 @@ inline constexpr const char* kDiagnosticMismatch =
 inline constexpr const char* kDiagnosticDetail =
     "Read-only supplemental failure evidence retained by a diagnostic.";
 inline constexpr const char* kCompileOptions =
-    "Caller-owned inputs that control one Graph compilation.";
+    "Caller-owned compilation inputs. require_explicit_clock disables Standard-root "
+    "real-time clock synthesis, for example when validating controlled-clock tests.";
 inline constexpr const char* kDeviceId = "An explicit deployment-device ordinal.";
 inline constexpr const char* kCPUAffinity =
     "A normalized CPU-core selection whose cores property is an immutable tuple snapshot.";
 inline constexpr const char* kSupportThreadRole =
-    "A Runtime-owned support-thread role that can receive CPU affinity.";
+    "A Runtime-owned support-thread role that can receive CPU affinity. CHANNEL_PUMP applies "
+    "the complete CPU set to each Channel ingress or eligible Tensor publisher-maintenance "
+    "thread, including export-only sessions. Without an explicit CHANNEL_PUMP binding, "
+    "maintenance restores the CPU set saved before controller placement; ingress keeps its "
+    "inherited placement. If neither worker is needed, no affinity operation is performed. "
+    "Placement failure fails session startup.";
 inline constexpr const char* kDeadlineScheduling =
     "Linux deadline-scheduling runtime, deadline, and period values in nanoseconds.";
 inline constexpr const char* kThreadScheduling =
@@ -68,5 +74,9 @@ inline constexpr const char* kTensorMemoryKindDerivation =
     "Immutable compiler evidence for one Parameter-derived Tensor output memory kind.";
 inline constexpr const char* kFindTensorMemoryKindDerivation =
     "Find derived Tensor memory-kind evidence by authored operator and output names.";
+inline constexpr const char* kTensorDtypeDerivation =
+    "Immutable compiler evidence for one Parameter-derived Tensor output element type.";
+inline constexpr const char* kFindTensorDtypeDerivation =
+    "Find derived Tensor element-type evidence by authored operator and output names.";
 
 }  // namespace holoscan::doc::plan

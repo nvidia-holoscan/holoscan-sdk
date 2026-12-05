@@ -67,38 +67,37 @@ class HOLOSCAN_LOGGER_EXPORT Logger {
   Logger() = default;
 
   /// Construct a logger instance with the custom logger.
-  HOLOSCAN_LOGGER_EXPORT explicit Logger(std::shared_ptr<ILogger> logger);
+  explicit Logger(std::shared_ptr<ILogger> logger);
   /// Construct a logger instance with the custom log function.
-  HOLOSCAN_LOGGER_EXPORT explicit Logger(LogFunction func);
+  explicit Logger(LogFunction func);
   /// Construct a logger instance with the custom logger or log function.
-  HOLOSCAN_LOGGER_EXPORT Logger(std::shared_ptr<ILogger> logger, LogFunction func);
+  Logger(std::shared_ptr<ILogger> logger, LogFunction func);
 
   /// Log a message using either the custom log function (preferred) or the custom logger.
-  HOLOSCAN_LOGGER_EXPORT void log(const char* file, int line, const char* name, int level,
-                                  const char* message);
+  void log(const char* file, int line, const char* name, int level, const char* message);
 
   /// Set / get a custom logger.
-  HOLOSCAN_LOGGER_EXPORT void logger(std::shared_ptr<ILogger> custom_logger);
-  [[nodiscard]] HOLOSCAN_LOGGER_EXPORT std::shared_ptr<ILogger> logger() const;
+  void logger(std::shared_ptr<ILogger> custom_logger);
+  [[nodiscard]] std::shared_ptr<ILogger> logger() const;
 
   /// Set a custom log function and an opaque argument passed back to it.
-  HOLOSCAN_LOGGER_EXPORT void func(LogFunction log_func, void* func_arg = nullptr);
+  void func(LogFunction log_func, void* func_arg = nullptr);
   /// Get the current custom log function.
-  [[nodiscard]] HOLOSCAN_LOGGER_EXPORT LogFunction func() const;
+  [[nodiscard]] LogFunction func() const;
   /// Get the current custom log function argument.
-  [[nodiscard]] HOLOSCAN_LOGGER_EXPORT void* arg() const;
+  [[nodiscard]] void* arg() const;
 
   /// Set / get the log message pattern.
-  HOLOSCAN_LOGGER_EXPORT void pattern(const char* pattern);
-  [[nodiscard]] HOLOSCAN_LOGGER_EXPORT const char* pattern() const;
+  void pattern(const char* pattern);
+  [[nodiscard]] const char* pattern() const;
 
   /// Set / get the log level.
-  HOLOSCAN_LOGGER_EXPORT void level(int level);
-  [[nodiscard]] HOLOSCAN_LOGGER_EXPORT int level() const;
+  void level(int level);
+  [[nodiscard]] int level() const;
 
   /// Redirect log output for a given level, and query the current redirection.
-  HOLOSCAN_LOGGER_EXPORT void redirect(int level, void* output);
-  [[nodiscard]] HOLOSCAN_LOGGER_EXPORT void* redirect(int level) const;
+  void redirect(int level, void* output);
+  [[nodiscard]] void* redirect(int level) const;
 
  protected:
   std::shared_ptr<ILogger> logger_;  ///< shared pointer to the logger
@@ -117,12 +116,11 @@ class HOLOSCAN_LOGGER_EXPORT SpdlogLogger : public Logger {
  public:
   /// Create a logger with the given name and optional custom logger/log function. If neither is
   /// provided, a default spdlog logger is created.
-  HOLOSCAN_LOGGER_EXPORT explicit SpdlogLogger(const char* name,
-                                               std::shared_ptr<ILogger> logger = nullptr,
-                                               LogFunction func = nullptr);
+  explicit SpdlogLogger(const char* name, std::shared_ptr<ILogger> logger = nullptr,
+                        LogFunction func = nullptr);
 
   /// Return a reference to the log pattern string.
-  [[nodiscard]] HOLOSCAN_LOGGER_EXPORT std::string& pattern_string();
+  [[nodiscard]] std::string& pattern_string();
 
  protected:
   std::string name_;  ///< logger name

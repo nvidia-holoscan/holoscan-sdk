@@ -132,7 +132,10 @@ TEST_F(HolovizRenderBackendTest, UndeclaredLayerIndexIsRejected) {
 TEST_F(HolovizRenderBackendTest, AllFourLayerKindsAllocateAndBuild) {
   LayerStack bundle;
   bundle.add_image_layer("video", ImageLayerDesc{ImageFormat::kR8G8B8A8Unorm, 64, 48});
-  bundle.add_lut_layer("mask", LUTLayerDesc{.lut_size = 16, .max_width = 64, .max_height = 48});
+  bundle.add_lut_layer(
+      "mask",
+      LUTLayerDesc{
+          .max_width = 64, .max_height = 48, .color_lut = std::vector<std::array<float, 4>>(16)});
   bundle.add_geometry_layer("overlay", GeometryLayerDesc{{GeometryTopology::kRectangleList}, 16});
   bundle.add_text_layer("labels", TextLayerDesc{256});
 

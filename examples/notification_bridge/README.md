@@ -128,13 +128,14 @@ detached or unjoined thread can still poll it creates a stale-fd race.
 
 ## Current boundary and follow-ups
 
-This example uses the shipped generic foreign-thread capability:
-`NotificationSender`. It does **not** claim that Core already has public typed
-fd/eventfd, RDMA completion-queue, CUDA-event, or arbitrary-predicate provider
-adapters. Those provider surfaces, including typed support-thread placement,
-are experimental follow-ups in HSDK5-026 and HSDK5-027. Until then, applications
-own these bounded bridge threads and convert their readiness into
-`NotificationSender::post()` explicitly.
+This example retains the manual Core `NotificationSender` and its counted-event semantics.
+For an actual foreign SDK callback, Essential `CallbackNotificationBinding` manages generation
+fencing and typed native disconnect/drain. If the only job is observing a borrowed readable FD,
+use Essential `FDReadinessBinding` with `OnReadable`: native observation runs on the consuming
+Runtime partition, and compute consumes the payload. The
+[external readiness examples](../external_readiness/README.md) demonstrate that path under default
+sleeping, explicit sleeping and busy placement. Do not replace this example's counted semaphore
+reads with a Boolean status and expect the same event accounting.
 
 The retry loop in this example is specific to counted notifications. Do not
 copy it mechanically to another readiness family:

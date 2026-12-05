@@ -8,7 +8,11 @@
 #include <holomq/detail/transport/iox2/runtime.hpp>
 #include <holomq/detail/wait_strategy_utils.hpp>
 #include <holomq/logger.hpp>
+#if defined(_WIN32)
+#include "transport/iox2/reusable_wake.hpp"
+#else
 #include "scoped_file_descriptor.hpp"
+#endif
 
 #include <iox2/signal_handling_mode.hpp>
 
@@ -21,8 +25,10 @@
 #include <thread>
 #include <utility>
 
+#if !defined(_WIN32)
 #include <sys/eventfd.h>
 #include <unistd.h>
+#endif
 
 namespace holomq::detail::transport {
 
@@ -131,6 +137,15 @@ auto Iox2WaitSetBackend::attach_wake() -> holomq::expected<void, holomq::Error> 
     return holomq::make_unexpected(
         holomq::Error{holomq::ErrorCode::kInvalidArgument, "wait set already has a wake"});
   }
+#if defined(_WIN32)
+  auto owner_or = Iox2ReusableWake::create(*node_, wait_set_id_);
+  if (!owner_or.has_value()) {
+    return holomq::forward_error(std::move(owner_or));
+  }
+  auto owner = std::move(owner_or).value();
+  auto wake_owner = owner;
+  const int descriptor = owner->descriptor();
+#else
   // EFD_SEMAPHORE is not set, so posts coalesce into one readable count until drained.
   auto owner = std::make_shared<ScopedFileDescriptor>(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   if (!*owner) {
@@ -139,6 +154,7 @@ auto Iox2WaitSetBackend::attach_wake() -> holomq::expected<void, holomq::Error> 
         holomq::Error{holomq::ErrorCode::kFailure, "failed to create wait set wake object"});
   }
   const int descriptor = owner->get();
+#endif
   auto descriptor_or = ::iox2::FileDescriptor::create_non_owning(descriptor);
   if (!descriptor_or.has_value()) {
     HOLOMQ_LOG_ERROR("WaitSet attach_wake failed: invalid wake descriptor");
@@ -151,6 +167,9 @@ auto Iox2WaitSetBackend::attach_wake() -> holomq::expected<void, holomq::Error> 
   entry.wake = true;
   entry.kernel_attached = true;
   entry.has_samples = []() { return holomq::expected<bool, holomq::ErrorCode>{false}; };
+#if defined(_WIN32)
+  entry.drain_wake_events = [owner]() { return owner->drain(); };
+#else
   // Drain every post so the level-triggered attachment stops reporting until the next one.
   entry.drain_wake_events = [descriptor]() -> holomq::expected<bool, holomq::ErrorCode> {
     std::uint64_t posts = 0U;
@@ -170,6 +189,7 @@ auto Iox2WaitSetBackend::attach_wake() -> holomq::expected<void, holomq::Error> 
       }
     }
   };
+#endif
   entry.set_attached_to_wait_set = [](const bool) {};
   entry.descriptor = std::make_unique<::iox2::FileDescriptor>(std::move(descriptor_or).value());
 
@@ -180,11 +200,14 @@ auto Iox2WaitSetBackend::attach_wake() -> holomq::expected<void, holomq::Error> 
     return holomq::make_unexpected(std::move(error));
   }
   entry.guard.emplace(std::move(guard_or).value());
-  // Retained so the eventfd outlives both the guard and the descriptor view above.
+  // Retained so the wake source outlives both the guard and the descriptor view above.
   entry.attachment_owner = std::move(owner);
 
   attachments_.push_back(std::move(entry));
   wake_descriptor_ = descriptor;
+#if defined(_WIN32)
+  wake_owner_ = std::move(wake_owner);
+#endif
   return {};
 }
 
@@ -192,6 +215,9 @@ auto Iox2WaitSetBackend::signal_wake() const noexcept -> holomq::expected<void, 
   if (wake_descriptor_ < 0) {
     return holomq::make_unexpected(holomq::ErrorCode::kInvalidArgument);
   }
+#if defined(_WIN32)
+  return wake_owner_->post();
+#else
   constexpr std::uint64_t kPost = 1U;
   while (::write(wake_descriptor_, &kPost, sizeof(kPost)) < 0) {
     if (errno == EINTR) {
@@ -204,6 +230,7 @@ auto Iox2WaitSetBackend::signal_wake() const noexcept -> holomq::expected<void, 
     return holomq::make_unexpected(holomq::ErrorCode::kFailure);
   }
   return {};
+#endif
 }
 
 void Iox2WaitSetBackend::detach(const WaitSetHandle handle) noexcept {

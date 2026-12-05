@@ -5,6 +5,10 @@ within tight time budgets. It is built for pipelines that combine multiple
 sensors running at different rates and that must hold strict latency bounds
 from sensor input to actuator or display output.
 
+The SDK is one part of the NVIDIA Holoscan platform, alongside GPU compute
+platforms, sensor connectivity, HoloHub, and developer tools. For the platform
+as a whole and where to start, see [holoscan.org](https://holoscan.org).
+
 This page is orientation: what the SDK is, how it is layered, and what ships
 today. For *why* the framework looks the way it does — and what changed for
 developers coming from earlier Holoscan releases — see
@@ -15,11 +19,26 @@ developers coming from earlier Holoscan releases — see
 
   - The class of applications Holoscan SDK 5 targets
   - The layered picture: a zero-copy transport underneath, an opinionated
-    sensor-processing runtime on top, and domain operator modules to come
+    sensor-processing runtime on top, and selectable domain operator modules
   - The **compose → compile → run** shape of every Holoscan application
-  - What the SDK provides today: a C++ API, examples, and benchmarks
+  - What the SDK provides today: C++ and Python APIs, modules, examples, and benchmarks
   - Where each topic is covered in the rest of this guide
 </Note>
+
+## Choose your next step
+
+| Your goal | Read next |
+| --- | --- |
+| Evaluate platform fit and packaging | [SDK installation](/holoscan/sdk-user-guide/setup/sdk-installation) and its supported-platform matrix |
+| Assess API stability and upgrade compatibility | [API stability](/holoscan/sdk-user-guide/introduction/api-stability) for each capability's scope |
+| Assess performance evidence | [Performance model](/holoscan/sdk-user-guide/performance/performance-model), [channel benchmarks](/holoscan/sdk-user-guide/performance/channel-benchmarks), and [runtime benchmarks](/holoscan/sdk-user-guide/performance/core-runtime-benchmarks), including their provenance and caveats |
+| Run a first application or learn the model | [Getting Started](/holoscan/sdk-user-guide/getting-started) for the minimal runnable graph and chapter sequence |
+| Develop in Python | [Python guide](/holoscan/sdk-user-guide/python) and [Python installation](/holoscan/sdk-user-guide/python/installation) |
+| Upgrade from 5.0 | [Moving from 5.0 to 5.1](/holoscan/sdk-user-guide/introduction/migrating-from-50) for compatibility changes |
+| Migrate from 4.x | [Shared migration map](/holoscan/sdk-user-guide/introduction/migrating-from-4x) or [Python migration](/holoscan/sdk-user-guide/introduction/migrating-python-from-4x) |
+| Diagnose a rejected plan or failed run | [Understanding failures](/holoscan/sdk-user-guide/debugging-and-testing/understanding-failures) |
+| Ask a question, report a problem, or contribute | [Support and Contributing](/holoscan/sdk-user-guide/resources/support-and-contributing) for the forum, GitHub Issues, and contribution process |
+| Look up an API signature | [C++ reference](/holoscan/sdk-user-guide/api-reference/holoscan) or [Python reference](/holoscan/sdk-user-guide/python/api-reference/holoscan) |
 
 ## Built for multi-rate sensor pipelines
 
@@ -40,7 +59,10 @@ and [Time and clocks](/holoscan/sdk-user-guide/getting-started/time-and-clocks).
 
 ## The layered picture
 
-The SDK is organized as layers you can adopt independently. From the bottom up:
+The SDK is organized as layers you can adopt independently. Projects outside
+the SDK, such as HoloHub applications and community modules, build on these
+layers; [holoscan.org](https://holoscan.org) shows how they fit together.
+From the bottom up:
 
 ### A fast interprocess transport underneath
 
@@ -68,6 +90,10 @@ work — intentionally oblivious to temporal concerns.
 
 Every application then follows the same three-phase shape,
 **compose → compile → run**:
+
+The following C++ sketch illustrates that shape. It omits the definitions
+of `CameraSource` and `WindowFusion` and their setup. For a complete runnable
+program, use the [minimal graph checkpoint](/holoscan/sdk-user-guide/getting-started#start-with-the-minimal-application).
 
 ```cpp
 class MyPipeline final : public holoscan::Graph {
@@ -110,8 +136,8 @@ for the failure discipline.
 selectable libraries of operators that extend the core runtime with a domain
 capability. Holoscan SDK 5.x ships three core modules:
 [Inference](/holoscan/sdk-user-guide/modules/inference) (`InferenceOp`, backed
-by TensorRT), [Vision](/holoscan/sdk-user-guide/modules/vision) (nine
-CV-CUDA and NPP image and detection operators), and
+by TensorRT), [Vision](/holoscan/sdk-user-guide/modules/vision) (eleven
+image and detection operators backed by CV-CUDA, NPP, and dedicated CUDA kernels), and
 [Visualization](/holoscan/sdk-user-guide/modules/visualization) (`HolovizOp`,
 backed by the HoloViz renderer). Further domains — multimedia, networking,
 robotics, sensor bridge — are planned as additional modules in upcoming
@@ -122,14 +148,17 @@ and community modules and reference applications live on
 
 ## What the SDK provides today
 
-- **A C++ API.** One umbrella header, `#include <holoscan/holoscan.hpp>`,
+- **C++ and Python APIs.** One C++ umbrella header, `#include <holoscan/holoscan.hpp>`,
   covers graph composition, operators and temporal contracts, typed
   parameters, tensors and payload schemas, channels, time and clocks, and
-  logging. C++ is the API surface of this release; see
+  logging. The [Python API](/holoscan/sdk-user-guide/python) supports graph
+  composition and Python-defined operators, with language-specific callback
+  and error conventions. See
   [API stability](/holoscan/sdk-user-guide/introduction/api-stability) for what
   may still evolve. The generated
-  [C++ API reference](/holoscan/sdk-user-guide/api-reference/holoscan)
-  documents the core public API.
+  [C++ API reference](/holoscan/sdk-user-guide/api-reference/holoscan) and
+  [Python API reference](/holoscan/sdk-user-guide/python/api-reference/holoscan)
+  document the public language surfaces.
 - **Core modules.** [Inference](/holoscan/sdk-user-guide/modules/inference)
   runs one or more TensorRT models behind a single operator;
   [Vision](/holoscan/sdk-user-guide/modules/vision) provides GPU-resident
@@ -156,9 +185,11 @@ and community modules and reference applications live on
 
 ## Where to go next
 
+- **See the wider Holoscan platform** —
+  [holoscan.org](https://holoscan.org).
 - **Why the framework looks like this** —
   [Highlights](/holoscan/sdk-user-guide/introduction/highlights), then
-  [Relevant technologies](/holoscan/sdk-user-guide/introduction/relevant-technologies)
+  [Architecture and technologies](/holoscan/sdk-user-guide/introduction/relevant-technologies)
   for the surrounding stack.
 - **Install the SDK** —
   [SDK installation](/holoscan/sdk-user-guide/setup/sdk-installation).
@@ -166,7 +197,7 @@ and community modules and reference applications live on
   [Yocto on Jetson](/holoscan/sdk-user-guide/yocto).
 - **Learn the model** —
   [Core concepts](/holoscan/sdk-user-guide/getting-started/core-concepts),
-  then build up to
+  then work through
   [your first pipeline](/holoscan/sdk-user-guide/getting-started/first-pipeline).
 - **Coming from Holoscan SDK 4.x** —
   [Migrating from 4.x](/holoscan/sdk-user-guide/introduction/migrating-from-4x).
@@ -183,7 +214,9 @@ and community modules and reference applications live on
   modules — Inference, Vision, and Visualization in 5.x.
 - Every application follows **compose → compile → run**; timing is declared per
   operator in a temporal contract and validated before the pipeline starts.
-- Today the SDK ships a C++ API, three core modules, a graded
+- The SDK is one part of the Holoscan platform; start at
+  [holoscan.org](https://holoscan.org) for the platform as a whole.
+- Today the SDK ships C++ and Python APIs, three core modules, a graded
   example set, and channel and runtime benchmarks.
 - Next:
   [Highlights](/holoscan/sdk-user-guide/introduction/highlights).

@@ -229,7 +229,7 @@ Use this table before enabling the constraint.
 | Tensor shape | Dtype and rank are exact; the maximum shape is complete and becomes the exact replay shape. Non-scalar dimensions have positive extents. A scalar region ingress is not supported. |
 | Tensor layout | Captured edges are contiguous. Bounded-strided capture buffers are not supported. Internal edges use CUDA-device memory; boundary edges may use CUDA-device or pinned-host memory. Pageable-host and managed memory are rejected where they cannot preserve the fixed capture contract. |
 | Tensor storage | Captured outputs use `TensorOutputStorage::kRuntimePool`, `allocate_tensor()`, and the CUDA write path. Each edge has one fixed slot, queue depth one, one emit per compute, and no extra retained/history sample. Pass-through Tensor storage is not supported. |
-| Scheduling | An input-driven member uses default/`OnAnyInput` behavior or `OnEach` for its exact topology input. An inputless source has exactly one explicit `OnClock`, `OnReadable`, `OnNotified`, `OnDoorbell`, or `OnSpin` trigger. |
+| Scheduling | An input-driven member uses the single-input `OnEach` default, explicit `OnEach` for its exact topology input, or explicit `OnAnyInput`. An inputless source has exactly one explicit `OnClock`, `OnReadable`, `OnNotified`, `OnDoorbell`, `OnSpin`, or `OnCondition` trigger. |
 | Completion | `complete_after(ComputeCalls{.limit = N})` is supported only on a zero-input, output-producing region source. Capture does not consume one of those compute calls. |
 
 The compiler rejects explicit selectors, member `max_start_delay()` budgets,
@@ -395,6 +395,194 @@ source demonstrates the required retry behavior. See
 for the source link and build instructions. Profile both modes on the target
 GPU and use [Nsight Systems](/holoscan/sdk-user-guide/performance/nsight-profiling)
 to confirm that the fused launch improves the workload that matters.
+
+## CUDA readiness and GPU-resident execution
+
+Native C++ CUDA operators can declare an `OnCondition` check using the same
+operators in ordinary applications and CUDA Graph regions. Compile the kernel
+and its binding in a CUDA translation unit. The following sketch omits the
+application-specific device readiness helper:
+
+```cpp
+__global__ void frame_ready(holoscan::CUDAConditionResult* result) {
+  result->ready = peek_completed_frame() ? 1U : 0U;
+  result->error = 0U;
+}
+
+holoscan::Contract CameraSource::contract() const {
+  auto binding = holoscan::bind_condition(&frame_ready);
+  auto ready = holoscan::condition("frame-ready", binding, holoscan::ConditionOptions{});
+  return holoscan::Contract{}.trigger(holoscan::OnCondition{
+      ready, holoscan::ConditionFiring::kLevelTriggered});
+}
+```
+
+| CUDA condition rule | Behavior |
+|---|---|
+| CUDA-bound source | A source operator whose `OnCondition` uses a condition created from a CUDA kernel binding, such as `bind_condition(&frame_ready)` above. |
+| Kernel signature | `void(CUDAConditionResult*)`; one block, one thread. Runtime initializes the result before each check. |
+| Readiness | `ready = 0` skips work; `ready = 1` accepts one activation. Only level-triggered firing is supported. |
+| Errors | A nonzero application error fails the run with `kFailure`, the condition name and the numeric device error. CUDA API failures also fail the run. A ready value outside 0/1 fails with `kProtocolError`. GPU-resident condition, CUDA execution and terminal-wait failures emit `CUDA_GRAPH_GPU_RESIDENT_EXECUTION_FAILED` with the retained error details. |
+| Worker wait failures | `RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED` identifies a failed wait on a parked GPU-resident execution lane. The run fails and retains the available cause. |
+| Sampling | Busy host placement accepts and retains a valid `poll_period`, and ignores it while polling. Sleeping host placement requires a positive period. Ordinary CUDA sampling starts its interval when Runtime observes the completed check. Pending completion is rechecked after `min(poll_period, 1 ms)`. |
+| GPU-resident selection | For an otherwise structurally eligible GPU-resident partition, a CUDA-bound source with `poll_period` selects CPU-driven CUDA Graph replay. Other structural blockers retain their own selection reason without a polling-period warning. Compilation and session startup emit `CUDA_GRAPH_GPU_RESIDENT_FALLBACK`, naming the partition, condition and option. CPU placement and polling behavior remain unchanged. |
+| CPU-only options | Leave `invocation_budget` at zero and `max_consecutive_overruns` at its existing default of three. Other values are rejected for CUDA bindings. |
+| Application ownership | The kernel performs a non-blocking observation and preserves frame/CQ ownership. The application supplies device data access, instance isolation and native-resource lifetime. Captured application CUDA work claims and releases payloads. |
+| Run reconstruction | The Operator factory resolves the typed kernel for each run. Artifacts retain the condition kind and options; live addresses and allocations remain run-local. |
+
+Ordinary execution submits the check, result transfer and completion event on
+the operator's selected CUDA stream. Runtime keeps the observation pending
+until its event completes. A completed ready result permits compute on that
+same stream. The next check follows full activation retirement.
+
+GPU-resident execution is selected automatically when all existing region
+requirements and these additional requirements pass:
+
+1. The source has no input ports, produces output and uses a CUDA-bound condition.
+2. An explicit partition is covered completely by one CUDA Graph region.
+3. The partition has no outside graph connections, external topics or CPU scheduling dependencies.
+4. Sampling omits `poll_period`; one supported device/context and a dedicated partition stream are available.
+5. Initially, at most one GPU-resident partition uses each device ordinal across the compiled process groups. Distinct physical GPUs with the same process-local ordinal can therefore cause conservative host fallback. Fixed internal Tensor storage remains reserved for the session.
+6. Captured bodies recursively contain only kernels, empty nodes, device copies/memsets and compatible child graphs. CUDA conditional-body restrictions also apply.
+
+Startup captures the member body once and wraps it with a device-controlled
+`WHILE` loop and conditional `IF` body. One host graph submission starts
+repeated readiness checks and accepted work. Device counters implement optional
+`complete_after(ComputeCalls{...})`; CPU supervision observes terminal completion.
+An independent mapped control word carries stop requests. Accepted work retires
+before shutdown completes; owners are quarantined when GPU quiescence cannot be proven.
+
+Select busy host placement for the CUDA source with no poll period (for example,
+`options.deployment.bind_thread_placement("camera-pipeline", {.wake_mode = holoscan::WakeMode::kBusyPoll})`).
+Default sleeping placement requires a positive poll period and therefore selects host observation.
+An actual GPU-resident owner sleeps after launch despite that placement setting.
+
+Legal host source bindings, polling periods and GPU platform/topology limitations
+select host-driven graph replay using the captured body. Unsupported temporal or
+queue policies on a GPU-resident candidate produce compile errors: per-frame host
+deadlines/actions, clock/window/alignment/predicate triggers, selectors, freshness,
+reuse or missing-input policies, cached/history inputs, dropping queues and
+overlapping region latency budgets are disallowed. Internal edges must be blocking
+and capacity one. GPU-resident members cannot restart. The compiled plan records
+the selection reason; startup retains any device/body fallback in the status error
+message and a nonfatal session diagnostic. Capture errors and invalid explicit region constraints fail the run.
+The initial device controller requires CUDA conditional graphs and mapped host
+memory. Its 32-bit stop word is aligned to 16 bytes; CPU release stores pair with
+GPU system-scope acquire loads. This load/store protocol follows CUDA's
+[mapped-memory atomicity guarantees](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cuda-cpp-memory-model.html#atomicity)
+and does not require `hostNativeAtomicSupported`. Validate the target device and native
+camera/NIC integration before deployment. Native Python CUDA kernel binding is
+not exposed; existing Python CPU conditions remain available. Applications and
+kernel libraries must use the same shared CUDA runtime as Holoscan; non-CMake
+builds should select `nvcc --cudart shared`. An unavailable kernel binding reports
+the kernel-registration/runtime-linkage requirement in its startup error.
+
+<Warning title="Unsupported launches inside conditional bodies">
+CUDA forbids both child-kernel launches (`child<<<...>>>(...)`, dynamic parallelism)
+and device-side `cudaGraphLaunch()` inside conditional bodies, including the CUDA
+condition kernel. Their use here is undefined behavior; operator developers must
+avoid these mechanisms. HSDK does not inspect kernel instructions or guarantee detection.
+CUDA can reject
+incompatible kernels at `cudaGraphInstantiate()`; HSDK attempts validated host replay
+for supported incompatibility errors and fails the run for other startup errors.
+Instantiation success does not prove compatibility: some CUDA/driver combinations
+accept device-side graph launches but never complete the enclosing graph. Failed
+completion proof retains resources and the device claim as described below.
+See [CUDA conditional-body requirements](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#conditional-node-body-graph-requirements).
+</Warning>
+
+<Warning title="Known limitation: synchronization on a shared GPU">
+`cudaFree`, `cudaFreeHost`, `cudaHostUnregister`/`cuMemHostUnregister`, and
+device/context-wide synchronization (`cudaDeviceSynchronize`/`cuCtxSynchronize`)
+on the same GPU can wait until the GPU-resident graph stops. This includes calls
+from other CPU-driven partitions/sessions, their teardown, and imported/untracked
+Tensor release. Allocate/register before launch, reuse buffers, and defer these
+operations until graph quiescence. Preserve Tensor ownership synchronization.
+Stream-ordered device allocation/free can avoid the synchronization where the allocation and ownership rules permit it; this does
+not provide an asynchronous replacement for `cudaFreeHost`.
+</Warning>
+
+Pinned host allocations can be mapped across GPUs. `cudaFreeHost()` and
+`cudaHostUnregister()` can therefore wait for a GPU-resident graph on another GPU,
+even when a different GPU is current. Defer cleanup until work using the allocation
+has stopped on all relevant GPUs; changing the current device does not isolate cleanup.
+
+<Warning title="Known limitation: CUDA lazy module loading">
+Loading a previously unused kernel on the same GPU can require context
+synchronization and wait until the GPU-resident graph stops. This can stall other
+CPU-driven partitions/sessions or CUDA work inside camera-start code called after
+`wait_until_running()`. Before graph launch, preload every kernel needed concurrently
+in its execution context with `cudaFuncGetAttributes()` or `cuModuleGetFunction()`,
+or set `CUDA_MODULE_LOADING=EAGER` before CUDA initialization. Prepare camera/receiver
+CUDA resources before launch; enable external production after the startup wait
+succeeds. Loading mode leaves automatic backend selection unchanged. See
+[CUDA lazy loading and concurrent execution](https://docs.nvidia.com/cuda/archive/12.2.0/cuda-c-programming-guide/lazy-loading.html#concurrent-execution).
+</Warning>
+
+<Warning title="Shutdown completion proofs and timeout">
+While GPU-resident work is submitted, native completion proofs use a fixed
+five-second grace. Condition retirement shares one deadline; each controller or
+region-stream proof has its own window, including CPU-driven graph peers. A timeout
+fails the session and retains the native owner closure and device claim until
+process exit, even for finite work that exceeds the grace. Restart the process
+before reusing a quarantined device. A successor may report
+`CUDA_GREEN_CONTEXT_ACTIVE_OWNER_CONFLICT` even without a green-context binding.
+The grace cannot cancel a kernel and does
+not bound user callbacks, DMA shutdown, or total shutdown time.
+</Warning>
+
+Per-frame activation stays device-controlled. After launch, a GPU-resident partition
+owner sleeps without periodic readiness queries, even when placement requests busy
+polling. One terminal CUDA stream callback wakes it on completion or device failure;
+Runtime control requests also wake it. Stop publishes the mapped stop word directly
+from the requesting thread. Idle GPU lanes also sleep after finite completion while
+other partitions continue. CPU-driven execution and fallback retain their admitted
+wake policy. No CPU polling thread is introduced. CUDA may serialize host callbacks, so a
+blocking application host function on another stream can delay terminal notification.
+Application host functions must not wait for session progress; stop publication and wakeup
+remain independent of the terminal callback.
+
+`CUDA_GRAPH_GPU_RESIDENT_LAZY_LOADING` is an advisory warning with device and region
+identity. It does not change backend selection and can appear even when the application
+has preloaded its kernels.
+
+The GPU still checks readiness continuously while idle. These small control kernels consume
+GPU scheduling capacity and memory traffic; releasing the CPU does not make the GPU idle.
+Device-timed sampling is outside the initial model.
+
+### Enable camera production after graph launch
+
+Application code can observe actual backend selection on the returned run. This
+sketch omits the application-specific camera controls and host-mode startup path:
+
+```cpp
+auto session = holoscan::run_async(plan);
+auto gpu = session.partition("camera-pipeline").gpu_resident();
+auto launched = gpu.wait_until_running();  // Call from an application thread.
+if (launched) {
+  start_camera();  // GPU-resident launch has been submitted.
+} else if (launched.error().code == holoscan::ErrorCode::kNotSupported) {
+  // Host-driven execution (including fallback), or a partition in another process group.
+  // Use the application's existing host-mode startup path in its owning process.
+} else {
+  // Startup failed or stopped. Keep camera production disabled and inspect the run.
+}
+```
+
+`kClosed` describes observed stop/completion of the partition status. Call
+`session.wait()` and inspect its termination result for shutdown; GPU/DMA
+completion remains unproven until the shutdown proofs succeed.
+
+
+`gpu.is_running()` becomes false when Runtime observes that partition’s finite completion,
+even while other partitions continue. `gpu.is_running()` provides a snapshot; successful
+submission does not prove that a GPU kernel has begun execution and does not prevent
+a concurrent stop. The application
+owns camera shutdown and native-resource lifetime. In Python, read `gpu.is_running`
+as a read-only property, matching `session.is_running`. A failed admission with a retained
+plan exposes failed candidate status. A moved session or an allocation-safe shared
+startup failure without a retained plan reports `kClosed` on partition lookup. This also
+includes invalid process-group selection and exceptions during session construction.
 
 ## Recap
 

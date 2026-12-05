@@ -225,6 +225,52 @@ struct LifecycleProbe {
   std::uint32_t stops{};
 };
 
+// Exercises rejected value/sample attempts from real callbacks, then proves ordinary publication
+// still reaches the collector in both the ordinary and controlled-clock fixture modes.
+class TryEmitWithoutContinuationOp final : public holoscan::Operator<> {
+ public:
+  explicit TryEmitWithoutContinuationOp(std::shared_ptr<std::vector<holoscan::Error>> errors,
+                                        bool controlled_clock)
+      : errors_(std::move(errors)), controlled_clock_(controlled_clock) {}
+
+  void setup(holoscan::OperatorSpec& spec) override {
+    spec.input(in, "in");
+    spec.output(out, "out");
+  }
+
+  holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    if (controlled_clock_) {
+      result.trigger(holoscan::OnClock{.period = std::chrono::milliseconds{10}})
+          .input(in, holoscan::LatestWithin{.max_age = std::chrono::milliseconds{100}})
+          .on_missing(in, holoscan::Skip{});
+    } else {
+      result.trigger(holoscan::OnEach{in});
+    }
+    return result;
+  }
+
+  holoscan::expected<void, holoscan::Error> compute(holoscan::ExecutionContext&) override {
+    auto sample = in.receive();
+    if (!sample)
+      return holoscan::make_unexpected(std::move(sample).error());
+    auto value_attempt = out.try_emit(sample->data);
+    auto sample_attempt = out.try_emit(*sample);
+    if (value_attempt || sample_attempt)
+      return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
+    errors_->push_back(std::move(value_attempt).error());
+    errors_->push_back(std::move(sample_attempt).error());
+    return out.emit(std::move(*sample));
+  }
+
+  holoscan::Input<std::int32_t> in;
+  holoscan::Output<std::int32_t> out;
+
+ private:
+  std::shared_ptr<std::vector<holoscan::Error>> errors_;
+  bool controlled_clock_{};
+};
+
 class CountingOp final : public holoscan::Operator<> {
  public:
   explicit CountingOp(std::shared_ptr<LifecycleProbe> probe) : probe_(std::move(probe)) {}
@@ -252,6 +298,55 @@ class CountingOp final : public holoscan::Operator<> {
 };
 
 }  // namespace
+
+// REQ: RUNTIME-114
+TEST(OperatorTestHarness, OrdinaryCallbackTryEmitNamesOwnerOutputAndRemedy) {
+  // Key setup: The real OnEach callback has no continuation opt-in or synthetic work binding.
+  auto errors = std::make_shared<std::vector<holoscan::Error>>();
+  auto h = holoscan::testing::create_operator_test<TryEmitWithoutContinuationOp>(errors, false);
+  h.push("in", std::int32_t{7});
+  h.capture<std::int32_t>("out");
+  const auto result = h.run();
+  ASSERT_TRUE(result.ok()) << result.describe_failure();
+  ASSERT_EQ(errors->size(), 2U);
+  // Key assertion: Both overloads diagnose this owner and port without consuming either value.
+  for (const auto& error : *errors) {
+    EXPECT_EQ(error.code, holoscan::ErrorCode::kInvalidArgument);
+    EXPECT_NE(error.message.find("RUNTIME_CONTINUATION_NOT_ACTIVE "), std::string::npos);
+    EXPECT_NE(error.message.find("operator=operator "), std::string::npos);
+    EXPECT_NE(error.message.find("output=out "), std::string::npos);
+    EXPECT_NE(error.message.find("remedy=allow_continuation and call only in its active compute "
+                                 "callback"),
+              std::string::npos);
+  }
+  EXPECT_EQ(result.values<std::int32_t>("out"), (std::vector<std::int32_t>{7}));
+}
+
+// REQ: OPERATOR-058
+// REQ: RUNTIME-114
+TEST(OperatorTestHarness, ControlledClockTryEmitRejectsWithContextAndPreservesOrdinaryEmit) {
+  using namespace std::chrono_literals;
+  // Key setup: Controlled observation admits OnClock, which cannot opt into continuation.
+  auto errors = std::make_shared<std::vector<holoscan::Error>>();
+  auto h = holoscan::testing::create_operator_test<TryEmitWithoutContinuationOp>(errors, true);
+  h.push_samples<std::int32_t>("in", {holoscan::testing::sample_at(std::int32_t{7}, 900ms)});
+  h.capture<std::int32_t>("out");
+  const auto result = h.run_controlled_clock({.tick = 1000ms});
+  ASSERT_TRUE(result.ok()) << result.describe_failure();
+  ASSERT_EQ(errors->size(), 2U);
+  // Key assertion: Refusals explain this mode; only the later ordinary emit is observed.
+  for (const auto& error : *errors) {
+    EXPECT_EQ(error.code, holoscan::ErrorCode::kNotSupported);
+    EXPECT_NE(error.message.find("RUNTIME_TRY_EMIT_UNSUPPORTED "), std::string::npos);
+    EXPECT_NE(error.message.find("operator=operator "), std::string::npos);
+    EXPECT_NE(error.message.find("output=out "), std::string::npos);
+    EXPECT_NE(error.message.find("cause=controlled_clock_fixture_requires_ordinary_emit "),
+              std::string::npos);
+    EXPECT_NE(error.message.find("remedy=use ordinary emit"), std::string::npos);
+  }
+  EXPECT_EQ(result.clock_outcome(), holoscan::testing::ClockTestOutcome::kRetired);
+  EXPECT_EQ(result.values<std::int32_t>("out"), (std::vector<std::int32_t>{7}));
+}
 
 // REQ: OPERATOR-058
 TEST(OperatorTestHarness, ControlledClockDistinguishesBoundaryStaleAndFuture) {

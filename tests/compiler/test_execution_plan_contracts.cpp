@@ -456,7 +456,10 @@ TEST(ExecutionPlanContracts, CrossProcessStreamRequirementUsesGroupAndExactDevic
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-127
+// REQ: COMPILE-128
 // REQ: TENSOR-STORAGE-015
+// REQ: COMPILE-135
 TEST(ExecutionPlanContracts, ReleaseCapacityCountsDescriptorStagingStreamInTargetGroup) {
   constexpr ProcessGroupId kSourceGroup{1U};
   constexpr ProcessGroupId kTargetGroup{2U};
@@ -503,7 +506,9 @@ TEST(ExecutionPlanContracts, ReleaseCapacityCountsDescriptorStagingStreamInTarge
 // REQ: COMPILE-086
 // REQ: COMPILE-090
 // REQ: COMPILE-097
+// REQ: COMPILE-128
 // REQ: TENSOR-STORAGE-015
+// REQ: COMPILE-135
 TEST(ExecutionPlanContracts, ReleaseCapacityCountsFinalGreenOnlyOperatorBindings) {
   constexpr ProcessGroupId kProcessGroup{1U};
   constexpr DeviceId kDevice{0};

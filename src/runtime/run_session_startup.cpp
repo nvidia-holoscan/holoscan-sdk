@@ -4,12 +4,18 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "../core/run_bindings_internal.hpp"
+#include "core/clock_fenced_input.hpp"
+#include "physical_readiness_binding.hpp"
 #include "run_session_internal.hpp"
 
 #include "../compiler/execution_plan_lookup.hpp"
@@ -17,6 +23,7 @@
 #include "../core/source_id_internal.hpp"
 #include "../core/temporal_contract_internal.hpp"
 #include "core/diagnostic_reporting.hpp"
+#include "runtime_cuda_execution_resources.hpp"
 #include "runtime_cuda_graph_region_resources.hpp"
 #include "runtime_support_thread_placement.hpp"
 #include "runtime_test_controls.hpp"
@@ -44,6 +51,8 @@ namespace {
       return RuntimeEventKind::kDoorbell;
     case ReadinessSourceKind::kSpin:
       return RuntimeEventKind::kSpin;
+    case ReadinessSourceKind::kCondition:
+      return RuntimeEventKind::kCondition;
   }
   return RuntimeEventKind::kSourceError;
 }
@@ -260,7 +269,8 @@ void RunSessionState::bind_shared_resources(ReadyRunState& state,
         },
         &cuda_resources,
         sizing_override,
-        run_generation_);
+        run_generation_,
+        pre_controller_affinity_);
   if (!channels) {
     append_diagnostic(
         registered_token_or(channels.error().message, "RUNTIME_PORT_BINDING_UNAVAILABLE"));
@@ -793,6 +803,11 @@ void RunSessionState::bind_shared_resources(ReadyRunState& state,
     return false;
   }
   shared.lanes = std::move(lanes).value();
+  const auto& cuda_control = plan_->executable_factories.test_cuda_execution_control;
+  if (cuda_control && cuda_control->lane_dispatch_test_control) {
+    ExecutionLaneSetTestAccess::set_dispatch_control(*shared.lanes,
+                                                     cuda_control->lane_dispatch_test_control);
+  }
   bind_shared_resources(state, shared);
   auto started = shared.lanes->start();
   lane_startup_evidence_ = shared.lanes->take_startup_evidence();
@@ -810,6 +825,17 @@ void RunSessionState::bind_shared_resources(ReadyRunState& state,
   }
   lanes->request_stop();
   const auto joined = lanes->join();
+  if (!joined && lanes->join_completed()) {
+    // Physical join succeeded. Publish each execution failure once, independently of teardown.
+    while (auto failure = lanes->take_unreported_worker_failure()) {
+      RuntimeDiagnosticDetail detail{.present = true,
+                                     .error = std::move(*failure),
+                                     .operation = DiagnosticOperation::kRuntime,
+                                     .role = DiagnosticFailureRole::kPrimary};
+      append_diagnostic("RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED", {}, {}, &detail);
+    }
+    return false;
+  }
   if (!joined) {
     RuntimeDiagnosticDetail detail{.present = true,
                                    .operation = DiagnosticOperation::kRuntime,
@@ -823,10 +849,45 @@ void RunSessionState::bind_shared_resources(ReadyRunState& state,
   return true;
 }
 
+void RunSessionState::append_callback_failure(VertexId owner, SourceId source, ErrorCode code,
+                                              std::string_view message,
+                                              LifecycleTransitionPhase phase) noexcept {
+  RuntimeDiagnosticDetail detail{.present = true,
+                                 .source = source,
+                                 .operation = DiagnosticOperation::kRuntime,
+                                 .phase = phase,
+                                 .role = phase == LifecycleTransitionPhase::kRestoreOld
+                                             ? DiagnosticFailureRole::kRestoration
+                                             : DiagnosticFailureRole::kPrimary};
+  detail.capture.emplace();
+  detail.capture->append(code, message);
+  const auto row = std::ranges::find(plan_->readiness, source, &ReadinessPlanRecord::source_id);
+  // The source name is frozen plan data; diagnostic allocation occurs only on this cold path.
+  const std::string_view service =
+      row == plan_->readiness.end() ? std::string_view{"callback"} : std::string_view{row->name};
+  append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE", owner, service, &detail);
+}
+
+bool RunSessionState::install_callback_registrations(
+    RuntimeNotificationSourceRegistry* notifications, std::span<const VertexId> owners,
+    LifecycleTransitionPhase phase) noexcept {
+  if (notifications == nullptr || !readiness_registry_)
+    return true;
+  const auto installed = readiness_registry_->install_callbacks(*notifications, owners, phase);
+  // Terminal projections and installer evidence are classified only after close/drain. The
+  // physical verdict is already final even while an accepted callback is publishing its text.
+  return installed.has_value() && !notifications->has_callback_failure();
+}
+
 void RunSessionState::teardown_startup_runtime(ReadySharedResources& shared) noexcept {
+  if (cuda_graph_region_resources_) {
+    cuda_graph_region_resources_->request_gpu_resident_stop();
+  }
   if (shared.notifications != nullptr) {
     shared.notifications->close();
   }
+  if (readiness_registry_)
+    readiness_registry_->fence_callbacks();
   static_cast<void>(stop_channels(shared.channels.get()));
   static_cast<void>(stop_lanes(shared.lanes.get()));
 }
@@ -875,7 +936,7 @@ RunSessionState::initialize_predicate(const RuntimeOperatorInstance& instance,
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   try {
 #endif
-    normalized = ContractTestAccess::normalize(instance.op->contract(), 0U);
+    normalized = TemporalContractAccess::normalize(instance.op->contract(), 0U);
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   } catch (...) {
     return make_unexpected(Error{ErrorCode::kFailure, "RUNTIME_OPERATOR_REPLAY_MISMATCH"});
@@ -886,7 +947,7 @@ RunSessionState::initialize_predicate(const RuntimeOperatorInstance& instance,
           (predicate->source == PredicateEvaluationSourceKind::kClock)) {
     return make_unexpected(Error{ErrorCode::kFailure, "RUNTIME_OPERATOR_REPLAY_MISMATCH"});
   }
-  auto storage = ContractTestAccess::clone_predicate_storage(normalized->trigger.predicate);
+  auto storage = TemporalContractAccess::clone_predicate_storage(normalized->trigger.predicate);
   if (!storage) {
     return make_unexpected(std::move(storage.error()));
   }
@@ -1033,7 +1094,7 @@ RunSessionState::initialize_predicate(const RuntimeOperatorInstance& instance,
     SourceId selector_readiness_source = input_source ? trigger->readiness_source : SourceId{};
     const bool direct_source = !clock_source && !input_source;
     const ReadinessPlanRecord* const readiness =
-        direct_source ? find_readiness_by_owner(*plan_, instance.vertex) : nullptr;
+        direct_source ? find_referenced_readiness_by_owner(*plan_, instance.vertex) : nullptr;
     const ClockTriggerPlanRecord* const clock =
         clock_source ? find_clock_trigger_by_owner(*plan_, trigger->owner) : nullptr;
     if ((!clock_source && !input_source && readiness == nullptr) ||
@@ -1305,7 +1366,10 @@ RunSessionState::initialize_predicate(const RuntimeOperatorInstance& instance,
         // fixed coordinate, and one extra staging survivor outlives a publication that races
         // the scan, so that scan alone keeps the newest survivor at or before the tick.
         if (*drop_oldest_supported && *ordered &&
-            trigger->kind == TemporalRecordTriggerKind::kClock) {
+            clock_fences_drain_input(selector.input,
+                                     selector.owner.value,
+                                     plan_->input_selections,
+                                     plan_->temporal_triggers)) {
           auto enabled = state.channels->enable_tick_reconciled_staging(selector.input);
           if (!enabled) {
             append_diagnostic("RUNTIME_PORT_BINDING_UNAVAILABLE", instance.vertex);
@@ -1433,11 +1497,41 @@ RunSessionState::initialize_predicate(const RuntimeOperatorInstance& instance,
               std::distance(operator_completion_progress_.begin(), completion)),
       });
     }
+    if (receiver_owned && lifecycle_control_->requires_work_admission(instance.vertex))
+      state.work_admission_receivers.push_back(index);
+    const auto continuation =
+        std::find_if(plan_->operator_continuations.begin(),
+                     plan_->operator_continuations.end(),
+                     [&](const auto& policy) { return policy.owner.id == instance.operator_id; });
+    if (receiver_owned && continuation != plan_->operator_continuations.end()) {
+      state.continuation_receivers.push_back(ReadyRunState::ContinuationReceiverState{
+          .receiver = index,
+          .reference_clock = reference_clock,
+          .seed_on_start = continuation->seed_on_run_start,
+          .notification_source = trigger->kind == TemporalRecordTriggerKind::kNotified
+                                     ? trigger->readiness_source
+                                     : SourceId{},
+          .binding = {
+              .request_action = &ReadyRunState::ContinuationReceiverState::request,
+              .request_capacity = &ReadyRunState::ContinuationReceiverState::request_capacity,
+              .record_blocked = &ReadyRunState::ContinuationReceiverState::record_blocked,
+              .validate_publication =
+                  &ReadyRunState::ContinuationReceiverState::validate_publication,
+              .finish_action = &ReadyRunState::ContinuationReceiverState::finish_action}});
+    }
     state.parameter_policies.push_back(std::move(parameter_policy));
   }
   state.compute_lane_invoke = state.completion_receivers.empty()
                                   ? compute_lane_invoke_
                                   : compute_lane_with_completion_invoke_;
+  // Local cooperative work needs scratch even when lifecycle transactions are disabled.
+  // Admission-enabled mixed plans also require these inventories in ordinary owners.
+  if (lifecycle_control_->work_admission_enabled() || !state.continuation_receivers.empty()) {
+    state.suspended_work_receivers.reserve(exec.operators().size());
+    state.admission_park_receivers.reserve(exec.operators().size());
+    state.physical_pending_park_receivers.reserve(exec.operators().size());
+  }
+  state.pending_work_candidates.reserve(state.continuation_receivers.size());
   state.active_completion_receivers.reserve(state.completion_receivers.size());
   state.active_input_terminal_receivers.reserve(state.input_terminal_receivers.size());
   state.closed_input_terminal_receivers.reserve(state.input_terminal_receivers.size());
@@ -1509,7 +1603,31 @@ RunSessionState::resolve_notification_descriptor(
             auto* const session = static_cast<RunSessionState*>(opaque);
             session->signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
           },
+      .test_callback_failure_control =
+          plan_->executable_factories.test_callback_failure_control &&
+                  plan_->executable_factories.test_callback_failure_control->source() ==
+                      request.source
+              ? plan_->executable_factories.test_callback_failure_control.get()
+              : nullptr,
+      .callback_family = readiness->binding.family == ReadinessBindingFamily::kCallback,
   };
+}
+
+[[nodiscard]] bool RunSessionState::bind_production_notification(
+    RuntimeNotificationSourceRegistry& registry,
+    const RuntimeNotificationSourceDescriptor& descriptor, ReadyRunState& state) {
+  auto start_coordinate = descriptor.clock.now();
+  if (!start_coordinate) {
+    append_diagnostic("RUNTIME_CLOCK_READ_FAILED");
+    return false;
+  }
+  auto binding = registry.bind(descriptor.request, *start_coordinate);
+  if (!binding || *binding == nullptr || (*binding)->capacity() < descriptor.request.capacity) {
+    append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
+    return false;
+  }
+  state.notification_bindings.push_back(std::move(*binding));
+  return true;
 }
 
 // Bind production notifications before Arm so lifecycle callbacks can acquire sender authority.
@@ -1554,11 +1672,29 @@ RunSessionState::resolve_notification_descriptor(
                        source_id_value(rhs.descriptor.request.source);
               });
   }
+  // Resolve and freeze every destination before publishing a borrowed callback context.
+  // Local runner membership was proven at materialization; validate each source against it.
+  shared.notification_wake_routes.resize(pending.size());
+  for (std::size_t index = 0U; index < pending.size(); ++index) {
+    const PendingDescriptor& row = pending[index];
+    const ReadyRunState& state = states[row.state_index];
+    if (state.wake == nullptr || !owns_vertex(state, exec, row.descriptor.owner)) {
+      append_diagnostic("RUNTIME_OPERATOR_REPLAY_MISMATCH");
+      return false;
+    }
+    shared.notification_wake_routes[index] = {.session = this, .wake = state.wake};
+  }
   std::vector<RuntimeNotificationSourceDescriptor> descriptors;
   descriptors.reserve(pending.size());
   std::vector<std::size_t> binding_counts(states.size());
-  for (const PendingDescriptor& row : pending) {
+  for (std::size_t index = 0U; index < pending.size(); ++index) {
+    const PendingDescriptor& row = pending[index];
     descriptors.push_back(row.descriptor);
+    descriptors.back().publication_wake_state = &shared.notification_wake_routes[index];
+    descriptors.back().publication_wake = [](void* opaque) noexcept {
+      auto& route = *static_cast<ReadySharedResources::NotificationWakeRoute*>(opaque);
+      route.session->signal_owner_progress(*route.wake);
+    };
     ++binding_counts[row.state_index];
   }
   for (std::size_t state_index = 0U; state_index < states.size(); ++state_index) {
@@ -1571,17 +1707,9 @@ RunSessionState::resolve_notification_descriptor(
   }
   for (std::size_t index = 0U; index < pending.size(); ++index) {
     const RuntimeNotificationSourceDescriptor& descriptor = descriptors[index];
-    auto start_coordinate = descriptor.clock.now();
-    if (!start_coordinate) {
-      append_diagnostic("RUNTIME_CLOCK_READ_FAILED");
+    if (!bind_production_notification(**registry, descriptor, states[pending[index].state_index])) {
       return false;
     }
-    auto binding = (*registry)->bind(descriptor.request, *start_coordinate);
-    if (!binding || *binding == nullptr || (*binding)->capacity() < descriptor.request.capacity) {
-      append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
-      return false;
-    }
-    states[pending[index].state_index].notification_bindings.push_back(std::move(*binding));
   }
   shared.notifications = std::move(*registry);
   for (ReadyRunState& state : states) {
@@ -1609,12 +1737,15 @@ RunSessionState::resolve_notification_descriptor(
     direct_factory.emplace(direct_witness_count);
     factory = &*direct_factory;
   }
-  const bool has_unbound_direct_request = std::any_of(
-      state.binding_requests.begin(),
-      state.binding_requests.end(),
-      [&](const RuntimePortBindingRequest& request) {
-        return request.kind != RuntimeEventKind::kNotification || state.notifications == nullptr;
-      });
+  const bool has_unbound_direct_request =
+      std::any_of(state.binding_requests.begin(),
+                  state.binding_requests.end(),
+                  [&](const RuntimePortBindingRequest& request) {
+                    const bool external =
+                        readiness_registry_ && readiness_registry_->find(request.source) != nullptr;
+                    return !external && (request.kind != RuntimeEventKind::kNotification ||
+                                         state.notifications == nullptr);
+                  });
   if ((has_unbound_direct_request && factory == nullptr) ||
       state.binding_requests.size() + state.channel_binding_requests.size() +
               state.clock_binding_requests.size() !=
@@ -1647,7 +1778,62 @@ RunSessionState::resolve_notification_descriptor(
       append_diagnostic("RUNTIME_CLOCK_BINDING_UNAVAILABLE");
       return false;
     }
-    auto binding = factory->bind(request, *start_coordinate);
+    auto* attachment = readiness_registry_ ? readiness_registry_->find(request.source) : nullptr;
+    expected<std::unique_ptr<PortBinding>, Error> binding;
+    if (attachment != nullptr) {
+      const auto lane = std::ranges::find(
+          plan_->execution_lanes, request.execution_lane, &ExecutionLanePlanRecord::execution_lane);
+      if (lane == plan_->execution_lanes.end()) {
+        append_diagnostic("RUNTIME_PLACEMENT_BINDING_UNAVAILABLE");
+        return false;
+      }
+      const auto source_record =
+          std::ranges::find(plan_->readiness, request.source, &ReadinessPlanRecord::source_id);
+      const PhysicalReadinessBindingDescriptor descriptor{
+          .request = request,
+          .wake_mode = lane->accepted_placement.wake_mode,
+          .execution_lane = request.execution_lane,
+          .poll_state = attachment,
+          .poll_asserted =
+              request.kind == RuntimeEventKind::kDoorbell ? nullptr : +[](void* state) noexcept {
+                return static_cast<RunReadinessAttachment*>(state)->observe();
+              },
+          .poll_condition =
+              request.kind == RuntimeEventKind::kCondition ? +[](void* state) noexcept {
+                return static_cast<RunReadinessAttachment*>(state)->observe_condition();
+              } : nullptr,
+          .poll_progress =
+              request.kind == RuntimeEventKind::kDoorbell ? +[](void* state) noexcept {
+                return static_cast<RunReadinessAttachment*>(state)->observe_progress();
+              } : nullptr,
+          .poll_health = [](void* state) noexcept {
+            return static_cast<RunReadinessAttachment*>(state)->observe_health();
+          },
+          .native_descriptor_wait =
+              source_record != plan_->readiness.end() &&
+              (source_record->binding.family == ReadinessBindingFamily::kFD ||
+               source_record->binding.family == ReadinessBindingFamily::kRDMA),
+          .wait_descriptor =
+              [](const void* state) noexcept {
+                return static_cast<const RunReadinessAttachment*>(state)->wait_descriptor();
+              },
+          .wait_installation_epoch =
+              [](const void* state) noexcept {
+                return static_cast<const RunReadinessAttachment*>(state)->wait_installation_epoch();
+              },
+          .condition =
+              source_record != plan_->readiness.end() ? source_record->condition : std::nullopt,
+      };
+      auto external_factory = PhysicalReadinessBindingFactory::create({&descriptor, 1U});
+      if (!external_factory) {
+        append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
+        return false;
+      }
+      binding = (*external_factory)->bind(request, *start_coordinate);
+      state.external_factories.push_back(std::move(*external_factory));
+    } else {
+      binding = factory->bind(request, *start_coordinate);
+    }
     if (!binding || binding.value() == nullptr || binding.value()->capacity() < request.capacity) {
       const std::string_view candidate =
           !binding ? std::string_view{binding.error().message} : std::string_view{};
@@ -1667,7 +1853,8 @@ RunSessionState::resolve_notification_descriptor(
   for (const auto& binding_request : state.channel_binding_requests) {
     // Use ordinary references so clang-tidy can track initialization in the logging lambda.
     const auto& owner = binding_request.first;
-    const auto& request = binding_request.second;
+    auto request = binding_request.second;
+    request.busy_poll = state.owner_busy_poll;
     auto binding = state.channels->create_readiness_binding(owner, request);
     if (!binding || binding.value() == nullptr || binding.value()->capacity() < request.capacity) {
       const Error error = !binding
@@ -1727,6 +1914,25 @@ RunSessionState::resolve_notification_descriptor(
     state.clock_bindings[request.receiver_index] = binding->get();
     state.bindings.push_back(std::move(*binding));
   }
+  for (const auto& selector : state.input_selectors) {
+    if (!selector.tick_fenced) {
+      continue;
+    }
+    if (selector.receiver_index >= state.clock_bindings.size() ||
+        state.clock_bindings[selector.receiver_index] == nullptr ||
+        state.clock_bindings[selector.receiver_index]->source() != selector.witness_source) {
+      append_diagnostic("RUNTIME_CLOCK_BINDING_UNAVAILABLE", selector.owner);
+      return false;
+    }
+    auto* clock = state.clock_bindings[selector.receiver_index];
+    auto retention = clock->enable_tick_retention();
+    if (!retention || !state.channels->bind_clock_tick_retention(selector.input, *retention)) {
+      append_diagnostic("RUNTIME_CLOCK_BINDING_UNAVAILABLE", selector.owner);
+      return false;
+    }
+  }
+  if (!state.continuation_receivers.empty())
+    state.capacity_bound_poll_skips.reserve(state.bindings.size());
   state.contention_retry_eligible_by_binding.assign(state.bindings.size(), 0U);
   for (std::size_t binding_index = first_channel_binding; binding_index < channel_binding_end;
        ++binding_index) {
@@ -1740,6 +1946,46 @@ RunSessionState::resolve_notification_descriptor(
       return false;
     }
   }
+  // Ordinary graphs have no native registry and need no secondary inventory construction.
+  // Build after decoration so control observations retain the retirement/lifecycle wrapper.
+  if (readiness_registry_ != nullptr) {
+    for (const auto& binding : state.bindings) {
+      const auto record =
+          std::ranges::find(plan_->readiness, binding->source(), &ReadinessPlanRecord::source_id);
+      if (record == plan_->readiness.end())
+        continue;
+      const bool rising_condition =
+          record->condition && record->condition->firing == ConditionFiring::kRisingEdge;
+      if (!rising_condition && record->binding.family != ReadinessBindingFamily::kFD &&
+          record->binding.family != ReadinessBindingFamily::kRDMA)
+        continue;
+      const auto target = binding->poll_target();
+      if (target)
+        state.credit_control_bindings.push_back({binding.get(), *target, rising_condition});
+    }
+  }
+#if defined(__linux__)
+  // Decorators keep capability stable while suppressing current interest under backpressure.
+  // Build this inventory after decoration and refresh only its descriptor values at each wait.
+  if (!state.owner_busy_poll) {
+    for (std::size_t index = 0; index < state.bindings.size(); ++index) {
+      if (state.bindings[index]->uses_native_descriptor_wait())
+        state.external_wait_binding_indices.push_back(index);
+    }
+    if (!state.external_wait_binding_indices.empty()) {
+      auto& wake = state.wake != nullptr ? *state.wake : readiness_wake_;
+      if (!wake.prepare_external_wait()) {
+        append_diagnostic("RUNTIME_WAKE_WAIT_FAILED");
+        return false;
+      }
+      count_phase(RuntimePhaseCounter::kExternalWaitOwners);
+      state.external_wait.resize(state.external_wait_binding_indices.size() + 1U);
+      state.external_wait_identities.resize(state.external_wait_binding_indices.size());
+      state.external_wait_observer = plan_->executable_factories.test_external_wait_observer.get();
+      state.external_wait.front() = pollfd{wake.external_control_descriptor(), POLLIN, 0};
+    }
+  }
+#endif
   state.freshness_bindings.clear();
   state.freshness_bindings.reserve(state.input_selectors.size());
   state.freshness_binding_index_by_binding.clear();
@@ -1789,10 +2035,25 @@ RunSessionState::resolve_notification_descriptor(
       });
   state.late_drain_elidable = state.freshness_bindings.empty() && !owns_window_trigger &&
                               cuda_graph_region_resources_ == nullptr;
-  state.publishes_tick_fences = std::any_of(
-      state.input_selectors.begin(), state.input_selectors.end(), [](const auto& selector) {
-        return selector.tick_fenced;
-      });
+
+  bool all_progress_waitable = true;
+  for (std::size_t index = 0; index < state.bindings.size(); ++index) {
+    // Only sleeping Condition bindings currently expose a monotonic wake. At initial admission
+    // they are active with no outstanding witness and advertise even the first due sample; their
+    // entire polling obligation is therefore covered by that deadline and the owner watchdog.
+    if (state.bindings[index]->progress_announced() ||
+        state.bindings[index]->next_monotonic_wake().has_value()) {
+      continue;
+    }
+#if defined(__linux__)
+    if (std::ranges::find(state.external_wait_binding_indices, index) !=
+        state.external_wait_binding_indices.end()) {
+      continue;
+    }
+#endif
+    all_progress_waitable = false;
+    break;
+  }
   state.long_park_eligible =
       !state.bindings.empty() && !owns_window_trigger &&
       std::all_of(state.input_selectors.begin(),
@@ -1800,10 +2061,7 @@ RunSessionState::resolve_notification_descriptor(
                   [](const auto& selector) {
                     return !selector.freshness_reconcile || selector.tick_reconcilable;
                   }) &&
-      state.clock_health->receiver_count() == 0U &&
-      std::all_of(state.bindings.begin(),
-                  state.bindings.end(),
-                  [](const auto& binding) { return binding->progress_announced(); }) &&
+      state.clock_health->receiver_count() == 0U && all_progress_waitable &&
       std::all_of(state.clock_bindings.begin(), state.clock_bindings.end(), [&](const auto* clock) {
         return clock == nullptr || exec.clock_registry().advances_at_steady_rate(clock->clock_id());
       });
@@ -1852,6 +2110,11 @@ RunSessionState::resolve_notification_descriptor(
       detail.component_path = "support-thread/channel-pump";
       required = runtime_support_thread_placement_required(*placement);
       provided = runtime_support_thread_placement_provided(*placement);
+    } else if (const auto* capture = channels->terminal_failure_capture();
+               capture != nullptr && capture->count != 0U && detail.error.message.empty() &&
+               capture->causes[0U].code == detail.error.code) {
+      detail.capture = *capture;
+      detail.operation = DiagnosticOperation::kRuntime;
     }
     append_diagnostic(token, {}, {}, &detail, required, provided);
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
@@ -1885,6 +2148,8 @@ RunSessionState::resolve_notification_descriptor(
   state.direct_chain.root_receiver = kNoReceiver;
   state.direct_chain.next_root_wake.reset();
   state.direct_chain.boundary_bindings.clear();
+  if (!state.continuation_receivers.empty())
+    return true;
   const bool has_boundary_edges =
       state.runner != nullptr && (!state.runner->incoming_boundary_edges.empty() ||
                                   !state.runner->outgoing_boundary_edges.empty());
@@ -2097,7 +2362,7 @@ RunSessionState::resolve_notification_descriptor(
   // composite for that same runner; its independent successor freeze would create a second
   // TagTime authority. Matching two-Operator closed islands were deliberately retained above
   // and therefore leave direct_chain.root_source empty.
-  if (state.direct_chain.root_source) {
+  if (state.direct_chain.root_source || !state.continuation_receivers.empty()) {
     return true;
   }
   if (!plan_->inline_partition_execution && !state.inline_partition_execution) {
@@ -2150,7 +2415,8 @@ RunSessionState::resolve_notification_descriptor(
                          });
         readiness_replayed = request != state.clock_binding_requests.end();
       } else {
-        const ReadinessPlanRecord* const readiness = find_readiness_by_owner(*plan_, record.source);
+        const ReadinessPlanRecord* const readiness =
+            find_referenced_readiness_by_owner(*plan_, record.source);
         const bool notification =
             readiness != nullptr && readiness->kind == ReadinessSourceKind::kNotification;
         const auto request =
@@ -2385,7 +2651,208 @@ void RunSessionState::initialize_after_progress_materialization() {
   parameter_control_link_ = std::move(link).value();
 }
 
+namespace {
+Error run_binding_admission_error(const ExecutionPlanState& plan, VertexId owner, ErrorCode code,
+                                  const char* token, std::string_view slot, std::string_view source,
+                                  std::string_view required, const char* provided,
+                                  const char* remedy) noexcept {
+  try {
+    const auto path = diagnostic_operator_path(plan.graph, owner);
+    std::array<char, DiagnosticCapture::kTextCapacity> message{};
+    static_cast<void>(
+        std::snprintf(message.data(),
+                      message.size(),
+                      "%s operator=%.*s slot=%.*s source=%.*s required=%.*s provided=%s remedy=%s",
+                      token,
+                      static_cast<int>(std::min(path.size(), std::size_t{1024})),
+                      path.data(),
+                      static_cast<int>(std::min(slot.size(), std::size_t{512})),
+                      slot.empty() ? "" : slot.data(),
+                      static_cast<int>(std::min(source.size(), std::size_t{512})),
+                      source.empty() ? "" : source.data(),
+                      static_cast<int>(std::min(required.size(), std::size_t{512})),
+                      required.data(),
+                      provided,
+                      remedy));
+    return Error{code, message.data()};
+  } catch (const std::bad_alloc&) {
+    // The caller retains the exact owner vertex even when presentation cannot allocate.
+    return Error{code};
+  }
+}
+
+expected<void, Error> resolve_run_binding_selections(const ExecutionPlanState& plan,
+                                                     ProcessGroupId process_group,
+                                                     RunBindingState& bindings,
+                                                     VertexId& failure_owner) {
+  for (auto& entry : bindings.resources) {
+    auto vertex = resolve_resource_selection(plan, entry.selection, &failure_owner);
+    if (!vertex)
+      return make_unexpected(std::move(vertex.error()));
+    failure_owner = *vertex;
+    if (!worker_owns_vertex(plan, process_group, *vertex))
+      return make_unexpected(
+          run_binding_admission_error(plan,
+                                      *vertex,
+                                      ErrorCode::kPermissionDenied,
+                                      "RESOURCE_FOREIGN_PROCESS_GROUP",
+                                      entry.selection->declaration->facts.name,
+                                      entry.selection->declaration->facts.source,
+                                      "resource owned by this process group",
+                                      "foreign process group",
+                                      "stage the resource on its owning process"));
+    entry.vertex = *vertex;
+    failure_owner = {};
+  }
+  for (auto& entry : bindings.sources) {
+    auto source = resolve_source_declaration(plan, entry.selection, &failure_owner);
+    if (!source)
+      return make_unexpected(std::move(source.error()));
+    const auto row =
+        std::ranges::find(plan.readiness, source->source, &ReadinessPlanRecord::source_id);
+    failure_owner = row != plan.readiness.end() ? row->owner : VertexId{};
+    if (row == plan.readiness.end() || !worker_owns_vertex(plan, process_group, row->owner))
+      return make_unexpected(run_binding_admission_error(plan,
+                                                         failure_owner,
+                                                         ErrorCode::kPermissionDenied,
+                                                         "BINDING_FOREIGN_PROCESS_GROUP",
+                                                         entry.selection->binding.resource,
+                                                         entry.selection->name,
+                                                         "source owned by this process group",
+                                                         "foreign process group",
+                                                         "stage the source on its owning process"));
+    entry.source = source->source;
+    // Keep selection/origin and any independently admitted resource owner. The staged observer
+    // was captured before a Plan existed, but an inactive declaration installs no backend.
+    if (!source->active)
+      entry.attachment.reset();
+    failure_owner = {};
+  }
+  return {};
+}
+const RunResourceEntry* find_supplied_run_resource(
+    const RunBindingState* bindings, VertexId owner,
+    const ResourceDeclarationDescriptor& resource) noexcept {
+  if (bindings == nullptr)
+    return nullptr;
+  const auto found = std::ranges::find_if(bindings->resources, [&](const auto& entry) {
+    return entry.vertex == owner && entry.selection->declaration.get() == &resource;
+  });
+  return found == bindings->resources.end() ? nullptr : &*found;
+}
+
+std::optional<Error> validate_run_resource(const ExecutionPlanState& plan, VertexId owner,
+                                           const ResourceDeclarationDescriptor& resource,
+                                           const RunResourceEntry* supplied) {
+  const bool missing =
+      supplied == nullptr && resource.facts.supply == BindingSupply::kExternalRequired;
+  const bool wrong_type = supplied != nullptr && (!supplied->owner || resource.accepts == nullptr ||
+                                                  !resource.accepts(*supplied->owner));
+  if (!missing && !wrong_type)
+    return std::nullopt;
+  return run_binding_admission_error(
+      plan,
+      owner,
+      missing ? ErrorCode::kNotFound : ErrorCode::kIncompatible,
+      missing ? "RESOURCE_EXTERNAL_REQUIRED" : "RESOURCE_TYPE_MISMATCH",
+      resource.facts.name,
+      resource.facts.source,
+      resource.facts.type_name,
+      missing ? "missing" : "incompatible native owner",
+      resource.facts.source.empty() ? "bind_resource with the declared native type"
+                                    : "bind_resource_fd with the coherent native owner");
+}
+
+std::optional<Error> validate_required_run_resources(const ExecutionPlanState& plan,
+                                                     ProcessGroupId process_group,
+                                                     const RunBindingState* bindings,
+                                                     VertexId& failure_owner) {
+  // Mirror the frozen resource inventory later admitted from replay specs. Resource obligations
+  // are independent of source activity, including standalone and native Condition owners.
+  // Check before any provider pin, run lease, device validation, factory, or lifecycle callback.
+  for (const auto& factory : plan.executable_factories.operators) {
+    if (!worker_owns_vertex(plan, process_group, factory.vertex))
+      continue;
+    for (const auto& resource : factory.resource_bindings) {
+      if (!resource)
+        continue;  // Replay validation diagnoses malformed executable metadata.
+      auto error =
+          validate_run_resource(plan,
+                                factory.vertex,
+                                *resource,
+                                find_supplied_run_resource(bindings, factory.vertex, *resource));
+      if (error) {
+        failure_owner = factory.vertex;
+        return error;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<Error> validate_required_run_sources(const ExecutionPlanState& plan,
+                                                   ProcessGroupId process_group,
+                                                   const RunBindingState* bindings,
+                                                   VertexId& failure_owner) {
+  for (const auto& source : plan.readiness) {
+    if (!worker_owns_vertex(plan, process_group, source.owner) || !source.referenced ||
+        !source.materialized || source.binding.family == ReadinessBindingFamily::kNone)
+      continue;
+    const bool supplied =
+        bindings != nullptr && std::ranges::any_of(bindings->sources, [&](const auto& entry) {
+          return entry.source == source.source_id;
+        });
+    if (source.binding.supply == BindingSupply::kExternalRequired && !supplied) {
+      failure_owner = source.owner;
+      return run_binding_admission_error(plan,
+                                         failure_owner,
+                                         ErrorCode::kNotFound,
+                                         "BINDING_EXTERNAL_REQUIRED",
+                                         source.binding.resource,
+                                         source.name,
+                                         "external attachment",
+                                         "missing",
+                                         source.binding.resource.empty()
+                                             ? "bind the selected source before run"
+                                             : "bind_resource_fd with the coherent native owner");
+    }
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+bool RunSessionState::admit_run_bindings(std::unique_ptr<RunBindingState> bindings,
+                                         std::optional<Error> error) {
+  run_bindings_ = std::move(bindings);
+  VertexId failure_owner{};
+  if (!error && run_bindings_) {
+    auto resolved =
+        resolve_run_binding_selections(*plan_, process_group_, *run_bindings_, failure_owner);
+    if (!resolved)
+      error = std::move(resolved.error());
+  }
+  if (!error)
+    error =
+        validate_required_run_resources(*plan_, process_group_, run_bindings_.get(), failure_owner);
+  if (!error)
+    error =
+        validate_required_run_sources(*plan_, process_group_, run_bindings_.get(), failure_owner);
+  if (!error) {
+    return true;
+  }
+  RuntimeDiagnosticDetail detail{
+      .present = true, .error = std::move(*error), .operation = DiagnosticOperation::kRuntime};
+  detail.capture.emplace();
+  detail.capture->append(detail.error.code, detail.error.message);
+  append_diagnostic(
+      "RUNTIME_READINESS_BINDING_UNAVAILABLE", failure_owner, "run_bindings", &detail);
+  run_bindings_.reset();
+  finish(RunTermination::kFailed);
+  return false;
+}
+
 void RunSessionState::fail_startup() noexcept {
+  run_bindings_.reset();
   append_diagnostic("RUNTIME_STARTUP_FAILED");
   finish(RunTermination::kFailed);
 }

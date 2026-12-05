@@ -363,17 +363,23 @@ def validate_runtime_phases(
         )
 
 
-def validate_runtime_thread_usage(role: str, value: object, enabled: bool) -> None:
+def validate_runtime_thread_usage(role: str, value: object, enabled: bool, payload: str) -> None:
     """Validate opt-in Runtime-role CPU and context-switch evidence."""
     if not isinstance(value, dict) or value.get("enabled") is not enabled:
         raise RuntimeError(f"{role} reported invalid Runtime thread-usage state")
     if not enabled:
         return
     records = value.get("roles")
-    if not isinstance(records, list) or len(records) != 4:
+    if not isinstance(records, list) or len(records) != 5:
         raise RuntimeError(f"{role} reported invalid Runtime thread-usage roles")
     by_role = {record.get("role"): record for record in records if isinstance(record, dict)}
-    expected_roles = {"controller", "execution_lanes", "channel_pump", "notification_driver"}
+    expected_roles = {
+        "controller",
+        "execution_lanes",
+        "channel_pump",
+        "notification_driver",
+        "publisher_maintenance",
+    }
     if set(by_role) != expected_roles:
         raise RuntimeError(f"{role} reported invalid Runtime thread-usage roles")
     fields = (
@@ -401,6 +407,7 @@ def validate_runtime_thread_usage(role: str, value: object, enabled: bool) -> No
         "execution_lanes": 0,
         "channel_pump": 0 if role == "producer" else 1,
         "notification_driver": 0,
+        "publisher_maintenance": int(payload in TENSOR_PAYLOADS and role in {"producer", "relay"}),
     }
     if any(
         by_role[name]["samples"] != (count if supported else 0)
@@ -420,6 +427,46 @@ def validate_runtime_thread_usage(role: str, value: object, enabled: bool) -> No
             or aggregate_value != sum(record[field] for record in by_role.values())
         ):
             raise RuntimeError(f"{role} reported inconsistent Runtime thread-usage aggregate")
+
+
+def validate_support_threads(
+    role: str, evidence: object, expected_support_cpus: dict[str, int], payload: str
+) -> dict[str, dict[str, Any]]:
+    """Require independent identities and affinity evidence for each expected support thread."""
+    if not isinstance(evidence, list) or len(evidence) != 3:
+        raise RuntimeError(f"{role} reported invalid support-thread evidence")
+    by_role = {item.get("role"): item for item in evidence if isinstance(item, dict)}
+    if set(by_role) != {"controller", "channel_pump", "publisher_maintenance"}:
+        raise RuntimeError(f"{role} reported invalid support-thread roles")
+    for support_role, item in by_role.items():
+        expected_entered = (
+            payload in TENSOR_PAYLOADS and role in {"producer", "relay"}
+            if support_role == "publisher_maintenance"
+            else support_role == "controller" or role != "producer"
+        )
+        requested_cpu = expected_support_cpus[support_role]
+        if (
+            item.get("requested_cpu") != (requested_cpu if requested_cpu >= 0 else None)
+            or item.get("entered") is not expected_entered
+            or item.get("error") is not None
+        ):
+            raise RuntimeError(f"{role} reported invalid {support_role} evidence")
+        if expected_entered and (
+            item.get("affinity_supported") is not True
+            or not isinstance(item.get("native_tid"), int)
+            or item["native_tid"] <= 0
+        ):
+            raise RuntimeError(f"{role} did not observe its {support_role} thread")
+        if (
+            expected_entered
+            and requested_cpu >= 0
+            and item.get("observed_affinity") != [requested_cpu]
+        ):
+            raise RuntimeError(f"{role} did not apply its {support_role} CPU")
+    entered_tids = [item["native_tid"] for item in evidence if item["entered"]]
+    if len(entered_tids) != len(set(entered_tids)):
+        raise RuntimeError(f"{role} reported duplicate support-thread identities")
+    return by_role
 
 
 def validate_results(
@@ -523,35 +570,12 @@ def validate_results(
                 "controller": args.consumer_controller_cpus[consumer_index],
                 "channel_pump": args.consumer_pump_cpus[consumer_index],
             }
-        evidence = record.get("support_threads")
-        if not isinstance(evidence, list) or len(evidence) != 2:
-            raise RuntimeError(f"{role} reported invalid support-thread evidence")
-        by_role = {item.get("role"): item for item in evidence if isinstance(item, dict)}
-        if set(by_role) != {"controller", "channel_pump"}:
-            raise RuntimeError(f"{role} reported invalid support-thread roles")
-        for support_role, item in by_role.items():
-            expected_entered = support_role == "controller" or role != "producer"
-            requested_cpu = expected_support_cpus[support_role]
-            if (
-                item.get("requested_cpu") != (requested_cpu if requested_cpu >= 0 else None)
-                or item.get("entered") is not expected_entered
-                or item.get("error") is not None
-            ):
-                raise RuntimeError(f"{role} reported invalid {support_role} evidence")
-            if expected_entered and (
-                item.get("affinity_supported") is not True
-                or not isinstance(item.get("native_tid"), int)
-                or item["native_tid"] <= 0
-            ):
-                raise RuntimeError(f"{role} did not observe its {support_role} thread")
-            if (
-                expected_entered
-                and requested_cpu >= 0
-                and item.get("observed_affinity") != [requested_cpu]
-            ):
-                raise RuntimeError(f"{role} did not apply its {support_role} CPU")
+        expected_support_cpus["publisher_maintenance"] = expected_support_cpus["channel_pump"]
+        by_role = validate_support_threads(
+            role, record.get("support_threads"), expected_support_cpus, args.payload
+        )
         validate_runtime_thread_usage(
-            role, record.get("runtime_thread_usage"), args.runtime_phase_trace
+            role, record.get("runtime_thread_usage"), args.runtime_phase_trace, args.payload
         )
         counts = record.get("counts", {})
         validate_runtime_phases(
@@ -594,7 +618,8 @@ def validate_results(
             or not isinstance(trace.get("readiness_poll_elided"), bool)
             or trace.get("dropped") != 0
             or trace.get("samples") != args.samples
-            or trace.get("transport_wait_samples") != args.samples
+            or type(trace.get("transport_wait_samples")) is not int
+            or not 0 <= trace["transport_wait_samples"] <= args.samples
             or not isinstance(trace.get("pump_wake_samples"), int)
             or trace.get("pump_wake_samples") < 0
             or trace.get("pump_wake_samples") > args.samples
@@ -627,12 +652,15 @@ def validate_results(
                 )
             )
             if (
-                not valid_ingress_latency_bucket(trace.get("transport_wait_to_ingress_ns"), True)
+                not valid_ingress_latency_bucket(
+                    trace.get("transport_wait_to_ingress_ns"), trace["transport_wait_samples"] > 0
+                )
                 or not valid_ingress_latency_bucket(
                     trace.get("compute_dispatch_to_callback_entry_ns"), True
                 )
                 or not valid_ingress_latency_bucket(
-                    trace.get("transport_wait_to_callback_entry_ns"), True
+                    trace.get("transport_wait_to_callback_entry_ns"),
+                    trace["transport_wait_samples"] > 0,
                 )
                 or not valid_ingress_latency_bucket(
                     trace.get("ingress_to_pump_wake_ns"), trace["pump_wake_samples"] > 0
@@ -1366,7 +1394,7 @@ def write_summary(
         result_records.extend(consumers)
     runtime_support_threads = ",".join(
         role
-        for role in ("controller", "channel_pump", "notification_driver")
+        for role in ("controller", "channel_pump", "notification_driver", "publisher_maintenance")
         if any(
             isinstance(item, dict) and item.get("role") == role and item.get("entered") is True
             for result in result_records

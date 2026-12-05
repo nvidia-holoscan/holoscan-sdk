@@ -24,7 +24,7 @@
 
 namespace holoviz {
 
-// StoreOp is not yet wired up: 5.0 always stores color targets on pass end
+// StoreOp is not yet wired up: color targets are always stored on pass end
 // (see the commented-out desc fields below). Color LoadOp is wired.
 enum class LoadOp : uint8_t { kLoad, kClear, kDontCare };
 
@@ -38,7 +38,7 @@ struct RenderTargetDesc {
   /// contents — the sub-frame pattern of rendering fragments into sections of a
   /// presentable image. kLoad requires the target to be a presentable swapchain image
   /// (the pass loads from the image's presentation home layout); binding an offscreen
-  /// render target to a kLoad attachment fails at CommandList::begin_render() in 5.0.
+  /// render target to a kLoad attachment fails at CommandList::begin_render().
   LoadOp load = LoadOp::kClear;
   // StoreOp store = StoreOp::kStore;
   Format format = Format::kUnknown;
@@ -77,7 +77,7 @@ namespace detail {
 class RenderPassImpl;
 }  // namespace detail
 
-/// A render pass with pluggable attachments. 5.0 color attachments end the
+/// A render pass with pluggable attachments. Color attachments end the
 /// pass in present-ready state — passes are geared toward rendering into
 /// swapchain images (use the swapchain's format() when creating the pass).
 /// Color targets clear on load by default; see RenderTargetDesc::load for

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <utility>
+
 #include <holoscan/core/execution_context.hpp>
 
 #include "execution_context_internal.hpp"
@@ -24,6 +26,102 @@ namespace detail {
 
 Tag ExecutionContext::tag() const noexcept {
   return state_ != nullptr ? state_->tag : Tag{};
+}
+
+expected<WorkActivationReason, Error> ExecutionContext::activation_reason() const noexcept {
+  if (state_ == nullptr || state_->work == nullptr || !state_->work->active) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  return state_->work->reason;
+}
+
+expected<Tag, Error> ExecutionContext::origin_tag() const noexcept {
+  if (state_ == nullptr || state_->work == nullptr || !state_->work->active) {
+    return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  return state_->work->origin;
+}
+
+expected<void, Error> ExecutionContext::request_continuation() noexcept {
+  if (state_ == nullptr || state_->work == nullptr || !state_->work->active ||
+      state_->work->request_action == nullptr) {
+    return make_unexpected(detail::describe_work_error(
+        Error{ErrorCode::kInvalidArgument},
+        detail::WorkFailureReason::kInactive,
+        state_ != nullptr ? state_->self : OperatorRef{},
+        state_ != nullptr ? state_->operator_path : std::string_view{}));
+  }
+  auto result = state_->work->request_action(state_->work->state, detail::WorkAction::kContinue);
+  if (!result) {
+    return make_unexpected(detail::describe_work_error(std::move(result).error(),
+                                                       state_->work->failure_reason,
+                                                       state_->self,
+                                                       state_->operator_path,
+                                                       state_->work->failure_output));
+  }
+  return result;
+}
+
+expected<void, Error> ExecutionContext::request_continuation_when_writable(
+    const CapacityWaitToken& token) noexcept {
+  if (state_ == nullptr || state_->work == nullptr || !state_->work->active ||
+      state_->work->request_capacity == nullptr) {
+    return make_unexpected(detail::describe_work_error(
+        Error{ErrorCode::kInvalidArgument},
+        detail::WorkFailureReason::kInactive,
+        state_ != nullptr ? state_->self : OperatorRef{},
+        state_ != nullptr ? state_->operator_path : std::string_view{}));
+  }
+  auto result = state_->work->request_capacity(state_->work->state, token);
+  if (!result) {
+    return make_unexpected(detail::describe_work_error(std::move(result).error(),
+                                                       state_->work->failure_reason,
+                                                       state_->self,
+                                                       state_->operator_path,
+                                                       state_->work->failure_output));
+  }
+  return result;
+}
+
+expected<void, Error> ExecutionContext::complete_work_item() noexcept {
+  if (state_ == nullptr || state_->work == nullptr || !state_->work->active ||
+      state_->work->request_action == nullptr) {
+    return make_unexpected(detail::describe_work_error(
+        Error{ErrorCode::kInvalidArgument},
+        detail::WorkFailureReason::kInactive,
+        state_ != nullptr ? state_->self : OperatorRef{},
+        state_ != nullptr ? state_->operator_path : std::string_view{}));
+  }
+  auto result = state_->work->request_action(state_->work->state, detail::WorkAction::kComplete);
+  if (!result) {
+    return make_unexpected(detail::describe_work_error(std::move(result).error(),
+                                                       state_->work->failure_reason,
+                                                       state_->self,
+                                                       state_->operator_path,
+                                                       state_->work->failure_output));
+  }
+  return result;
+}
+
+expected<void, Error> ExecutionContext::request_source_end_of_stream() noexcept {
+  if (state_ == nullptr || state_->work == nullptr || !state_->work->active ||
+      state_->work->request_action == nullptr) {
+    return make_unexpected(detail::describe_work_error(
+        Error{ErrorCode::kInvalidArgument},
+        detail::WorkFailureReason::kInactive,
+        state_ != nullptr ? state_->self : OperatorRef{},
+        state_ != nullptr ? state_->operator_path : std::string_view{}));
+  }
+  auto result =
+      state_->work->request_action(state_->work->state, detail::WorkAction::kSourceEndOfStream);
+  if (!result) {
+    return make_unexpected(detail::describe_work_error(std::move(result).error(),
+                                                       state_->work->failure_reason,
+                                                       state_->self,
+                                                       state_->operator_path,
+                                                       state_->work->failure_output));
+  }
+  return result;
 }
 
 ::cuda::stream_ref ExecutionContext::cuda_stream() noexcept {
@@ -96,6 +194,33 @@ ParamComputeControl ExecutionContext::param_control() const noexcept {
     return ParamComputeControl{};
   }
   return ParamComputeControl{state_->param_control_state, state_->submit_param_update};
+}
+
+expected<LifecycleRestartReceipt, Error> ExecutionContext::request_restart_with_admission(
+    LifecycleRestartAdmissionOptions options) noexcept {
+  if (state_ == nullptr)
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  return request_restart_with_admission(state_->self, options);
+}
+
+expected<LifecycleRestartReceipt, Error> ExecutionContext::request_restart_with_admission(
+    OperatorRef target, LifecycleRestartAdmissionOptions options) noexcept {
+  if (state_ == nullptr || state_->request_restart_admission == nullptr)
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  return state_->request_restart_admission(state_->restart_state, target, options);
+}
+
+expected<LifecycleRestartAdmissionView, Error> ExecutionContext::inspect_restart(
+    LifecycleRestartReceipt receipt) const noexcept {
+  if (state_ == nullptr || state_->inspect_restart == nullptr)
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  return state_->inspect_restart(state_->restart_state, receipt);
+}
+
+expected<void, Error> ExecutionContext::withdraw_restart(LifecycleRestartReceipt receipt) noexcept {
+  if (state_ == nullptr || state_->withdraw_restart == nullptr)
+    return make_unexpected(Error{ErrorCode::kLifecycleInvalidCallingContext});
+  return state_->withdraw_restart(state_->restart_state, receipt);
 }
 
 expected<LifecycleRestartReceipt, Error> ExecutionContext::request_restart(

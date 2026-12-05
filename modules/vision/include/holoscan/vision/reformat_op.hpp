@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 #include <holoscan/vision/holoscan_vision_export.h>
 #include <holoscan/core/errors.hpp>
@@ -48,7 +49,9 @@ HOLOSCAN_PARAM_SCHEMA(
 /// Ports carry schema::ImageT with a scalar CUDA tensor in its data field.
 /// Image dimensions, encoding, and supplied planes must match tensor geometry,
 /// dtype, channels, layout, and strides. Compatible CUSTOM encodings are
-/// supported; packed and chroma-subsampled encodings are rejected.
+/// supported; packed and chroma-subsampled encodings are rejected. A multichannel CUSTOM image
+/// whose height, width, and channel count are equal must supply plane layouts to distinguish
+/// interleaved from planar storage.
 /// Output planes are rebuilt from actual tensor strides; for a batch they
 /// describe the first image, repeated by the tensor batch stride. Image header,
 /// exposure, and gain are preserved. Publication attaches the committed output
@@ -60,6 +63,11 @@ HOLOSCAN_PARAM_SCHEMA(
 /// a corresponding named encoding become CUSTOM.
 class HOLOSCAN_VISION_EXPORT ReformatOp final : public Operator<ReformatOpParams> {
  public:
+  /// @brief Return the provider-owned identity for this exact concrete Operator.
+  /// @return Process-lifetime token while the Vision provider remains loaded.
+  [[nodiscard]] static const void* graph_operator_type_token(
+      std::type_identity<ReformatOp>) noexcept;
+
   /// @brief Construct an operator whose output capacity follows its connected input.
   ReformatOp();
 

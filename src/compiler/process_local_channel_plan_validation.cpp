@@ -601,71 +601,15 @@ template <typename Record>
 
 }  // namespace
 
-bool valid_process_local_fanout_experiment(const ExecutionPlanState& state) {
-  // Delivery inside emit() is selected and re-proved per service (ProcessLocalEmitAdmissionFacts);
-  // only the post-compute-cut experiment still needs its whole-plan envelope.
-  if (state.fanout_experiment == ProcessLocalFanoutExperiment::kDisabled ||
-      state.fanout_experiment == ProcessLocalFanoutExperiment::kEmitRecipients) {
-    return true;
-  }
-  if (state.fanout_experiment != ProcessLocalFanoutExperiment::kPostComputeCut ||
-      state.force_process_local_holomq_event_wake ||
-      state.executable_factories.test_force_process_local_channel_pump ||
-      state.execution_partitions.size() < 2U || state.process_local_channel_services.empty() ||
-      !state.channel_services.empty() || !state.cross_process_channel_services.empty() ||
-      !state.aligned_triggers.empty() || !state.window_triggers.empty() ||
-      !state.bracketed_windows.empty() || !state.predicate_triggers.empty()) {
-    return false;
-  }
-  if (state.vertex_process_placements.empty()) {
-    return false;
-  }
-  const auto process_group = state.vertex_process_placements.front().process_group;
-  if (std::ranges::any_of(
-          state.vertex_process_placements,
-          [&](const auto& placement) { return placement.process_group != process_group; }) ||
-      std::ranges::any_of(state.lifecycle_restart_targets, [](const auto& target) {
-        return target.self_allowed || target.external_control_allowed ||
-               target.parameter_origin_allowed;
-      })) {
-    return false;
-  }
-  for (const auto& service : state.process_local_channel_services) {
-    if ((service.delivery_kind != ProcessLocalChannelDeliveryKind::kHoloMQ &&
-         service.delivery_kind != ProcessLocalChannelDeliveryKind::kDirectRetained) ||
-        service.cross_process_transport || service.event_wake || service.max_subscribers == 0U ||
-        (service.queue_policy != QueuePolicy::kBlocking &&
-         !(service.queue_policy == QueuePolicy::kDropOldest &&
-           service.payload_identity.payload_kind != PayloadKind::kDescriptorBacked))) {
-      return false;
-    }
-  }
-  return !state.payload_edges.empty() &&
-         std::ranges::all_of(state.payload_edges, [](const auto& edge) {
-           return edge.disposition == PlanDisposition::kAccepted &&
-                  edge.locality == ChannelLocalityKind::kProcessLocal &&
-                  process_local_emit_admission_supports_member(edge) && edge.fanout >= 1U &&
-                  ((edge.payload_identity.payload_kind == PayloadKind::kInlineTyped &&
-                    (edge.payload_identity.kind == PayloadIdentityKind::kScalar ||
-                     edge.payload_identity.kind == PayloadIdentityKind::kPod)) ||
-                   (edge.payload_identity.payload_kind == PayloadKind::kSerializedBytes &&
-                    edge.payload_identity.kind == PayloadIdentityKind::kSchema &&
-                    edge.payload_identity.schema.has_value() &&
-                    !is_py_object_payload_identity(edge.payload_identity)) ||
-                   (edge.payload_identity.payload_kind == PayloadKind::kDescriptorBacked &&
-                    (edge.payload_identity.kind == PayloadIdentityKind::kTensor ||
-                     (edge.payload_identity.kind == PayloadIdentityKind::kSchema &&
-                      edge.payload_identity.schema.has_value()))));
-         });
-}
-
 // This is a whole-plan relational validator: every early return protects a distinct cross-table
 // invariant, and publishing a partially validated derived relation would weaken Runtime admission.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool valid_process_local_channel_plan(const ExecutionPlanState& state) {
-  // Rejected experimental compilations retain diagnostics and internally consistent records.
-  // An admitted plan must prove the whole envelope again before Runtime can construct endpoints.
-  if (state.admitted && !valid_process_local_fanout_experiment(state)) {
+  // An admitted plan may name only a known private fanout experiment.
+  if (state.admitted &&
+      state.process_local_delivery.fanout_experiment != ProcessLocalFanoutExperiment::kDisabled &&
+      state.process_local_delivery.fanout_experiment !=
+          ProcessLocalFanoutExperiment::kEmitRecipients) {
     return false;
   }
   constexpr std::size_t kQueuePolicyCount = 2U;
@@ -750,14 +694,10 @@ bool valid_process_local_channel_plan(const ExecutionPlanState& state) {
       [&](const PayloadEdgePlanRecord& edge) {
         const PortPlanRecord* const source = dense_port(state, edge.source);
         const PortPlanRecord* const target = dense_port(state, edge.target);
-        return (source != nullptr &&
-                process_local_emit_admission_restart_owner(state.lifecycle_restart_targets,
-                                                           state.lifecycle_restart_closures,
-                                                           source->owner)) ||
-               (target != nullptr &&
-                process_local_emit_admission_restart_owner(state.lifecycle_restart_targets,
-                                                           state.lifecycle_restart_closures,
-                                                           target->owner));
+        return process_local_edge_restartable(state.lifecycle_restart_targets,
+                                              state.lifecycle_restart_closures,
+                                              source != nullptr ? source->owner : VertexId{},
+                                              target != nullptr ? target->owner : VertexId{});
       });
   std::size_t subscriber_index = 0U;
   EdgeId previous_edge{};
@@ -883,24 +823,22 @@ bool valid_process_local_channel_plan(const ExecutionPlanState& state) {
         eligible_delivery_kind != ProcessLocalChannelDeliveryKind::kDirectRetained) {
       return false;
     }
-    const auto member_wake_reason = process_local_holomq_event_wake_reason(
-        edge,
-        service.delivery_kind,
-        service.max_subscribers,
-        state.execution_partitions,
-        source->owner,
-        target->owner,
-        state.fanout_experiment == ProcessLocalFanoutExperiment::kPostComputeCut);
+    const auto member_wake_reason =
+        process_local_holomq_event_wake_reason(edge,
+                                               service.delivery_kind,
+                                               service.max_subscribers,
+                                               state.execution_partitions,
+                                               source->owner,
+                                               target->owner);
     derived.wake_reason =
         combine_process_local_holomq_event_wake_reasons(derived.wake_reason, member_wake_reason);
-    derived.emit_facts.add_member(
-        member_wake_reason,
-        edge,
-        process_local_emit_admission_restart_owner(
-            state.lifecycle_restart_targets, state.lifecycle_restart_closures, source->owner) ||
-            process_local_emit_admission_restart_owner(
-                state.lifecycle_restart_targets, state.lifecycle_restart_closures, target->owner),
-        process_local_service_host_tensor_storage(service));
+    derived.emit_facts.add_member(member_wake_reason,
+                                  edge,
+                                  process_local_edge_restartable(state.lifecycle_restart_targets,
+                                                                 state.lifecycle_restart_closures,
+                                                                 source->owner,
+                                                                 target->owner),
+                                  process_local_service_host_tensor_storage(service));
     auto& source_wake = source_wake_derivations[static_cast<std::size_t>(edge.source.value() - 1U)];
     ++source_wake.subscriber_count;
     if (!source_wake.fanout_observed) {
@@ -1007,7 +945,8 @@ bool valid_process_local_channel_plan(const ExecutionPlanState& state) {
       const bool family_complete = source_wake.fanout_observed && !source_wake.fanout_ambiguous &&
                                    source_wake.subscriber_count == source_wake.source_fanout;
       derived.emit_admitted =
-          family_complete && derived.emit_facts.admits(process_local_emit_admission_scope(state));
+          family_complete &&
+          derived.emit_facts.admits(state.process_local_delivery.emit_admission_scope());
     }
   }
   const auto source_wake_for = [&](const ProcessLocalServiceDerivation& derived) -> auto& {
@@ -1040,7 +979,7 @@ bool valid_process_local_channel_plan(const ExecutionPlanState& state) {
         source_wake.wake_reason = combine_process_local_holomq_event_wake_reasons(
             source_wake.wake_reason, ProcessLocalHoloMQEventWakeReason::kIncompleteServiceFanout);
       }
-      if (state.force_process_local_holomq_event_wake &&
+      if (state.process_local_delivery.force_holomq_event_wake &&
           source_wake.wake_reason == ProcessLocalHoloMQEventWakeReason::kSuppressed) {
         source_wake.wake_reason = ProcessLocalHoloMQEventWakeReason::kForcedControl;
       }

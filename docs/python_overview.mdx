@@ -36,42 +36,119 @@ from Python.
 
 ## An SDK example application shape
 
-This example uses an illustrative independently installed operator provider.
-Applications import the package that ships their operators at the same point.
+Start with the shipped [first pipeline](https://github.com/nvidia-holoscan/holoscan-sdk/tree/main/examples/first_pipeline/python),
+which defines a source, transform, and sink using `holoscan` alone. It needs no
+independently installed operator provider. Run it with the SDK package installed:
 
-```python
-import holoscan as hs
-from custom_holoscan.operators import BoundedSink, CameraSource, WindowFusion
-
-graph = hs.Graph("sensor-pipeline")
-camera = CameraSource(graph, "camera")
-fusion = WindowFusion(graph, "fusion")
-sink = BoundedSink(graph, "sink")
-
-graph.add_flow(camera.frame, fusion.camera, queue_depth=4)
-graph.add_flow(fusion.control, sink.input, queue_depth=4)
-graph.set_default_clock(graph.add_clock(hs.RealtimeClock, "clock"))
-
-plan = hs.compile(graph)
-if not plan:
-    raise SystemExit(plan.summary())
-
-with hs.run_async(plan) as session:
-    if not session.wait(timeout=0.25):
-        session.request_stop()
-        if not session.wait(timeout=5.0):
-            raise TimeoutError("pipeline did not stop")
+```bash
+python3 examples/first_pipeline/python/first_pipeline.py
 ```
 
-Class-attribute ports register automatically when `setup()` is absent; define
-`setup()` when adding queue, Tensor, or other declarations. A graph handle
-resolves port names, including `in_` for a port named `"in"`, with indexing as an
-unambiguous fallback.
+The [complete tutorial](/holoscan/sdk-user-guide/getting-started/first-pipeline)
+shows the same source with a compiler-resolved Standard-root clock,
+natural completion, and tests for every delivered value. Class-attribute
+ports register automatically when `setup()` is absent. `hs.Input(hs.payload.uint32)`
+and `hs.Output(hs.payload.uint32)` infer the port name from the class attribute;
+explicit nonempty names remain supported. An inferred `in_` is literally named
+`"in_"`; declare `"in"` explicitly when that is the desired port name. Initialize
+per-instance runtime state in `start()`.
+An eligible Standard root can use `hs.Graph("pipeline")`; compilation resolves
+real time when needed. Use `default_clock=hs.RealtimeClock` to author an explicit
+choice. Other profiles, roots with operators in a
+[region with a non-Standard profile](/holoscan/sdk-user-guide/configuration/configuring-applications#profiles-naming-your-deployment-posture),
+and reusable children use explicit
+clock configuration.
+
+Handle lookup prefers an exact port name, then an existing keyword alias such as
+`in_` for `"in"`, then the declared class attribute. Indexing always uses the exact
+port name. Handle API members such as `name` retain normal Python attribute
+precedence; use indexing for a colliding port. Inherited descriptors keep their
+names, and subclass overrides replace inherited declarations. Reusing one
+inferred descriptor under different attribute names is rejected. An explicitly
+named descriptor may have several attribute aliases for the same port. An
+attribute whose exact or keyword-alias lookup selects a different port is rejected when the
+operator is captured, so handle lookup cannot silently select the wrong input.
+
+Tensor descriptors may carry `tensor_spec=hs.tensor.InputSpec(...)` or
+`tensor_spec=hs.tensor.OutputSpec(...)`. The declaration is copied and lowered
+through the same `expects_tensor`/`produces_tensor` setup contract; it introduces
+no second allocation or sizing policy. Keep `setup()` for parameter-derived
+bounds or other dynamic declarations. A port's static `tensor_spec` must not also
+be configured through `setup()`; duplicate authoring remains an error.
+
+The rest of a port's contract can live on the class attribute too, so an
+operator whose ports are fully declared needs no `setup()`. The excerpt below
+shows only the port declarations; each operator still implements `compute()`,
+and `ModelRunner` implements `discover()` to bind its output's dtype:
+
+```python
+class Relay(hs.Operator):
+    frames = hs.Input(hs.payload.Tensor)
+    out = hs.Output(
+        hs.payload.Tensor,
+        tensor_spec=hs.tensor.OutputSpec(memory_kind=hs.tensor.MemoryKind.HOST),
+        preserves=hs.Preserve(frames),
+    )
+
+
+class ModelRunner(hs.Operator):
+    scores = hs.Output(
+        hs.payload.Tensor,
+        tensor_spec=hs.tensor.OutputSpec(memory_kind=hs.tensor.MemoryKind.CUDA_DEVICE),
+        discover_facts=hs.tensor.TensorFact.DTYPE,
+    )
+
+    def discover(self, context): ...
+
+
+class Viewer(hs.Operator):
+    frames = hs.Input(Image, field_values={"encoding": [ImageEncoding.RGB8, ImageEncoding.RGBA8]})
+```
+
+| Keyword | On | Same as calling in `setup()` |
+| --- | --- | --- |
+| `preserves=hs.Preserve(input, facts, axis_layouts=..., fields=...)`, or an iterable | `Output` | `preserves()` and `preserves_field()` |
+| `discover_facts=` | `Output` | `lifecycle_tensor_facts(DISCOVER, facts)` |
+| `discover_facts=` | `Input` | `lifecycle_tensor_requirement(DISCOVER, facts)` |
+| `field_values={name: values}` | `Output` / `Input` | `produces_field()` / `expects_field()` |
+
+`hs.Preserve` names its input by the class attribute or by the attribute name.
+With no facts or fields, `hs.Preserve(input)` forwards the Tensor facts the
+output does not declare, matching `preserves(input)`. A fields-only entry
+forwards just those schema fields; combine entries to forward Tensor facts
+and schema fields separately. A layout map without explicit facts uses the
+Tensor default. `preserves=` accepts one entry or any iterable, consumed once.
+These declarations are applied after `setup()` returns, alongside `tensor_spec`.
+A port with `discover_facts` uses the class's `discover()` method unless
+`setup()` registered a Discover stage. See
+[Tensors in depth](/holoscan/sdk-user-guide/data-and-payloads/tensors-in-depth)
+for what each fact means.
+
+These keywords, and `tensor_spec`, apply only to Operator ports. A reusable
+`hs.Graph` interface takes its contract from the Operator port that `compose()`
+exports through it, so declare them on that port; setting one on a Graph
+interface raises `TypeError`.
+
+`field_values=` constrains a schema's enum fields, such as `Image.encoding`. It does
+not describe the Tensor the schema carries in `Image.data`. To promise facts
+about that Tensor, call `produces_tensor(spec, byte_span, field="data")` in
+`setup()`. For an input schema with exactly one Tensor field, such as `Image`,
+`hs.Input(Image, tensor_spec=needed)` infers that field. In `setup()`, use
+`spec.input(self.inp).expects_tensor(needed, field="data")` to select it
+explicitly. For a schema with several Tensor fields, call `expects_tensor()`
+once per selected field with its own requirement; the class shorthand does not
+accept a per-field mapping. Both languages use the same Core field proof.
 
 The `Graph` is mutable authoring state. `hs.compile()` returns an immutable
 `Plan`, including rejected plans with diagnostics. A `RunSession` is the sole
 owner of one run attempt; using it as a context manager guarantees cooperative
 stop and join on scope exit.
+
+`Preserve(input)` forwards the Tensor facts the output leaves unstated, including future fact
+kinds. It requires a Tensor output or a schema with exactly one Tensor field. A fields-only entry selects
+only schema fields. Supplying both `facts=` and `fields=` preserves both selections;
+`axis_layouts=` without explicit facts enables the Tensor default as well as the selected fields.
+Explicitly empty `fields` or `axis_layouts` raise `ValueError`; omit the keyword to use its default.
 
 ## Language-specific guide
 

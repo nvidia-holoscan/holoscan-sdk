@@ -14,6 +14,19 @@
 
 namespace holoscan::channel_internal {
 
+/// Source-private wait-set identity of a catalog subscriber's clock-health lane.
+class CatalogHealthWaitSetSubscriber {
+ public:
+  virtual ~CatalogHealthWaitSetSubscriber() = default;
+  [[nodiscard]] virtual std::optional<std::uint64_t> clock_health_wait_handle() const noexcept = 0;
+};
+
+[[nodiscard]] inline std::optional<std::uint64_t> clock_health_wait_handle(
+    WaitSetSubscriber& subscriber) noexcept {
+  const auto* catalog = dynamic_cast<const CatalogHealthWaitSetSubscriber*>(&subscriber);
+  return catalog != nullptr ? catalog->clock_health_wait_handle() : std::nullopt;
+}
+
 /// @brief Snapshot receiver-applied clock-health evidence for Runtime integration.
 struct CatalogClockHealthState {
   bool has_report{};  ///< True after at least one ordered report was receiver-applied.

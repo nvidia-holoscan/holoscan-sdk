@@ -390,6 +390,7 @@ struct OperatorPathInfo {
                replayed.tensor_allocation->max_byte_span)) &&
          existing.setup.tensor_byte_span_expression == replayed.tensor_byte_span_expression &&
          existing.setup.tensor_memory_kind_expression == replayed.tensor_memory_kind_expression &&
+         existing.setup.tensor_dtype_expression == replayed.tensor_dtype_expression &&
          payload_options_equal(existing.setup.payload_options, replayed.payload_options) &&
          tensor_field_configuration_equal(existing.setup.tensor_fields, replayed.tensor_fields);
 }
@@ -464,7 +465,8 @@ struct OperatorPathInfo {
     const ReadinessWakeRequirement wake = replayed.kind == ReadinessSourceKind::kSpin
                                               ? ReadinessWakeRequirement::kBusyPollRequired
                                               : ReadinessWakeRequirement::kDeploymentSelected;
-    if (expected[index]->declaration_ordinal != index || expected[index]->kind != replayed.kind ||
+    if (expected[index]->binding != replayed.binding ||
+        expected[index]->declaration_ordinal != index || expected[index]->kind != replayed.kind ||
         expected[index]->name != replayed.name ||
         expected[index]->requested_capacity != replayed.capacity ||
         expected[index]->requested_sender_reference_capacity !=

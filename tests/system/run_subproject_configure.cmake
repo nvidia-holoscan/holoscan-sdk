@@ -13,11 +13,22 @@ endforeach()
 
 set(CMAKE_EXECUTE_PROCESS_COMMAND_ECHO STDOUT)
 
+set(dependency_options)
+foreach(variable IN ITEMS CPM_iceoryx2-cxx_SOURCE HOLOMQ_ICEORYX2_PREFIX)
+    if(DEFINED ${variable} AND NOT "${${variable}}" STREQUAL "")
+        list(APPEND dependency_options "-D${variable}:PATH=${${variable}}")
+    endif()
+endforeach()
+if(DEFINED HOLOMQ_ICEORYX2_CXX_VERSION AND NOT HOLOMQ_ICEORYX2_CXX_VERSION STREQUAL "")
+    list(APPEND dependency_options "-DHOLOMQ_ICEORYX2_CXX_VERSION:STRING=${HOLOMQ_ICEORYX2_CXX_VERSION}")
+endif()
+
 execute_process(
     COMMAND "${CMAKE_COMMAND}"
         -S "${HOLOSCAN_SUBPROJECT_SOURCE_DIR}"
         -B "${HOLOSCAN_SUBPROJECT_WORK_DIR}"
         "-DHOLOSCAN_SOURCE_DIR=${HOLOSCAN_SOURCE_DIR}"
+        ${dependency_options}
     RESULT_VARIABLE holoscan_subproject_configure_result
 )
 if(NOT holoscan_subproject_configure_result EQUAL 0)

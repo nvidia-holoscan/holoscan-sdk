@@ -30,8 +30,8 @@ expected<void, Error> DirectPortBinding::push(detail::RuntimeEvent event) noexce
   return {};
 }
 
-expected<std::size_t, Error> DirectPortBinding::drain(
-    std::span<detail::RuntimeEvent> destination) noexcept {
+expected<std::size_t, Error> DirectPortBinding::drain(std::span<detail::RuntimeEvent> destination,
+                                                      detail::ReadinessErrorOrigin*) noexcept {
   const std::size_t count = std::min(size_, destination.size());
   for (std::size_t index = 0U; index < count; ++index) {
     destination[index] = std::move(storage_[head_]);

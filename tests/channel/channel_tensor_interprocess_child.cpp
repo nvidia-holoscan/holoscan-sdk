@@ -20,8 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include <unistd.h>
-
 #include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/errors.hpp>
 
@@ -46,15 +44,8 @@ namespace {
 using holoscan::channel_test::read_exact;
 using holoscan::channel_test::write_exact;
 
-[[nodiscard]] int env_fd(const char* const name) {
-  const char* const value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') {
-    return -1;
-  }
-  const std::string_view text(value);
-  int fd = -1;
-  const auto result = std::from_chars(text.begin(), text.end(), fd);
-  return result.ec == std::errc() && result.ptr == text.end() && fd >= 0 ? fd : -1;
+[[nodiscard]] holoscan::channel_test::PipeHandle env_fd(const char* const name) {
+  return holoscan::test::subprocess::pipe_from_environment(name);
 }
 
 [[nodiscard]] std::uint32_t env_u32(const char* const name, const std::uint32_t fallback) {
@@ -78,25 +69,28 @@ using holoscan::channel_test::write_exact;
   return value == nullptr ? std::string{} : std::string{value};
 }
 
-[[nodiscard]] int finish(const int result_fd, const std::uint8_t code) {
+[[nodiscard]] int finish(const holoscan::channel_test::PipeHandle result_fd,
+                         const std::uint8_t code) {
   static_cast<void>(write_exact(result_fd, &code, sizeof(code)));
-  ::close(result_fd);
+  holoscan::test::subprocess::close_pipe(result_fd);
   return code == 0U ? 0 : 1;
 }
 
-[[nodiscard]] bool wait_for_start(const int start_fd, bool keep_open = false) {
+[[nodiscard]] bool wait_for_start(const holoscan::channel_test::PipeHandle start_fd,
+                                  bool keep_open = false) {
   std::uint8_t start_code = 0U;
   const bool started = read_exact(start_fd, &start_code, sizeof(start_code)) && start_code == 1U;
   if (!keep_open) {
-    ::close(start_fd);
+    holoscan::test::subprocess::close_pipe(start_fd);
   }
   return started;
 }
 
 // The command pipe holds the slow GPU reader independently of publisher scheduling.
 // All consumers register before dropping the final Tensor, just as a native fan-out does.
-[[nodiscard]] int run_fanout(holoscan::Tensor tensor, int result_fd, int command_fd,
-                             std::size_t bytes, std::uint32_t seed, bool sdk, bool hold) {
+[[nodiscard]] int run_fanout(holoscan::Tensor tensor, holoscan::channel_test::PipeHandle result_fd,
+                             holoscan::channel_test::PipeHandle command_fd, std::size_t bytes,
+                             std::uint32_t seed, bool sdk, bool hold) {
   using Lifetime = holomq::cuda::StreamLifetime;
   std::array<cudaStream_t, 2U> streams{};
   std::array<std::shared_ptr<Lifetime>, 2U> owners{};
@@ -194,7 +188,7 @@ using holoscan::channel_test::write_exact;
   if (!read_exact(command_fd, &command, sizeof(command)) || command != 2U) {
     return finish(result_fd, 37U);
   }
-  ::close(command_fd);
+  holoscan::test::subprocess::close_pipe(command_fd);
   std::atomic_ref<std::uint32_t>(*gate).store(1U, std::memory_order_release);
   for (std::size_t i = 0U; i < streams.size(); ++i) {
     if (sdk) {
@@ -216,14 +210,16 @@ using holoscan::channel_test::write_exact;
 }  // namespace
 
 int main() {
-  const int result_fd = env_fd("HOLOSCAN_CHANNEL_TENSOR_RESULT_FD");
-  const int start_fd = env_fd("HOLOSCAN_CHANNEL_TENSOR_START_FD");
+  const holoscan::channel_test::PipeHandle result_fd = env_fd("HOLOSCAN_CHANNEL_TENSOR_RESULT_FD");
+  const holoscan::channel_test::PipeHandle start_fd = env_fd("HOLOSCAN_CHANNEL_TENSOR_START_FD");
   const std::string channel_name = env_string("HOLOSCAN_CHANNEL_TENSOR_NAME");
   const std::uint64_t expected_bytes = env_u64("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_BYTES", 0U);
   const std::uint32_t expected_seed = env_u32("HOLOSCAN_CHANNEL_TENSOR_EXPECTED_SEED", 0U);
   const bool fanout = env_u32("HOLOSCAN_CHANNEL_TENSOR_FANOUT", 0U) != 0U;
   const bool device_async = env_u32("HOLOSCAN_CHANNEL_TENSOR_DEVICE_ASYNC", 0U) != 0U;
-  if (result_fd < 0 || start_fd < 0 || channel_name.empty() || expected_bytes == 0U) {
+  if (!holoscan::test::subprocess::valid_pipe(result_fd) ||
+      !holoscan::test::subprocess::valid_pipe(start_fd) || channel_name.empty() ||
+      expected_bytes == 0U) {
     return 1;
   }
 

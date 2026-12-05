@@ -8,6 +8,8 @@
 
 namespace holoscan::python {
 
+inline constexpr const char* kBindingServicesSdkVersion = "@HOLOSCAN_BUILD_VERSION@";
+
 // Evaluate these ABI dimensions in each extension, so target-local differences also fail closed.
 inline constexpr const char* kBindingServicesCompatibility =
     "@HOLOSCAN_PYTHON_BINDING_SERVICES_HASH@|" NB_PLATFORM_ABI_TAG "|domain=" NB_DOMAIN_STR

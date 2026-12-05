@@ -2,7 +2,7 @@
 
 > **User guide:** [Your First Operator](https://docs.nvidia.com/holoscan/sdk-user-guide/getting-started/first-operator) —
 > this example is the cited
-> program for the contract-less `OnAnyInput{}` default and for the page's
+> program for the contract-less `OnEach{input}` single-input default and for the page's
 > first explicit temporal contract (`OnEach` + `LatestWithin` +
 > `ReuseLast`).
 
@@ -14,7 +14,7 @@ fresh/reused/missing counts.
 
 ```mermaid
 graph LR
-  camera["camera<br/>CameraSource<br/>OnClock 5ms"] -->|frame: uint32| doubler["doubler<br/>Doubler<br/>(no contract: OnAnyInput default)"]
+  camera["camera<br/>CameraSource<br/>OnClock 5ms"] -->|frame: uint32| doubler["doubler<br/>Doubler<br/>(no contract: OnEach default)"]
   doubler -->|doubled: uint32| sink["doubled-sink<br/>DoubledSink<br/>(no contract)"]
   camera -->|frame: uint32| fusion["fusion<br/>SensorFusion<br/>OnEach(camera)"]
   imu["imu<br/>IMUSource<br/>OnClock 20ms + stall"] -->|sample: uint32| fusion
@@ -23,9 +23,10 @@ graph LR
 ## What you will learn
 
 - When omitting `contract()` is enough: the runtime applies the
-  `OnAnyInput{}` default to any operator with at least one connected input,
-  and a compile-time error rejects an empty contract on a zero-input
-  operator.
+  `OnEach{input}` single-input default to an operator with exactly one connected
+  input; multiple connected inputs use
+  `OnAnyInput{}` and zero connected inputs remain inert,
+  so sources declare an explicit trigger.
 - Authoring your first explicit contract:
   `result.trigger(holoscan::OnEach{camera})
   .input(imu, holoscan::LatestWithin{.max_age = 5ms})
@@ -98,15 +99,13 @@ first_operator complete: doubled=48 fused_fresh=13 fused_reused=30 fused_missing
 
 A contract answers one question: *when should this operator run, and with
 which inputs?* For a stateless per-sample transform the answer is "once per
-arriving sample" — exactly what the `OnAnyInput{}` default already says. So
+arriving sample" — exactly what the `OnEach{input}` single-input default already says. So
 `Doubler` (and `DoubledSink`) simply omit the override; the base class
 returns an empty `Contract` and compilation substitutes the default. The
 rule of thumb the guide gives: reach for an explicit contract only when
 *time* enters the question — multiple rates, freshness bounds, alignment,
-or missing-data policy. The zero-input edge case is guarded structurally: a
-source cannot rely on the default (nothing would ever trigger it), so an
-empty contract there is rejected at compile time, which is why both sources
-here declare `OnClock` triggers.
+or missing-data policy. A zero-input operator with an empty contract remains inert; both sources
+here declare `OnClock` to request periodic activation.
 
 ### Why SensorFusion needs all three contract pieces
 
@@ -164,7 +163,7 @@ entry) should anchor on.
 | Concern | HSDK 4.x | HSDK 5.x (this example) |
 |---|---|---|
 | Ports | `spec.input<T>("name")` looked up by string in `compute()` | typed members `holoscan::Input<T> in;` bound once in `setup()` |
-| Scheduling | conditions attached at `make_operator()` (`PeriodicCondition`, `MessageAvailableCondition`) | declarative `contract()` on the operator (`OnClock`, `OnEach`, or the `OnAnyInput{}` default) |
+| Scheduling | conditions attached at `make_operator()` (`PeriodicCondition`, `MessageAvailableCondition`) | declarative `contract()` on the operator (`OnClock`, `OnEach`, or the `OnEach{input}` single-input default) |
 | Freshness / missing data | hand-written caching and age checks inside `compute()` | `LatestWithin` / `ReuseLast` declared in the contract; `selection()` reports the outcome |
 | Receive | `op_input.receive<T>("name")` returning `expected` of the payload | `in.receive()` (sample + metadata) or `in.receive_data()` (payload) |
 | Errors | exceptions and unchecked emit | `[[nodiscard]] expected<void, Error>` from `compute()` and `emit()` |
@@ -191,7 +190,7 @@ value you must check.
 |---|---|
 | `holoscan::Operator<>` | CRTP-free base; parameterless variant of `Operator<Params>` |
 | `spec.input(port, "name").queue_depth(N)` / `spec.output(port, "name")` | binds typed member ports in `setup()` |
-| omitted `contract()` | `OnAnyInput{}` default: activate per accepted sample (Doubler, DoubledSink) |
+| omitted `contract()` | `OnEach{input}` single-input default: activate per accepted sample (Doubler, DoubledSink) |
 | `OnEach{camera}` | camera arrivals drive SensorFusion activations |
 | implicit exact driver pinning | `OnEach{camera}` consumes exactly its readiness-causing camera sample; do not add a separate `.input(camera, Exact{})` clause |
 | `LatestWithin{.max_age = 5ms}` | admit the newest IMU sample at most 5 ms old |

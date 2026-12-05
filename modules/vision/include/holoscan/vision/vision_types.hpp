@@ -88,6 +88,10 @@ namespace detail {
   return std::isfinite(value);
 }
 
+[[nodiscard]] inline bool finite_nonnegative_float(const float& value) noexcept {
+  return std::isfinite(value) && value >= 0.F;
+}
+
 [[nodiscard]] inline bool finite_double(const double& value) noexcept {
   return std::isfinite(value);
 }

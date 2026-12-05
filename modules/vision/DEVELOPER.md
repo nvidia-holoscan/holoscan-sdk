@@ -20,19 +20,19 @@ lint configuration. Those responsibilities belong to HSDK.
 
 ## Build workflow
 
-From the repository root:
+From the SDK source root:
 
 ```bash
-./public/run build --config \
+./run build --config \
   "-DHOLOSCAN_BUILD_VISION=ON -DHOLOSCAN_BUILD_EXAMPLES=ON -DHOLOSCAN_BUILD_TESTS=ON"
-./public/run test --options "-L vision" --verbose
-./public/run lint
+./run test --options "-L vision" --verbose
+./run lint
 ```
 
 For a focused iteration in an existing SDK build tree:
 
 ```bash
-./public/run launch . --run-cmd \
+./run launch . --run-cmd \
   "cmake --build build-arm64 \
    --target holoscan_vision_tests holoscan_vision_nvcv_warmup_tests vision_pipeline -j 5 && \
    ctest --test-dir build-arm64 --output-on-failure -L vision"
@@ -40,7 +40,7 @@ For a focused iteration in an existing SDK build tree:
 
 ## Operator invariants
 
-- Public headers expose only HSDK types; CV-CUDA types stay in `.cpp` files.
+- Public headers expose only HSDK types; CV-CUDA types stay in private implementation files.
 - Port names are stable public API and describe their payload (`input`,
   `output`, `map`, `boxes`, `scores`, or `mask`).
 - Structural fields in each operator's typed Parameters determine its immutable
@@ -49,7 +49,7 @@ For a focused iteration in an existing SDK build tree:
   `ConvertToOp` additionally scaling for its output dtype. Only genuinely
   capacity-only dimensions remain explicit. Complete parameter loading requires
   those maxima and each `max_batch_size`.
-- The seven image operators expose `Input<schema::ImageT>` and
+- The seven scalar image operators expose `Input<schema::ImageT>` and
   `Output<schema::ImageT>` directly, without payload templates or Tensor
   compatibility variants. `Image.data` contains a CUDA HWC/NHWC tensor with
   scalar, pitch-linear interleaved storage. `ReformatOp` additionally supports
@@ -57,9 +57,11 @@ For a focused iteration in an existing SDK build tree:
 - Validate image width/height, encoding, and any supplied plane descriptors
   against tensor dtype, channels, layout, and strides. Compatible scalar
   `CUSTOM` images are supported. Reject packed and chroma-subsampled encodings
-  explicitly; do not reinterpret their storage.
-- Every tensor byte stride and total strided byte span must fit CV-CUDA's
-  32-bit kernel addressing.
+  explicitly in these scalar image operations; pixel/color converters use their
+  separate format planner for packed and subsampled storage.
+- Tensor byte strides and spans submitted to CV-CUDA must fit its 32-bit kernel
+  addressing. The pixel/color planner validates wider spans separately and uses
+  its custom CUDA fallback when the CV-CUDA restrictions do not hold.
 - Read Image inputs with `selected_sample()`, never an owning generated descriptor
   copy in the compute hot path. Validate and describe input pixels from the borrow.
   Keep the view, its references, and all nested pointees immutable and callback-local.
@@ -69,7 +71,7 @@ For a focused iteration in an existing SDK build tree:
   idempotent starts and restarts. Copy metadata field-wise into scratch, preserving
   its owners and capacities; never assign an Image into it or populate its `data`.
   Source Tensor ownership must not remain in an operator member after compute.
-- With the supported CV-CUDA 0.18.x line, the adapter passes the original base
+- With the supported CV-CUDA 0.19.x line, the adapter passes the original base
   pointer, shape, dtype, and byte strides to `nvcv::TensorWrapData` without a
   cleanup callback. The operators in this module copy wrapper metadata during
   submission and retain no per-submit device workspace. These are
@@ -80,7 +82,7 @@ For a focused iteration in an existing SDK build tree:
   a lifecycle restart instead of replacing it.
 - Before creating that operation handle, cold-prepare two simultaneous NVCV Tensor handles
   (three for Remap and NMS). The private helper constructs and destroys metadata-only wrappers
-  over a temporary host placeholder; NVCV 0.18 copies/validates these descriptors without
+  over a temporary host placeholder; NVCV 0.19 copies/validates these descriptors without
   dereferencing the address or querying CUDA. Never submit that placeholder to a GPU operation.
   This version-specific warmup performs no device allocation, retains no handle/backing, and
   changes no process-global pool policy. Preparation failure is retryable; an application-imposed
@@ -154,8 +156,10 @@ Vision-specific regression in the existing unit target: it counts C++ allocation
 scratch copying and the production Resize/Reformat metadata helpers on the first and 63 repeated
 edits, including 512-byte frame IDs and three/four-plane output. It requires zero allocations,
 but does not instrument receive, publication, native NVCV/CV-CUDA allocation, or a full callback.
-The separate `VisionBorrowedImage` tests cover all seven operators' preparation/retry/restart
-and a repeated CUDA Resize graph with fanout, provenance, and source immutability checks.
+The separate `VisionBorrowedImage` tests cover preparation/retry/restart for all nine Image
+operators that construct CV-CUDA resources in `start()` (the seven scalar image operators and
+both converters), and a repeated CUDA Resize graph with fanout, provenance, and source
+immutability checks.
 
 Run these checks with the SDK container's existing `holoscan_vision_tests` target and
 `ctest -R 'VisionBorrowedImage|VisionImageMetadata.PreparedScratch' --output-on-failure`.
@@ -241,3 +245,107 @@ version from the [CV-CUDA release assets](https://github.com/CVCUDA/CV-CUDA/rele
 
 Static builds also require NPP development files, including the static archives
 that the standard SDK container removes.
+
+## Conversion backend coverage
+
+Pixel/color conversion uses the private planner in `src/detail/conversion_plan.cpp`, the
+retained backend handles in `conversion_executor.cpp`, and fused fallbacks in
+`conversion_kernel.cu`. Public descriptors are independent of backend enums. Both operators
+create CV-CUDA handles in `start()` and retain them through terminal runtime quiescence.
+Submission borrows source/output storage and uses the runtime stream. It performs no device
+allocation, pixel staging, intermediate-image allocation, or host synchronization. Backend
+submission errors propagate; they never cause a second submission through another backend.
+
+| Conversion | Implementation | Eligibility |
+| --- | --- | --- |
+| RGB/BGR/RGBA/BGRA channel reorder, alpha add/drop | CV-CUDA `CvtColor` | Matching U8/full-width U16; inserted alpha must be opaque. |
+| Gray → RGB/BGR | CV-CUDA `CvtColor` | Matching U8/full-width U16. |
+| RGB/BGR/RGBA/BGRA → gray | CV-CUDA `CvtColor` | U8 with BT.601 luma coefficients. |
+| Same-layout normalized U8 ↔ U16, U8/U16 → F32 | CV-CUDA `ConvertTo` | Full-width integer source/destination; no transfer/gamut change. |
+| sRGB ↔ Rec.709 | Fused CUDA FP32 transfer kernel | Shared primaries; precise evaluation near encoding breakpoints. |
+| Other transfers, gamut conversion, PQ/HLG | Fused CUDA compensated FP32/precise transfer kernel | Explicit luminance parameters where required. |
+| Packed formats, YUV, partial-bit U16, F32 source, custom alpha | Fused CUDA pixel kernel | Preserves the complete public range, siting, clipping and packing contract. |
+
+CV-CUDA dispatch is further limited to CUDA vector alignment for each pixel/row, signed 32-bit
+byte strides and full addressed spans, width at most `INT32_MAX - 31` (launch arithmetic
+headroom), and height at most 65535. These are conservative eligibility choices of this module
+rather than limits of the supported CV-CUDA line, which selects 64-bit strides itself for wider
+spans; valid layouts outside them use the 64-bit-addressed fallback.
+F32 channel copies stay custom because the public contract clips NaN/infinities and out-of-range
+values. Partial-bit U16 stays custom to discard input padding and write zero output padding.
+`Image.significant_bits` is coded precision, the valid-bit width a consumer uses to decode a
+component. Converter output reports the destination representation's width because the codes
+were normalized into it, whereas the scalar transforms publish the unknown sentinel after a
+value-changing cast that leaves no defined width. `image_pixel_format()` resolves unknown input
+precision to full width only for U8 and fixed-field packed inputs and rejects it for U16 and F32
+unless the operator declares the width. The planner's `DeclaredInput` carries the converter's
+`input_color_space`, `input_color_range`, `input_chroma_location` and `input_significant_bits`;
+`make_pixel_plan()` and `make_color_plan()` resolve each field before validation, filling in only
+an unspecified or unknown value, rejecting a tagged frame that disagrees with a diagnostic that
+names the field and both values (zero and the container width count as the same `significant_bits`
+spelling, and a declared width that does not fit the storage is reported against the parameter),
+and recording the resolved color space in `ConversionPlan::color.source` so
+`update_conversion_metadata()` publishes it. Nothing is inferred from pixel values.
+Integer normalization ratios have odd denominators, so nearest-even and half-up rounding agree.
+Integer → F32 normalization can differ by a few ULPs between backends because CV-CUDA
+multiplies by a rounded reciprocal while the fused kernel divides; both remain within the
+`2e-5` absolute normalized F32 error contract.
+CV-CUDA's U16 BT.601 fixed-point coefficients can exceed the one-code error budget, and its
+`GRAY2BGRA` implementation replicates gray into alpha; both cases therefore stay custom. Its
+`RGB2GRAY_TV` code family truncates a torchvision-weighted single-precision sum (0.2989 red), so
+it does not meet the half-up rounding contract either.
+
+Neither CV-CUDA `CvtColor` nor `AdvCvtColor` implements the complete normalized YCbCr,
+bilinear reconstruction, siting-aware box reduction and HDR contract. The generic YUV names
+are not a proof of matching semantics: `AdvCvtColor`, including its full-range `_ER` color
+specifications, computes full-range 8-bit arithmetic only, reinterprets limited-range input as
+full range, replicates or box-averages 4:2:0 chroma without siting, and accepts no 16-bit or
+floating-point samples, so no YUV pair is eligible. No NPP dependency or intermediate
+conversion chain is needed. Same-color-space operations may use the pixel/CV-CUDA path because
+transfer and gamut processing are bypassed.
+
+Transfer equations follow [BT.2100](https://www.itu.int/rec/R-REC-BT.2100),
+[BT.709](https://www.itu.int/rec/R-REC-BT.709), and
+[BT.2020](https://www.itu.int/rec/R-REC-BT.2020).
+D65 gamut matrices are derived from the specified xy primaries. Source transfer decoding and HLG
+luminance scaling in the shared PQ/HLG/BT.2020 kernel use double precision. Integer source codes
+are renormalized in double rather than taken from their FP32 load, and the linear gamut stage uses
+FP32 value/residual pairs with FMA error compensation. PQ or HLG sources feeding the narrowing
+BT.2020 → Rec.709 matrix need these guard digits for the one-U16-code tolerance near nearly
+cancelling gamut boundaries.
+Destination encoding follows that sensitive arithmetic and uses FP32 `powf`, `logf`, and `sqrtf`.
+Its breakpoint comparisons retain the double-precision input: rounding first can cross Rec.709's
+discontinuity and introduce a 17-code U16 error. PQ's rational expression also stays in double
+before its final power, which amplifies rounding near one. Alpha bypasses all transfer/gamut
+processing. Do not enable unsafe fast math for these kernels.
+`ColorTransform::display_referred_sdr` (set by the planner from `sdr_reference` only for SDR/HDR
+pairs) swaps the Rec.709/BT.2020 OETF pair for the BT.1886 EOTF (`pow(v, 2.4)` in double on the
+decode side) and its inverse (`powf(v, 1/2.4)` on the encode side) following
+[BT.2408](https://www.itu.int/pub/R-REP-BT.2408); a pure power has no breakpoint and preserves
+relative error, so the FP32 encode keeps the one-code contract. sRGB keeps its own curve under
+both conventions and SDR pairs never set the flag, which keeps their FP32 fast path.
+
+The fused pixel kernel is instantiated once generically and once per frequently converted
+format pair: subsampled YUV (NV12, P010, I420, YUYV, UYVY) to and from the RGB family at U8 and
+U16, plus same-element-type sRGB ↔ Rec.709 within the RGB family. A specialization fixes the
+YUV layout, the element types and the YUV bit depth at compile time and keeps channel order,
+alpha presence and the RGB side's U16 valid bits at runtime; `launch_conversion()` selects the
+first matching instantiation and otherwise the generic kernel. Because a fixed field only replaces a runtime value the dispatcher has already
+verified, every instantiation computes exactly what the generic kernel computes.
+`ConversionKernelSelection::kGeneric` bypasses the specializations, and
+`SpecializedKernelsMatchGenericInstantiationByteForByte` in the shared test suite launches both
+instantiations for every specialized pair in both directions and requires identical bytes;
+`conversion_specialized()` confirms each pair reached a specialization. The reference tests then
+validate every pair against the CPU reference within one code.
+
+The CPU references independently derive gamut matrices from chromaticities and integrate chroma
+footprints in double precision. Keep boundary-cancellation and HLG inverse-OOTF clipping cases
+when changing the numerical path. Exhaustive U8/U16 normalization, dense SDR/HDR and wide-gamut
+ramps, transfer breakpoint neighbors after gamut conversion, CV-CUDA capture/replay, and repeated
+runtime sessions exercise backend selection and lifetime. CUDA graph tests must continue to
+observe one kernel node.
+
+Build and run the [conversion benchmark](../../benchmark/vision/README.md) when changing
+backend policy or kernels. It measures production dispatch at 720p, 1080p and 4K, labels each
+case with the backend that dispatch selected, and reports GPU execution separately from host
+submission cost.

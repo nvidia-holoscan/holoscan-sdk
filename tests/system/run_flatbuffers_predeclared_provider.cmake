@@ -61,6 +61,14 @@ set(sdk_configure_command
     -DHOLOSCAN_DOWNLOAD_DATASETS:BOOL=OFF
     -DHOLOSCAN_USE_SCCACHE:BOOL=OFF
 )
+foreach(variable IN ITEMS CPM_iceoryx2-cxx_SOURCE HOLOMQ_ICEORYX2_PREFIX)
+    if(DEFINED ${variable} AND NOT "${${variable}}" STREQUAL "")
+        list(APPEND sdk_configure_command "-D${variable}:PATH=${${variable}}")
+    endif()
+endforeach()
+if(DEFINED HOLOMQ_ICEORYX2_CXX_VERSION AND NOT HOLOMQ_ICEORYX2_CXX_VERSION STREQUAL "")
+    list(APPEND sdk_configure_command "-DHOLOMQ_ICEORYX2_CXX_VERSION:STRING=${HOLOMQ_ICEORYX2_CXX_VERSION}")
+endif()
 if(DEFINED HOLOSCAN_GENERATOR_PLATFORM AND NOT HOLOSCAN_GENERATOR_PLATFORM STREQUAL "")
     list(APPEND sdk_configure_command -A "${HOLOSCAN_GENERATOR_PLATFORM}")
 endif()

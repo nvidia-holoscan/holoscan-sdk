@@ -24,6 +24,10 @@ namespace holomq {
 class VmmPoolExportRegistry {
  public:
   /// Registers \p dup_fd for \p pool_cookie (replaces any prior entry). Ignores an empty \p dup_fd.
+  ///
+  /// \ref dup_exported_fd runs \p dup_fd while holding the registry lock, so \ref
+  /// unregister_vmm_fd_export cannot return while a dup is in flight. \p dup_fd must therefore be
+  /// short and must not call back into this registry.
   void register_vmm_fd_export(std::uint64_t pool_cookie,
                               std::function<ScopedFileDescriptor()> dup_fd);
   void unregister_vmm_fd_export(std::uint64_t pool_cookie);

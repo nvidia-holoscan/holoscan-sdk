@@ -13,16 +13,10 @@ if(NOT TARGET holoscan::core)
     find_package(holoscan REQUIRED)
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/HoloscanExampleInstall.cmake")
+
 if(PROJECT_IS_TOP_LEVEL)
-    set(_holoscan_build_python_examples_default OFF)
-    if(holoscan_PYTHON_PACKAGE_DIR)
-        set(_holoscan_build_python_examples_default ON)
-    endif()
-    option(HOLOSCAN_BUILD_PYTHON_EXAMPLES
-        "Build the Python examples"
-        "${_holoscan_build_python_examples_default}"
-    )
-    unset(_holoscan_build_python_examples_default)
+    holoscan_configure_python_examples()
     set(HOLOSCAN_EXAMPLES_IN_SDK_BUILD OFF)
 else()
     set(HOLOSCAN_BUILD_PYTHON_EXAMPLES "${HOLOSCAN_BUILD_PYTHON}")
@@ -31,8 +25,6 @@ endif()
 
 include(GNUInstallDirs)
 include(CTest)
-
-include("${CMAKE_CURRENT_LIST_DIR}/cmake/HoloscanExampleInstall.cmake")
 
 set(HOLOSCAN_EXAMPLES_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 if(WIN32)
@@ -94,19 +86,30 @@ find_package(CCCL 3.3.3 CONFIG REQUIRED
         "${CUDAToolkit_LIBRARY_ROOT}/lib/cmake"
         /usr/local/cuda/lib64/cmake
 )
-find_package(matx CONFIG REQUIRED)
+if(HOLOSCAN_EXAMPLES_IN_SDK_BUILD)
+    find_package(matx CONFIG REQUIRED)
+else()
+    find_package(matx CONFIG QUIET)
+endif()
 
 add_subdirectory(hello_world)
 add_subdirectory(hello_core)
 add_subdirectory(hello_logger)
 add_subdirectory(hello_tensor)
 add_subdirectory(hello_schema)
-add_subdirectory(hello_matx)
+if(matx_FOUND)
+    add_subdirectory(hello_matx)
+else()
+    message(STATUS
+        "MatX not found; skipping hello_matx. Point CMAKE_PREFIX_PATH or matx_DIR at a "
+        "MatX install, or build examples/hello_matx/cpp on its own, which downloads MatX.")
+endif()
 add_subdirectory(hello_cccl)
 add_subdirectory(slow_fast_fusion)
 add_subdirectory(camera_imu_control)
 add_subdirectory(external_clients)
 add_subdirectory(first_pipeline)
+add_subdirectory(cooperative_continuation)
 add_subdirectory(cupy_pipeline)
 add_subdirectory(first_operator)
 add_subdirectory(tensors_101)
@@ -126,6 +129,9 @@ add_subdirectory(running_and_stopping)
 add_subdirectory(retained_tensor_compositor)
 add_subdirectory(embedded_device_tensor)
 add_subdirectory(notification_bridge)
+if(TARGET holoscan::essential)
+    add_subdirectory(external_readiness)
+endif()
 add_subdirectory(operator_anatomy)
 add_subdirectory(parameter_schemas)
 add_subdirectory(lifecycle_callbacks)

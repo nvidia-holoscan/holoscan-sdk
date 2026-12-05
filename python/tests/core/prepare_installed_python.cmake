@@ -8,7 +8,7 @@ if(NOT DEFINED HOLOSCAN_INSTALL_PREFIX)
     message(FATAL_ERROR "HOLOSCAN_INSTALL_PREFIX is required")
 endif()
 if(NOT DEFINED HOLOSCAN_INSTALL_LIBDIR OR NOT DEFINED HOLOSCAN_PYTHON_VERSION OR
-   NOT DEFINED HOLOSCAN_REQUIRE_TYPING)
+   NOT DEFINED HOLOSCAN_REQUIRE_TYPING OR NOT DEFINED HOLOSCAN_PYTHON_EXTENSION_SUFFIX)
     message(FATAL_ERROR "The Python install layout is required")
 endif()
 if(NOT DEFINED HOLOSCAN_INSTALL_SENSOR_IO)
@@ -65,9 +65,9 @@ endif()
 string(CONCAT package_directory
     "${HOLOSCAN_INSTALL_PREFIX}/${HOLOSCAN_INSTALL_LIBDIR}/python${HOLOSCAN_PYTHON_VERSION}"
     "/site-packages/holoscan")
-set(required_paths __init__.py _core.abi3.so)
+set(required_paths __init__.py _core${HOLOSCAN_PYTHON_EXTENSION_SUFFIX})
 if(HOLOSCAN_INSTALL_TESTING)
-    list(APPEND required_paths testing/__init__.py testing/_testing.abi3.so)
+    list(APPEND required_paths testing/__init__.py testing/_testing${HOLOSCAN_PYTHON_EXTENSION_SUFFIX})
     if(HOLOSCAN_REQUIRE_TYPING)
         list(APPEND required_paths testing/__init__.pyi testing/py.typed)
     endif()
@@ -83,8 +83,8 @@ endforeach()
 set(sensor_io_paths
     schema/image.py
     schema/imu.py
-    schema/_image_holoscan.abi3.so
-    schema/_imu_holoscan.abi3.so
+    schema/_image_holoscan${HOLOSCAN_PYTHON_EXTENSION_SUFFIX}
+    schema/_imu_holoscan${HOLOSCAN_PYTHON_EXTENSION_SUFFIX}
 )
 if(HOLOSCAN_REQUIRE_TYPING)
     list(APPEND sensor_io_paths schema/image.pyi schema/imu.pyi)
@@ -113,7 +113,7 @@ endif()
 foreach(legacy_path IN ITEMS
         core/__init__.py
         core/__init__.pyi
-        core/_core.abi3.so
+        core/_core${HOLOSCAN_PYTHON_EXTENSION_SUFFIX}
         core/_core.pyi)
     if(EXISTS "${package_directory}/${legacy_path}")
         message(FATAL_ERROR "Installed Python package contains legacy ${legacy_path}")

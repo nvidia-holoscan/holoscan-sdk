@@ -281,7 +281,7 @@ inline ConfigResult<void> DecodeContext::charge_string(std::size_t bytes) noexce
 inline ConfigResult<void> DecodeContext::charge_container(std::size_t entries,
                                                           std::size_t element_bytes) noexcept {
   if (entries > 1'000'000U ||
-      (entries != 0 && element_bytes > std::numeric_limits<std::size_t>::max() / entries)) {
+      (entries != 0 && element_bytes > (std::numeric_limits<std::size_t>::max)() / entries)) {
     return tl::make_unexpected(ConfigError::make(
         ConfigErrorCode::kLimitExceeded, "configuration codec container budget exhausted", path_));
   }
@@ -317,7 +317,7 @@ inline ConfigResult<void> EncodeContext::charge_string(std::size_t bytes) noexce
 inline ConfigResult<void> EncodeContext::charge_container(std::size_t entries,
                                                           std::size_t element_bytes) noexcept {
   if (entries > 1'000'000U ||
-      (entries != 0 && element_bytes > std::numeric_limits<std::size_t>::max() / entries)) {
+      (entries != 0 && element_bytes > (std::numeric_limits<std::size_t>::max)() / entries)) {
     return tl::make_unexpected(ConfigError::make(
         ConfigErrorCode::kLimitExceeded, "configuration codec container budget exhausted", path_));
   }
@@ -889,13 +889,13 @@ template <class T>
     return tl::make_unexpected(value.error());
   }
   if constexpr (std::is_signed_v<T>) {
-    if (*value < static_cast<std::int64_t>(std::numeric_limits<T>::min()) ||
-        *value > static_cast<std::int64_t>(std::numeric_limits<T>::max())) {
+    if (*value < static_cast<std::int64_t>((std::numeric_limits<T>::min)()) ||
+        *value > static_cast<std::int64_t>((std::numeric_limits<T>::max)())) {
       return tl::make_unexpected(
           ConfigError::make(ConfigErrorCode::kOutOfRange, "signed integer is out of range"));
     }
   } else {
-    if (*value < 0 || static_cast<std::uint64_t>(*value) > std::numeric_limits<T>::max()) {
+    if (*value < 0 || static_cast<std::uint64_t>(*value) > (std::numeric_limits<T>::max)()) {
       return tl::make_unexpected(
           ConfigError::make(ConfigErrorCode::kOutOfRange, "signed integer is out of range"));
     }
@@ -911,11 +911,11 @@ template <class T>
     return tl::make_unexpected(value.error());
   }
   if constexpr (std::is_signed_v<T>) {
-    if (*value > static_cast<std::uint64_t>(std::numeric_limits<T>::max())) {
+    if (*value > static_cast<std::uint64_t>((std::numeric_limits<T>::max)())) {
       return tl::make_unexpected(
           ConfigError::make(ConfigErrorCode::kOutOfRange, "unsigned integer is out of range"));
     }
-  } else if (*value > std::numeric_limits<T>::max()) {
+  } else if (*value > (std::numeric_limits<T>::max)()) {
     return tl::make_unexpected(
         ConfigError::make(ConfigErrorCode::kOutOfRange, "unsigned integer is out of range"));
   }

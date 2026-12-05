@@ -463,6 +463,12 @@ bind_runtime_max_start_delay(std::span<const MaxStartDelayPlanRecord> max_start_
     TimePoint reference_time, TimePoint dispatch_reference_time,
     std::chrono::nanoseconds budget) noexcept;
 
+/// Apply the authored delay budget/action to a source-free work turn in its runnable clock.
+/// The original input binding remains immutable and is used only to validate the owning rule.
+[[nodiscard]] expected<MaxStartDelayGateResult, Error> evaluate_runtime_work_start_delay(
+    const RuntimeMaxStartDelayBindingRecord& binding, TimePoint first_runnable,
+    TimePoint dispatch_reference_time, std::chrono::nanoseconds budget) noexcept;
+
 /// Preserve an earlier degraded activation unless the max_start_delay itself is violated.
 ///
 /// A nominal latest-start decision is not a recovery decision and therefore
@@ -530,6 +536,8 @@ struct FrozenRuntimeCandidate {
   std::size_t source_slot{};
   std::uint64_t clock_health_generation{};
   bool source_retired{};
+  // A private work turn has timing metadata but no physical source witness or source credit.
+  bool work_turn{};
   /// The arrival's temporal record when no selector retains it (a direct trigger pin), resolved
   /// once at ingestion for activation preparation. The unretired witness keeps it immutable.
   std::optional<TemporalSampleRecord> trigger_pin_sample;
@@ -540,6 +548,14 @@ struct RuntimeCandidateInputFence {
   VertexId owner{};
   SourceId source{};
   PortId input{};
+};
+
+/// One bounded pending turn, owned by an admitted continuation receiver.
+struct RuntimeWorkCandidate {
+  std::size_t receiver{};
+  TimePoint first_runnable{};
+  // A declined private turn keeps identity only; invocation and timing evaluation are always new.
+  const FrozenRuntimeCandidate* parked{};
 };
 
 /// Drain bounded source events and form deterministic activation candidates.
@@ -568,7 +584,8 @@ class RuntimeCandidateCoordinator {
       RuntimePhaseCounters* phase_counters = nullptr);
 
   /// Drain one bounded ingress prefix without allocating or invoking user code.
-  [[nodiscard]] expected<std::size_t, Error> ingest(PortBinding& binding) noexcept;
+  [[nodiscard]] expected<std::size_t, Error> ingest(
+      PortBinding& binding, ReadinessErrorOrigin* error_origin = nullptr) noexcept;
 
   /// Drain at most the already-inspected source-local credit from one binding.
   ///
@@ -576,8 +593,9 @@ class RuntimeCandidateCoordinator {
   /// polling the same binding. The Dispatcher serialization domain keeps that snapshot stable
   /// until this call. Bounding the destructive drain prevents a queued successor from being
   /// removed while an earlier witness from the same source still owns the remaining credit.
-  [[nodiscard]] expected<std::size_t, Error> ingest(PortBinding& binding, SourceId source,
-                                                    std::size_t source_credit) noexcept;
+  [[nodiscard]] expected<std::size_t, Error> ingest(
+      PortBinding& binding, SourceId source, std::size_t source_credit,
+      ReadinessErrorOrigin* error_origin = nullptr) noexcept;
 
   /// Form the deterministic minimum pending candidate.
   ///
@@ -593,7 +611,14 @@ class RuntimeCandidateCoordinator {
   /// every selector fence has cleared. Candidate choice among those eligible heads retains the
   /// ordinary global semantic ordering. Scratch storage is reserved during construction.
   [[nodiscard]] expected<FrozenRuntimeCandidate, Error> freeze_next_constrained(
-      std::span<const RuntimeCandidateInputFence> input_fences) noexcept;
+      std::span<const RuntimeCandidateInputFence> input_fences,
+      std::span<const std::size_t> suspended_receivers = {},
+      std::span<const RuntimeWorkCandidate> work = {}) noexcept;
+
+  /// Reserve a fresh Tag/TagTime for a private work turn without acquiring physical source credit.
+  /// The caller owns one bounded pending slot per admitted receiver until callback retirement.
+  [[nodiscard]] expected<FrozenRuntimeCandidate, Error> freeze_work_turn(
+      RuntimeWorkCandidate work) noexcept;
 
   /// Report the lowest reference coordinate among pending candidates.
   ///
@@ -664,6 +689,14 @@ class RuntimeCandidateCoordinator {
 
   /// Release every pending/frozen source credit during terminal teardown.
   void cancel_all() noexcept;
+
+  /// Read-only park proof: retain blocked witnesses and their original coordinates unchanged.
+  [[nodiscard]] bool pending_outside(std::span<const std::size_t> blocked) const noexcept {
+    return std::any_of(pending_.begin(), pending_.end(), [&](const auto& event) {
+      const auto receiver = sources_[event.source_slot].binding.receiver_index;
+      return std::find(blocked.begin(), blocked.end(), receiver) == blocked.end();
+    });
+  }
 
   [[nodiscard]] std::size_t pending_count() const noexcept { return pending_.size(); }
   [[nodiscard]] std::size_t outstanding_count() const noexcept { return outstanding_count_; }

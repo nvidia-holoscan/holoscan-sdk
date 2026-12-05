@@ -16,7 +16,9 @@ add_executable(sensor_io_test
     test_binary_schema.cpp
     test_clock_discipline.cpp
     test_descriptor_passthrough.cpp
+    test_diagnostics.cpp
     test_image_descriptor_scratch.cpp
+    test_image_metadata.cpp
     test_lifecycle_guards.cpp
     test_lifecycle_guards_session.cpp
     test_provenance.cpp

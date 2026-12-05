@@ -436,6 +436,30 @@ TEST(RuntimePackageCapabilityTest, RejectsIncorrectPlanSchemaIdentifierBeforeAdm
                          "PROFILE_PLAN_SCHEMA_UNSUPPORTED");
 }
 
+// REQ: COMPILE-069
+// REQ: RUNTIME-010
+TEST(RuntimePackageCapabilityTest, CombinedGpuContinuationSchemaRejectsBothHistoricalHeaders) {
+  const auto package = generated_package();
+  ASSERT_EQ(package.manifest.supported_plan_schemas,
+            std::vector<std::string>{"holoscan.execution_plan.private.v14"});
+  auto required = matching_requirements(package.manifest);
+  const auto current = detail::match_runtime_package_capabilities(required, package, {});
+  ASSERT_TRUE(current);
+  EXPECT_EQ(current->result, detail::RuntimePackageCapabilityMatchResult::kMatched);
+
+  // The retained v12 and v13 compiler goldens establish the historical identities.
+  // Admission checks their profile header; it does not deserialize those artifacts.
+  for (const auto schema :
+       {"holoscan.execution_plan.private.v12", "holoscan.execution_plan.private.v13"}) {
+    SCOPED_TRACE(schema);
+    required.plan_schema_version = schema;
+    expect_header_mismatch(required,
+                           package,
+                           detail::RuntimePackageCapabilityMatchResult::kPlanSchemaUnsupported,
+                           "PROFILE_PLAN_SCHEMA_UNSUPPORTED");
+  }
+}
+
 // REQ: RUNTIME-010
 TEST(RuntimePackageCapabilityTest, RecordsEveryCapabilityAndEvidenceFailureDeterministically) {
   const auto package = generated_package();

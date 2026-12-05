@@ -12,6 +12,7 @@
 
 #include <cuda.h>
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -171,8 +172,17 @@ class VmmPoolImportCache {
                                              const VmmPoolImportDescriptor& descriptor) noexcept
       -> std::optional<VmmPoolImportBase>;
 
+  /// Single-flight marker for one key's first import: importing thread sets \c done and notifies
+  /// \ref import_cv_ once the result (success or failure) is visible in \ref entries_.
+  struct InFlightImport {
+    bool done{false};
+  };
+
   std::shared_mutex entries_mutex_;
+  /// Waiters release the cache lock while another thread imports their key.
+  std::condition_variable_any import_cv_;
   std::unordered_map<Key, std::shared_ptr<VmmPoolImportEntry>, KeyHash> entries_;
+  std::unordered_map<Key, std::shared_ptr<InFlightImport>, KeyHash> in_flight_;
 };
 
 }  // namespace holomq

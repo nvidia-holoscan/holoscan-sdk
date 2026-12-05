@@ -7,8 +7,10 @@
 
 #include "channel_publisher_pressure.hpp"
 
+#include <holoscan/holoscan_core_export.h>
 #include <holoscan/channel/endpoint_interfaces.hpp>
 #include <holoscan/channel/types.hpp>
+#include <holoscan/core/domain/tensor.hpp>
 #include <holoscan/core/errors.hpp>
 #include <holoscan/core/expected.hpp>
 #include <holoscan/time/time_point.hpp>
@@ -45,6 +47,15 @@ create_tensor_schema_payload_subscriber(
     std::unique_ptr<InlinePayloadSubscriber> health_subscriber = nullptr,
     bool catalog_control = false, std::span<const TensorSchemaStagingOptions> field_contracts = {},
     std::uint64_t catalog_clock_count = 0U, std::uint32_t receive_capacity = 0U);
+
+/// @brief Validate one received Tensor-schema field descriptor against its frozen contract.
+///
+/// Checks placement, dtype, rank, each axis extent and byte stride, and the addressed span of the
+/// described layout against `max_byte_span`. The descriptor byte count stays the logical size.
+/// @return Success, or `kInvalidArgument` naming the violated part of the contract.
+[[nodiscard]] HOLOSCAN_CORE_EXPORT expected<void, Error> validate_tensor_schema_field_descriptor(
+    const TensorViewMetadata& metadata, const PayloadDescriptor& descriptor,
+    const TensorSchemaStagingOptions& contract) noexcept;
 
 }  // namespace channel_internal
 }  // namespace holoscan

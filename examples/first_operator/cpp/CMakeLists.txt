@@ -14,6 +14,7 @@ target_link_libraries(first_operator PRIVATE holoscan::core)
 holoscan_configure_example_install(first_operator)
 
 if(BUILD_TESTING)
+    # REQ: SYSTEM-025
     # REQ: SYSTEM-013
     add_test(NAME EXAMPLE_CPP_FIRST_OPERATOR_TEST COMMAND first_operator)
     set_tests_properties(EXAMPLE_CPP_FIRST_OPERATOR_TEST

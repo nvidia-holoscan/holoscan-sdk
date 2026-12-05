@@ -182,13 +182,16 @@ endif()
 # other dependency stays hidden.
 
 get_property(_holoviz_imgui_source_dir GLOBAL PROPERTY HOLOVIZ_IMGUI_SOURCE_DIR)
-target_sources(holoviz
-    PRIVATE
-        "${_holoviz_imgui_source_dir}/imgui.cpp"
-        "${_holoviz_imgui_source_dir}/imgui_draw.cpp"
-        "${_holoviz_imgui_source_dir}/imgui_tables.cpp"
-        "${_holoviz_imgui_source_dir}/imgui_widgets.cpp"
-    )
+set(_holoviz_imgui_sources
+    "${_holoviz_imgui_source_dir}/imgui.cpp"
+    "${_holoviz_imgui_source_dir}/imgui_draw.cpp"
+    "${_holoviz_imgui_source_dir}/imgui_tables.cpp"
+    "${_holoviz_imgui_source_dir}/imgui_widgets.cpp"
+)
+target_sources(holoviz PRIVATE ${_holoviz_imgui_sources})
+# Apply the SDK's lint exclusions for third-party code to these embedded sources.
+set_source_files_properties(${_holoviz_imgui_sources} PROPERTIES SKIP_LINTING ON)
+unset(_holoviz_imgui_sources)
 target_include_directories(holoviz
     PRIVATE
         "${_holoviz_imgui_source_dir}"

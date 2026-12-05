@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <gtest/gtest.h>
+
 #include <cuda_runtime_api.h>
 
 #include <array>
@@ -42,12 +44,85 @@
 #include "runtime/graph_exec.hpp"
 #include "runtime/runtime_channel_binding_test_access.hpp"
 #include "runtime/runtime_phase_counters.hpp"
+#include "runtime/runtime_support_thread_control.hpp"
 #include "runtime_test_graph.hpp"
 
 // External Channel fixtures shared by the import, rebind, export and topology test files.
 namespace holoscan {
 
 namespace test::external_channel {
+
+// Record that imports retain controller-owned catalog receives while the Channel pump waits
+// for transport events.
+class ExternalImportSupportThreadProbe final : public detail::RuntimeSupportThreadControl {
+ public:
+  [[nodiscard]] expected<void, Error> enter(const SupportThreadRole role) override {
+    entered_[static_cast<std::size_t>(role)].store(true, std::memory_order_release);
+    return {};
+  }
+
+  [[nodiscard]] bool entered(const SupportThreadRole role) const noexcept {
+    return entered_[static_cast<std::size_t>(role)].load(std::memory_order_acquire);
+  }
+
+ private:
+  std::array<std::atomic_bool, 2U> entered_{};
+};
+
+class CheckImportPumpInventory final : public detail::RuntimeChannelSessionBindTestControl {
+ public:
+  explicit CheckImportPumpInventory(std::size_t handles, bool check_at_teardown = false)
+      : handles_(handles), check_at_teardown_(check_at_teardown) {}
+
+  [[nodiscard]] expected<void, Error> bind(
+      detail::RuntimeChannelSession& session) noexcept override {
+    auto reader = detail::RuntimeChannelSessionTestAccess::pump_index_reader(session);
+    if (!reader) {
+      return make_unexpected(std::move(reader).error());
+    }
+    auto checked = check((*reader)());
+    if (!checked || !check_at_teardown_) {
+      return checked;
+    }
+    index_reader_ = std::move(*reader);
+    // Inspect final inventory on the teardown thread, after the pump joins and before the
+    // handle maps are destroyed. The captured reader bypasses the session's owning unique_ptr.
+    return detail::RuntimeChannelSessionTestAccess::set_teardown_observer(
+        session, this, +[](void* opaque, const detail::RuntimeChannelTeardownPhase phase) noexcept {
+          if (phase == detail::RuntimeChannelTeardownPhase::kPumpJoined) {
+            auto& self = *static_cast<CheckImportPumpInventory*>(opaque);
+            EXPECT_TRUE(self.check(self.index_reader_()));
+            self.teardown_checked_.store(true, std::memory_order_release);
+          }
+        });
+  }
+
+  [[nodiscard]] bool teardown_checked() const noexcept {
+    return teardown_checked_.load(std::memory_order_acquire);
+  }
+
+ private:
+  [[nodiscard]] expected<void, Error> check(
+      const detail::RuntimeChannelPumpIndexState& index) const noexcept {
+    EXPECT_TRUE(index.exact);
+    EXPECT_EQ(index.wait_handle_count, handles_);
+    EXPECT_EQ(index.background_thread_required, handles_ != 0U);
+    if (handles_ == 0U) {
+      EXPECT_FALSE(index.background_thread_running);
+    }
+    if (!index.exact || index.wait_handle_count != handles_ ||
+        index.background_thread_required != (handles_ != 0U) ||
+        (handles_ == 0U && index.background_thread_running)) {
+      return make_unexpected(Error{ErrorCode::kFailure});
+    }
+    return {};
+  }
+
+  std::size_t handles_;
+  bool check_at_teardown_;
+  detail::RuntimeChannelSessionTestAccess::PumpIndexReader index_reader_;
+  std::atomic_bool teardown_checked_{};
+};
 
 // Collects up to kCapacity samples received by ExternalImportSink for post-run assertion.
 // Captures data values and sequence numbers to verify ordering and metadata preservation.

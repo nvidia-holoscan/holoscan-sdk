@@ -23,6 +23,9 @@ from holoscan.lifecycle import LifecycleAccessPolicy, LifecycleControlHandle, Li
 from holoscan.registry import OperatorType
 from holoscan.tensor import DLDataType, DLDevice, InputSpec, MemoryConversionPolicy, OutputSpec
 
+def strict_compile_options() -> CompileOptions:
+    """Return fresh graph-test options rejecting missing Tensor and schema-field evidence."""
+
 class FrameRelease(Enum):
     AUTOMATIC = 0
     MANUAL = 1
@@ -250,7 +253,7 @@ class TestResult:
         Raise ValueError unless exactly one record exists, or for unknown, unselected or
         snapshot outputs.
         """
-    def samples(self, name: str) -> list[Sample]:
+    def samples(self, name: str) -> list[Sample[object]]:
         """Return value or native-retention captures with native sample metadata, preserving
         Python-object identity.
 
@@ -345,7 +348,7 @@ class OperatorTestHarness:
     """Construct fresh registered C++ or Python operators through ordinary Graph services."""
     def __init__(
         self,
-        operator: type[Operator] | OperatorType | str,
+        operator: type[Operator] | OperatorType[object] | str,
         *,
         params: Mapping[str, object] | None = None,
         outputs: str | Sequence[str] | None = None,
@@ -534,5 +537,6 @@ __all__: list[str] = [
     "TestRunOptions",
     "TestSample",
     "sample_at",
+    "strict_compile_options",
     "result_of",
 ]

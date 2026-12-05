@@ -28,7 +28,7 @@ namespace holoscan::detail {
 [[nodiscard]] expected<void, Error> validate_replayed_operator(
     const ExecutionPlanState& plan, const ExecutableOperatorFactoryRecord& record, OperatorBase& op,
     const OperatorSpec& replay, std::uint32_t factory_slot,
-    RuntimeReplayMismatchDetail* replay_mismatch,
-    RuntimeDiagnosticDetail* failure_detail = nullptr);
+    RuntimeReplayMismatchDetail* replay_mismatch, RuntimeDiagnosticDetail* failure_detail = nullptr,
+    ConditionBinding* condition_binding = nullptr);
 
 }  // namespace holoscan::detail

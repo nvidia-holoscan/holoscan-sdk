@@ -74,6 +74,7 @@ if(HOLOSCAN_BUILD_TESTS AND BUILD_TESTING)
     unset(_gray_scale_option)
     unset(_gray_scale_value)
     unset(_gray_scale_test)
+    holoscan_require_example_contract_evidence()
 endif()
 
 install(TARGETS gray_scale_example

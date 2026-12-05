@@ -49,15 +49,16 @@ PhysicalPlanLoweringResult lower_physical_plan(
     std::span<const LifecycleRestartTargetPlanRecord> lifecycle_targets,
     std::span<const ExecutionPartitionRecord> execution_partitions,
     std::span<const TensorDeviceBindingRecord> tensor_device_bindings,
-    bool force_holomq_process_local_inline, bool force_holomq_process_local_event_wake,
+    const ProcessLocalDeliveryControls& delivery,
     std::span<const TensorByteSpanDerivationPlanRecord> tensor_byte_span_derivations,
     std::span<const ResolvedQueueSizing> resolved_queue_sizings,
     std::span<const QueueSizingRecipePlanRecord> queue_sizing_recipes,
-    CudaComputeStreamPolicy stream_policy, const bool experimental_split_cut,
-    const ProcessLocalEmitAdmissionScope emit_admission,
-    const bool force_holomq_process_local_fanout,
+    CudaComputeStreamPolicy stream_policy,
     std::span<const LifecycleRestartClosurePlanRecord> lifecycle_closures,
-    std::span<const TensorDeviceInheritanceRecord> tensor_device_inheritance) {
+    std::span<const TensorDeviceInheritanceRecord> tensor_device_inheritance,
+    std::span<const TemporalTriggerPlanRecord> temporal_triggers,
+    const MissingEvidencePolicy missing_tensor_evidence,
+    const MissingEvidencePolicy missing_field_evidence) {
   PhysicalPlanLoweringResult result;
   auto topology = lower_physical_topology(result,
                                           snapshot,
@@ -67,14 +68,13 @@ PhysicalPlanLoweringResult lower_physical_plan(
                                           catalog_endpoints,
                                           process_placements,
                                           tensor_device_bindings,
-                                          force_holomq_process_local_inline,
-                                          force_holomq_process_local_event_wake,
+                                          delivery,
                                           tensor_byte_span_derivations,
                                           resolved_queue_sizings,
-                                          force_holomq_process_local_fanout,
                                           lifecycle_targets,
                                           lifecycle_closures,
-                                          tensor_device_inheritance);
+                                          tensor_device_inheritance,
+                                          temporal_triggers);
   const auto& device_by_port = topology.device_by_port;
   auto& consumed_device_bindings = topology.consumed_device_bindings;
   const auto rejected_tensor_fanout_sources =
@@ -83,8 +83,10 @@ PhysicalPlanLoweringResult lower_physical_plan(
                                            plan_generation,
                                            process_placements,
                                            topology,
-                                           force_holomq_process_local_inline,
-                                           tensor_byte_span_derivations);
+                                           delivery.force_holomq_inline,
+                                           tensor_byte_span_derivations,
+                                           missing_tensor_evidence,
+                                           missing_field_evidence);
 
   // Schema transport is admitted before allocation. A rejected staging contract must not leave
   // an apparently executable projected edge, or ordinary siblings from the same output, behind.
@@ -152,8 +154,7 @@ PhysicalPlanLoweringResult lower_physical_plan(
                        input_selections,
                        bracketed_windows,
                        resolved_queue_sizings,
-                       queue_sizing_recipes,
-                       force_holomq_process_local_inline);
+                       queue_sizing_recipes);
 
   lower_external_channel_services(result,
                                   snapshot,
@@ -163,7 +164,8 @@ PhysicalPlanLoweringResult lower_physical_plan(
                                   process_placements,
                                   lifecycle_targets,
                                   execution_partitions,
-                                  topology);
+                                  topology,
+                                  missing_tensor_evidence);
 
   // A declared direct Tensor allocation that failed admission cannot authorize either a pooled
   // service or an unpooled pass-through service. Match the earlier profile-rejection behavior by
@@ -223,8 +225,8 @@ PhysicalPlanLoweringResult lower_physical_plan(
                                     topology,
                                     rejected_tensor_fanout_sources,
                                     rejected_direct_tensor_sources,
-                                    force_holomq_process_local_inline,
-                                    tensor_byte_span_derivations);
+                                    tensor_byte_span_derivations,
+                                    missing_tensor_evidence);
   rejected_direct_tensor_sources.insert(rejected_placement_sources.begin(),
                                         rejected_placement_sources.end());
   if (!rejected_direct_tensor_sources.empty()) {
@@ -257,14 +259,8 @@ PhysicalPlanLoweringResult lower_physical_plan(
   // Decide wake attachment only after every compatible edge has joined its immutable service and
   // policy-specific sibling services are adjacent. Suppression is source-family-wide: one
   // unsupported member keeps every sibling service and subscriber attached to the WaitSet.
-  finalize_channel_services(result,
-                            snapshot,
-                            execution_partitions,
-                            lifecycle_targets,
-                            lifecycle_closures,
-                            force_holomq_process_local_event_wake,
-                            experimental_split_cut,
-                            emit_admission);
+  finalize_channel_services(
+      result, snapshot, execution_partitions, lifecycle_targets, lifecycle_closures, delivery);
 
   validate_lifecycle_queue_geometry(result, snapshot, queue_sizing_recipes);
 

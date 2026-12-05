@@ -33,8 +33,11 @@ if(NOT COMMAND holoviz_generate_shader_header)
         "The installed SDK package did not provide holoviz_generate_shader_header()")
 endif()
 
-foreach(visualization_target IN ITEMS
-        holoscan::visualization::holoviz holoscan::visualization::op_holoviz)
+# HolovizOp plus every further operator library (the runner passes their names, comma-joined).
+string(REPLACE "," ";" operator_targets "${HOLOSCAN_VISUALIZATION_OPERATOR_LIBRARIES}")
+list(TRANSFORM operator_targets PREPEND holoscan::visualization::op_)
+list(PREPEND operator_targets holoscan::visualization::op_holoviz)
+foreach(visualization_target IN LISTS operator_targets ITEMS holoscan::visualization::holoviz)
     if(NOT TARGET ${visualization_target})
         message(FATAL_ERROR "The SDK package did not import ${visualization_target}")
     endif()
@@ -55,8 +58,16 @@ foreach(configuration IN LISTS holoviz_configurations)
 endforeach()
 get_target_property(holoviz_links holoscan::visualization::holoviz INTERFACE_LINK_LIBRARIES)
 foreach(dependency IN ITEMS CUDA::cuda_driver tl::expected)
-    if(NOT dependency IN_LIST holoviz_links OR NOT TARGET ${dependency})
-        message(FATAL_ERROR "Missing public HoloViz dependency: ${dependency}")
+    if(NOT dependency IN_LIST holoviz_links)
+        message(FATAL_ERROR
+            "Missing public HoloViz link dependency: ${dependency}; "
+            "INTERFACE_LINK_LIBRARIES=${holoviz_links}")
+    endif()
+    if(NOT TARGET ${dependency})
+        message(FATAL_ERROR
+            "Missing public HoloViz dependency target: ${dependency}; "
+            "CUDAToolkit_VERSION=${CUDAToolkit_VERSION}; "
+            "CUDAToolkit_LIBRARY_DIR=${CUDAToolkit_LIBRARY_DIR}")
     endif()
 endforeach()
 foreach(dependency IN LISTS holoviz_links)
@@ -68,15 +79,17 @@ get_target_property(holoviz_features holoscan::visualization::holoviz INTERFACE_
 if(NOT "cxx_std_20" IN_LIST holoviz_features)
     message(FATAL_ERROR "HoloViz did not propagate C++20")
 endif()
-# HoloViz is an implementation detail of HolovizOp: its installed headers include no <holoviz/**>
-# header, so consumers of holoscan::visualization::op_holoviz must not inherit
+# HoloViz is an implementation detail of the operators: their installed headers include no
+# <holoviz/**> header, so consumers of an operator target must not inherit
 # holoscan::visualization::holoviz as a usage requirement. It may still appear as a private
-# runtime dependency of the shared library.
-get_target_property(operator_links holoscan::visualization::op_holoviz INTERFACE_LINK_LIBRARIES)
-if("holoscan::visualization::holoviz" IN_LIST operator_links)
-    message(FATAL_ERROR "holoscan::visualization::op_holoviz leaks "
-        "holoscan::visualization::holoviz into its public interface")
-endif()
+# runtime dependency of an operator's shared library.
+foreach(operator_target IN LISTS operator_targets)
+    get_target_property(operator_links ${operator_target} INTERFACE_LINK_LIBRARIES)
+    if("holoscan::visualization::holoviz" IN_LIST operator_links)
+        message(FATAL_ERROR "${operator_target} leaks "
+            "holoscan::visualization::holoviz into its public interface")
+    endif()
+endforeach()
 
 add_executable(holoviz_installed_consumer test_holoviz_consumer.cpp)
 target_link_libraries(holoviz_installed_consumer PRIVATE holoscan::visualization::holoviz)

@@ -49,14 +49,16 @@ endforeach()
 if(HOLOSCAN_BUILD_PYTHON_STUBS)
     # Overlay Core's root stub when the optional Sensor I/O component is selected. COPY_FILE is
     # intentional: install(FILES) can skip the distinct overlay when both source stubs have the
-    # same checkout timestamp.
+    # same checkout timestamp. Combined CPack payloads already give Core the complete root stub.
     install(CODE "
-        file(MAKE_DIRECTORY
-            \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_sensor_io_python_install}/schema\")
-        file(COPY_FILE
-            \"${CMAKE_CURRENT_SOURCE_DIR}/schema_init.pyi\"
-            \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_sensor_io_python_install}/schema/__init__.pyi\"
-            ONLY_IF_DIFFERENT)
+        if(NOT _HOLOSCAN_CPACK_SCHEMA_ROOT_SENSOR)
+            file(MAKE_DIRECTORY
+                \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_sensor_io_python_install}/schema\")
+            file(COPY_FILE
+                \"${CMAKE_CURRENT_SOURCE_DIR}/schema_init.pyi\"
+                \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_sensor_io_python_install}/schema/__init__.pyi\"
+                ONLY_IF_DIFFERENT)
+        endif()
         "
         COMPONENT holoscan-sensor-io-python_libs)
 endif()

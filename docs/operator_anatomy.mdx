@@ -349,12 +349,12 @@ spec.output(frame, "frame")
 
 **Readiness sources** live on the spec too, at the `OperatorSpec` level rather
 than per port: `spec.readable_source(...)`, `spec.notification_source(...)`,
-`spec.doorbell_source(...)`, and `spec.spin_source(...)` declare named,
-operator-owned event sources — an OS-readable handle, a cross-thread
-notification, a device-completion doorbell, or a polled condition — that your
-`contract()` can then name as triggers (for example `OnReadable{...}`).
-Declaring the source in `setup()` and referencing it in `contract()` keeps the
-structure/time split clean. Their use as triggers is covered in
+and `spec.doorbell_source(...)` declare named event sources. Reference the
+corresponding `OnReadable`, `OnNotified`, or `OnDoorbell` trigger in `contract()`.
+A native Boolean uses `condition(...)` and `OnCondition(binding, firing)`;
+the compiler derives its logical source, so no separate source declaration is
+needed. Choose rising-edge or level firing explicitly. Both native evaluation
+and compute run on the same partition thread. See
 [temporal contracts](/holoscan/sdk-user-guide/building-operators/temporal-contracts).
 
 **Lifecycle callbacks** are the spec's other operator-level surface:

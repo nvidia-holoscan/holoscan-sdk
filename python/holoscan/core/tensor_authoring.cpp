@@ -9,11 +9,14 @@
 #include <nanobind/stl/vector.h>
 
 #include <array>
+#include <initializer_list>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <holoscan/core/domain/dlpack_utils.hpp>
 #include <holoscan/core/errors.hpp>
@@ -26,10 +29,13 @@
 namespace holoscan {
 namespace {
 
-[[noreturn]] void throw_topic_error(std::string_view field) {
-  throw RuntimeError{
-      Error{ErrorCode::kInvalidArgument,
-            "AUTHORING_TOPIC_OPTION_TYPE_MISMATCH field_name=" + std::string{field}}};
+[[noreturn]] void throw_topic_error(std::string_view field, std::string_view reason = {}) {
+  std::string message = "AUTHORING_TOPIC_OPTION_TYPE_MISMATCH field_name=" + std::string{field};
+  if (!reason.empty()) {
+    message += ' ';
+    message += reason;
+  }
+  throw RuntimeError{Error{ErrorCode::kInvalidArgument, std::move(message)}};
 }
 
 [[noreturn]] void throw_tensor_parameter_error(std::string_view token, std::string_view field) {
@@ -84,35 +90,57 @@ EnumT enum_option(nb::handle value, std::string_view field) {
   }
 }
 
+// One table spells every named element type, so parsing and naming cannot disagree.
+constexpr std::array kNamedTensorDtypes{
+    std::pair<std::string_view, DLDataType>{"bool", {kDLBool, 8U, 1U}},
+    std::pair<std::string_view, DLDataType>{"uint8", {kDLUInt, 8U, 1U}},
+    std::pair<std::string_view, DLDataType>{"int8", {kDLInt, 8U, 1U}},
+    std::pair<std::string_view, DLDataType>{"uint16", {kDLUInt, 16U, 1U}},
+    std::pair<std::string_view, DLDataType>{"int16", {kDLInt, 16U, 1U}},
+    std::pair<std::string_view, DLDataType>{"uint32", {kDLUInt, 32U, 1U}},
+    std::pair<std::string_view, DLDataType>{"int32", {kDLInt, 32U, 1U}},
+    std::pair<std::string_view, DLDataType>{"uint64", {kDLUInt, 64U, 1U}},
+    std::pair<std::string_view, DLDataType>{"int64", {kDLInt, 64U, 1U}},
+    std::pair<std::string_view, DLDataType>{"float16", {kDLFloat, 16U, 1U}},
+    std::pair<std::string_view, DLDataType>{"float32", {kDLFloat, 32U, 1U}},
+    std::pair<std::string_view, DLDataType>{"float64", {kDLFloat, 64U, 1U}},
+    std::pair<std::string_view, DLDataType>{"bfloat16", {kDLBfloat, 16U, 1U}},
+    std::pair<std::string_view, DLDataType>{"complex64", {kDLComplex, 64U, 1U}},
+    std::pair<std::string_view, DLDataType>{"complex128", {kDLComplex, 128U, 1U}},
+};
+
 }  // namespace
 
-DLDataType python_tensor_dtype(nb::handle value) {
+std::span<const std::pair<std::string_view, DLDataType>> named_tensor_dtypes() noexcept {
+  return kNamedTensorDtypes;
+}
+
+std::optional<DLDataType> named_tensor_dtype(const std::string_view name) noexcept {
+  for (const auto& [candidate, dtype] : kNamedTensorDtypes) {
+    if (candidate == name) {
+      return dtype;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string_view> tensor_dtype_name(const DLDataType dtype) noexcept {
+  for (const auto& [name, candidate] : kNamedTensorDtypes) {
+    if (candidate.code == dtype.code && candidate.bits == dtype.bits &&
+        candidate.lanes == dtype.lanes) {
+      return name;
+    }
+  }
+  return std::nullopt;
+}
+
+DLDataType python_tensor_dtype(nb::handle value, std::string_view field) {
   if (nb::isinstance<DLDataType>(value)) {
     return nb::cast<DLDataType>(value);
   }
-  constexpr std::array named_dtypes{
-      std::pair<std::string_view, DLDataType>{"bool", {kDLBool, 8U, 1U}},
-      std::pair<std::string_view, DLDataType>{"uint8", {kDLUInt, 8U, 1U}},
-      std::pair<std::string_view, DLDataType>{"int8", {kDLInt, 8U, 1U}},
-      std::pair<std::string_view, DLDataType>{"uint16", {kDLUInt, 16U, 1U}},
-      std::pair<std::string_view, DLDataType>{"int16", {kDLInt, 16U, 1U}},
-      std::pair<std::string_view, DLDataType>{"uint32", {kDLUInt, 32U, 1U}},
-      std::pair<std::string_view, DLDataType>{"int32", {kDLInt, 32U, 1U}},
-      std::pair<std::string_view, DLDataType>{"uint64", {kDLUInt, 64U, 1U}},
-      std::pair<std::string_view, DLDataType>{"int64", {kDLInt, 64U, 1U}},
-      std::pair<std::string_view, DLDataType>{"float16", {kDLFloat, 16U, 1U}},
-      std::pair<std::string_view, DLDataType>{"float32", {kDLFloat, 32U, 1U}},
-      std::pair<std::string_view, DLDataType>{"float64", {kDLFloat, 64U, 1U}},
-      std::pair<std::string_view, DLDataType>{"bfloat16", {kDLBfloat, 16U, 1U}},
-      std::pair<std::string_view, DLDataType>{"complex64", {kDLComplex, 64U, 1U}},
-      std::pair<std::string_view, DLDataType>{"complex128", {kDLComplex, 128U, 1U}},
-  };
   if (nb::isinstance<nb::str>(value)) {
-    const std::string spelling = nb::cast<std::string>(value);
-    for (const auto& [name, dtype] : named_dtypes) {
-      if (name == spelling) {
-        return dtype;
-      }
+    if (auto dtype = named_tensor_dtype(nb::cast<std::string>(value))) {
+      return *dtype;
     }
   }
   try {
@@ -151,8 +179,8 @@ DLDataType python_tensor_dtype(nb::handle value) {
       }
     }
   }
-  throw RuntimeError{
-      Error{ErrorCode::kInvalidArgument, "PYTHON_TENSOR_DTYPE_INVALID field_name=dtype"}};
+  throw RuntimeError{Error{ErrorCode::kInvalidArgument,
+                           "PYTHON_TENSOR_DTYPE_INVALID field_name=" + std::string{field}}};
 }
 
 PyTensorBounds::PyTensorBounds(nb::handle max_rank, nb::handle max_shape, nb::handle max_byte_span,
@@ -231,24 +259,173 @@ namespace {
                            "accepted=pass_through,runtime_pool field_name=storage"}};
 }
 
+enum class TensorKeyword { kMemoryKind, kDtype, kRank, kStrides, kAxisLayout };
+using enum TensorKeyword;
+
+struct TensorKeywordArgument {
+  TensorKeyword keyword;
+  nb::handle value;
+  std::string_view cast_error;
+};
+
+// Preserve each constructor's field order and cast-error labels while sharing conversion.
+[[nodiscard]] TensorRepresentation parse_tensor_representation(
+    std::initializer_list<TensorKeywordArgument> fields, std::string_view cast_error,
+    TensorRepresentation result = {}) {
+  for (const auto& field : fields) {
+    try {
+      switch (field.keyword) {
+        case kAxisLayout:
+          result.axis_layout =
+              field.value.is_none()
+                  ? std::optional<TensorAxisLayout>{}
+                  : std::optional<TensorAxisLayout>{nb::cast<TensorAxisLayout>(field.value)};
+          break;
+        case kMemoryKind:
+          result.memory_kind = field.value.is_none()
+                                   ? std::optional<MemoryKind>{}
+                                   : std::optional<MemoryKind>{nb::cast<MemoryKind>(field.value)};
+          break;
+        case kDtype:
+          result.dtype = field.value.is_none()
+                             ? std::optional<DLDataType>{}
+                             : std::optional<DLDataType>{python_tensor_dtype(field.value)};
+          break;
+        case kRank:
+          result.rank = field.value.is_none()
+                            ? std::optional<std::uint32_t>{}
+                            : std::optional<std::uint32_t>{
+                                  unsigned_option<std::uint32_t>(field.value, "rank")};
+          break;
+        case kStrides:
+          result.strides =
+              field.value.is_none()
+                  ? std::optional<TensorStridePolicy>{}
+                  : std::optional<TensorStridePolicy>{nb::cast<TensorStridePolicy>(field.value)};
+          break;
+      }
+    } catch (const nb::cast_error&) {
+      throw_topic_error(field.cast_error.empty() ? cast_error : field.cast_error);
+    }
+  }
+  return result;
+}
+
 }  // namespace
+
+PyTensorAlternative::PyTensorAlternative(nb::handle memory_kind, nb::handle dtype, nb::handle rank,
+                                         nb::handle strides, nb::handle ranks, nb::handle dtypes,
+                                         nb::handle bounds, nb::handle axis_layout) {
+  try {
+    representation_ = parse_tensor_representation({{kAxisLayout, axis_layout, "axis_layout"},
+                                                   {kMemoryKind, memory_kind, {}},
+                                                   {kStrides, strides, {}}},
+                                                  "tensor_alternative");
+    if (!bounds.is_none()) {
+      bounds_ = nb::cast<PyTensorBounds>(bounds);
+    }
+  } catch (const nb::cast_error&) {
+    throw_topic_error("tensor_alternative");
+  }
+  representation_ = parse_tensor_representation(
+      {{kDtype, dtype, {}}, {kRank, rank, {}}}, "tensor_alternative", representation_);
+  if (const auto listed = vector_option<std::uint32_t>(ranks, "ranks")) {
+    if (listed->empty()) {
+      throw_topic_error("ranks");
+    }
+    ranks_ = *listed;
+    if (ranks_.overflowed())
+      throw_topic_error("ranks",
+                        "provided_count=" + std::to_string(listed->size()) +
+                            " limit=32; provide at most 32 ranks");
+  }
+  if (!dtypes.is_none()) {
+    if (nb::isinstance<nb::str>(dtypes))
+      throw_topic_error("dtypes", "expected a sequence of element types; use dtype= for one type");
+    try {
+      for (const nb::handle listed : nb::cast<nb::iterable>(dtypes)) {
+        dtypes_.push_back(python_tensor_dtype(listed, "dtypes"));
+      }
+    } catch (const nb::cast_error&) {
+      throw_topic_error("dtypes");
+    }
+    if (dtypes_.empty() || dtypes_.size() > kMaximumTensorAlternativeDtypes) {
+      throw_topic_error("dtypes",
+                        "provided_count=" + std::to_string(dtypes_.size()) +
+                            " limit=" + std::to_string(kMaximumTensorAlternativeDtypes) +
+                            "; provide between 1 and 16 element types");
+    }
+  }
+}
+
+TensorAlternative PyTensorAlternative::value() const {
+  return TensorAlternative{
+      .representation = representation_,
+      .ranks = ranks_,
+      .dtypes = dtypes_,
+      .bounds = bounds_ ? std::optional<TensorBounds>{bounds_->value()} : std::nullopt,
+  };
+}
+
+const TensorRepresentation& PyTensorAlternative::representation() const noexcept {
+  return representation_;
+}
+
+nb::object PyTensorAlternative::ranks() const {
+  nb::list result;
+  for (const auto rank : ranks_)
+    result.append(rank);
+  return nb::tuple(result);
+}
+
+nb::object PyTensorAlternative::dtypes() const {
+  nb::list result;
+  for (const auto dtype : dtypes_)
+    result.append(nb::cast(dtype));
+  return nb::tuple(result);
+}
+
+const PyTensorBounds* PyTensorAlternative::bounds() const noexcept {
+  return bounds_ ? &*bounds_ : nullptr;
+}
+
+PyTensorAlternatives::PyTensorAlternatives(nb::handle alternatives) {
+  if (!alternatives.is_none()) {
+    try {
+      for (const nb::handle alternative : nb::cast<nb::iterable>(alternatives)) {
+        alternatives_.push_back(nb::cast<PyTensorAlternative>(alternative));
+      }
+    } catch (const nb::cast_error&) {
+      throw_topic_error("alternatives");
+    }
+  }
+  views_.resize(alternatives_.size());
+}
+
+std::span<const TensorAlternative> PyTensorAlternatives::views() const noexcept {
+  for (std::size_t index = 0U; index < alternatives_.size(); ++index) {
+    views_[index] = alternatives_[index].value();
+  }
+  return views_;
+}
+
+const std::vector<PyTensorAlternative>& PyTensorAlternatives::alternatives() const noexcept {
+  return alternatives_;
+}
 
 PyTensorInputSpec::PyTensorInputSpec(nb::handle memory_kind, nb::handle dtype, nb::handle rank,
                                      nb::handle strides, nb::handle bounds,
-                                     nb::handle memory_conversion) {
+                                     nb::handle memory_conversion, nb::handle alternatives,
+                                     nb::handle ranks, nb::handle dtypes, nb::handle axis_layout)
+    : alternatives_(alternatives),
+      sets_(nb::none(), nb::none(), nb::none(), nb::none(), ranks, dtypes, nb::none(), nb::none()) {
   try {
-    representation_.memory_kind =
-        memory_kind.is_none() ? std::optional<MemoryKind>{}
-                              : std::optional<MemoryKind>{nb::cast<MemoryKind>(memory_kind)};
-    representation_.dtype = dtype.is_none() ? std::optional<DLDataType>{}
-                                            : std::optional<DLDataType>{python_tensor_dtype(dtype)};
-    representation_.rank =
-        rank.is_none() ? std::optional<std::uint32_t>{}
-                       : std::optional<std::uint32_t>{unsigned_option<std::uint32_t>(rank, "rank")};
-    representation_.strides =
-        strides.is_none()
-            ? std::optional<TensorStridePolicy>{}
-            : std::optional<TensorStridePolicy>{nb::cast<TensorStridePolicy>(strides)};
+    representation_ = parse_tensor_representation({{kAxisLayout, axis_layout, "axis_layout"},
+                                                   {kMemoryKind, memory_kind, {}},
+                                                   {kDtype, dtype, {}},
+                                                   {kRank, rank, {}},
+                                                   {kStrides, strides, {}}},
+                                                  "tensor_input_spec");
     if (!bounds.is_none()) {
       bounds_ = nb::cast<PyTensorBounds>(bounds);
     }
@@ -260,12 +437,22 @@ PyTensorInputSpec::PyTensorInputSpec(nb::handle memory_kind, nb::handle dtype, n
   }
 }
 
-TensorInputSpec PyTensorInputSpec::value() const noexcept {
+TensorInputSpec PyTensorInputSpec::value() const {
   return TensorInputSpec{
       .representation = representation_,
       .bounds = bounds_ ? std::optional<TensorBounds>{bounds_->value()} : std::nullopt,
       .memory_conversion = memory_conversion_,
+      .alternatives = alternatives_.views(),
+      .ranks = sets_.value().ranks,
+      .dtypes = sets_.value().dtypes,
   };
+}
+
+nb::object PyTensorInputSpec::ranks() const {
+  return sets_.ranks();
+}
+nb::object PyTensorInputSpec::dtypes() const {
+  return sets_.dtypes();
 }
 
 const TensorRepresentation& PyTensorInputSpec::representation() const noexcept {
@@ -280,30 +467,23 @@ const std::optional<MemoryConversionPolicy>& PyTensorInputSpec::memory_conversio
   return memory_conversion_;
 }
 
+const std::vector<PyTensorAlternative>& PyTensorInputSpec::alternatives() const noexcept {
+  return alternatives_.alternatives();
+}
+
 PyTensorOutputSpec::PyTensorOutputSpec(nb::handle storage, nb::handle memory_kind, nb::handle dtype,
                                        nb::handle rank, nb::handle strides, nb::handle bounds,
-                                       nb::handle transfer)
-    : storage_(python_tensor_output_storage(storage)) {
-  try {
-    representation_.memory_kind =
-        memory_kind.is_none() ? std::optional<MemoryKind>{}
-                              : std::optional<MemoryKind>{nb::cast<MemoryKind>(memory_kind)};
-  } catch (const nb::cast_error&) {
-    throw_topic_error("memory_kind");
-  }
-  representation_.dtype = dtype.is_none() ? std::optional<DLDataType>{}
-                                          : std::optional<DLDataType>{python_tensor_dtype(dtype)};
-  representation_.rank =
-      rank.is_none() ? std::optional<std::uint32_t>{}
-                     : std::optional<std::uint32_t>{unsigned_option<std::uint32_t>(rank, "rank")};
-  try {
-    representation_.strides =
-        strides.is_none()
-            ? std::optional<TensorStridePolicy>{}
-            : std::optional<TensorStridePolicy>{nb::cast<TensorStridePolicy>(strides)};
-  } catch (const nb::cast_error&) {
-    throw_topic_error("strides");
-  }
+                                       nb::handle transfer, nb::handle alternatives,
+                                       nb::handle ranks, nb::handle dtypes, nb::handle axis_layout)
+    : storage_(python_tensor_output_storage(storage)),
+      alternatives_(alternatives),
+      sets_(nb::none(), nb::none(), nb::none(), nb::none(), ranks, dtypes, nb::none(), nb::none()) {
+  representation_ = parse_tensor_representation({{kAxisLayout, axis_layout, "axis_layout"},
+                                                 {kMemoryKind, memory_kind, "memory_kind"},
+                                                 {kDtype, dtype, {}},
+                                                 {kRank, rank, {}},
+                                                 {kStrides, strides, "strides"}},
+                                                "tensor_output_spec");
   try {
     if (!bounds.is_none()) {
       bounds_ = nb::cast<PyTensorBounds>(bounds);
@@ -320,17 +500,63 @@ PyTensorOutputSpec::PyTensorOutputSpec(nb::handle storage, nb::handle memory_kin
   }
 }
 
-TensorOutputSpec PyTensorOutputSpec::value() const noexcept {
+PyTensorOutputSpec PyTensorOutputSpec::bounded_shape(nb::handle shape, nb::handle dtype,
+                                                     MemoryKind memory_kind) {
+  nb::list extents;
+  for (nb::handle extent : nb::iter(shape)) {
+    if (nb::isinstance<nb::bool_>(extent)) {
+      throw_topic_error("shape");
+    }
+    extents.append(extent);
+  }
+  auto owned = vector_option<std::int64_t>(extents, "shape");
+  if (!owned) {
+    throw_topic_error("shape");
+  }
+  auto spec =
+      TensorOutputSpec::bounded_shape(std::move(*owned), python_tensor_dtype(dtype), memory_kind);
+  PyTensorOutputSpec result(nb::cast(spec.storage),
+                            nb::none(),
+                            nb::none(),
+                            nb::none(),
+                            nb::none(),
+                            nb::none(),
+                            nb::none(),
+                            nb::none(),
+                            nb::none(),
+                            nb::none(),
+                            nb::none());
+  result.representation_ = spec.representation;
+  result.max_shape_ = std::move(spec.max_shape);
+  return result;
+}
+
+nb::object PyTensorOutputSpec::max_shape() const {
+  return optional_tuple(max_shape_);
+}
+
+TensorOutputSpec PyTensorOutputSpec::value() const {
   return TensorOutputSpec{
       .representation = representation_,
       .bounds = bounds_ ? std::optional<TensorBounds>{bounds_->value()} : std::nullopt,
       .storage = storage_,
       .transfer = transfer_,
+      .alternatives = alternatives_.views(),
+      .ranks = sets_.value().ranks,
+      .dtypes = sets_.value().dtypes,
+      .max_shape = max_shape_,
   };
 }
 
 TensorOutputStorage PyTensorOutputSpec::storage() const noexcept {
   return storage_;
+}
+
+nb::object PyTensorOutputSpec::ranks() const {
+  return sets_.ranks();
+}
+nb::object PyTensorOutputSpec::dtypes() const {
+  return sets_.dtypes();
 }
 
 const TensorRepresentation& PyTensorOutputSpec::representation() const noexcept {
@@ -343,6 +569,10 @@ const PyTensorBounds* PyTensorOutputSpec::bounds() const noexcept {
 
 const TensorTransferPolicy* PyTensorOutputSpec::transfer() const noexcept {
   return transfer_ ? &*transfer_ : nullptr;
+}
+
+const std::vector<PyTensorAlternative>& PyTensorOutputSpec::alternatives() const noexcept {
+  return alternatives_.alternatives();
 }
 
 PyTensorBoundaryContract::PyTensorBoundaryContract(
@@ -415,6 +645,12 @@ void init_tensor_authoring(nb::module_& module) {
       module, "holoscan.tensor", "TensorStridePolicy");
   tensor_stride_policy_type.value("CONTIGUOUS_ONLY", TensorStridePolicy::kContiguousOnly)
       .value("BOUNDED_STRIDED", TensorStridePolicy::kBoundedStrided);
+  python::bind_enum_in_module<TensorAxisLayout>(module, "holoscan.tensor", "TensorAxisLayout")
+      .value("HW", TensorAxisLayout::kHW)
+      .value("HWC", TensorAxisLayout::kHWC)
+      .value("CHW", TensorAxisLayout::kCHW)
+      .value("NHWC", TensorAxisLayout::kNHWC)
+      .value("NCHW", TensorAxisLayout::kNCHW);
   auto interface_tensor_emit_policy_type = python::bind_enum_in_module<InterfaceTensorEmitPolicy>(
       module, "holoscan.tensor", "InterfaceTensorEmitPolicy");
   interface_tensor_emit_policy_type
@@ -431,23 +667,16 @@ void init_tensor_authoring(nb::module_& module) {
              nb::handle memory_kind,
              nb::handle dtype,
              nb::handle rank,
-             nb::handle strides) {
+             nb::handle strides,
+             nb::handle axis_layout) {
             try {
-              new (self) TensorRepresentation{
-                  .memory_kind = memory_kind.is_none()
-                                     ? std::optional<MemoryKind>{}
-                                     : std::optional<MemoryKind>{nb::cast<MemoryKind>(memory_kind)},
-                  .dtype = dtype.is_none() ? std::optional<DLDataType>{}
-                                           : std::optional<DLDataType>{nb::cast<DLDataType>(dtype)},
-                  .rank = rank.is_none()
-                              ? std::optional<std::uint32_t>{}
-                              : std::optional<std::uint32_t>{unsigned_option<std::uint32_t>(
-                                    rank, "rank")},
-                  .strides = strides.is_none()
-                                 ? std::optional<TensorStridePolicy>{}
-                                 : std::optional<TensorStridePolicy>{nb::cast<TensorStridePolicy>(
-                                       strides)},
-              };
+              new (self) TensorRepresentation(
+                  parse_tensor_representation({{kAxisLayout, axis_layout, "axis_layout"},
+                                               {kMemoryKind, memory_kind, {}},
+                                               {kDtype, dtype, {}},
+                                               {kRank, rank, {}},
+                                               {kStrides, strides, {}}},
+                                              "tensor_representation"));
             } catch (const nb::cast_error&) {
               throw_topic_error("tensor_representation");
             }
@@ -457,13 +686,23 @@ void init_tensor_authoring(nb::module_& module) {
           nb::arg("dtype") = nb::none(),
           nb::arg("rank") = nb::none(),
           nb::arg("strides") = nb::none(),
+          nb::arg("axis_layout") = nb::none(),
           nb::sig("def __init__(self, *, memory_kind: holoscan.tensor.MemoryKind | None = None, "
-                  "dtype: holoscan.tensor.DLDataType | None = None, rank: int | None = None, "
-                  "strides: holoscan.tensor.TensorStridePolicy | None = None) -> None"))
+                  "dtype: object | None = None, rank: int | None = None, "
+                  "strides: holoscan.tensor.TensorStridePolicy | None = None, "
+                  "axis_layout: holoscan.tensor.TensorAxisLayout | None = None) -> None"))
       .def_rw("memory_kind", &TensorRepresentation::memory_kind)
-      .def_rw("dtype", &TensorRepresentation::dtype)
+      .def_prop_rw(
+          "dtype",
+          [](const TensorRepresentation& self) { return self.dtype; },
+          [](TensorRepresentation& self, nb::handle value) {
+            self.dtype = value.is_none() ? std::optional<DLDataType>{}
+                                         : std::optional<DLDataType>{python_tensor_dtype(value)};
+          },
+          nb::for_setter(nb::arg().none()))
       .def_rw("rank", &TensorRepresentation::rank)
-      .def_rw("strides", &TensorRepresentation::strides);
+      .def_rw("strides", &TensorRepresentation::strides)
+      .def_rw("axis_layout", &TensorRepresentation::axis_layout);
   auto tensor_bounds_type = python::bind_class_in_module<PyTensorBounds>(
       module, "holoscan.tensor", "TensorBounds", doc::graph::kTensorBounds);
   tensor_bounds_type
@@ -528,23 +767,71 @@ void init_tensor_authoring(nb::module_& module) {
       .def_rw("foreign_emit_policy", &TensorTransferPolicy::foreign_emit_policy)
       .def_rw("max_inline_bytes", &TensorTransferPolicy::max_inline_bytes)
       .def_rw("max_staging_byte_span", &TensorTransferPolicy::max_staging_byte_span);
+  python::bind_enum_in_module<TensorFact>(module, "holoscan.tensor", "TensorFact", nb::is_flag())
+      .value("MEMORY_KIND", TensorFact::kMemoryKind)
+      .value("DTYPE", TensorFact::kDtype)
+      .value("RANK", TensorFact::kRank)
+      .value("STRIDES", TensorFact::kStrides)
+      .value("BOUNDS", TensorFact::kBounds)
+      .value("AXIS_LAYOUT", TensorFact::kAxisLayout);
+  auto tensor_alternative_type = python::bind_class_in_module<PyTensorAlternative>(
+      module, "holoscan.tensor", "TensorAlternative");
+  tensor_alternative_type
+      .def(nb::init<nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle>(),
+           nb::kw_only(),
+           nb::arg("memory_kind") = nb::none(),
+           nb::arg("dtype") = nb::none(),
+           nb::arg("rank") = nb::none(),
+           nb::arg("strides") = nb::none(),
+           nb::arg("ranks") = nb::none(),
+           nb::arg("dtypes") = nb::none(),
+           nb::arg("bounds") = nb::none(),
+           nb::arg("axis_layout") = nb::none())
+      .def_prop_ro(
+          "representation", &PyTensorAlternative::representation, nb::rv_policy::reference_internal)
+      .def_prop_ro("ranks", &PyTensorAlternative::ranks)
+      .def_prop_ro("dtypes", &PyTensorAlternative::dtypes)
+      .def_prop_ro("bounds", &PyTensorAlternative::bounds, nb::rv_policy::reference_internal);
   auto tensor_input_spec_type =
       python::bind_class_in_module<PyTensorInputSpec>(module, "holoscan.tensor", "InputSpec");
   tensor_input_spec_type
-      .def(nb::init<nb::handle, nb::handle, nb::handle, nb::handle, nb::handle, nb::handle>(),
+      .def(nb::init<nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle>(),
            nb::kw_only(),
            nb::arg("memory_kind") = nb::none(),
            nb::arg("dtype") = nb::none(),
            nb::arg("rank") = nb::none(),
            nb::arg("strides") = nb::none(),
            nb::arg("bounds") = nb::none(),
-           nb::arg("memory_conversion") = nb::none())
+           nb::arg("memory_conversion") = nb::none(),
+           nb::arg("alternatives") = nb::none(),
+           nb::arg("ranks") = nb::none(),
+           nb::arg("dtypes") = nb::none(),
+           nb::arg("axis_layout") = nb::none())
       .def_prop_ro(
           "representation", &PyTensorInputSpec::representation, nb::rv_policy::reference_internal)
       .def_prop_ro("bounds", &PyTensorInputSpec::bounds, nb::rv_policy::reference_internal)
       .def_prop_ro("memory_conversion",
                    &PyTensorInputSpec::memory_conversion,
-                   nb::rv_policy::reference_internal);
+                   nb::rv_policy::reference_internal)
+      .def_prop_ro("ranks", &PyTensorInputSpec::ranks)
+      .def_prop_ro("dtypes", &PyTensorInputSpec::dtypes)
+      .def_prop_ro("alternatives", &PyTensorInputSpec::alternatives);
   auto tensor_output_storage_type =
       python::bind_enum_in_module<TensorOutputStorage>(module, "holoscan.tensor", "OutputStorage");
   tensor_output_storage_type.value("PASS_THROUGH", TensorOutputStorage::kPassThrough)
@@ -558,6 +845,10 @@ void init_tensor_authoring(nb::module_& module) {
                     nb::handle,
                     nb::handle,
                     nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
+                    nb::handle,
                     nb::handle>(),
            nb::kw_only(),
            nb::arg("storage") = "pass_through",
@@ -566,12 +857,28 @@ void init_tensor_authoring(nb::module_& module) {
            nb::arg("rank") = nb::none(),
            nb::arg("strides") = nb::none(),
            nb::arg("bounds") = nb::none(),
-           nb::arg("transfer") = nb::none())
+           nb::arg("transfer") = nb::none(),
+           nb::arg("alternatives") = nb::none(),
+           nb::arg("ranks") = nb::none(),
+           nb::arg("dtypes") = nb::none(),
+           nb::arg("axis_layout") = nb::none())
+      .def_static(
+          "bounded_shape",
+          &PyTensorOutputSpec::bounded_shape,
+          nb::arg("shape"),
+          nb::kw_only(),
+          nb::arg("dtype"),
+          nb::arg("memory_kind"),
+          "Declare an owning contiguous runtime-pool maximum shape; validate at registration.")
+      .def_prop_ro("max_shape", &PyTensorOutputSpec::max_shape)
       .def_prop_ro("storage", &PyTensorOutputSpec::storage)
       .def_prop_ro(
           "representation", &PyTensorOutputSpec::representation, nb::rv_policy::reference_internal)
       .def_prop_ro("bounds", &PyTensorOutputSpec::bounds, nb::rv_policy::reference_internal)
-      .def_prop_ro("transfer", &PyTensorOutputSpec::transfer, nb::rv_policy::reference_internal);
+      .def_prop_ro("transfer", &PyTensorOutputSpec::transfer, nb::rv_policy::reference_internal)
+      .def_prop_ro("ranks", &PyTensorOutputSpec::ranks)
+      .def_prop_ro("dtypes", &PyTensorOutputSpec::dtypes)
+      .def_prop_ro("alternatives", &PyTensorOutputSpec::alternatives);
   auto byte_span_expression_type = python::bind_class_in_module<TensorByteSpanExpression>(
       module, "holoscan.tensor", "ByteSpanExpression");
   auto byte_span_invalid_reason_type =

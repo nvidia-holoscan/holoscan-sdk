@@ -170,6 +170,7 @@ enum class CatalogSchemaFrameCorruption : std::uint8_t {
   kEndpointGeneration = 3,  ///< Replace the endpoint generation bound at attachment.
   kPayloadVerifier = 4,     ///< Preserve the envelope but corrupt the serialized payload.
   kEnvelopeAbi = 5,         ///< Replace the exact envelope ABI version.
+  kTruncatedPayload = 6,    ///< Keep the claimed size but submit only four serialized bytes.
 };
 
 /// @brief Reach catalog Channel endpoint materialization without exposing backend handles.

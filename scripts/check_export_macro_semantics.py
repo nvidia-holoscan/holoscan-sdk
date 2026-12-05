@@ -18,6 +18,8 @@ PUBLIC_HEADER_ROOTS = (
         "HOLOSCAN_EXPERIMENTAL_PARAMS_WEB_TUNER_EXPORT",
     ),
     ("include/holoscan/experimental/params", "HOLOSCAN_EXPERIMENTAL_PARAMS_WEB_TUNER_EXPORT"),
+    ("public/include/holoscan/essential", "HOLOSCAN_ESSENTIAL_EXPORT"),
+    ("include/holoscan/essential", "HOLOSCAN_ESSENTIAL_EXPORT"),
     ("public/include/holoscan/testing", "HOLOSCAN_TESTING_EXPORT"),
     ("include/holoscan/testing", "HOLOSCAN_TESTING_EXPORT"),
     ("public/include/holoscan/config", "HOLOSCAN_CONFIG_EXPORT"),
@@ -43,10 +45,14 @@ PUBLIC_HEADER_ROOTS = (
     ("include/holoviz", "HOLOVIZ_EXPORT"),
 )
 PUBLIC_HEADER_FILE_MACROS = {
+    "holoscan/essential/rdma_readiness.hpp": "HOLOSCAN_RDMA_READINESS_EXPORT",
     "holoscan/config/io.hpp": "HOLOSCAN_CONFIG_IO_EXPORT",
     # This legacy Core include-root location declares a class implemented by the Inference DSO.
     # Keep the file-level ownership explicit until the header moves to the module source root.
     "holoscan/operators/inference/inference.hpp": "HOLOSCAN_OP_INFERENCE_EXPORT",
+    "holoscan/operators/tensor_preprocessor/tensor_preprocessor.hpp": (
+        "HOLOSCAN_OP_TENSOR_PREPROCESSOR_EXPORT"
+    ),
     "holoscan/params/persistence.hpp": "HOLOSCAN_PARAMS_IO_EXPORT",
 }
 ALLOWLIST_SECTIONS = {

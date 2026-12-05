@@ -1,195 +1,126 @@
-# first_pipeline — the complete minimal pipeline
+# first_pipeline — a finite source, transform, and sink
 
-> **User guide:** [Your First Pipeline](https://docs.nvidia.com/holoscan/sdk-user-guide/getting-started/first-pipeline) —
-> this example is the cited
-> program for the complete minimal `CounterSource → DoubleIt → PrintSink`
-> pipeline (also serves core-concepts and composing-a-graph).
-
-A clock-driven counter feeds a doubling transform and a printing sink; after
-ten doubled ticks the program cooperatively stops the run and prints a single
-summary line.
+The [User Guide tutorial](https://docs.nvidia.com/holoscan/sdk-user-guide/getting-started/first-pipeline)
+contains checked excerpts of both source files. A 10 ms clock source emits ten
+`uint32` values; `DoubleIt` doubles them; the sink prints each value. The application
+checks natural completion after joining.
 
 ```mermaid
 flowchart LR
-    source["CounterSource<br/>OnClock{.period = 10ms}"] -- "out : std::uint32_t" --> doubler["DoubleIt<br/>OnEach (driver pinned)"]
-    doubler -- "out : std::uint32_t" --> sink["PrintSink<br/>OnEach"]
+    source["CounterSource: OnClock + complete_after(10)"] --> doubler["DoubleIt: default OnEach"]
+    doubler --> sink["PrintSink: default OnEach"]
 ```
 
-## What you will learn
+## Defaults and remaining choices
 
-- The three declarations every operator makes: `setup(OperatorSpec&)`,
-  `[[nodiscard]] Contract contract() const`, and
-  `[[nodiscard]] expected<void, Error> compute(ExecutionContext&)`.
-- Time-driven vs data-driven activation: `OnClock{.period}` for a source with
-  no inputs, and `OnEach` for operators that react to samples. `OnEach`
-  implicitly pins its driving sample, so the driver must not be reselected.
-- Typed member ports (`holoscan::Output<std::uint32_t> out;`,
-  `holoscan::Input<std::uint32_t> in;`) bound by name in `setup()`, and
-  per-edge queue sizing with `ConnectionOptions{.queue_depth}`.
-- The two-step clock opt-in:
-  `graph.set_default_clock(graph.add_clock<RealtimeClock>("clock"))`.
-- The three-phase failure model in one `main()`: compose → `compile(graph)`
-  with the `plan.ok()` gate → `run_async(plan)`.
-- The cooperative stop idiom: observation struct → `session.request_stop()` →
-  `session.wait()` → `session.termination()` check — there is no
-  `CountCondition` and no automatic stop on source exhaustion.
-- Error propagation with `expected<void, Error>`, `HOLOSCAN_TRY`, and
-  `make_unexpected`.
+| Setting | This example |
+| --- | --- |
+| Input/edge depth | Omitted; no rate/history evidence, so the one-entry fallback applies. |
+| Policy | Default `kBlocking`, preserving accepted samples. |
+| Output burst | Default one publication per compute call. |
+| Transform/sink contract | Omitted; one connected input synthesizes `OnEach` with the same execution/sizing eligibility and `core_synthesized` provenance. |
+| Source | Explicit `OnClock` period; configurable `limit`, default ten successful calls. |
+| Clock | Compiler-resolved real-time clock for this Standard-profile root, with synthesized origin. |
+| Memory pool | No Tensor pool is needed for this scalar pipeline. |
 
-## Prerequisites
+A blocking queue can still refuse a publication with `kBackpressured`.
+Cross-lane credit retry is conditional and bounded; same-lane progress cannot
+happen while its producer waits. Propagating that error normally fails the run.
+The period reduces expected load, not the possibility of a scheduling stall.
+Neither larger queues nor a slower source proves lossless pacing.
 
-- A working SDK install verified with
-  [`examples/hello_world`](../hello_world/README.md) — this example assumes you can
-  already build and run a Holoscan binary.
-- No GPU is required: the payload is a bare `std::uint32_t` on host memory.
+`complete_after` counts successful callbacks, including successful no-op ticks.
+This source emits exactly once per successful call. It closes through EOS and
+lets the chain drain before natural `kCompleted` / Python `COMPLETED`.
+`request_completion()` instead requests immediate success without a drain
+promise. An active unbounded source prevents natural whole-graph completion.
 
-## Python run
+## Build and run
 
-The Python variant defines all three Operators as Python classes and uses the
-same public Graph, compile, and session APIs. It deliberately needs no example
-operator provider or private registry import:
+With an installed SDK, from the SDK source root:
 
 ```bash
-PYTHONPATH=<build>/python/lib python3.12 python/first_pipeline.py
+cmake -S examples/first_pipeline/cpp -B build/first-pipeline
+cmake --build build/first-pipeline
+build/first-pipeline/first_pipeline
+python3 examples/first_pipeline/python/first_pipeline.py
 ```
 
-From an SDK install that includes Python bindings and example sources, the
-`python/` directory is also an independent CMake project.
+Point `-Dholoscan_DIR=` at the directory containing `holoscan-config.cmake` when
+needed. The SDK development build registers `EXAMPLE_CPP_FIRST_PIPELINE_TEST`
+and `EXAMPLE_PYTHON_FIRST_PIPELINE_TEST`; use the top-level SDK tooling there.
+No GPU or external Python operator provider is needed.
 
-## C++ build
+## Configure source completion
 
-From this `cpp/` folder (standalone consumer build, using
-`CMakeLists.min.txt` as the project file):
+Both programs accept `--limit COUNT`, with a default of 10. For example:
 
 ```bash
-cmake -B build -S .
-cmake --build build
+build/first-pipeline/first_pipeline --limit 3
+python3 examples/first_pipeline/python/first_pipeline.py --limit 3
 ```
 
-If your SDK lives elsewhere, point `-Dholoscan_DIR=` at the directory
-containing `holoscan-config.cmake`. Inside the SDK source tree the example
-builds as part of the normal examples build via `CMakeLists.txt`.
+The signed `limit` Parameter has these meanings:
 
-## C++ run
+| Value | Source behavior |
+| --- | --- |
+| Positive | Close outputs through EOS after that many successful compute calls, then drain downstream. |
+| Zero | Close outputs without invoking compute. |
+| Negative | Omit `complete_after` entirely; keep running until explicitly stopped or otherwise terminated. |
 
-```bash
-./build/first_pipeline
-```
+C++ reads `params().limit` while building the contract; Python reads `self.limit`.
+The application binds the value with `source.set_params(...)` in C++, or the
+`limit=` argument to `graph.op(...)` in Python. It is `recompile_required`:
+changing it requires a new graph compilation, not rebuilding the C++ binary.
+The negative convention belongs to this example, not to `ComputeCalls`, whose
+unsigned limit has no unbounded sentinel.
 
-Or through CTest:
+Both source files include a commented `run_async` / `request_stop` / `wait`
+alternative for an external UI/control loop. Explicit stop does not promise
+EOS or downstream drain. The default application path below checks natural
+completion; a manually stopped run has a different terminal result.
 
-```bash
-ctest --test-dir build -R EXAMPLE_CPP_FIRST_PIPELINE_TEST
-```
+## Output and checks
 
-## Expected output
+Both programs first print the resolved-defaults report, then run.
+
+With the default limit, both programs print `tick 2`, `tick 4`, …, `tick 20`, followed by:
 
 ```text
-tick 2
-tick 4
-tick 6
-tick 8
-tick 10
-tick 12
-tick 14
-tick 16
-tick 18
-tick 20
-first_pipeline: received 10 doubled ticks (last=20) termination=stopped
+termination=completed
 ```
 
-The ten `tick N` lines are printed by `PrintSink` while the graph runs (each
-counter value 1…10, doubled). The final line is printed by `main()` only
-after `session.wait()` returns and the termination state is verified — the
-smoke test anchors on that line alone. Note: the user-guide listing uses a
-100ms tick period; the shipped example uses 10ms so the test completes
-quickly. The values printed are identical.
+They check the exact natural-completion state. Tests verify every value in order.
+The sink prints directly, so neither program needs a shared collection,
+progress mutex, observation thread, or stop handshake. C++ uses `run_and_wait()`
+with cooperative SIGINT/SIGTERM handling to inspect the outcome; Python's
+caller-managed `hs.run()` returns its terminal session and checks Python signals.
+A C++ blocking `run()` return code alone cannot distinguish natural from
+requested completion. Process-signal handling remains the application's choice.
 
-## Code walkthrough
+Compile diagnostics include accepted-plan warnings through `log_diagnostics()`
+or Python's `plan.summary()`. Compilation supplies this Standard root's real-time
+clock. Explicit clocks take precedence; declaring a clock without selecting it
+reports `TEMPORAL_CLOCK_UNDECLARED`. Reusable children and other profiles
+retain explicit clock configuration.
 
-### Why every operator makes exactly three declarations
+## One explicit override
 
-`setup()` declares *structure* (ports and queue depths), `contract()`
-declares *when compute may run*, and `compute()` declares *what happens when
-it runs*. Keeping these separate is what lets the compiler check the whole
-graph before anything executes: structure and timing are data the planner can
-reason about, not side effects buried in code. `contract()` is `const`
-because it is a pure description read at compile time — if it could mutate
-the operator, the plan could disagree with the operator's runtime state and
-the compile-time guarantees would be worthless.
+Replace the source-to-transform connection with:
 
-### Why `compute()` is temporally oblivious
+```cpp
+graph.add_flow(source->out, doubler->in,
+               holoscan::ConnectionOptions{.queue_depth = 4U});
+```
 
-`CounterSource::compute()` contains no timer, no sleep, and no schedule;
-`DoubleIt::compute()` never asks "is data ready?". All of that lives in the
-contract (`OnClock{.period = kTickPeriod}` and `OnEach`). By the
-time `compute()` is called, its activation condition already holds, so the
-body is plain sequential logic that is trivial to test and reuse under a
-different schedule. `OnEach` pins exactly one driving sample for the
-activation — one tick in, one doubled tick out, with no hidden batching.
+Python's spelling is `graph.add_flow(source.out, doubler.samples, queue_depth=4)`.
+The explicit depth is exact authority, not a floor automatic sizing may enlarge.
+Tests configure the shipped source Parameter to cover zero and finite limits,
+negative limits with explicit stop, and explicit-depth cases.
 
-### Why there is no `CountCondition`
+## Next examples
 
-In HSDK 4.x the graph stopped itself when a condition (like a tick count)
-expired inside an operator. In 5.x termination is owned by the application:
-the source simply stops emitting after `kTickLimit`, `main()` observes ten
-results through `PipelineObservation` (a mutex + condition_variable +
-counter), and then calls `session.request_stop()` followed by
-`session.wait()`. This keeps shutdown policy out of reusable operators — the
-same `CounterSource` can run forever in another app — and makes the stop
-deterministic and testable (`termination() == RunTermination::kStopped`).
-
-### Why the failure model has three phases
-
-`main()` is a straight line through the three places a pipeline can fail:
-composition errors surface when the graph is built, admission errors surface
-at `compile(graph)` behind the `plan.ok()` gate (print `plan.json()` for the
-diagnostics), and runtime errors surface through `session.diagnostics()`
-after the run. Each phase has its own observable artifact, so a failure is
-attributable without log spelunking.
-
-### Why errors travel as `expected`, not exceptions
-
-`compute()` returns `expected<void, Error>`. `DoubleIt` shows the concise
-form — `HOLOSCAN_TRY(const std::uint32_t value, in.receive_data());` unwraps
-the value or returns the error — while `PrintSink` writes the same pattern
-out longhand with `make_unexpected(std::move(value).error())`. Both keep the
-hot path allocation-free and make every fallible call visible at the call
-site; `[[nodiscard]]` ensures a dropped result is a compile-time complaint.
-
-## HSDK 4.x comparison (`ping_simple`)
-
-| Concern | HSDK 4.x `ping_simple` | HSDK 5.x `first_pipeline` |
-|---|---|---|
-| Ports | string-keyed, declared as `spec.input<int>("in")`, accessed via `op_input.receive<int>("in")` | typed members `holoscan::Input<std::uint32_t> in;` bound in `setup()`; access is `in.receive_data()` |
-| Stopping | `CountCondition(10)` attached to the source stops the app | source exhausts, `main()` observes and calls `session.request_stop()` |
-| Scheduling | implicit — the scheduler fires operators when messages arrive | declared — `OnClock{.period}` and `OnEach` in `contract()` |
-| Composition and run | `Application::compose()` + blocking `app->run()` | explicit `Graph` → `compile()` → `plan.ok()` → `run_async()` phases |
-| Errors | exceptions / logged GXF codes | `expected<void, Error>` + `HOLOSCAN_TRY`, diagnostics on the session |
-
-The 4.x design hid scheduling and termination inside conditions attached to
-operators, which made behavior hard to predict from the code. 5.x moves both
-into declarative, compile-checkable surfaces (contracts and the session API)
-so the same operator is reusable under any schedule and every run terminates
-the way `main()` says it will.
-
-## What's next
-
-- [`examples/first_operator`](../first_operator/README.md) — contract-less and
-  contracted operators side by side, plus `receive()` vs `receive_data()`.
-- Guide deep-dive: core-concepts (three-phase model) and
-  temporal-contracts (the full trigger/selector vocabulary).
-
-## Concepts at a glance
-
-| API | Role in this example |
-|---|---|
-| `holoscan::Operator<>` | base class; `<>` means no parameter aggregate |
-| `spec.output(out, "out")` / `spec.input(in, "in").queue_depth(4U)` | bind typed member ports; size the destination queue |
-| `OnClock{.period = kTickPeriod}` | time-driven activation for the source |
-| `OnEach{in}` | one activation per accepted driver sample; the trigger pins it exactly without a redundant selector |
-| `ConnectionOptions{.queue_depth = 4U}` | per-edge queue depth at `add_flow` |
-| `graph.add_clock<RealtimeClock>` + `set_default_clock` | two-step clock opt-in |
-| `compile(graph)` / `plan.ok()` / `plan.json()` | admission gate with diagnostics |
-| `run_async` / `request_stop` / `wait` / `termination()` | cooperative run lifecycle |
-| `HOLOSCAN_TRY` / `make_unexpected` | `expected`-based error propagation |
+- [First operator](../first_operator/README.md): contract omission and multi-input intent.
+- [Running and stopping](../running_and_stopping/README.md): natural completion,
+  requested completion, explicit stop, failure, and signal ownership.
+- [Tensors 101](../tensors_101/README.md): finite bounds and compiler-managed pools.

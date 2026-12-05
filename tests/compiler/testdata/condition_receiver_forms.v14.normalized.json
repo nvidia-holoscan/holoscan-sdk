@@ -1,0 +1,1575 @@
+{
+  "admitted": true,
+  "aligned_triggers": [],
+  "bracketed_windows": [],
+  "channel_locality": [],
+  "channel_publishers": [],
+  "channel_services": [],
+  "channel_subscribers": [],
+  "clock_catalog": {
+    "clocks": [
+      {
+        "graph": 1,
+        "id": 1,
+        "is_default": true,
+        "origin": 0,
+        "can_read_now": true,
+        "can_wait_until": true,
+        "steady": true,
+        "independent_progress": true,
+        "finite_deadline": true,
+        "external_driver_admitted": false,
+        "capability_evidence_id": "holoscan.clock.realtime.v1",
+        "key": "clock",
+        "shared": false
+      }
+    ],
+    "plan_generation": 1,
+    "root_default_clock": 1
+  },
+  "clock_conversions": [],
+  "clock_import_resolutions": [],
+  "clock_triggers": [],
+  "max_start_delays": [],
+  "diagnostics": [],
+  "endpoint_catalog": {
+    "format": "holoscan.channel-endpoints",
+    "version": 2,
+    "scope": "condition-artifact",
+    "digest": "sha256:901facda71049f0cbb43b9a76bc07ee54e807afec6e61ce2bbe8f5fe9a8f7c44",
+    "clocks": [],
+    "clock_conversions": [],
+    "services": [],
+    "endpoints": []
+  },
+  "endpoint_clock_health": [],
+  "clock_health_reason_schema": [
+    {
+      "id": 0,
+      "token": "none"
+    },
+    {
+      "id": 1,
+      "token": "synchronization_lock_lost"
+    },
+    {
+      "id": 2,
+      "token": "phase_error_limit_exceeded"
+    },
+    {
+      "id": 3,
+      "token": "rate_error_limit_exceeded"
+    },
+    {
+      "id": 4,
+      "token": "calibration_expired"
+    },
+    {
+      "id": 5,
+      "token": "clock_stalled"
+    },
+    {
+      "id": 6,
+      "token": "timestamp_regression"
+    },
+    {
+      "id": 7,
+      "token": "timestamp_source_fault"
+    },
+    {
+      "id": 8,
+      "token": "monitor_fault"
+    },
+    {
+      "id": 9,
+      "token": "unspecified"
+    }
+  ],
+  "native_resources": [
+    {
+      "owner": 3,
+      "slots": [
+        {
+          "name": "backend",
+          "type": "holoscan.test.artifact.ConditionBackend.v1",
+          "supply": 2,
+          "source": "",
+          "default_stage": 0
+        }
+      ]
+    }
+  ],
+  "graph_generation": 12,
+  "graph_hash": "98a01012b18f259f3bac08a97df7350c20e86b781df7f341ce5dc6bd37569de2",
+  "generic_output_loans": [],
+  "imported_generation_capacities": [],
+  "input_selections": [],
+  "interface_port_bindings": [],
+  "lifecycle_checkpoints": [
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 0
+    },
+    {
+      "callback": true,
+      "level": 0,
+      "operator": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": true,
+      "stage": 0
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 0
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 1
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 1
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 1
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 2
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 2
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 2
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 3
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 3
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 3
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 4
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 4
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 4
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 5
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 5
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 5
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 6
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 6
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 6
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 7
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 7
+    },
+    {
+      "callback": false,
+      "level": 0,
+      "operator": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "required": false,
+      "stage": 7
+    }
+  ],
+  "lifecycle_dependencies": [],
+  "lifecycle_mutable_fields": [],
+  "lifecycle_restart_closures": [
+    {
+      "closure": [
+        {
+          "id": 1,
+          "plan_generation": 1,
+          "run_generation": 0
+        }
+      ],
+      "required_fenced_operators": 1,
+      "required_quiesce_records": 0,
+      "required_rollback_records": 0,
+      "stage_resolutions": [
+        {
+          "effective_stage": 0,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 0
+        },
+        {
+          "effective_stage": 1,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 1
+        },
+        {
+          "effective_stage": 2,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 2
+        },
+        {
+          "effective_stage": 3,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 3
+        },
+        {
+          "effective_stage": 4,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 4
+        },
+        {
+          "effective_stage": 5,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 5
+        }
+      ],
+      "target": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "valid_requested_stage_mask": 63
+    },
+    {
+      "closure": [
+        {
+          "id": 2,
+          "plan_generation": 1,
+          "run_generation": 0
+        }
+      ],
+      "required_fenced_operators": 1,
+      "required_quiesce_records": 1,
+      "required_rollback_records": 1,
+      "stage_resolutions": [
+        {
+          "effective_stage": 0,
+          "reason": 0,
+          "required_quiesce_records": 1,
+          "required_rollback_records": 1,
+          "required_structural_event_records": 8,
+          "requested_stage": 0
+        },
+        {
+          "effective_stage": 1,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 1
+        },
+        {
+          "effective_stage": 2,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 2
+        },
+        {
+          "effective_stage": 3,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 3
+        },
+        {
+          "effective_stage": 4,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 4
+        },
+        {
+          "effective_stage": 5,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 5
+        }
+      ],
+      "target": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "valid_requested_stage_mask": 63
+    },
+    {
+      "closure": [
+        {
+          "id": 3,
+          "plan_generation": 1,
+          "run_generation": 0
+        }
+      ],
+      "required_fenced_operators": 1,
+      "required_quiesce_records": 0,
+      "required_rollback_records": 0,
+      "stage_resolutions": [
+        {
+          "effective_stage": 0,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 0
+        },
+        {
+          "effective_stage": 1,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 1
+        },
+        {
+          "effective_stage": 2,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 2
+        },
+        {
+          "effective_stage": 3,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 3
+        },
+        {
+          "effective_stage": 4,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 4
+        },
+        {
+          "effective_stage": 5,
+          "reason": 0,
+          "required_quiesce_records": 0,
+          "required_rollback_records": 0,
+          "required_structural_event_records": 8,
+          "requested_stage": 5
+        }
+      ],
+      "target": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "valid_requested_stage_mask": 63
+    }
+  ],
+  "lifecycle_restart_permissions": [],
+  "lifecycle_restart_targets": [
+    {
+      "allowed_from_stage_mask": 0,
+      "disposition": 0,
+      "external_control_allowed": false,
+      "parameter_origin_allowed": false,
+      "profile": "standard",
+      "reason": 27,
+      "scope": "graph:1/operator:1",
+      "self_allowed": false,
+      "target": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      }
+    },
+    {
+      "allowed_from_stage_mask": 0,
+      "disposition": 0,
+      "external_control_allowed": false,
+      "parameter_origin_allowed": false,
+      "profile": "standard",
+      "reason": 27,
+      "scope": "graph:1/operator:2",
+      "self_allowed": false,
+      "target": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      }
+    },
+    {
+      "allowed_from_stage_mask": 0,
+      "disposition": 0,
+      "external_control_allowed": false,
+      "parameter_origin_allowed": false,
+      "profile": "standard",
+      "reason": 27,
+      "scope": "graph:1/operator:3",
+      "self_allowed": false,
+      "target": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      }
+    }
+  ],
+  "lifecycle_transaction_capacity": null,
+  "missing_aggregates": [
+    {
+      "absent_callback_count": 0,
+      "absent_without_safe_default_no_fires": true,
+      "aggregate_identity": "holoscan.temporal.missing-aggregate.v1",
+      "bracketed_window_all_or_nothing": true,
+      "degraded_callback_count": 1,
+      "degraded_commits_destructive_selection": true,
+      "evaluate_complete_set": true,
+      "input_state_identity": "holoscan.input-state.v1",
+      "inputs": [],
+      "no_fire_preserves_provisional_selection": true,
+      "nominal_callback_count": 1,
+      "owner": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "phase": 0,
+      "safe_default_dominates": true,
+      "selection_reason_identity": "holoscan.selection-reason.v1"
+    },
+    {
+      "absent_callback_count": 0,
+      "absent_without_safe_default_no_fires": true,
+      "aggregate_identity": "holoscan.temporal.missing-aggregate.v1",
+      "bracketed_window_all_or_nothing": true,
+      "degraded_callback_count": 1,
+      "degraded_commits_destructive_selection": true,
+      "evaluate_complete_set": true,
+      "input_state_identity": "holoscan.input-state.v1",
+      "inputs": [],
+      "no_fire_preserves_provisional_selection": true,
+      "nominal_callback_count": 1,
+      "owner": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "phase": 0,
+      "safe_default_dominates": true,
+      "selection_reason_identity": "holoscan.selection-reason.v1"
+    },
+    {
+      "absent_callback_count": 0,
+      "absent_without_safe_default_no_fires": true,
+      "aggregate_identity": "holoscan.temporal.missing-aggregate.v1",
+      "bracketed_window_all_or_nothing": true,
+      "degraded_callback_count": 1,
+      "degraded_commits_destructive_selection": true,
+      "evaluate_complete_set": true,
+      "input_state_identity": "holoscan.input-state.v1",
+      "inputs": [],
+      "no_fire_preserves_provisional_selection": true,
+      "nominal_callback_count": 1,
+      "owner": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "phase": 0,
+      "safe_default_dominates": true,
+      "selection_reason_identity": "holoscan.selection-reason.v1"
+    }
+  ],
+  "operator_hosts": [
+    {
+      "kind": 0,
+      "owner": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "serialization_domain": "",
+      "vertex": 1
+    },
+    {
+      "kind": 0,
+      "owner": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "serialization_domain": "",
+      "vertex": 2
+    },
+    {
+      "kind": 0,
+      "owner": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "serialization_domain": "",
+      "vertex": 3
+    }
+  ],
+  "operator_parameters": [
+    {
+      "contract_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "effective_profile": "standard",
+      "fixed_scalar_generation_strategy": false,
+      "initial_generation": 0,
+      "lifecycle_updates_enabled": false,
+      "metadata_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "no_params": true,
+      "object_alignment": 1,
+      "object_size": 1,
+      "operator_path": "flag",
+      "owner": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "runtime_updates_enabled": false,
+      "schema_availability": 0,
+      "schema_coverage": 0,
+      "schema_id": "",
+      "schema_proof": 0,
+      "schema_version": 0,
+      "storage": {
+        "fixed_object_extent": true,
+        "has_portable_codec": false,
+        "inline_bytes": 0,
+        "owns_dynamic_storage": false,
+        "supports_bounded_materialization": true
+      },
+      "structural_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "contract_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "effective_profile": "standard",
+      "fixed_scalar_generation_strategy": false,
+      "initial_generation": 0,
+      "lifecycle_updates_enabled": false,
+      "metadata_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "no_params": true,
+      "object_alignment": 1,
+      "object_size": 1,
+      "operator_path": "member",
+      "owner": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "runtime_updates_enabled": false,
+      "schema_availability": 0,
+      "schema_coverage": 0,
+      "schema_id": "",
+      "schema_proof": 0,
+      "schema_version": 0,
+      "storage": {
+        "fixed_object_extent": true,
+        "has_portable_codec": false,
+        "inline_bytes": 0,
+        "owns_dynamic_storage": false,
+        "supports_bounded_materialization": true
+      },
+      "structural_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "contract_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "effective_profile": "standard",
+      "fixed_scalar_generation_strategy": false,
+      "initial_generation": 0,
+      "lifecycle_updates_enabled": false,
+      "metadata_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "no_params": true,
+      "object_alignment": 1,
+      "object_size": 1,
+      "operator_path": "resource",
+      "owner": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "runtime_updates_enabled": false,
+      "schema_availability": 0,
+      "schema_coverage": 0,
+      "schema_id": "",
+      "schema_proof": 0,
+      "schema_version": 0,
+      "storage": {
+        "fixed_object_extent": true,
+        "has_portable_codec": false,
+        "inline_bytes": 0,
+        "owns_dynamic_storage": false,
+        "supports_bounded_materialization": true
+      },
+      "structural_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "parameter_derived_terms": [],
+  "parameter_fields": [],
+  "parameter_runtime_capacity": {
+    "arena_strategy": 0,
+    "audit_capacity": 0,
+    "compute_ingress_capacity": 0,
+    "enabled_operator_count": 0,
+    "event_capacity": 0,
+    "generation_slots_per_operator": 0,
+    "lifecycle_updates_enabled": false,
+    "max_arena_alignment": 0,
+    "max_compute_patches_per_request": 0,
+    "max_event_cursors": 0,
+    "max_pending_updates_per_operator": 0,
+    "parameter_arena_bytes": 0,
+    "required_lifecycle_capacity": {
+      "max_audit_records": 0,
+      "max_candidate_generations": 0,
+      "max_events": 0,
+      "max_fenced_operators": 0,
+      "max_pending_requests": 0,
+      "max_pending_transactions": 0,
+      "max_quiesce_records": 0,
+      "max_receipts": 0,
+      "max_rollback_records": 0
+    },
+    "resolved_update_policy": 1,
+    "runtime_updates_enabled": false
+  },
+  "port_rates": [],
+  "accumulation_horizons": [],
+  "hard_floor_contributors": [],
+  "queue_sizing_recipes": [],
+  "payload_edges": [],
+  "pool_capacity_contributors": [],
+  "pool_capacity_dependencies": [],
+  "provider_allocation_plans": [],
+  "ports": [],
+  "publication_outcomes": [],
+  "partition_decisions": [
+    {
+      "decision": 6,
+      "partition": 1,
+      "reasons": [
+        13
+      ],
+      "vertex": 1
+    },
+    {
+      "decision": 6,
+      "partition": 2,
+      "reasons": [
+        13
+      ],
+      "vertex": 2
+    },
+    {
+      "decision": 6,
+      "partition": 3,
+      "reasons": [
+        13
+      ],
+      "vertex": 3
+    }
+  ],
+  "partitioning": {
+    "accepted_algorithm": {
+      "id": "holoscan.partition.serial_baseline",
+      "version": 1
+    },
+    "authored_partition_count": 3,
+    "automatic_partition_count": 0,
+    "config_digest": "20b4164cde6ead78de98059089f695338e2bdbd9a52c5b97b6508924f84f2cb7",
+    "disposition": 0,
+    "interface_version": 3,
+    "maturity": 0,
+    "mode": 2,
+    "reason": 0,
+    "requested_algorithm": {
+      "id": "holoscan.partition.serial_baseline",
+      "version": 1
+    },
+    "selection_source": 0
+  },
+  "partitions": [
+    {
+      "authored_name": "flag-worker",
+      "graph_members": [],
+      "id": 1,
+      "lane": 0,
+      "members": [
+        1
+      ],
+      "operator_paths": [
+        "flag"
+      ]
+    },
+    {
+      "authored_name": "member-worker",
+      "graph_members": [],
+      "id": 2,
+      "lane": 1,
+      "members": [
+        2
+      ],
+      "operator_paths": [
+        "member"
+      ]
+    },
+    {
+      "authored_name": "resource-worker",
+      "graph_members": [],
+      "id": 3,
+      "lane": 2,
+      "members": [
+        3
+      ],
+      "operator_paths": [
+        "resource"
+      ]
+    }
+  ],
+  "predicate_inputs": [],
+  "predicate_callables": [],
+  "predicate_triggers": [],
+  "process_roles": [],
+  "process_selectors": [],
+  "vertex_process_placements": [
+    {
+      "isolation": 0,
+      "launch_group": "holoscan.default_process",
+      "process_group": 1,
+      "process_role": null,
+      "runtime_seal_required": false,
+      "vertex": 1
+    },
+    {
+      "isolation": 0,
+      "launch_group": "holoscan.default_process",
+      "process_group": 1,
+      "process_role": null,
+      "runtime_seal_required": false,
+      "vertex": 2
+    },
+    {
+      "isolation": 0,
+      "launch_group": "holoscan.default_process",
+      "process_group": 1,
+      "process_role": null,
+      "runtime_seal_required": false,
+      "vertex": 3
+    }
+  ],
+  "profile": {
+    "disposition": 0,
+    "derived_capacities": [
+      {
+        "capacity_id": "partitions",
+        "limit": 3,
+        "object_id": "partitioning",
+        "unit": "count"
+      },
+      {
+        "capacity_id": "execution_lanes",
+        "limit": 3,
+        "object_id": "scheduler",
+        "unit": "count"
+      },
+      {
+        "capacity_id": "max_concurrent_activations",
+        "limit": 3,
+        "object_id": "scheduler",
+        "unit": "count"
+      },
+      {
+        "capacity_id": "sender_reference_capacity",
+        "limit": 0,
+        "object_id": "source:1",
+        "unit": "count"
+      },
+      {
+        "capacity_id": "witness_capacity",
+        "limit": 1,
+        "object_id": "source:1",
+        "unit": "count"
+      },
+      {
+        "capacity_id": "sender_reference_capacity",
+        "limit": 0,
+        "object_id": "source:2",
+        "unit": "count"
+      },
+      {
+        "capacity_id": "witness_capacity",
+        "limit": 1,
+        "object_id": "source:2",
+        "unit": "count"
+      },
+      {
+        "capacity_id": "sender_reference_capacity",
+        "limit": 0,
+        "object_id": "source:3",
+        "unit": "count"
+      },
+      {
+        "capacity_id": "witness_capacity",
+        "limit": 1,
+        "object_id": "source:3",
+        "unit": "count"
+      }
+    ],
+    "effective": "standard",
+    "evidence_references": [
+      {
+        "id": "holoscan.compile.execution_plan.private.v1",
+        "kind": "compile_requirement",
+        "version": 1
+      },
+      {
+        "id": "holoscan.compile.profile_scope_resolution/v1",
+        "kind": "placement_probe",
+        "version": 1
+      },
+      {
+        "id": "holoscan.compile.readiness_plan/v1",
+        "kind": "compile_requirement",
+        "version": 1
+      },
+      {
+        "id": "holoscan.compile.scheduler.ready_policy/v1",
+        "kind": "compile_requirement",
+        "version": 1
+      },
+      {
+        "id": "holoscan.compile.temporal_plan/v1",
+        "kind": "compile_requirement",
+        "version": 1
+      },
+      {
+        "id": "holoscan.compile.thread_placement.validation/v1",
+        "kind": "placement_probe",
+        "version": 1
+      },
+      {
+        "id": "holoscan.platform.linux.thread_placement/v1",
+        "kind": "placement_probe",
+        "version": 1
+      },
+      {
+        "id": "holoscan.runtime.thread_placement.apply_readback/v1",
+        "kind": "placement_probe",
+        "version": 1
+      }
+    ],
+    "explicit_fallbacks": [],
+    "feature_dispositions": [
+      {
+        "disposition": 0,
+        "evidence_id": "holoscan.compile.partitioning_plan/v1",
+        "feature_id": "partitioning",
+        "rule_id": "holoscan.partition.exact_cover/v1"
+      },
+      {
+        "disposition": 0,
+        "evidence_id": "",
+        "feature_id": "profile.standard",
+        "rule_id": "holoscan.profile.standard.baseline/v1"
+      },
+      {
+        "disposition": 0,
+        "evidence_id": "holoscan.compile.temporal_plan/v1",
+        "feature_id": "temporal_contracts",
+        "rule_id": "holoscan.temporal.bounded_state/v1"
+      }
+    ],
+    "generated_endpoint_names": [],
+    "materialization_obligations": [
+      {
+        "cleanup_stage_mask": 192,
+        "complete_before_stage": 5,
+        "evidence_id": "holoscan.compile.thread_placement.validation/v1",
+        "max_cleanup_actions": 1,
+        "object_id": "lane:0",
+        "strategy_id": "holoscan.runtime.execution_lane/v1"
+      },
+      {
+        "cleanup_stage_mask": 192,
+        "complete_before_stage": 5,
+        "evidence_id": "holoscan.compile.thread_placement.validation/v1",
+        "max_cleanup_actions": 1,
+        "object_id": "lane:1",
+        "strategy_id": "holoscan.runtime.execution_lane/v1"
+      },
+      {
+        "cleanup_stage_mask": 192,
+        "complete_before_stage": 5,
+        "evidence_id": "holoscan.compile.thread_placement.validation/v1",
+        "max_cleanup_actions": 1,
+        "object_id": "lane:2",
+        "strategy_id": "holoscan.runtime.execution_lane/v1"
+      },
+      {
+        "cleanup_stage_mask": 192,
+        "complete_before_stage": 4,
+        "evidence_id": "holoscan.compile.readiness_plan/v1",
+        "max_cleanup_actions": 1,
+        "object_id": "source:1",
+        "strategy_id": "holoscan.runtime.readiness_adapter/v1"
+      },
+      {
+        "cleanup_stage_mask": 192,
+        "complete_before_stage": 4,
+        "evidence_id": "holoscan.compile.readiness_plan/v1",
+        "max_cleanup_actions": 1,
+        "object_id": "source:2",
+        "strategy_id": "holoscan.runtime.readiness_adapter/v1"
+      },
+      {
+        "cleanup_stage_mask": 192,
+        "complete_before_stage": 4,
+        "evidence_id": "holoscan.compile.readiness_plan/v1",
+        "max_cleanup_actions": 1,
+        "object_id": "source:3",
+        "strategy_id": "holoscan.runtime.readiness_adapter/v1"
+      }
+    ],
+    "policy_digest": "sha256:deb27bac29f1e11ef258d8208fc4d9324baeeb73bc45d4c6a5d1eeadf312738d",
+    "policy_major": 1,
+    "policy_minor": 0,
+    "plan_schema_version": "holoscan.execution_plan.private.v14",
+    "producer_build_id": "holoscan-core-5.0",
+    "regions": [],
+    "requested": "standard",
+    "required_capabilities": [
+      {
+        "capability_id": "holoscan.runtime.execution_plan",
+        "evidence_id": "holoscan.compile.execution_plan.private.v1",
+        "version": 1
+      },
+      {
+        "capability_id": "holoscan.runtime.readiness_sources",
+        "evidence_id": "holoscan.compile.readiness_plan/v1",
+        "version": 1
+      },
+      {
+        "capability_id": "holoscan.runtime.ready.deterministic_serial",
+        "evidence_id": "holoscan.compile.scheduler.ready_policy/v1",
+        "version": 1
+      },
+      {
+        "capability_id": "holoscan.runtime.temporal_contracts",
+        "evidence_id": "holoscan.compile.temporal_plan/v1",
+        "version": 1
+      },
+      {
+        "capability_id": "holoscan.runtime.thread_placement.apply_readback",
+        "evidence_id": "holoscan.runtime.thread_placement.apply_readback/v1",
+        "version": 1
+      }
+    ],
+    "runtime_abi_version": "holoscan.runtime_abi.v1",
+    "scope_resolutions": [
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "partitioning",
+        "object_kind": "feature"
+      },
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "profile.standard",
+        "object_kind": "feature"
+      },
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "temporal_contracts",
+        "object_kind": "feature"
+      },
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "helper:source:1",
+        "object_kind": "helper"
+      },
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "helper:source:2",
+        "object_kind": "helper"
+      },
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "helper:source:3",
+        "object_kind": "helper"
+      },
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "operator:1",
+        "object_kind": "operator"
+      },
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "operator:2",
+        "object_kind": "operator"
+      },
+      {
+        "contributing_regions": [],
+        "effective_profile": "standard",
+        "object_id": "operator:3",
+        "object_kind": "operator"
+      }
+    ],
+    "target_triple": "normalized-target-triple"
+  },
+  "readable_triggers": [],
+  "readiness": [
+    {
+      "binding": {
+        "family": 4,
+        "supply": 0,
+        "fail_on_hangup": false
+      },
+      "condition": {
+        "firing": 1,
+        "resource": "",
+        "resource_type": "",
+        "external_flag": true,
+        "poll_period_ns": null,
+        "invocation_budget_ns": 3000,
+        "max_consecutive_overruns": 4
+      },
+      "capacity": 1,
+      "declaration_ordinal": 0,
+      "effective_profile": "standard",
+      "kind": 4,
+      "materialized": true,
+      "name": "flag-ready",
+      "owner": 1,
+      "owner_path": "flag",
+      "plan_generation": 1,
+      "referenced": true,
+      "requested_capacity": 1,
+      "requested_clock": {
+        "default": true,
+        "name": ""
+      },
+      "requested_sender_capacity": 0,
+      "resolved_clock": 1,
+      "sender_capacity": 0,
+      "source_id": 1,
+      "initial_source_generation": 1,
+      "initial_source_sequence": 0,
+      "disposition_reason": 0,
+      "wake_requirement": 0
+    },
+    {
+      "binding": {
+        "family": 4,
+        "supply": 1,
+        "fail_on_hangup": false
+      },
+      "condition": {
+        "firing": 0,
+        "resource": "",
+        "resource_type": "",
+        "external_flag": false,
+        "poll_period_ns": 2000000,
+        "invocation_budget_ns": 1000,
+        "max_consecutive_overruns": 2
+      },
+      "capacity": 1,
+      "declaration_ordinal": 0,
+      "effective_profile": "standard",
+      "kind": 4,
+      "materialized": true,
+      "name": "member-ready",
+      "owner": 2,
+      "owner_path": "member",
+      "plan_generation": 1,
+      "referenced": true,
+      "requested_capacity": 1,
+      "requested_clock": {
+        "default": true,
+        "name": ""
+      },
+      "requested_sender_capacity": 0,
+      "resolved_clock": 1,
+      "sender_capacity": 0,
+      "source_id": 2,
+      "initial_source_generation": 1,
+      "initial_source_sequence": 0,
+      "disposition_reason": 0,
+      "wake_requirement": 0
+    },
+    {
+      "binding": {
+        "family": 4,
+        "supply": 1,
+        "fail_on_hangup": false
+      },
+      "condition": {
+        "firing": 1,
+        "resource": "backend",
+        "resource_type": "holoscan.test.artifact.ConditionBackend.v1",
+        "external_flag": false,
+        "poll_period_ns": 3000000,
+        "invocation_budget_ns": 2000,
+        "max_consecutive_overruns": 3
+      },
+      "capacity": 1,
+      "declaration_ordinal": 0,
+      "effective_profile": "standard",
+      "kind": 4,
+      "materialized": true,
+      "name": "resource-ready",
+      "owner": 3,
+      "owner_path": "resource",
+      "plan_generation": 1,
+      "referenced": true,
+      "requested_capacity": 1,
+      "requested_clock": {
+        "default": true,
+        "name": ""
+      },
+      "requested_sender_capacity": 0,
+      "resolved_clock": 1,
+      "sender_capacity": 0,
+      "source_id": 3,
+      "initial_source_generation": 1,
+      "initial_source_sequence": 0,
+      "disposition_reason": 0,
+      "wake_requirement": 0
+    }
+  ],
+  "schedule_edges": [],
+  "scheduler": {
+    "activation_overlap": true,
+    "max_concurrent_activations": 3,
+    "execution_lane_count": 3,
+    "intra_path_parallelism": 1,
+    "ready_policy": "holoscan.ready.deterministic_serial",
+    "ready_policy_version": 1,
+    "reason": 0,
+    "worker_count": 3
+  },
+  "temporal_triggers": [
+    {
+      "bounded_state_capacity": 1,
+      "conversion_id": 0,
+      "max_start_delay_ns": null,
+      "declared_inputs": [],
+      "kind": 10,
+      "origin": 0,
+      "owner": {
+        "id": 1,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "period_ns": 0,
+      "phase": null,
+      "presence_guaranteed_inputs": [],
+      "readiness_source": 1,
+      "reference_clock": 1,
+      "replay_identity": "holoscan.temporal.replay.v1/decision",
+      "trigger_clock": 0,
+      "trigger_input": 0,
+      "violation": null,
+      "witness_identity": "holoscan.temporal.witness.v1/10"
+    },
+    {
+      "bounded_state_capacity": 1,
+      "conversion_id": 0,
+      "max_start_delay_ns": null,
+      "declared_inputs": [],
+      "kind": 10,
+      "origin": 0,
+      "owner": {
+        "id": 2,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "period_ns": 0,
+      "phase": null,
+      "presence_guaranteed_inputs": [],
+      "readiness_source": 2,
+      "reference_clock": 1,
+      "replay_identity": "holoscan.temporal.replay.v1/decision",
+      "trigger_clock": 0,
+      "trigger_input": 0,
+      "violation": null,
+      "witness_identity": "holoscan.temporal.witness.v1/10"
+    },
+    {
+      "bounded_state_capacity": 1,
+      "conversion_id": 0,
+      "max_start_delay_ns": null,
+      "declared_inputs": [],
+      "kind": 10,
+      "origin": 0,
+      "owner": {
+        "id": 3,
+        "plan_generation": 1,
+        "run_generation": 0
+      },
+      "period_ns": 0,
+      "phase": null,
+      "presence_guaranteed_inputs": [],
+      "readiness_source": 3,
+      "reference_clock": 1,
+      "replay_identity": "holoscan.temporal.replay.v1/decision",
+      "trigger_clock": 0,
+      "trigger_input": 0,
+      "violation": null,
+      "witness_identity": "holoscan.temporal.witness.v1/10"
+    }
+  ],
+  "tensor_allocations": [],
+  "tensor_byte_span_derivations": [],
+  "cuda_compute_stream_policy": 0,
+  "cuda_compute_streams": [],
+  "operator_cuda_stream_bindings": [],
+  "cuda_green_context_assignments": [],
+  "cuda_green_context_pools": [],
+  "cuda_green_context_requests": [],
+  "cuda_green_context_resources": [],
+  "tensor_device_resources": [],
+  "tensor_inline_records": [],
+  "tensor_interface_pools": [],
+  "tensor_transfer_plans": [],
+  "partition_placements": [
+    {
+      "accepted": {
+        "affinity": null,
+        "irq_isolation": 0,
+        "probe_failure_policy": 0,
+        "scheduling": {
+          "deadline": null,
+          "policy": "other",
+          "priority": null
+        },
+        "wake_mode": 1
+      },
+      "disposition": 0,
+      "execution_lane": 0,
+      "authored_name": "flag-worker",
+      "partition": 1,
+      "reason": 0,
+      "requested": {
+        "affinity": null,
+        "irq_isolation": 0,
+        "probe_failure_policy": 0,
+        "scheduling": {
+          "deadline": null,
+          "policy": "other",
+          "priority": null
+        },
+        "wake_mode": 1
+      }
+    }
+  ],
+  "support_thread_affinities": [],
+  "placement_probes": [
+    {
+      "evidence_id": "holoscan.compile.thread_placement.validation/v1",
+      "probe_id": "holoscan.placement.syntax/v1",
+      "reason": 0,
+      "partition": 1,
+      "status": 1
+    },
+    {
+      "evidence_id": "holoscan.compile.profile_scope_resolution/v1",
+      "probe_id": "holoscan.placement.profile_scope/v1",
+      "reason": 0,
+      "partition": 1,
+      "status": 1
+    },
+    {
+      "evidence_id": "holoscan.platform.linux.thread_placement/v1",
+      "probe_id": "holoscan.placement.platform/v1",
+      "reason": 0,
+      "partition": 1,
+      "status": 1
+    },
+    {
+      "evidence_id": "",
+      "probe_id": "holoscan.placement.irq_isolation/v1",
+      "reason": 0,
+      "partition": 1,
+      "status": 0
+    },
+    {
+      "evidence_id": "holoscan.runtime.thread_placement.apply_readback/v1",
+      "probe_id": "holoscan.placement.apply_readback/v1",
+      "reason": 0,
+      "partition": 1,
+      "status": 2
+    }
+  ],
+  "execution_lanes": [
+    {
+      "accepted_placement": {
+        "affinity": null,
+        "irq_isolation": 0,
+        "probe_failure_policy": 0,
+        "scheduling": {
+          "deadline": null,
+          "policy": "other",
+          "priority": null
+        },
+        "wake_mode": 1
+      },
+      "execution_lane": 0,
+      "partition": 1
+    },
+    {
+      "accepted_placement": {
+        "affinity": null,
+        "irq_isolation": 0,
+        "probe_failure_policy": 0,
+        "scheduling": {
+          "deadline": null,
+          "policy": "other",
+          "priority": null
+        },
+        "wake_mode": 0
+      },
+      "execution_lane": 1,
+      "partition": 2
+    },
+    {
+      "accepted_placement": {
+        "affinity": null,
+        "irq_isolation": 0,
+        "probe_failure_policy": 0,
+        "scheduling": {
+          "deadline": null,
+          "policy": "other",
+          "priority": null
+        },
+        "wake_mode": 0
+      },
+      "execution_lane": 2,
+      "partition": 3
+    }
+  ],
+  "window_triggers": [],
+  "schema": "holoscan.execution_plan.private.v14"
+}

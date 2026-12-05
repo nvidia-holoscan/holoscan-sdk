@@ -1,0 +1,66 @@
+From 7c713a0d0a4bbc9183a7d7ca4e072d03febdb623 Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Fri, 13 Nov 2026 05:33:24 -0800
+Subject: [PATCH] fix(cmake): find CUDA and fmt from HololinkConfig
+
+hololink::core links CUDA::cuda_driver and fmt::fmt-header-only, but
+HololinkConfig.cmake finds neither package. Find CUDAToolkit, and find fmt
+when the Holoscan SDK does not already provide fmt::fmt-header-only, so
+consumers of an installed Holoscan Sensor Bridge need no find_package
+calls of their own.
+
+Assisted-by: Devin AI
+Upstream-Status: Pending [accepted for the next Holoscan Sensor Bridge release]
+
+diff --git a/cmake/HololinkConfig.cmake.in b/cmake/HololinkConfig.cmake.in
+index b584a6f5..3ff4cb69 100644
+--- a/cmake/HololinkConfig.cmake.in
++++ b/cmake/HololinkConfig.cmake.in
+@@ -5,10 +5,16 @@
+ 
+ include(CMakeFindDependencyMacro)
+ find_dependency(ZLIB)
++# hololink::core links CUDA::cuda_driver and fmt::fmt-header-only.
++find_dependency(CUDAToolkit)
+ # Native-only builds export no Holoscan-dependent targets.
+ if(NOT @HOLOLINK_BUILD_ONLY_NATIVE@)
+   find_dependency(holoscan 5.0 COMPONENTS core visualization)
+ endif()
++# The Holoscan SDK provides fmt; native-only builds use the system fmt.
++if(NOT TARGET fmt::fmt-header-only)
++  find_dependency(fmt)
++endif()
+ 
+ # Hololink config: provides imported targets under the hololink:: namespace
+ 
+diff --git a/hololink_module/README.md b/hololink_module/README.md
+index 6333dbe7..cd612771 100644
+--- a/hololink_module/README.md
++++ b/hololink_module/README.md
+@@ -3168,10 +3168,7 @@ The sensor drivers and the runtime they need are now exported so an out-of-tree
+ can build against them:
+ 
+ ```cmake
+-find_package(Hololink REQUIRED)
+-# the consumer finds CUDA / fmt itself — the package config carries no
+-# find_dependency calls (project-wide convention; see HololinkConfig.cmake.in)
+-find_package(CUDAToolkit REQUIRED)
++find_package(Hololink REQUIRED)  # also finds ZLIB, CUDAToolkit, fmt and holoscan
+ target_link_libraries(my_app PRIVATE
+     hololink::module                  # host runtime (Adapter, services, HSB logger)
+     hololink::module::sensors::imx274 # or ::vb1940
+@@ -3193,10 +3190,10 @@ like the legacy operator/sensor targets:
+   trees.
+ - `module/leopard_vb1940/CMakeLists.txt` — exports `hololink::leopard_vb1940::headers`
+   (a PUBLIC usage requirement of the VB1940 driver) and installs its header tree.
+-- No `find_dependency` is added to `HololinkConfig.cmake.in`: the existing package
+-  already exports imported-target references (`holoscan::core`, `CUDA::*`,
+-  `fmt::fmt-header-only`) without them, leaving the consumer responsible for those
+-  `find_package` calls. The module follows suit.
++- `HololinkConfig.cmake.in` finds the packages behind the exported imported-target
++  references (`CUDA::*`, `fmt::fmt-header-only` and, except in native-only builds,
++  `holoscan::core` and `holoscan::visualization::*`), so consumers need no
++  `find_package` calls of their own.
+ - Not (yet) exported: the Holoscan-coupled operators (`hololink::operators`) and
+   per-board module `.so`s — out of scope for the sensor-driver surface.
+ 

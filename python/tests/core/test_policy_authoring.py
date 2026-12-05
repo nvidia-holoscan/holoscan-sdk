@@ -65,7 +65,10 @@ def test_thread_placement_plan_matches_independent_cpp_authoring():
 # REQ: COMPILE-096
 # REQ: COMPILE-099
 # REQ: COMPILE-100
+# REQ: COMPILE-125
+# REQ: COMPILE-130
 # REQ: PY-API-006
+# REQ: COMPILE-137
 def test_support_thread_affinity_plan_matches_independent_cpp_authoring():
     # Key setup: Bind both Runtime support roles to CPUs available to this process.
     if not hasattr(os, "sched_getaffinity"):

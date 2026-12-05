@@ -12,6 +12,8 @@
 #include <holoscan/channel/pod_type.hpp>
 #include <holoscan/core/activation.hpp>
 #include <holoscan/core/compile.hpp>
+#include <holoscan/core/condition.hpp>
+#include <holoscan/core/condition_selector.hpp>
 #include <holoscan/core/connection_options.hpp>
 #include <holoscan/core/diagnostic.hpp>
 #include <holoscan/core/error_helpers.hpp>
@@ -23,6 +25,7 @@
 #include <holoscan/core/external_topic.hpp>
 #include <holoscan/core/foreign_operator.hpp>
 #include <holoscan/core/graph.hpp>
+#include <holoscan/core/late_shutdown_signals.hpp>
 #include <holoscan/core/lifecycle.hpp>
 #include <holoscan/core/lifecycle_control.hpp>
 #include <holoscan/core/managed_shutdown_signals.hpp>
@@ -44,12 +47,18 @@
 #include <holoscan/core/predicate_input_view.hpp>
 #include <holoscan/core/rate.hpp>
 #include <holoscan/core/rate_generation.hpp>
+#include <holoscan/core/readiness_binding.hpp>
 #include <holoscan/core/readiness_source.hpp>
+#include <holoscan/core/resolved_defaults.hpp>
+#include <holoscan/core/resource.hpp>
+#include <holoscan/core/resource_selector.hpp>
 #include <holoscan/core/run.hpp>
+#include <holoscan/core/run_bindings.hpp>
 #include <holoscan/core/run_session.hpp>
 #include <holoscan/core/sample.hpp>
 #include <holoscan/core/schema_identity.hpp>
 #include <holoscan/core/source_id.hpp>
+#include <holoscan/core/source_selector.hpp>
 #include <holoscan/core/tag.hpp>
 #include <holoscan/core/temporal_contract.hpp>
 #include <holoscan/core/temporal_contract_records.hpp>

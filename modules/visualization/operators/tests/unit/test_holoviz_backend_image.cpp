@@ -219,6 +219,79 @@ TEST_F(HolovizBackendImageTest, RgbaFrameRoundTripsByteExact) {
   maybe_dump("image_rgba", pixels, expected, holoviz::Extent2D{kSize, kSize}, HasFailure());
 }
 
+// An opaque RGBA frame at layer opacity 0.5 over the opaque black clear composes to half of
+// each source channel, and the accumulated alpha stays opaque.
+TEST_F(HolovizBackendImageTest, LayerOpacityScalesRgbaFrame) {
+  make_backend(ImageLayerDesc{.format = ImageFormat::kR8G8B8A8Unorm,
+                              .max_width = kSize,
+                              .max_height = kSize,
+                              .opacity = 0.5F});
+
+  const std::vector<uint8_t> source = gradient_rgba();
+  make_source(source);
+
+  const ImageFrameData image{kSize, kSize, {{source_, kSize * 4}}, 1, nullptr};
+  std::vector<uint8_t> pixels;
+  ASSERT_NO_FATAL_FAILURE(render(image, pixels));
+
+  size_t mismatches = 0;
+  for (size_t i = 0; i < source.size() && mismatches < 8; ++i) {
+    const long expected = i % 4 == 3 ? 255 : std::lround(source[i] * 0.5);
+    if (std::abs(long{pixels[i]} - expected) > 1) {
+      ++mismatches;
+      ADD_FAILURE() << "byte " << i << ": got " << int{pixels[i]} << " want " << expected;
+    }
+  }
+  EXPECT_EQ(mismatches, 0u);
+}
+
+// The YUV branches produce their own opaque color, so the layer opacity must apply there too.
+TEST_F(HolovizBackendImageTest, LayerOpacityScalesNV12Frame) {
+  make_backend(ImageLayerDesc{.format = ImageFormat::kNV12,
+                              .max_width = kSize,
+                              .max_height = kSize,
+                              .yuv_model = YUVModelConversion::kBT709,
+                              .yuv_range = YUVRange::kFull,
+                              .opacity = 0.5F});
+
+  // Full-range Y = 255 with neutral chroma decodes to white.
+  const size_t uv_offset = size_t{kSize} * kSize;
+  std::vector<uint8_t> bytes(uv_offset + size_t{kSize} * (kSize / 2), 128);
+  std::fill_n(bytes.begin(), uv_offset, uint8_t{255});
+  make_source(bytes);
+
+  ImageFrameData frame{kSize, kSize, {{source_, kSize}}, 2U, nullptr};
+  frame.planes[1] = {source_ + uv_offset, kSize};
+  std::vector<uint8_t> pixels;
+  ASSERT_NO_FATAL_FAILURE(render(frame, pixels));
+
+  const size_t center = (size_t{kSize / 2} * kSize + kSize / 2) * 4;
+  for (size_t channel = 0; channel < 3; ++channel) {
+    EXPECT_GE(pixels[center + channel], 125) << "channel " << channel;
+    EXPECT_LE(pixels[center + channel], 131) << "channel " << channel;
+  }
+}
+
+TEST_F(HolovizBackendImageTest, OutOfRangeOpacityIsRejected) {
+  for (const float opacity : {1.5F, -0.1F, std::nanf("")}) {
+    auto backend = create_holoviz_render_backend(device_, {.stream = upload_stream_});
+    ASSERT_TRUE(backend.has_value());
+    LayerStack bundle;
+    bundle.add_image_layer("video",
+                           ImageLayerDesc{.format = ImageFormat::kR8G8B8A8Unorm,
+                                          .max_width = kSize,
+                                          .max_height = kSize,
+                                          .opacity = opacity});
+    RenderConfig config;
+    config.headless = true;
+    config.headless_width = kSize;
+    config.headless_height = kSize;
+    const auto allocated = (*backend)->allocate(bundle, config);
+    ASSERT_FALSE(allocated.has_value());
+    EXPECT_EQ(allocated.error().code, ErrorCode::kInvalidArgument);
+  }
+}
+
 // A BGRA source lands byte-for-byte in the RGBA8 slot texture and the shader swaps R and B, so
 // the RGBA8 headless readback must be the source with bytes 0 and 2 exchanged per pixel.
 TEST_F(HolovizBackendImageTest, BGRAFrameRoundTripsWithChannelSwap) {

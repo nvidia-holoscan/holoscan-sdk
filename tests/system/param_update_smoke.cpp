@@ -13,7 +13,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <holoscan/core/condition.hpp>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -85,11 +87,17 @@ struct UpdateSmokeState {
 // inject a patch before the operator calls context.params() a second time.
 class UpdateSmokeOperator final : public Operator<UpdateSmokeParams> {
  public:
-  void setup(OperatorSpec& spec) override { spec.spin_source(spin_, "activation").capacity(1); }
+  void setup(OperatorSpec& spec) override {
+    spin_ = holoscan::condition(
+        "activation",
+        &std::remove_cvref_t<decltype(*this)>::condition_ready,
+        holoscan::ConditionOptions{.invocation_budget = std::chrono::milliseconds{500}});
+  }
 
   [[nodiscard]] Contract contract() const override {
     Contract result;
-    result.trigger(OnSpin{.event = spin_});
+    result.trigger(
+        OnCondition{spin_, holoscan::ConditionFiring::kRisingEdge, spin_condition_clock_});
     return result;
   }
 
@@ -126,7 +134,9 @@ class UpdateSmokeOperator final : public Operator<UpdateSmokeParams> {
   }
 
  private:
-  SpinSource spin_;
+  holoscan::ConditionBinding spin_;
+  holoscan::ClockKey spin_condition_clock_;
+  bool condition_ready() const noexcept { return true; }
 };
 
 // Releases the barrier (so the blocked operator can unblock), requests a stop,

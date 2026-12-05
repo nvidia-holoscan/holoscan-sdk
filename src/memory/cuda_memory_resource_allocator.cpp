@@ -127,15 +127,22 @@ expected<size_t, Error> CudaMemoryResourceAllocator::parse_storage_size(
     return unexpected_runtime_error(ErrorCode::kInvalidArgument,
                                     fmt::format("Storage size value is not a number: {}", text));
   }
-  if (error_code == std::errc::result_out_of_range || !std::isfinite(parsed_value)) {
+  if (error_code == std::errc::result_out_of_range) {
     return unexpected_runtime_error(ErrorCode::kInvalidArgument,
-                                    fmt::format("Storage size value is too large: {}", text));
+                                    fmt::format("Storage size value is out of range: {}", text));
+  }
+  if (!std::isfinite(parsed_value)) {
+    return unexpected_runtime_error(
+        ErrorCode::kInvalidArgument,
+        fmt::format("Storage size value is not a finite number: {}", text));
   }
   if (parsed_value <= 0.0) {
     return unexpected_runtime_error(ErrorCode::kInvalidArgument,
                                     fmt::format("Storage size must be positive: {}", text));
   }
-  if (parsed_value > static_cast<double>(std::numeric_limits<size_t>::max())) {
+  // The exclusive bound stays exact even when double rounds SIZE_MAX up to 2^N.
+  const double size_limit = std::ldexp(1.0, std::numeric_limits<size_t>::digits);
+  if (parsed_value >= size_limit) {
     return unexpected_runtime_error(ErrorCode::kInvalidArgument,
                                     fmt::format("Storage size value is too large: {}", text));
   }
@@ -169,7 +176,7 @@ expected<size_t, Error> CudaMemoryResourceAllocator::parse_storage_size(
   }
 
   const double bytes = parsed_value * static_cast<double>(multiplier);
-  if (bytes > static_cast<double>(std::numeric_limits<size_t>::max())) {
+  if (bytes >= size_limit) {
     return unexpected_runtime_error(ErrorCode::kInvalidArgument,
                                     fmt::format("Storage size overflows size_t: {}", text));
   }
@@ -455,8 +462,9 @@ expected<void, Error> CudaMemoryResourceAllocator::ensure_available(
   if (!maybe_available) {
     return forward_error(maybe_available);
   }
-  if (size > maybe_available.value()) {
-    return unexpected_runtime_error(ErrorCode::kFailure, "Requested memory is not available");
+  if (std::max<uint64_t>(size, 1U) > maybe_available.value()) {
+    return unexpected_runtime_error(ErrorCode::kResourceExhausted,
+                                    "Requested memory is not available");
   }
   return {};
 }
@@ -507,7 +515,7 @@ expected<std::byte*, Error> CudaMemoryResourceAllocator::allocate(uint64_t size,
     } else {
       const std::unique_lock<std::shared_mutex> lock(shared_mutex_);
       if (static_cast<size_t>(size) > host_max_memory_pool_size_ - host_used_bytes_) {
-        return unexpected_runtime_error(ErrorCode::kFailure,
+        return unexpected_runtime_error(ErrorCode::kResourceExhausted,
                                         "Requested host memory is not available");
       }
       pointer = host_resource_->allocate_sync(static_cast<size_t>(size));

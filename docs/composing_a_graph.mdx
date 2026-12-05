@@ -20,7 +20,7 @@ installed Operator provider; standalone Python siblings are not yet shipped.
   - How to construct a named `Graph` and add operators with `op<Op>()`
   - How `add_flow()` wires typed ports and rejects mismatches at C++ compile time
   - How to tune an edge with `ConnectionOptions` (`queue_depth`, `queue_policy`)
-  - Why every graph must declare and select a default clock before it can run
+  - How Standard root graphs resolve a clock and when explicit selection is required
   - Why `Graph` has no `run()` — and where compilation and execution happen instead
 </Note>
 
@@ -212,12 +212,19 @@ for the sizing equations and lifecycle allocation boundary.
 
 ## Select a clock for time- and input-driven pipelines
 
-Ordinary `OnClock`, `OnEach`, and `OnAnyInput` pipelines need a declared,
-selected default clock; aligned, windowed, and predicate timing also needs a
-resolved time base. A readiness-only source can be clock-free when its
-selection does not require time.
+An eligible Standard-profile root with no clock declaration or import receives
+a compiler-resolved real-time clock when its declarations need a default. The
+clock's stable name is `holoscan.default_realtime`, and the plan records
+`ClockOrigin::kCoreSynthesized` (Python `ClockOrigin.CORE_SYNTHESIZED`). No clock
+is added to an empty or inert graph. The source graph remains unchanged.
 
-The standard incantation is two calls, usually fused into one line:
+To require authored clocks for a particular compile, set
+`CompileOptions::require_explicit_clock` (Python `require_explicit_clock=True`).
+This disables synthesis without changing the source graph.
+
+Explicit clocks always win. Other profiles and Standard roots containing an
+operator in a [region with a non-Standard profile](/holoscan/sdk-user-guide/configuration/configuring-applications#profiles-naming-your-deployment-posture) require
+explicit selection. To choose a clock yourself, use:
 
 <Tabs>
   <Tab title="C++">
@@ -234,23 +241,23 @@ The standard incantation is two calls, usually fused into one line:
 
 `add_clock<RealtimeClock>("runtime-clock")` declares a named, graph-owned
 clock and returns a `ClockKey`; `set_default_clock(key)` selects it as the
-graph default. `RealtimeClock` is the wall-clock choice you want for
-essentially every real application — see
+graph default. Choose `RealtimeClock` explicitly when you need a named
+wall-clock domain or a particular clock configuration. See
 [Time and clocks](/holoscan/sdk-user-guide/getting-started/time-and-clocks)
 for the full clock model and the alternatives.
 
 <Warning>
-  **Forgetting the default clock fails compilation for a connected graph.**
-  Connected inputs synthesize an arrival-backed trigger when you do not author
-  one explicitly. `compile()` rejects that trigger with
-  `TEMPORAL_CLOCK_UNDECLARED` unless its owning graph selects a default clock.
-  Make `add_clock` + `set_default_clock` a reflex in every graph you author —
-  put it right next to the `Graph` construction so it is never missed.
+  **A declared but unselected clock requires a choice.** Compilation does not
+  guess among named clocks, even when only one is declared. Select it with
+  `set_default_clock()` or retain the `TEMPORAL_CLOCK_UNDECLARED` diagnostic.
+  Explicit named references must also resolve; root synthesis does not repair
+  a misspelled clock or an unbound child import.
 </Warning>
 
 Python also combines declaration and selection at construction:
 `hs.Graph("pipeline", default_clock=hs.RealtimeClock)`. The keyword defaults to
-`None`, so it does not supply an ambient clock when omitted.
+`None`: authoring adds no clock, and the cold compiler applies the root policy
+above. No ambient runtime fallback is introduced.
 
 Both calls follow the authoring error style: `add_clock` throws on a
 duplicate or invalid name, and `set_default_clock` throws if the key does
@@ -285,7 +292,7 @@ scheduler or device in sight.
 
 ## Putting it together
 
-A complete composition, ready to hand to the compiler:
+A complete composition using the Standard root clock default, ready to compile:
 
 <Tabs>
   <Tab title="C++">
@@ -293,8 +300,6 @@ A complete composition, ready to hand to the compiler:
     #include <holoscan/holoscan.hpp>
 
     holoscan::Graph graph{"camera-imu"};
-    graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("runtime-clock"));
-
     auto camera = graph.op<CameraSource>("camera");
     auto imu = graph.op<ImuSource>("imu");
     auto fusion = graph.op<WindowFusion>("fusion");
@@ -323,7 +328,6 @@ A complete composition, ready to hand to the compiler:
     sink = BoundedSink(graph, "sink")
     graph.add_flow(camera.frame, fusion.camera, queue_depth=4)
     graph.add_flow(fusion.control, sink.input, queue_depth=4)
-    graph.set_default_clock(graph.add_clock(hs.RealtimeClock, "runtime-clock"))
 
     # Next: compile the graph into an executable plan.
     ```
@@ -348,9 +352,10 @@ and [Reusable graphs](/holoscan/sdk-user-guide/composing-applications/reusable-g
   history depth, and `queue_policy` for `kBlocking` (backpressure),
   or `kDropOldest` (keep the newest bounded in-order backlog). Use
   `kDropOldest` with depth one for a freshest-only mailbox.
-- Every graph must call `add_clock<RealtimeClock>` + `set_default_clock` —
-  omitting it from a connected graph fails `compile()` with
-  `TEMPORAL_CLOCK_UNDECLARED`.
+- Eligible Standard roots can omit clock setup. Select any authored clock
+  explicitly; regions with a non-Standard profile, other profiles, and reusable
+  child dependencies
+  require explicit clocks. `require_explicit_clock` enforces that choice per compile.
 - `Graph` has no `run()`: composition is cold and throws on invalid
   authoring; compiling and running are separate phases.
 

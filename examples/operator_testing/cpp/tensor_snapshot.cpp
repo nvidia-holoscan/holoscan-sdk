@@ -4,6 +4,7 @@
  */
 #include <array>
 #include <cstring>
+#include <holoscan/core/tensor_dtype.hpp>
 #include <holoscan/testing/operator_test_harness.hpp>
 #include <iostream>
 #include <utility>
@@ -15,7 +16,7 @@ class HostTensorProducer final : public holoscan::Operator<> {
     spec.output(out, "out")
         .produces_tensor(holoscan::TensorOutputSpec{
             .representation = {.memory_kind = holoscan::MemoryKind::kHost,
-                               .dtype = DLDataType{kDLInt, 32, 1},
+                               .dtype = holoscan::dtype::kInt32,
                                .rank = 1U},
             .bounds = holoscan::tensor_bounds(16U),
             .storage = holoscan::TensorOutputStorage::kRuntimePool});

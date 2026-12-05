@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
-from check_doc_links import _load_nav, _site_prefix
+from check_doc_links import _load_nav, _site_prefix, _walk_nav
 from fix_generated_library_mdx import fix_mdx_void_br_tags
 from source_link_target import SourceLinkTarget
 
@@ -49,6 +49,14 @@ class ModuleSource:
 # Register a module only after its navigation fragment and source layout have
 # been validated. The CI repository allowlist remains a separate trust boundary.
 MODULES = {
+    "multimedia": ModuleDocs(
+        name="multimedia",
+        title="Multimedia",
+        public_repository="https://github.com/nvidia-holoscan/holoscan-multimedia",
+        dependency_script="cmake/external/HoloscanMultimediaDependency.cmake",
+        cmake_prefix="HOLOSCAN_MULTIMEDIA",
+        checkout_directory="holoscan-multimedia-src",
+    ),
     "camera": ModuleDocs(
         name="camera",
         title="Camera",
@@ -77,30 +85,36 @@ def transform_prose(text, transform):
     return "".join(chunks)
 
 
-def markdown_to_mdx(text: str) -> str:
-    """Use the navigation title and normalize prose for MDX without changing code."""
-
-    # Match the Holoscan module public-source projection. These markers are reserved for
-    # internal-only content, including examples, and must be balanced.
-    public_lines = []
-    internal = False
+def _strip_documentation_blocks(text: str, marker_name: str) -> str:
+    """Remove balanced, reserved audience blocks before importing module Markdown."""
+    lines = []
+    excluded = False
+    prefix = marker_name
     for line in text.splitlines(keepends=True):
         marker = line.strip()
-        if marker == "<!-- holoscan-module-internal:begin -->":
-            if internal:
-                raise ValueError("nested module internal documentation block")
-            internal = True
-        elif marker == "<!-- holoscan-module-internal:end -->":
-            if not internal:
-                raise ValueError("module internal documentation block end without begin")
-            internal = False
-        elif "holoscan-module-internal:" in line:
-            raise ValueError("malformed module internal documentation marker")
-        elif not internal:
-            public_lines.append(line)
-    if internal:
-        raise ValueError("unclosed module internal documentation block")
-    text = "".join(public_lines)
+        if marker == f"<!-- {prefix}:begin -->":
+            if excluded:
+                raise ValueError(f"nested {marker_name} documentation block")
+            excluded = True
+        elif marker == f"<!-- {prefix}:end -->":
+            if not excluded:
+                raise ValueError(f"{marker_name} documentation block end without begin")
+            excluded = False
+        elif f"{prefix}:" in line:
+            raise ValueError(f"malformed {marker_name} documentation marker")
+        elif not excluded:
+            lines.append(line)
+    if excluded:
+        raise ValueError(f"unclosed {marker_name} documentation block")
+    return "".join(lines)
+
+
+def markdown_to_mdx(text: str) -> str:
+    """Use the navigation title and normalize prose for MDX without changing code."""
+    # Internal blocks match public-source projection. Markdown-only blocks remain
+    # in source but are omitted from every imported Markdown page in the SDK guide.
+    text = _strip_documentation_blocks(text, "holoscan-module-internal")
+    text = _strip_documentation_blocks(text, "holoscan-markdown-only")
 
     def normalize(prose):
         prose = re.sub(r"<!--[\s\S]*?-->", "", prose)
@@ -197,7 +211,11 @@ def import_module(
     routes = {}
     outputs = {}
     slugs = set()
-    prefix = _site_prefix(docs / "fern/docs.yml") + f"/modules/{module.name}"
+    site_prefix = _site_prefix(docs / "fern/docs.yml")
+    sdk_pages = {}
+    _walk_nav(_load_nav(docs / "fern/index.yml"), site_prefix, docs / "fern", sdk_pages, [])
+    sdk_routes = set(sdk_pages.values())
+    prefix = site_prefix + f"/modules/{module.name}"
     for entry in entries:
         path = (manifest.parent / entry["path"]).resolve()
         slug = entry["slug"]
@@ -250,6 +268,12 @@ def import_module(
 
         def rewrite(match: re.Match[str], path: Path = path, relative: Path = relative) -> str:
             url = urlsplit(match[1])
+            if url.scheme == "https" and url.netloc == "docs.nvidia.com" and url.path in sdk_routes:
+                # Keep links to this SDK's guide inside the selected preview/version.
+                suffix = ("?" + url.query if url.query else "") + (
+                    "#" + url.fragment if url.fragment else ""
+                )
+                return "](" + url.path + suffix + ")"
             if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
                 return match[0]
             linked = (path.parent / unquote(url.path)).resolve()
@@ -320,6 +344,27 @@ def import_module(
     else:
         raise ValueError(f"expected exactly one {module.title} repository link in SDK navigation")
     index.write_text(text, encoding="utf-8")
+    _remove_availability_notice(module, docs)
+
+
+def _remove_availability_notice(module: ModuleDocs, docs: Path) -> None:
+    """Remove a selected module's marked notice from the assembled overview only."""
+    overview = docs / "holoscan_modules.mdx"
+    if not overview.is_file():
+        return
+    text = overview.read_text(encoding="utf-8")
+    marker = f"holoscan-module-availability:{module.name}:"
+    if marker not in text:
+        return
+    begin = "{/* " + marker + "begin */}"
+    end = "{/* " + marker + "end */}"
+    block = re.compile(rf"^{re.escape(begin)}\n.*?^{re.escape(end)}\n?", re.M | re.S)
+    if text.count(marker) != 2 or text.count(begin) != 1 or text.count(end) != 1:
+        raise ValueError(f"{module.title} availability notice needs one begin/end marker pair")
+    updated, count = block.subn("", text)
+    if count != 1:
+        raise ValueError(f"{module.title} availability markers must be ordered on separate lines")
+    overview.write_text(updated, encoding="utf-8")
 
 
 @contextmanager

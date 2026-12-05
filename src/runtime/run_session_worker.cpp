@@ -3,9 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
+#include <memory>
+
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -17,15 +22,18 @@
 #include <unistd.h>
 #endif
 
+#include "../core/run_bindings_internal.hpp"
 #include "run_session_internal.hpp"
 
 #include "../core/canonical_text_encoding.hpp"
 #include "busy_wait_pause.hpp"
 #include "core/diagnostic_reporting.hpp"
 #include "runtime_cuda_context_placement.hpp"
+#include "runtime_cuda_graph_cleanup.hpp"
 #include "runtime_cuda_graph_diagnostics.hpp"
 #include "runtime_cuda_graph_region_resources.hpp"
 #include "runtime_fanout_test_control.hpp"
+#include "runtime_gpu_resident_graph.hpp"
 #include "runtime_support_thread_control.hpp"
 #include "runtime_support_thread_placement.hpp"
 #include "runtime_test_controls.hpp"
@@ -91,6 +99,19 @@ class RunOwnedThreadScope final {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] expected<void, Error> RunSessionState::release_execution_resources(
     RuntimeCudaExecutionDiagnostic* cuda_diagnostic) {
+  {
+    const std::lock_guard lock{gpu_resident_stop_mutex_};
+    if (cuda_graph_region_resources_) {
+      cuda_graph_region_resources_->request_gpu_resident_stop();
+    }
+    gpu_resident_stop_target_ = nullptr;
+  }
+  // Covers startup exceptions as well as ordinary exit, before detaching borrowed ports/control.
+  if (channel_session_ != nullptr) {
+    channel_session_->quiesce_publisher_maintenance();
+  }
+  if (readiness_registry_)
+    readiness_registry_->finalize_terminal_cleanup();
   if (tensor_resources_ != nullptr) {
     tensor_resources_->close();
     tensor_resources_->detach_ports();
@@ -103,6 +124,17 @@ class RunOwnedThreadScope final {
     // Startup failures that never attached the control link must wake concurrent handle minting
     // with kClosed; there is no terminal coordinator state to preserve.
     retire_parameter_control();
+  }
+  if (readiness_registry_ && readiness_registry_->unsafe()) {
+    if (cuda_execution_resources_ != nullptr)
+      cuda_execution_resources_->quarantine_after_external_failure();
+    quarantine_run_execution_owners(std::move(graph_exec_),
+                                    std::move(tensor_resources_),
+                                    std::move(channel_session_),
+                                    std::move(cuda_graph_region_resources_),
+                                    std::move(cuda_execution_resources_),
+                                    std::move(readiness_registry_));
+    return make_unexpected(Error{ErrorCode::kLifecycleStageFailed, "RESOURCE_TEARDOWN_UNCERTAIN"});
   }
   if (cuda_graph_quiesce_failure_) {
     if (plan_ != nullptr && plan_->executable_factories.test_cuda_execution_control != nullptr) {
@@ -120,7 +152,8 @@ class RunOwnedThreadScope final {
                                     std::move(tensor_resources_),
                                     std::move(channel_session_),
                                     std::move(cuda_graph_region_resources_),
-                                    std::move(cuda_execution_resources_));
+                                    std::move(cuda_execution_resources_),
+                                    std::move(readiness_registry_));
     if (plan_ != nullptr && plan_->executable_factories.test_cuda_execution_control != nullptr) {
       plan_->executable_factories.test_cuda_execution_control->notify_failure_observer(
           RuntimeCudaExecutionObserverPoint::kQuiesceFailureReturn);
@@ -136,7 +169,8 @@ class RunOwnedThreadScope final {
                                       std::move(tensor_resources_),
                                       std::move(channel_session_),
                                       std::move(cuda_graph_region_resources_),
-                                      std::move(cuda_execution_resources_));
+                                      std::move(cuda_execution_resources_),
+                                      std::move(readiness_registry_));
       return synchronized;
     }
   }
@@ -150,7 +184,8 @@ class RunOwnedThreadScope final {
                                       std::move(tensor_resources_),
                                       std::move(channel_session_),
                                       std::move(cuda_graph_region_resources_),
-                                      std::move(cuda_execution_resources_));
+                                      std::move(cuda_execution_resources_),
+                                      std::move(readiness_registry_));
       return synchronized;
     }
   }
@@ -163,7 +198,8 @@ class RunOwnedThreadScope final {
                                       std::move(tensor_resources_),
                                       std::move(channel_session_),
                                       std::move(cuda_graph_region_resources_),
-                                      std::move(cuda_execution_resources_));
+                                      std::move(cuda_execution_resources_),
+                                      std::move(readiness_registry_));
       return shutdown;
     }
   }
@@ -188,19 +224,33 @@ class RunOwnedThreadScope final {
 void RunSessionState::worker_main() noexcept {
   const RunOwnedThreadScope run_owned_thread{this};
   RunTermination outcome{RunTermination::kFailed};
+  DiagnosticCapture unexpected_failure;
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   try {
 #endif
     outcome = worker_main_impl();
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   } catch (...) {
-    append_diagnostic("RUNTIME_STARTUP_FAILED");
+    unexpected_failure.capture_exception();
+    const RuntimeDiagnosticDetail detail{
+        .present = true, .capture = unexpected_failure, .operation = DiagnosticOperation::kRuntime};
+    append_diagnostic("RUNTIME_STARTUP_FAILED", {}, {}, &detail);
   }
 #endif
+  if (cuda_graph_region_resources_) {
+    cuda_graph_region_resources_->request_gpu_resident_stop();
+  }
+  if (gpu_resident_status_) {
+    gpu_resident_status_->close(outcome == RunTermination::kFailed);
+  }
+  if (readiness_registry_)
+    readiness_registry_->finalize_terminal_cleanup(unexpected_failure);
   // Once the worker has passed every possible callback publication boundary, accepted
   // candidates cannot remain pending. Terminalize them before releasing Graph-owned state.
   terminalize_parameter_updates_at_run_end();
   RuntimeCudaExecutionDiagnostic cuda_diagnostic;
+  const auto native_failure =
+      readiness_registry_ ? readiness_registry_->safety_failure() : std::nullopt;
   if (auto released = release_execution_resources(&cuda_diagnostic); !released) {
     RuntimeDiagnosticDetail detail{
         .present = true,
@@ -208,17 +258,39 @@ void RunSessionState::worker_main() noexcept {
         .operation = DiagnosticOperation::kRuntime,
         .role = DiagnosticFailureRole::kTeardown,
     };
-    detail.capture.emplace();
-    detail.capture->append(released.error().code, released.error().message);
-    append_diagnostic(
-        registered_token_or(released.error().message, "CUDA_GREEN_CONTEXT_MATERIALIZATION_FAILED"),
-        {},
-        {},
-        &detail);
+    std::string_view native_source_name;
+    if (native_failure) {
+      detail.source = native_failure->source;
+      if (plan_ && native_failure->source) {
+        const auto source = std::ranges::find(
+            plan_->readiness, native_failure->source, &ReadinessPlanRecord::source_id);
+        if (source != plan_->readiness.end())
+          native_source_name = source->name;
+      }
+      detail.capture = native_failure->cause;
+      detail.operation =
+          native_failure->source ? DiagnosticOperation::kRuntime : DiagnosticOperation::kLifecycle;
+      detail.stage = native_failure->stage;
+      detail.phase = native_failure->phase;
+    } else {
+      detail.capture.emplace();
+      detail.capture->append(released.error().code, released.error().message);
+    }
+    append_diagnostic(native_failure
+                          ? (native_failure->source ? "RUNTIME_READINESS_BINDING_UNAVAILABLE"
+                                                    : "RUNTIME_LIFECYCLE_CALLBACK_FAILED")
+                          : registered_token_or(released.error().message,
+                                                "CUDA_GREEN_CONTEXT_MATERIALIZATION_FAILED"),
+                      native_failure ? native_failure->owner : VertexId{},
+                      native_source_name,
+                      &detail);
     // Mandatory cleanup is part of whole-run success. Preserve any earlier failure and promote
     // an otherwise successful or stopped execution to the strongest terminal outcome.
     outcome = RunTermination::kFailed;
   }
+  // Physical owner state and callbacks have retired before the transferred staging owners.
+  readiness_registry_.reset();
+  run_bindings_.reset();
   finish(outcome);
 }
 
@@ -230,6 +302,11 @@ void RunSessionState::worker_main_with_thread_usage() noexcept {
 template <bool TracksTerminalWork>
 [[nodiscard]] bool RunSessionState::all_sources_closed(GraphExec& exec,
                                                        const ReadyRunState& state) const noexcept {
+  if (std::any_of(state.continuation_receivers.begin(),
+                  state.continuation_receivers.end(),
+                  [](const auto& work) { return work.phase != ReadyRunState::WorkPhase::kIdle; })) {
+    return false;
+  }
   if constexpr (!TracksTerminalWork) {
     return std::all_of(state.bindings.begin(), state.bindings.end(), [](const auto& binding) {
       return binding->closed();
@@ -258,56 +335,165 @@ template <bool TracksTerminalWork>
     const ReadyRunState& state) noexcept {
   for (const auto& binding : state.bindings) {
     if (!binding->terminal_status()) {
-      append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
+      if (!defer_callback_terminal_failure(binding->source(),
+                                           ReadinessErrorOrigin::kTerminalFailure))
+        append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
       return false;
     }
   }
   return true;
 }
 
-// Publish each tick-reconciled input's next tick, so a publication racing that tick cannot displace
-// the newest sample at or before it. The owner publishes it before parking and as soon as a scan
-// freezes work: an owner running behind its clock may not park between two ticks, and until the
-// fence moves past the tick just frozen, promotion defers every newer arrival to staging, whose
-// N + 1 survivors can all be past the next tick by the time a delayed scan reaches it.
-void RunSessionState::publish_tick_fences(ReadyRunState& state) noexcept {
-  if (!state.publishes_tick_fences) {
-    return;
+bool RunSessionState::wait_for_owner_wake(ReadyRunState& state, RuntimeWakeState& wake,
+                                          std::chrono::steady_clock::time_point deadline) noexcept {
+#if defined(__linux__)
+  if (!state.external_wait.empty()) {
+    const auto waited =
+        wake.wait_until_external(state.external_wait, deadline, state.external_wait_observer);
+    state.external_wait_coverage = waited.descriptors_observed;
+    return waited.awakened;
   }
-  for (const auto& selector : state.input_selectors) {
-    if (!selector.tick_fenced || selector.receiver_index >= state.clock_bindings.size()) {
-      continue;
-    }
-    const ClockTriggerPortBinding* const clock = state.clock_bindings[selector.receiver_index];
-    if (clock == nullptr) {
-      continue;
-    }
-    if (const std::optional<TimePoint> next_tick = clock->next_wake(); next_tick) {
-      state.channels->set_tick_fence(selector.input, *next_tick);
-    }
-  }
+#else
+  static_cast<void>(state);
+#endif
+  return wake.wait_until(deadline);
 }
 
-// Keep the park-admission predicates, tick fences, and wait accounting together so the
+// Keep the park-admission predicates and wait accounting together so the
 // deadline is armed only after every source of pending work has been checked.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] bool RunSessionState::wait_for_source_progress(GraphExec& exec,
                                                              ReadyRunState& state) noexcept {
   using namespace std::chrono_literals;
+  if (state.gpu_resident_terminal_wake) {
+    // Actual GPU-resident execution overrides busy-poll placement. One terminal CUDA callback
+    // or Runtime control publication wakes this owner; no timer or replacement polling thread.
+    RuntimeWakeState& wake = state.wake != nullptr ? *state.wake : readiness_wake_;
+    if (stop_requested_.load(std::memory_order_acquire) || lifecycle_control_->has_pending()) {
+      return true;
+    }
+    const auto& control = plan_->executable_factories.test_cuda_execution_control;
+    const unsigned injected = control ? control->terminal_wait_dependencies.load() : 0U;
+    if (const auto* violation = gpu_resident_terminal_wait_violation(
+            wake,
+            state.poll_incomplete_this_round || (injected & 1U),
+            !state.freshness_input_fences.empty() || (injected & 2U),
+            !state.active_completion_receivers.empty() || (injected & 4U),
+            !state.active_input_terminal_receivers.empty() || (injected & 8U),
+            injected & 16U)) {
+      // These dependencies cannot make progress through terminal notification alone.
+      Error failure{ErrorCode::kIncompatible};
+      try {
+        failure.message = violation;
+      } catch (...) {
+      }
+      VertexId owner{};
+      if (state.runner) {
+        const auto region = std::ranges::find(plan_->cuda_graph_execution_regions,
+                                              state.runner->partition,
+                                              &CUDAGraphExecutionRegionPlanRecord::partition);
+        if (region != plan_->cuda_graph_execution_regions.end()) {
+          owner = region->fused_operator;
+        }
+      }
+      append_callback_diagnostic("CUDA_GRAPH_GPU_RESIDENT_EXECUTION_FAILED",
+                                 owner,
+                                 "gpu_resident_terminal_wait",
+                                 failure,
+                                 {});
+      return false;
+    }
+    if (phase_counters_) {
+      phase_counters_->increment(RuntimePhaseCounter::kWaitCalls);
+      phase_counters_->increment(state.accounting_partition, RuntimePartitionCounter::kWaits);
+      phase_counters_->increment(state.accounting_partition, RuntimePartitionCounter::kLongParks);
+    }
+    static_cast<void>(wake.wait_until_blocking(std::chrono::steady_clock::time_point::max()));
+    if (phase_counters_) {
+      phase_counters_->increment(RuntimePhaseCounter::kWakeReturns);
+    }
+    return !wake_wait_failed(wake);
+  }
+  bool native_wait_reusable = true;
+#if defined(__linux__)
+  // Refresh once before choosing the cap, including paths that return without waiting.
+  // Withheld descriptors and owner-confined pending work still need the short retry.
+  state.external_wait_coverage = false;
+  for (std::size_t index = 0; index < state.external_wait_binding_indices.size(); ++index) {
+    const auto binding_index = state.external_wait_binding_indices[index];
+    const auto identity = state.bindings[binding_index]->native_wait_identity();
+    state.external_wait_identities[index] = identity;
+    state.external_wait[index + 1U] = pollfd{identity.descriptor, POLLIN, 0};
+    // A terminal source cannot produce more work. Only an active source whose descriptor is
+    // temporarily withheld still requires the short retry.
+    native_wait_reusable =
+        native_wait_reusable && (identity.reusable() || state.bindings[binding_index]->closed());
+  }
+#endif
+  state.physical_pending_park_receivers.clear();
+  bool private_runnable = false;
+  for (const auto& work : state.continuation_receivers) {
+    if (work.phase != ReadyRunState::WorkPhase::kIdle)
+      state.physical_pending_park_receivers.push_back(work.receiver);
+    private_runnable = private_runnable || work.phase == ReadyRunState::WorkPhase::kPending;
+  }
+  state.admission_park_receivers.clear();
+  const bool work_admission_enabled = lifecycle_control_->work_admission_enabled();
+  if (!state.work_admission_receivers.empty()) {
+    auto admission = lifecycle_control_->lock_work_admission();
+    for (const auto receiver : state.work_admission_receivers) {
+      if (lifecycle_control_->work_blocked_locked(exec.operators()[receiver].vertex)) {
+        state.admission_park_receivers.push_back(receiver);
+        if (std::find(state.physical_pending_park_receivers.begin(),
+                      state.physical_pending_park_receivers.end(),
+                      receiver) == state.physical_pending_park_receivers.end())
+          state.physical_pending_park_receivers.push_back(receiver);
+      }
+    }
+  }
+  const bool pending_unblocked =
+      state.physical_pending_park_receivers.empty()
+          ? state.coordinator->pending_count() != 0U
+          : state.coordinator->pending_outside(state.physical_pending_park_receivers);
   // A long park needs every progress source to wake the owner, and nothing this owner itself
   // must revisit: an incomplete poll, a pending event, a refill fence, or terminal work.
   const bool long_park =
-      state.long_park_eligible && !state.poll_incomplete_this_round &&
-      state.coordinator->pending_count() == 0U && state.freshness_input_fences.empty() &&
-      state.active_completion_receivers.empty() && state.active_input_terminal_receivers.empty();
+      state.long_park_eligible && native_wait_reusable && !state.poll_needs_retry() &&
+      !pending_unblocked && !private_runnable && state.freshness_input_fences.empty() &&
+      state.active_completion_receivers.empty() && state.active_input_terminal_receivers.empty() &&
+      !state.has_source_output_drain();
   const std::chrono::nanoseconds park_cap = long_park ? owner_park_cap() : 1ms;
   std::chrono::nanoseconds wait_duration = park_cap;
+  if (work_admission_enabled) {
+    if (const auto deadline = lifecycle_control_->next_drain_deadline()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (*deadline <= now)
+        return true;
+      wait_duration = std::min(
+          wait_duration, std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - now));
+    }
+  }
   for (const auto& binding : state.bindings) {
+    if (!state.admission_park_receivers.empty()) {
+      const auto receiver = state.coordinator->source_receiver(binding->source());
+      if (receiver && std::find(state.admission_park_receivers.begin(),
+                                state.admission_park_receivers.end(),
+                                *receiver) != state.admission_park_receivers.end())
+        continue;  // A retained post-cut witness is not a runnable deadline or a poll obligation.
+    }
     const std::optional<PortBindingPollTarget> target = binding->poll_target();
     if (target && target->busy_poll) {
       // One controller loop performs one bounded poll. Returning here keeps
       // stop checks cooperative without parking the admitted busy-poll lane.
+      busy_wait_pause();
       return true;
+    }
+    if (const auto monotonic = binding->next_monotonic_wake()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (*monotonic <= now)
+        return true;
+      wait_duration = std::min(
+          wait_duration, std::chrono::duration_cast<std::chrono::nanoseconds>(*monotonic - now));
     }
     const std::optional<TimePoint> wake = binding->next_wake();
     if (!wake) {
@@ -333,13 +519,16 @@ void RunSessionState::publish_tick_fences(ReadyRunState& state) noexcept {
     busy_wait_pause();
     return true;
   }
-  publish_tick_fences(state);
   RuntimeWakeState& wake = state.wake != nullptr ? *state.wake : readiness_wake_;
   // Arm the absolute deadline at once: nothing between this read and the kernel wait may delay
   // the timer, and a spurious or interrupted return waits again for the same deadline.
-  const auto deadline = std::chrono::steady_clock::now() + wait_duration;
+  const auto deadline = wait_duration == std::chrono::nanoseconds::max()
+                            ? std::chrono::steady_clock::time_point::max()
+                            : std::chrono::steady_clock::now() + wait_duration;
+  const bool capped = wait_duration == park_cap;
   if (phase_counters_ == nullptr) {
-    static_cast<void>(wake.wait_until(deadline));
+    const bool woken = wait_for_owner_wake(state, wake, deadline);
+    state.long_park_ended_at_cap = !woken && long_park && capped;
     return !wake_wait_failed(wake);
   }
   phase_counters_->increment(RuntimePhaseCounter::kWaitCalls);
@@ -349,8 +538,8 @@ void RunSessionState::publish_tick_fences(ReadyRunState& state) noexcept {
   }
   phase_counters_->trace(
       RuntimePhaseTracePoint::kControllerParkStarted, kNoRuntimePhaseReceiver, {}, 0U);
-  const bool capped = wait_duration == park_cap;
-  if (wake.wait_until(deadline)) {
+  state.long_park_ended_at_cap = false;
+  if (wait_for_owner_wake(state, wake, deadline)) {
     phase_counters_->increment(RuntimePhaseCounter::kWakeReturns);
     phase_counters_->increment(state.accounting_partition, RuntimePartitionCounter::kTokenReturns);
     phase_counters_->trace(
@@ -387,7 +576,7 @@ void RunSessionState::publish_tick_fences(ReadyRunState& state) noexcept {
 // The owner loop serializes lifecycle, readiness, activation, and termination transitions.
 // The private observation entry point admits exactly one partition, which runs through the shared
 // owner below. These multi-partition owners therefore call the unobserved dispatch specialization.
-template <bool TracksTerminalWork>
+template <bool TracksTerminalWork, bool CooperativeWork>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] RunTermination RunSessionState::run_partition_owner(
     PartitionOwnerContext& context) noexcept {
@@ -398,6 +587,27 @@ template <bool TracksTerminalWork>
     phase_counters_->record_partition_owner(ready.accounting_partition, owner_thread_identity());
   }
   ready.direct_chain.group_failed = &context.group->failed;
+  // Every failure marks the group failed and wakes the other owners: one parked until its next
+  // deadline would otherwise learn of the failure only when that park ends.
+  const auto fail_group = [&]() noexcept {
+    context.group->failed.store(true, std::memory_order_release);
+    signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
+    return RunTermination::kFailed;
+  };
+  // Dispatch the frozen activations, returning the owner's termination or none to keep running.
+  const auto dispatch = [&]() noexcept -> std::optional<RunTermination> {
+    const RunTermination dispatched = dispatch_ready_impl<false, CooperativeWork>(exec, ready);
+    if (dispatched == RunTermination::kFailed) {
+      return fail_group();
+    }
+    if (dispatched != RunTermination::kCompleted || lifecycle_control_->has_pending()) {
+      return dispatched;
+    }
+    count_phase(RuntimePhaseCounter::kPartitionTailDispatchAttempts);
+    // A partition owner executes every activation it dispatches, so its tail is always accepted.
+    count_phase(RuntimePhaseCounter::kPartitionTailDispatchAccepted);
+    return std::nullopt;
+  };
   while (!context.group->failed.load(std::memory_order_acquire)) {
     if (stop_requested_.load(std::memory_order_acquire)) {
       return RunTermination::kStopped;
@@ -406,80 +616,52 @@ template <bool TracksTerminalWork>
       return RunTermination::kCompleted;
     }
     if constexpr (TracksTerminalWork) {
-      // Like every failure below, wake the other owners: one parked until its next deadline would
-      // otherwise learn of the failure only when that park ends.
       if (!ready.active_completion_receivers.empty() && !advance_completion_closures(exec, ready)) {
-        context.group->failed.store(true, std::memory_order_release);
-        signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
-        return RunTermination::kFailed;
+        return fail_group();
       }
       if (!ready.active_input_terminal_receivers.empty() &&
           !advance_input_terminal_drains(exec, ready)) {
-        context.group->failed.store(true, std::memory_order_release);
-        signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
-        return RunTermination::kFailed;
+        return fail_group();
       }
     }
     if (ready.dispatcher->active_count() != 0U) {
-      const RunTermination dispatched = dispatch_ready_impl<false>(exec, ready);
-      if (dispatched != RunTermination::kCompleted) {
-        if (dispatched == RunTermination::kFailed) {
-          context.group->failed.store(true, std::memory_order_release);
-          signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
-        }
-        return dispatched;
+      if (const auto terminated = dispatch()) {
+        return *terminated;
       }
-      if (lifecycle_control_->has_pending()) {
-        return RunTermination::kCompleted;
-      }
-      count_phase(RuntimePhaseCounter::kPartitionTailDispatchAttempts);
-      count_phase((ready.partition_owner_execution || ready.direct_chain.continuation_receipt)
-                      ? RuntimePhaseCounter::kPartitionTailDispatchAccepted
-                      : RuntimePhaseCounter::kPartitionTailDispatchFallbacks);
       continue;
     }
     RuntimeWakeState& wake = ready.wake != nullptr ? *ready.wake : readiness_wake_;
     static_cast<void>(wake.drain());
     // The scan below observes everything this owner published before it.
     current_partition_owner_rescan() = false;
+    if constexpr (TracksTerminalWork) {
+      if (!advance_source_end_closures(exec, ready)) {
+        context.group->failed.store(true, std::memory_order_release);
+        signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
+        return RunTermination::kFailed;
+      }
+    }
     count_phase(RuntimePhaseCounter::kReadinessScans);
     count_phase(RuntimePhaseCounter::kPartitionRunnerSweeps);
     if (phase_counters_ != nullptr) {
       phase_counters_->increment(ready.accounting_partition,
                                  RuntimePartitionCounter::kReadinessScans);
     }
-    if (!freeze_ready_candidates(exec, ready, ready.runner->execution_lane)) {
-      context.group->failed.store(true, std::memory_order_release);
-      signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
-      return RunTermination::kFailed;
+    if (!freeze_ready_candidates<CooperativeWork>(exec, ready, ready.runner->execution_lane)) {
+      return fail_group();
     }
     if (lifecycle_control_->has_pending()) {
       return RunTermination::kCompleted;
     }
     if (ready.dispatcher->active_count() != 0U) {
-      publish_tick_fences(ready);
-      const RunTermination dispatched = dispatch_ready_impl<false>(exec, ready);
-      if (dispatched != RunTermination::kCompleted) {
-        if (dispatched == RunTermination::kFailed) {
-          context.group->failed.store(true, std::memory_order_release);
-          signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
-        }
-        return dispatched;
+      if (const auto terminated = dispatch()) {
+        return *terminated;
       }
-      if (lifecycle_control_->has_pending()) {
-        return RunTermination::kCompleted;
-      }
-      count_phase(RuntimePhaseCounter::kPartitionTailDispatchAttempts);
-      count_phase((ready.partition_owner_execution || ready.direct_chain.continuation_receipt)
-                      ? RuntimePhaseCounter::kPartitionTailDispatchAccepted
-                      : RuntimePhaseCounter::kPartitionTailDispatchFallbacks);
       continue;
     }
     if (all_sources_closed<TracksTerminalWork>(exec, ready)) {
       if (!sources_closed_without_failure(ready)) {
-        context.group->failed.store(true, std::memory_order_release);
-        signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
-        return RunTermination::kFailed;
+        return fail_group();
       }
       return RunTermination::kCompleted;
     }
@@ -492,15 +674,13 @@ template <bool TracksTerminalWork>
       continue;  // this owner signaled itself during the scan; scan again instead of parking
     }
     if (!wait_for_source_progress(exec, ready)) {
-      context.group->failed.store(true, std::memory_order_release);
-      signal_controller_wake(RuntimePhaseCounter::kWakeSignals);
-      return RunTermination::kFailed;
+      return fail_group();
     }
   }
   return RunTermination::kFailed;
 }
 
-template <bool TracksTerminalWork>
+template <bool TracksTerminalWork, bool CooperativeWork>
 [[nodiscard]] expected<void, Error> RunSessionState::invoke_partition_owner(void* opaque) noexcept {
   if (opaque == nullptr) {
     return make_unexpected(
@@ -512,7 +692,18 @@ template <bool TracksTerminalWork>
     return make_unexpected(
         Error{ErrorCode::kInvalidArgument, "RUNTIME_PARTITION_RUNNER_CONTEXT_INVALID"});
   }
-  context.outcome = context.session->run_partition_owner<TracksTerminalWork>(context);
+  context.outcome =
+      context.session->run_partition_owner<TracksTerminalWork, CooperativeWork>(context);
+  if (context.outcome == RunTermination::kFailed) {
+    if (context.session->gpu_resident_status_) {
+      context.session->gpu_resident_status_->close_partition(context.ready->runner->partition,
+                                                             true);
+    }
+    const std::lock_guard lock{context.session->gpu_resident_stop_mutex_};
+    if (context.session->gpu_resident_stop_target_) {
+      context.session->gpu_resident_stop_target_->request_gpu_resident_stop();
+    }
+  }
   if (context.outcome == RunTermination::kFailed &&
       context.group->failed.load(std::memory_order_acquire)) {
     if (const auto& control =
@@ -605,6 +796,62 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
     GraphExec& exec, std::vector<ReadyRunState>& ready_states, ReadySharedResources& shared,
     RateResourceMaterializationState& rate_materialization,
     PendingStartupRateCandidate& pending_rate_candidate) {
+  const bool has_readiness_bindings = std::ranges::any_of(plan_->readiness, [](const auto& source) {
+    return source.binding.family != ReadinessBindingFamily::kNone;
+  });
+  const bool has_resources = std::ranges::any_of(
+      plan_->graph.vertices(), [](const auto& vertex) { return !vertex.resources.empty(); });
+  if (has_readiness_bindings || has_resources) {
+    VertexId failure_owner{};
+    auto registry = RuntimeReadinessRegistry::create(*plan_,
+                                                     exec.process_group(),
+                                                     exec.operators(),
+                                                     run_bindings_.get(),
+                                                     lifecycle_progress_,
+                                                     &failure_owner);
+    if (!registry) {
+      RuntimeDiagnosticDetail detail{
+          .present = true, .error = registry.error(), .operation = DiagnosticOperation::kRuntime};
+      detail.capture.emplace();
+      detail.capture->append(detail.error.code, detail.error.message);
+      append_diagnostic(
+          "RUNTIME_READINESS_BINDING_UNAVAILABLE", failure_owner, "run_resources", &detail);
+      return RunTermination::kFailed;
+    }
+    readiness_registry_ = std::move(*registry);
+    readiness_registry_->set_cleanup_barrier({
+        .state = this,
+        .invoke = [](void* state,
+                     VertexId owner,
+                     LifecycleStage stage,
+                     LifecycleTransitionPhase phase) noexcept -> expected<void, Error> {
+          auto& session = *static_cast<RunSessionState*>(state);
+          if (const auto& control =
+                  session.plan_->executable_factories.test_resource_lifecycle_control)
+            control->observe_barrier(owner, stage, phase);
+          // Startup has not published observers. Restart/final teardown reached this callback
+          // only after their controller-owned pause, ingress, Channel and Tensor fences. Never
+          // join a lane or repeat begin_restart from inside this lifecycle lane callback.
+          try {
+            if (session.cuda_graph_region_resources_) {
+              auto quiesced = session.cuda_graph_region_resources_->quiesce_for_cleanup(owner);
+              if (!quiesced)
+                return quiesced;
+            }
+            const auto excluded_streams =
+                session.cuda_graph_region_resources_
+                    ? session.cuda_graph_region_resources_->active_gpu_resident_streams()
+                    : std::vector<cudaStream_t>{};
+            return session.cuda_execution_resources_
+                       ? session.cuda_execution_resources_->synchronize_submitted(nullptr,
+                                                                                  excluded_streams)
+                       : expected<void, Error>{};
+          } catch (...) {
+            return make_unexpected(Error{ErrorCode::kFailure});
+          }
+        },
+    });
+  }
   if (auto lifecycle =
           exec.initialize_lifecycle(run_generation_,
                                     &stop_requested_,
@@ -614,7 +861,9 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
                                     RuntimeRateMaterializationBinding{
                                         .state = &rate_materialization,
                                         .ensure = &RunSessionState::ensure_rate_candidate_resources,
-                                    });
+                                    },
+                                    readiness_registry_,
+                                    lifecycle_progress_);
       !lifecycle) {
     append_diagnostic(
         registered_token_or(lifecycle.error().message, "RUNTIME_LIFECYCLE_PLAN_INVALID"));
@@ -629,6 +878,20 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
     pending_rate_candidate.set_failure(
         Error{ErrorCode::kLifecycleStageFailed, std::string{exec.lifecycle_failure_token()}});
     outcome = RunTermination::kFailed;
+  }
+  // Facts bound during a lifecycle stage narrow each port's per-Tensor check before any compute.
+  if (outcome == RunTermination::kCompleted && channel_session_ != nullptr) {
+    if (auto bound = channel_session_->bind_lifecycle_tensor_contracts(
+            exec.lifecycle_bound_tensor_contracts());
+        !bound) {
+      append_diagnostic(
+          registered_token_or(bound.error().message, "RUNTIME_LIFECYCLE_PLAN_INVALID"));
+      outcome = RunTermination::kFailed;
+    }
+  }
+  if (outcome == RunTermination::kCompleted &&
+      plan_->executable_factories.test_resource_lifecycle_control) {
+    plan_->executable_factories.test_resource_lifecycle_control->after_startup();
   }
   if (outcome == RunTermination::kCompleted && !plan_->cuda_graph_execution_regions.empty()) {
     CUDAGraphRuntimeRegionIdentity failure_region;
@@ -733,6 +996,10 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
       rate_candidate_ready = true;
     }
   }
+  if (outcome == RunTermination::kCompleted &&
+      !install_callback_registrations(shared.notifications.get())) {
+    outcome = RunTermination::kFailed;
+  }
   if (outcome == RunTermination::kCompleted && shared.notifications != nullptr &&
       !shared.notifications->arm_startup()) {
     append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
@@ -773,11 +1040,35 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
       }
     }
   }
-  if (outcome == RunTermination::kCompleted && !lifecycle_control_->open_ingress()) {
-    if (stop_requested_.load(std::memory_order_acquire)) {
-      outcome = RunTermination::kStopped;
-    } else {
-      append_diagnostic("RUNTIME_STARTUP_FAILED");
+  if (outcome == RunTermination::kCompleted && cuda_graph_region_resources_ != nullptr) {
+    {
+      const std::lock_guard lock{gpu_resident_stop_mutex_};
+      gpu_resident_stop_target_ = cuda_graph_region_resources_.get();
+      if (stop_requested_.load(std::memory_order_seq_cst)) {
+        cuda_graph_region_resources_->request_gpu_resident_stop();
+      }
+    }
+    for (auto& ready : ready_states) {
+      RuntimeWakeState& wake = ready.wake != nullptr ? *ready.wake : readiness_wake_;
+      ready.gpu_resident_terminal_wake =
+          cuda_graph_region_resources_->bind_gpu_resident_terminal_wake(ready.runner->partition,
+                                                                        wake);
+      if (ready.gpu_resident_terminal_wake) {
+        auto parked = shared.lanes->park_gpu_resident_idle_lane(ready.runner->execution_lane);
+        if (!parked) {
+          append_diagnostic("RUNTIME_EXECUTION_LANE_PLAN_INVALID");
+          outcome = RunTermination::kFailed;
+          break;
+        }
+      }
+    }
+    auto started = outcome == RunTermination::kCompleted
+                       ? cuda_graph_region_resources_->start_gpu_resident()
+                       : expected<void, Error>{};
+    if (!started) {
+      RuntimeDiagnosticDetail detail{
+          .present = true, .error = started.error(), .operation = DiagnosticOperation::kRuntime};
+      append_diagnostic(kCUDAGraphRuntimeInitializationFailed, {}, "gpu_resident_launch", &detail);
       outcome = RunTermination::kFailed;
     }
   }
@@ -791,6 +1082,9 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
       pending_rate_candidate.set_failure(published.error());
       outcome = RunTermination::kFailed;
     }
+  }
+  if (outcome != RunTermination::kCompleted && cuda_graph_region_resources_) {
+    cuda_graph_region_resources_->request_gpu_resident_stop();
   }
   if (outcome == RunTermination::kStopped) {
     pending_rate_candidate.cancel();
@@ -959,6 +1253,11 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
   }
   ReadyRunState& shared_ready = ready_states.front();
   StartupRuntimeTeardown startup_teardown{*this, shared_ready_resources};
+  struct DrainResourceLifetime {
+    LifecycleControlState* control;
+    ~DrainResourceLifetime() { control->clear_drain_resources(); }
+  };
+  const DrainResourceLifetime drain_resource_lifetime{lifecycle_control_.get()};
   if (!initialize_lanes(exec, shared_ready, shared_ready_resources)) {
     return RunTermination::kFailed;
   }
@@ -1037,22 +1336,191 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
   }
   RunTermination outcome = arm_startup_sources(
       exec, ready_states, shared_ready_resources, rate_materialization, pending_rate_candidate);
+  if (outcome == RunTermination::kCompleted) {
+    for (auto& ready : ready_states) {
+      for (auto& work : ready.continuation_receivers) {
+        if (work.seed_on_start) {
+          auto runnable = exec.now(work.reference_clock);
+          if (!runnable) {
+            const RuntimeDiagnosticDetail detail{.present = true,
+                                                 .error = std::move(runnable).error(),
+                                                 .operation = DiagnosticOperation::kRuntime};
+            append_diagnostic("RUNTIME_CLOCK_READ_FAILED",
+                              exec.operators()[work.receiver].vertex,
+                              "continuation_seed_clock",
+                              &detail);
+            outcome = RunTermination::kFailed;
+            break;
+          }
+          {
+            auto admission = lifecycle_control_->lock_work_admission();
+            if (admission.owns_lock() &&
+                !lifecycle_control_->claim_work_locked(exec.operators()[work.receiver].vertex)) {
+              append_diagnostic("RUNTIME_LIFECYCLE_CALLBACK_FAILED",
+                                exec.operators()[work.receiver].vertex,
+                                "continuation_seed_admission");
+              outcome = RunTermination::kFailed;
+              break;
+            }
+          }
+          work.first_runnable = *runnable;
+          work.phase = ReadyRunState::WorkPhase::kPending;
+          work.binding.reason = WorkActivationReason::kRunStartSeed;
+          work.seed_on_start = false;
+        }
+      }
+    }
+  }
+  if (outcome == RunTermination::kCompleted && lifecycle_control_->work_admission_enabled()) {
+    lifecycle_control_->bind_drain_resources({
+        .state = &shared_ready_resources,
+        .cut = [](void* opaque, std::span<const VertexId> owners, LifecycleFenceId cut) noexcept
+            -> expected<void, Error> {
+          auto& shared = *static_cast<ReadySharedResources*>(opaque);
+          if (shared.channels != nullptr) {
+            auto valid = shared.channels->validate_restart_prefix(owners);
+            if (!valid)
+              return valid;
+          }
+          return shared.notifications == nullptr
+                     ? expected<void, Error>{}
+                     : shared.notifications->cut_notifications(owners, cut);
+        },
+        .drained = [](void* opaque, std::span<const VertexId> owners, LifecycleFenceId cut) noexcept
+            -> expected<bool, Error> {
+          auto& shared = *static_cast<ReadySharedResources*>(opaque);
+          if (shared.notifications != nullptr) {
+            const auto drained = shared.notifications->notification_cut_drained(owners, cut);
+            if (!drained || !*drained)
+              return drained;
+          }
+          return shared.channels == nullptr ? expected<bool, Error>{true}
+                                            : shared.channels->restart_prefix_drained(owners);
+        },
+        .release =
+            [](void* opaque, std::span<const VertexId> owners, LifecycleFenceId cut) noexcept {
+              auto& shared = *static_cast<ReadySharedResources*>(opaque);
+              if (shared.notifications != nullptr)
+                shared.notifications->release_notification_cut(owners, cut);
+            },
+    });
+  }
+  if (outcome == RunTermination::kCompleted && !lifecycle_control_->open_ingress()) {
+    if (stop_requested_.load(std::memory_order_acquire)) {
+      outcome = RunTermination::kStopped;
+    } else {
+      append_diagnostic("RUNTIME_STARTUP_FAILED");
+      outcome = RunTermination::kFailed;
+    }
+  }
+  if (outcome == RunTermination::kCompleted && gpu_resident_status_) {
+    // Publish only after every startup barrier succeeded. Stop closes this state monotonically,
+    // so a concurrent request cannot be overwritten by a late successful launch publication.
+    for (const auto& partition : plan_->execution_partitions) {
+      const auto reason =
+          cuda_graph_region_resources_
+              ? cuda_graph_region_resources_->gpu_resident_fallback_reason(partition.id)
+              : std::string_view{};
+      if (!reason.empty()) {
+        RuntimeDiagnosticDetail detail{
+            .present = true,
+            .error = Error{ErrorCode::kNotSupported, std::string{reason}},
+            .cuda_execution = {.plan_generation = plan_->plan_generation,
+                               .run_generation = run_generation_,
+                               .lifecycle_stage = LifecycleStage::kStart,
+                               .operation = "gpu_resident_startup_fallback"},
+            .operation = DiagnosticOperation::kRuntime};
+        const auto region = std::ranges::find(plan_->cuda_graph_execution_regions,
+                                              partition.id,
+                                              &CUDAGraphExecutionRegionPlanRecord::partition);
+        if (region != plan_->cuda_graph_execution_regions.end()) {
+          detail.cuda_execution.device = region->device;
+          detail.cuda_execution.graph = region->graph;
+          detail.cuda_execution.region = region->region;
+          detail.cuda_execution.fused_operator = region->fused_operator;
+          detail.cuda_execution.stream_id = region->stream_id;
+        }
+        append_diagnostic("CUDA_GRAPH_GPU_RESIDENT_FALLBACK",
+                          region != plan_->cuda_graph_execution_regions.end()
+                              ? region->fused_operator
+                              : VertexId{},
+                          "gpu_resident_startup",
+                          &detail,
+                          {},
+                          {},
+                          ::holoscan::DiagnosticSeverity::kWarning);
+      }
+      if (cuda_graph_region_resources_ &&
+          cuda_graph_region_resources_->gpu_resident_lazy_module_loading(partition.id)) {
+        RuntimeDiagnosticDetail detail{.present = true,
+                                       .error = Error{ErrorCode::kSuccess},
+                                       .operation = DiagnosticOperation::kRuntime};
+        const auto region = std::ranges::find(plan_->cuda_graph_execution_regions,
+                                              partition.id,
+                                              &CUDAGraphExecutionRegionPlanRecord::partition);
+        if (region != plan_->cuda_graph_execution_regions.end()) {
+          detail.cuda_execution = {.plan_generation = plan_->plan_generation,
+                                   .run_generation = run_generation_,
+                                   .lifecycle_stage = LifecycleStage::kStart,
+                                   .operation = "gpu_resident_lazy_loading_advisory",
+                                   .device = region->device,
+                                   .stream_id = region->stream_id,
+                                   .graph = region->graph,
+                                   .region = region->region,
+                                   .fused_operator = region->fused_operator};
+        }
+        const auto identity = region != plan_->cuda_graph_execution_regions.end()
+                                  ? "device=" + std::to_string(region->device.value) +
+                                        ", region=" + std::to_string(region->region.value) +
+                                        ", partition=" + std::to_string(partition.id.value)
+                                  : std::string{};
+        append_diagnostic(
+            "CUDA_GRAPH_GPU_RESIDENT_LAZY_LOADING",
+            region != plan_->cuda_graph_execution_regions.end() ? region->fused_operator
+                                                                : VertexId{},
+            "gpu_resident_startup",
+            &detail,
+            {},
+            "CUDA module loading is LAZY; preload concurrent producer/receiver kernels "
+            "before GPU-resident launch or set CUDA_MODULE_LOADING=EAGER before CUDA "
+            "initialization; first-use loading may wait until graph stop; " +
+                identity,
+            ::holoscan::DiagnosticSeverity::kWarning);
+      }
+      gpu_resident_status_->publish(
+          partition.id,
+          cuda_graph_region_resources_ &&
+              cuda_graph_region_resources_->gpu_resident_started(partition.id),
+          std::string{reason});
+    }
+  }
+  // No seed can dispatch before all local startup succeeded. Multi-partition owners enter only
+  // after launch_owner_tasks has validated and published the complete selected local task set.
   if (outcome == RunTermination::kCompleted && shared_ready.runner != nullptr) {
     count_phase(RuntimePhaseCounter::kPartitionControlBarriers);
   }
+  // Cooperative execution is independent of lifecycle admission. This immutable plan-wide
+  // capability keeps every mixed owner on the full path, including continuation-only plans.
+  // Select once; owner loops retain their existing direct calls.
+  const bool cooperative_work =
+      !plan_->operator_continuations.empty() || lifecycle_control_->work_admission_enabled();
   if (outcome == RunTermination::kCompleted && ready_states.size() == 1U) {
     ReadyRunState& ready = shared_ready;
-    const bool tracks_terminal_work =
-        !ready.completion_receivers.empty() || !ready.input_terminal_receivers.empty();
+    const bool tracks_terminal_work = !ready.completion_receivers.empty() ||
+                                      !ready.input_terminal_receivers.empty() ||
+                                      !ready.continuation_receivers.empty();
     // Observation ownership is fixed before start(). Select the entire shared-owner loop once,
     // preserving direct calls at every dispatch batch for both observed and ordinary execution.
-    if (fixture_observation_ == nullptr) {
-      outcome = tracks_terminal_work ? run_shared_owner<true, false>(exec, ready)
-                                     : run_shared_owner<false, false>(exec, ready);
-    } else {
-      outcome = tracks_terminal_work ? run_shared_owner<true, true>(exec, ready)
-                                     : run_shared_owner<false, true>(exec, ready);
-    }
+    const auto run_selected_owner = [&]<bool CooperativeWork>() noexcept {
+      if (fixture_observation_ == nullptr) {
+        return tracks_terminal_work ? run_shared_owner<true, false, CooperativeWork>(exec, ready)
+                                    : run_shared_owner<false, false, CooperativeWork>(exec, ready);
+      }
+      return tracks_terminal_work ? run_shared_owner<true, true, CooperativeWork>(exec, ready)
+                                  : run_shared_owner<false, true, CooperativeWork>(exec, ready);
+    };
+    outcome = cooperative_work ? run_selected_owner.template operator()<true>()
+                               : run_selected_owner.template operator()<false>();
   } else if (outcome == RunTermination::kCompleted) {
     PartitionOwnerGroup group;
     std::vector<PartitionOwnerContext> contexts;
@@ -1069,12 +1537,16 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
     }
     for (PartitionOwnerContext& context : contexts) {
       const bool tracks_terminal_work = !context.ready->completion_receivers.empty() ||
-                                        !context.ready->input_terminal_receivers.empty();
+                                        !context.ready->input_terminal_receivers.empty() ||
+                                        !context.ready->continuation_receivers.empty();
       tasks.push_back(ExecutionLaneOwnerTask{
           .execution_lane = context.ready->runner->execution_lane,
           .context = &context,
-          .invoke =
-              tracks_terminal_work ? &invoke_partition_owner<true> : &invoke_partition_owner<false>,
+          .invoke = cooperative_work
+                        ? (tracks_terminal_work ? &invoke_partition_owner<true, true>
+                                                : &invoke_partition_owner<false, true>)
+                        : (tracks_terminal_work ? &invoke_partition_owner<true, false>
+                                                : &invoke_partition_owner<false, false>),
       });
     }
     while (outcome == RunTermination::kCompleted) {
@@ -1113,27 +1585,129 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
   }
   // From here onward the common shutdown sequence owns every resource covered by the startup
   // guard, including failure outcomes discovered during lifecycle startup or dispatch.
+  if (cuda_graph_region_resources_) {
+    cuda_graph_region_resources_->request_gpu_resident_stop();
+  }
+  lifecycle_control_->clear_drain_resources();
   startup_teardown.dismiss();
-  for (ReadyRunState& ready : ready_states) {
-    if (!cancel_ready_sources(ready)) {
-      append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
-      outcome = RunTermination::kFailed;
+  if (gpu_resident_status_) {
+    gpu_resident_status_->close(outcome == RunTermination::kFailed);
+  }
+  {
+    const RuntimeLifecycleProgressScope readiness_fence{
+        lifecycle_progress_.get(),
+        {.kind = RuntimeLifecycleProgressKind::kRetirementFence,
+         .fence = RuntimeLifecycleFence::kReadiness,
+         .phase = LifecycleTransitionPhase::kShutdownTeardown}};
+    for (ReadyRunState& ready : ready_states) {
+      if (!cancel_ready_sources(ready)) {
+        append_diagnostic("RUNTIME_READINESS_BINDING_UNAVAILABLE");
+        outcome = RunTermination::kFailed;
+      }
+      // A source failure outranks a stop or requested completion. An idle round skips the late
+      // drain that would have reported it, and an owner audits its sources only once all of them
+      // closed, so audit them here. Cancellation keeps a source's failure.
+      if (outcome != RunTermination::kFailed && !sources_closed_without_failure(ready)) {
+        outcome = RunTermination::kFailed;
+      }
     }
-    // A source failure outranks a stop or requested completion. An idle round skips the late drain
-    // that would have reported it, and an owner audits its sources only once all of them closed,
-    // so audit them here. Cancellation keeps a source's failure.
-    if (outcome != RunTermination::kFailed && !sources_closed_without_failure(ready)) {
-      outcome = RunTermination::kFailed;
+    if (ready_states.size() > 1U && shared_ready_resources.notifications != nullptr) {
+      shared_ready_resources.notifications->close();
+    }
+    if (readiness_registry_)
+      readiness_registry_->fence_callbacks();
+  }
+  // Callback terminal verdicts were immediate. After both ingress and backend drain, classify
+  // their actual generation's winning cause even if another error already failed the run.
+  if (shared_ready_resources.notifications &&
+      shared_ready_resources.notifications->visit_callback_failures(
+          this,
+          [](void* state,
+             VertexId owner,
+             SourceId source,
+             ErrorCode code,
+             std::string_view message,
+             LifecycleTransitionPhase phase) noexcept {
+            static_cast<RunSessionState*>(state)->append_callback_failure(
+                owner, source, code, message, phase);
+          })) {
+    outcome = RunTermination::kFailed;
+  }
+  if (readiness_registry_) {
+    if (const auto& control = plan_->executable_factories.test_resource_lifecycle_control) {
+      if (const auto source = control->take_retirement_failure())
+        readiness_registry_->latch_retirement_failure(
+            source, Error{ErrorCode::kNotReady, "fixture native retirement"});
     }
   }
-  if (ready_states.size() > 1U && shared_ready_resources.notifications != nullptr) {
-    shared_ready_resources.notifications->close();
+  // Stop callback-bearing transport support before proving CUDA quiescence. This preserves all
+  // backing owners and also applies when the following barrier must quarantine them.
+  if (shared_ready_resources.channels != nullptr) {
+    shared_ready_resources.channels->quiesce_publisher_maintenance();
   }
   RuntimeCudaExecutionDiagnostic cuda_graph_diagnostic;
-  expected<void, Error> graph_quiesced =
-      cuda_graph_region_resources_ == nullptr
-          ? expected<void, Error>{}
-          : cuda_graph_region_resources_->quiesce(&cuda_graph_diagnostic);
+  bool readiness_retirement_failed = false;
+  std::optional<Error> secondary_graph_failure;
+  expected<void, Error> graph_quiesced = [&] {
+    const RuntimeLifecycleProgressScope cuda_fence{
+        lifecycle_progress_.get(),
+        {.kind = RuntimeLifecycleProgressKind::kRetirementFence,
+         .fence = RuntimeLifecycleFence::kCuda,
+         .phase = LifecycleTransitionPhase::kShutdownTeardown}};
+    // CUDA-bound readiness also submits work when no activation/graph replay was accepted.
+    // Retire it before any native inverse, and use the same complete-closure quarantine on failure.
+    return terminal_cuda_graph_fence(
+        [&] {
+          if (cuda_graph_region_resources_) {
+            cuda_graph_region_resources_->request_gpu_resident_stop();
+          }
+        },
+        [&] {
+          // The initial five-second retirement deadline is shared by condition checks. It
+          // starts here, after owner threads join; it is not a deadline on user callbacks.
+          const auto deadline =
+              cuda_graph_region_resources_ &&
+                      cuda_graph_region_resources_->gpu_resident_work_submitted()
+                  ? std::optional{std::chrono::steady_clock::now() + std::chrono::seconds{5}}
+                  : std::nullopt;
+          auto retired = readiness_registry_ ? readiness_registry_->retire_conditions({}, deadline)
+                                             : expected<void, Error>{};
+          readiness_retirement_failed = !retired;
+          if (!retired && gpu_resident_status_) {
+            gpu_resident_status_->record_failure(retired.error().message.empty()
+                                                     ? "CUDA condition retirement failed"
+                                                     : retired.error().message);
+          }
+          return retired;
+        },
+        [&] {
+          auto fenced = cuda_graph_region_resources_
+                            ? cuda_graph_region_resources_->quiesce(&cuda_graph_diagnostic)
+                            : expected<void, Error>{};
+          return fenced;
+        },
+        &secondary_graph_failure);
+  }();
+  if (graph_quiesced && cuda_graph_region_resources_ != nullptr) {
+    // Device counters are published only at the terminal fence. Stop and condition errors can
+    // terminate before the finite limit, so retain their retired-body count without a host tick.
+    for (auto& progress : operator_completion_progress_) {
+      const auto* instance = exec.operator_by_id(progress.owner.id);
+      if (instance != nullptr && instance->gpu_resident_graph != nullptr) {
+        progress.successful_compute_calls = instance->gpu_resident_graph->completed();
+        progress.limit_reached = progress.successful_compute_calls == progress.configured_limit;
+      }
+    }
+    auto terminal = cuda_graph_region_resources_->gpu_resident_terminal_status();
+    if (!terminal) {
+      append_callback_diagnostic("CUDA_GRAPH_GPU_RESIDENT_EXECUTION_FAILED",
+                                 {},
+                                 "gpu_resident_terminal",
+                                 terminal.error(),
+                                 {});
+      outcome = RunTermination::kFailed;
+    }
+  }
   if (!graph_quiesced) {
     if (plan_->executable_factories.test_cuda_execution_control != nullptr) {
       plan_->executable_factories.test_cuda_execution_control->notify_failure_observer(
@@ -1144,14 +1718,32 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
     if (cuda_execution_resources_ != nullptr) {
       cuda_execution_resources_->quarantine_after_external_failure();
     }
-    append_cuda_graph_quiesce_failure(*cuda_graph_quiesce_failure_,
-                                      std::move(cuda_graph_diagnostic));
+    // Retirement failure is reported below through the readiness registry with its source and
+    // owner. Only a graph proof failure belongs to the CUDA Graph diagnostic family.
+    if (!readiness_retirement_failed) {
+      append_cuda_graph_quiesce_failure(*cuda_graph_quiesce_failure_,
+                                        std::move(cuda_graph_diagnostic));
+    } else if (secondary_graph_failure) {
+      append_cuda_graph_quiesce_failure(*secondary_graph_failure, std::move(cuda_graph_diagnostic));
+    }
     outcome = RunTermination::kFailed;
   } else {
-    if (!stop_channels(shared_ready_resources.channels.get())) {
-      outcome = RunTermination::kFailed;
+    {
+      const RuntimeLifecycleProgressScope channel_fence{
+          lifecycle_progress_.get(),
+          {.kind = RuntimeLifecycleProgressKind::kRetirementFence,
+           .fence = RuntimeLifecycleFence::kChannels,
+           .phase = LifecycleTransitionPhase::kShutdownTeardown}};
+      if (!stop_channels(shared_ready_resources.channels.get())) {
+        outcome = RunTermination::kFailed;
+      }
     }
     if (tensor_resources_ != nullptr) {
+      const RuntimeLifecycleProgressScope tensor_fence{
+          lifecycle_progress_.get(),
+          {.kind = RuntimeLifecycleProgressKind::kRetirementFence,
+           .fence = RuntimeLifecycleFence::kTensors,
+           .phase = LifecycleTransitionPhase::kShutdownTeardown}};
       tensor_resources_->close();
     }
     if (!exec.lifecycle_shutdown()) {
@@ -1159,8 +1751,15 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
       outcome = RunTermination::kFailed;
     }
   }
-  if (!stop_lanes(shared_ready_resources.lanes.get())) {
-    outcome = RunTermination::kFailed;
+  {
+    const RuntimeLifecycleProgressScope lane_fence{
+        lifecycle_progress_.get(),
+        {.kind = RuntimeLifecycleProgressKind::kRetirementFence,
+         .fence = RuntimeLifecycleFence::kLanes,
+         .phase = LifecycleTransitionPhase::kShutdownTeardown}};
+    if (!stop_lanes(shared_ready_resources.lanes.get())) {
+      outcome = RunTermination::kFailed;
+    }
   }
   if (outcome == RunTermination::kCompleted && stop_requested_.load(std::memory_order_acquire)) {
     outcome = RunTermination::kStopped;
@@ -1169,6 +1768,9 @@ void RunSessionState::PendingStartupRateCandidate::cancel() noexcept {
 }
 
 void RunSessionState::finish(RunTermination outcome) noexcept {
+  if (gpu_resident_status_) {
+    gpu_resident_status_->close(outcome == RunTermination::kFailed);
+  }
   if (lifecycle_control_ != nullptr) {
     // worker_main() reaches finish only after worker_main_impl() has unwound
     // every callback, readiness binding, and lane owner. The same idempotent
@@ -1188,7 +1790,8 @@ void RunSessionState::append_callback_diagnostic(
     std::string_view token, VertexId vertex, std::string_view service, const Error& error,
     const RuntimeCallbackIdentity& identity, std::string_view predicate_id,
     const RuntimeMaxStartDelayMissDiagnostic* max_start_delay,
-    ::holoscan::DiagnosticSeverity severity, const DiagnosticOperation operation) noexcept {
+    ::holoscan::DiagnosticSeverity severity, const DiagnosticOperation operation,
+    const DiagnosticCapture* terminal_capture) noexcept {
   RuntimeDiagnosticDetail detail{
       .present = true,
       .error = Error{error.code},
@@ -1201,7 +1804,12 @@ void RunSessionState::append_callback_diagnostic(
       .state_generation = identity.state_generation,
   };
   detail.operation = operation;
-  if (error.code != ErrorCode::kSuccess || !error.message.empty()) {
+  // Channel status stays code-only on polling paths. Enrich only a matching terminal result;
+  // an independent failure with its own message keeps that original cause.
+  if (terminal_capture != nullptr && terminal_capture->count != 0U && error.message.empty() &&
+      terminal_capture->causes[0U].code == error.code) {
+    detail.capture = *terminal_capture;
+  } else if (error.code != ErrorCode::kSuccess || !error.message.empty()) {
     detail.capture.emplace();
     detail.capture->append(error.code, error.message);
   }
@@ -1220,6 +1828,38 @@ void RunSessionState::append_callback_diagnostic(
   }
 #endif
   append_diagnostic(token, vertex, service, &detail, {}, {}, severity);
+}
+
+void RunSessionState::append_input_binding_failure(const VertexId owner, const PortId input,
+                                                   const std::string_view service,
+                                                   const Error* const cause,
+                                                   const std::string_view fallback) noexcept {
+  if (cause == nullptr) {
+    append_diagnostic(fallback,
+                      owner,
+                      service,
+                      nullptr,
+                      {},
+                      {},
+                      ::holoscan::DiagnosticSeverity::kError,
+                      {},
+                      input);
+    return;
+  }
+  RuntimeDiagnosticDetail detail{.present = true, .error = Error{cause->code}};
+  if (cause->code != ErrorCode::kSuccess || !cause->message.empty()) {
+    detail.capture.emplace();
+    detail.capture->append(cause->code, cause->message);
+  }
+  append_diagnostic(registered_token_or(cause->message, fallback),
+                    owner,
+                    service,
+                    &detail,
+                    {},
+                    {},
+                    ::holoscan::DiagnosticSeverity::kError,
+                    {},
+                    input);
 }
 
 // Keep the large owning failure snapshots off recurring dispatch stack frames. This translation
@@ -1254,7 +1894,10 @@ void RunSessionState::append_compute_diagnostics(const RuntimeOperatorInstance& 
         .capture = dispatch_failure,
         .operation = DiagnosticOperation::kRuntime,
     };
-    append_diagnostic("RUNTIME_COMPUTE_DISPATCH_FAILED", instance.vertex, {}, &detail);
+    const auto token = error.message == "RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED"
+                           ? "RUNTIME_LANE_GPU_RESIDENT_WAIT_FAILED"
+                           : "RUNTIME_COMPUTE_DISPATCH_FAILED";
+    append_diagnostic(token, instance.vertex, {}, &detail);
   }
   if (invocation.callback_failed) {
     const RuntimeDiagnosticDetail detail{
@@ -1339,6 +1982,7 @@ void RunSessionState::append_lifecycle_diagnostics(
   for (const auto& failure : failures) {
     RuntimeDiagnosticDetail detail{
         .present = true,
+        .source = failure.source,
         .capture = failure.capture,
         .operation = DiagnosticOperation::kLifecycle,
         .stage = failure.failure.stage,
@@ -1354,11 +1998,21 @@ void RunSessionState::append_lifecycle_diagnostics(
       detail.capture->truncated = true;
     }
 #endif
-    append_diagnostic(failure.token, failure.vertex, "lifecycle", &detail, {}, {}, severity);
+    std::string_view service = "lifecycle";
+    if (failure.source && plan_ != nullptr) {
+      const auto source =
+          std::ranges::find(plan_->readiness, failure.source, &ReadinessPlanRecord::source_id);
+      if (source != plan_->readiness.end())
+        service = source->name;
+    }
+    append_diagnostic(failure.token, failure.vertex, service, &detail, {}, {}, severity);
   }
 }
 
 void RunSessionState::finish_staged_start_failure() noexcept {
+  if (gpu_resident_status_) {
+    gpu_resident_status_->close(true);
+  }
   if (lifecycle_control_ != nullptr) {
     lifecycle_control_->finalize_close();
   }
@@ -1405,9 +2059,11 @@ void RunSessionState::finish_after_terminal_participant(RunTermination outcome) 
     }
 #endif
   }
+  std::shared_ptr<RunSessionTerminalObserver> terminal_observer;
   {
     const std::lock_guard lock(join_mutex_);
     termination_.store(outcome, std::memory_order_release);
+    terminal_observer = std::move(terminal_observer_);
   }
   join_cv_.notify_all();
   rate_snapshot_cv_.notify_all();
@@ -1418,11 +2074,16 @@ void RunSessionState::finish_after_terminal_participant(RunTermination outcome) 
     publish_runtime_terminal_summary(
         run_generation_,
         diagnostics(),
-        plan_ != nullptr ? plan_->executable_factories.terminal_summary_sink.get() : nullptr);
+        plan_ != nullptr ? plan_->executable_factories.terminal_summary_sink.get() : nullptr,
+        {},
+        ExecutionPlanAccess::make(plan_).graph());
+  }
+  if (terminal_observer != nullptr) {
+    terminal_observer->terminal_ready();
   }
 }
 
-template <bool TracksTerminalWork, bool Observed>
+template <bool TracksTerminalWork, bool Observed, bool CooperativeWork>
 // The shared owner preserves the serialized lifecycle/readiness transaction used by partitions.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 [[nodiscard]] RunTermination RunSessionState::run_shared_owner(GraphExec& exec,
@@ -1449,14 +2110,17 @@ template <bool TracksTerminalWork, bool Observed>
     // durable token, so the timed wait below cannot miss the scan-to-wait transition.
     RuntimeWakeState& wake = ready.wake != nullptr ? *ready.wake : readiness_wake_;
     static_cast<void>(wake.drain());
+    if constexpr (TracksTerminalWork) {
+      if (!advance_source_end_closures(exec, ready))
+        return RunTermination::kFailed;
+    }
     count_phase(RuntimePhaseCounter::kReadinessScans);
     count_phase(RuntimePhaseCounter::kPartitionRunnerSweeps);
-    if (!freeze_ready_candidates(exec, ready, ready.inline_execution_lane)) {
+    if (!freeze_ready_candidates<CooperativeWork>(exec, ready, ready.inline_execution_lane)) {
       return RunTermination::kFailed;
     }
     if (ready.dispatcher->active_count() != 0U) {
-      publish_tick_fences(ready);
-      outcome = dispatch_ready_impl<Observed>(exec, ready);
+      outcome = dispatch_ready_impl<Observed, CooperativeWork>(exec, ready);
       if (outcome != RunTermination::kCompleted) {
         return outcome;
       }

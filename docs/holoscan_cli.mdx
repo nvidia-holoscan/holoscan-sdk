@@ -144,19 +144,19 @@ override it per command:
 {/*  holoscan-version-sync:begin  */}
 
 ```bash
-<repository-wrapper> build-container --base-img nvcr.io/nvidia/clara-holoscan/holoscan:v5.0.0-cuda13 <project_name>
+<repository-wrapper> build-container --base-img nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.0-cuda13 <project_name>
 ```
 
 You can also configure the base repository and SDK version separately:
 
 ```bash
 export HOLOSCAN_CLI_BASE_IMAGE=nvcr.io/nvidia/clara-holoscan/holoscan
-export HOLOSCAN_CLI_BASE_SDK_VERSION=5.0.0
+export HOLOSCAN_CLI_BASE_SDK_VERSION=5.1.0
 <repository-wrapper> build-container <project_name>
 ```
 
 With the default CUDA selection, the second form derives a full base image tag
-such as `nvcr.io/nvidia/clara-holoscan/holoscan:v5.0.0-cuda13`.
+such as `nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.0-cuda13`.
 
 {/*  holoscan-version-sync:end  */}
 
@@ -212,7 +212,7 @@ and package workflows.
 
 `holoscan-cli` release versions are aligned with Holoscan SDK release versions
 when the CLI is released with an SDK version. For example, a CLI release
-published with Holoscan SDK 5.0.0 is published as `holoscan-cli==5.0.0`.
+published with Holoscan SDK 5.1.0 is published as `holoscan-cli==5.1.0`.
 CLI-only fixes between SDK releases use the patch component for that release
 line.
 

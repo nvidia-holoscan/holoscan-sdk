@@ -18,6 +18,8 @@ GENERATED_EXPORT_HEADERS = {
     "holoscan_config_export.h",
     "holoscan_config_io_export.h",
     "holoscan_core_export.h",
+    "holoscan_essential_export.h",
+    "holoscan_rdma_readiness_export.h",
     "holoscan_testing_export.h",
     "holoscan_experimental_params_web_tuner_export.h",
     "holoscan_logger_export.h",
@@ -32,6 +34,10 @@ EXPORT_MACROS = {
     "HOLOSCAN_TESTING_EXPORT",
     "HOLOSCAN_TESTING_NO_EXPORT",
     "HOLOSCAN_CORE_EXPORT",
+    "HOLOSCAN_ESSENTIAL_EXPORT",
+    "HOLOSCAN_RDMA_READINESS_EXPORT",
+    "HOLOSCAN_RDMA_READINESS_NO_EXPORT",
+    "HOLOSCAN_ESSENTIAL_NO_EXPORT",
     "HOLOSCAN_CORE_NO_EXPORT",
     "HOLOSCAN_CONFIG_EXPORT",
     "HOLOSCAN_CONFIG_NO_EXPORT",
@@ -52,6 +58,8 @@ GENERATED_EXPORT_INCLUDES = {
     "holoscan": "#include <holoscan/holoscan_core_export.h>",
 }
 HOLOSCAN_COMPONENT_EXPORT_INCLUDES = {
+    "HOLOSCAN_RDMA_READINESS_EXPORT": "#include <holoscan/holoscan_rdma_readiness_export.h>",
+    "HOLOSCAN_ESSENTIAL_EXPORT": "#include <holoscan/holoscan_essential_export.h>",
     "HOLOSCAN_TESTING_EXPORT": "#include <holoscan/holoscan_testing_export.h>",
     "HOLOSCAN_CONFIG_EXPORT": "#include <holoscan/holoscan_config_export.h>",
     "HOLOSCAN_CONFIG_IO_EXPORT": "#include <holoscan/holoscan_config_io_export.h>",
@@ -67,6 +75,8 @@ HAND_ROLLED_EXPORT_RE = re.compile(
     r"^\s*#\s*define\s+"
     r"(HOLOMQ_EXPORT|HOLOMQ_NO_EXPORT|HOLOVIZ_EXPORT|HOLOVIZ_NO_EXPORT"
     r"|HOLOSCAN_CORE_EXPORT|HOLOSCAN_CORE_NO_EXPORT"
+    r"|HOLOSCAN_ESSENTIAL_EXPORT|HOLOSCAN_ESSENTIAL_NO_EXPORT"
+    r"|HOLOSCAN_RDMA_READINESS_EXPORT|HOLOSCAN_RDMA_READINESS_NO_EXPORT"
     r"|HOLOSCAN_TESTING_EXPORT|HOLOSCAN_TESTING_NO_EXPORT"
     r"|HOLOSCAN_CONFIG_EXPORT|HOLOSCAN_CONFIG_NO_EXPORT"
     r"|HOLOSCAN_CONFIG_IO_EXPORT|HOLOSCAN_CONFIG_IO_NO_EXPORT"

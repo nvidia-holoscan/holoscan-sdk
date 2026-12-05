@@ -29,6 +29,12 @@ consteval SchemaIdentity schema_identity<SingularTensorSchema>() {
 }
 
 template <>
+consteval SchemaIdentity schema_identity<BatchTensorSchema>() {
+  return make_schema_identity(make_schema_family_identity("holoscan.test.BatchTensorSchema"),
+                              make_flatbuffer_file_identifier("BTSC"));
+}
+
+template <>
 struct DescriptorTensorSchemaNativeTraits<SingularTensorSchema> {
   using root_type = SingularTensorSchema;
   static constexpr std::size_t metadata_capacity = 32U;
@@ -75,6 +81,8 @@ struct TensorLoanState {
   bool cancelled{};
   bool abandoned{};
   bool published{};
+  bool fail_commit{};
+  std::uint32_t retirements{};
   std::uint32_t allocations{};
   std::uint32_t cuda_write_attempts{};
   std::uint32_t host_write_attempts{};
@@ -85,6 +93,8 @@ struct TensorLoanState {
 void abandon_write(void* state) noexcept {
   auto& loan = *static_cast<TensorLoanState*>(state);
   loan.writing = false;
+  if (loan.live)
+    ++loan.retirements;
   if (loan.cancel_pending) {
     loan.live = false;
     loan.cancel_pending = false;
@@ -123,6 +133,12 @@ expected<void, Error> commit_write(void* state) noexcept {
     return make_unexpected(Error{ErrorCode::kInvalidArgument});
   }
   loan.writing = false;
+  if (loan.fail_commit) {
+    loan.live = false;
+    loan.abandoned = true;
+    ++loan.retirements;
+    return make_unexpected(Error{ErrorCode::kFailure});
+  }
   loan.write_committed = true;
   return {};
 }
@@ -142,7 +158,9 @@ void abandon_loan(void* state) noexcept {
   auto& loan = *static_cast<TensorLoanState*>(state);
   if (loan.live) {
     loan.live = false;
+    loan.writing = false;
     loan.abandoned = true;
+    ++loan.retirements;
   }
 }
 
@@ -293,6 +311,146 @@ TensorLoanRequest request_for(const TensorLoanState& state) {
       .dtype = state.dtype,
       .byte_strides = std::nullopt,
   };
+}
+
+// One finite slot per field. Publication first validates every field, then transfers all of
+// them. The partial-write test asserts production retirement rather than this mock verdict.
+// Representative test: PartialWriteFailuresRetireUnpublishedFieldsAndRecoverEverySlot.
+using BatchLoanPool = std::array<TensorLoanState, 3U>;
+// Allocate one private loan per field; bundle ownership retires any already-acquired prefix.
+// Used by PartialWriteFailuresRetireUnpublishedFieldsAndRecoverEverySlot.
+expected<detail::TensorSchemaLoanBundleStorage, Error> allocate_batch(
+    void* opaque, const detail::TensorSchemaLoanRequestList& requests) noexcept {
+  auto& pool = *static_cast<BatchLoanPool*>(opaque);
+  detail::TensorSchemaLoanBundleStorage storage;
+  storage.field_count = requests.field_count;
+  for (std::size_t index = 0U; index < requests.field_count; ++index) {
+    const auto& request = requests.fields[index];
+    auto loan = allocate_tensor(&pool[request.tensor_index], request.tensor);
+    if (!loan)
+      return make_unexpected(std::move(loan).error());
+    storage.field_ids[request.tensor_index] = request.field_id;
+    storage.fields[request.tensor_index].emplace(std::move(*loan));
+  }
+  return storage;
+}
+
+// Test binding for successful complete bundles; runtime tests own real rejection assertions.
+// Used by PartialWriteFailuresRetireUnpublishedFieldsAndRecoverEverySlot.
+expected<void, Error> emit_batch(void* opaque, detail::TensorSchemaLoanBundleStorage storage,
+                                 const void*, EmitOptions) noexcept {
+  auto& pool = *static_cast<BatchLoanPool*>(opaque);
+  for (std::size_t index = 0U; index < pool.size(); ++index) {
+    const auto& field = pool[index];
+    if (!storage.fields[index] ||
+        !detail::TensorOutputLoanAccess::bound_to(*storage.fields[index], &field) || !field.live ||
+        field.writing || !field.write_committed)
+      return make_unexpected(Error{ErrorCode::kInvalidArgument});
+  }
+  for (auto& field : pool) {
+    field.live = false;
+    field.published = true;
+  }
+  return {};
+}
+
+// Bind the batch fixture allocation and publication callbacks.
+// Used by PartialWriteFailuresRetireUnpublishedFieldsAndRecoverEverySlot.
+constexpr detail::TensorOutputBindingOps kBatchOutputOps{
+    .allocate_tensors = allocate_batch,
+    .emit_tensors = emit_batch,
+};
+
+// REQ: OPERATOR-044
+// REQ: OPERATOR-027
+TEST(TensorSchemaOutputLoan, PartialWriteFailuresRetireUnpublishedFieldsAndRecoverEverySlot) {
+  // Key setup: Fail a later field during acquisition, commit, and callback execution.
+  enum class Failure { kAcquisition, kCommit, kException };
+  for (const auto failure : {Failure::kAcquisition, Failure::kCommit, Failure::kException}) {
+    SCOPED_TRACE(static_cast<int>(failure));
+    BatchLoanPool pool;
+    Output<BatchTensorSchema> output{"batch"};
+    detail::TensorOutputPortBindingAccess::bind(output, {.state = &pool, .ops = &kBatchOutputOps});
+    const std::array requests{
+        TensorFieldLoanRequest<BatchTensorSchema>{BatchTensorFields::first, request_for(pool[0])},
+        TensorFieldLoanRequest<BatchTensorSchema>{BatchTensorFields::second, request_for(pool[1])},
+        TensorFieldLoanRequest<BatchTensorSchema>{BatchTensorFields::third, request_for(pool[2])},
+    };
+    for (std::uint32_t attempt = 1U; attempt <= 4U; ++attempt) {
+      {
+        auto bundle = output.allocate_tensors(requests);
+        ASSERT_TRUE(bundle);
+        pool[1].memory_kind =
+            failure == Failure::kAcquisition ? MemoryKind::kCudaDevice : MemoryKind::kHost;
+        pool[1].fail_commit = failure == Failure::kCommit;
+        std::array<std::uint32_t, 3U> calls{};
+        const auto write = [&] {
+          return bundle->write_all(host_field(BatchTensorFields::first,
+                                              [&](const TensorOutputWriteGuard&) { ++calls[0]; }),
+                                   host_field(BatchTensorFields::second,
+                                              [&](const TensorOutputWriteGuard&) {
+                                                ++calls[1];
+                                                if (failure == Failure::kException)
+                                                  throw std::runtime_error{"later field sentinel"};
+                                              }),
+                                   host_field(BatchTensorFields::third,
+                                              [&](const TensorOutputWriteGuard&) { ++calls[2]; }));
+        };
+        if (failure == Failure::kException) {
+          try {
+            static_cast<void>(write());
+            FAIL() << "later field did not throw";
+          } catch (const std::runtime_error& error) {
+            EXPECT_STREQ(error.what(), "later field sentinel");
+          }
+        } else {
+          const auto written = write();
+          ASSERT_FALSE(written);
+          EXPECT_EQ(
+              written.error().code,
+              failure == Failure::kAcquisition ? ErrorCode::kNotSupported : ErrorCode::kFailure);
+        }
+        EXPECT_EQ(calls,
+                  (failure == Failure::kAcquisition ? std::array<std::uint32_t, 3U>{0U, 0U, 0U}
+                                                    : std::array<std::uint32_t, 3U>{1U, 1U, 0U}));
+        // Key assertion: Every acquired unpublished field retires once and all finite slots
+        // recover.
+        EXPECT_EQ(pool[0].write_committed, failure != Failure::kAcquisition);
+        // Remove the injected cause: only abandonment may prevent this retry.
+        pool[1].memory_kind = MemoryKind::kHost;
+        pool[1].fail_commit = false;
+        const auto calls_before_retry = calls;
+        EXPECT_FALSE(write());
+        EXPECT_EQ(calls, calls_before_retry);
+      }
+      for (const auto& field : pool) {
+        EXPECT_FALSE(field.live);
+        EXPECT_FALSE(field.writing);
+        EXPECT_FALSE(field.published);
+        EXPECT_EQ(field.retirements, attempt);
+      }
+      pool[1].memory_kind = MemoryKind::kHost;
+      pool[1].fail_commit = false;
+    }
+    auto recovered = output.allocate_tensors(requests);
+    ASSERT_TRUE(recovered);
+    ASSERT_TRUE(recovered->write_all(
+        host_field(BatchTensorFields::third,
+                   [](const TensorOutputWriteGuard& w) { *w.data_as<std::uint8_t>() = 7U; }),
+        host_field(BatchTensorFields::first,
+                   [](const TensorOutputWriteGuard& w) { *w.data_as<std::uint8_t>() = 1U; }),
+        host_field(BatchTensorFields::second,
+                   [](const TensorOutputWriteGuard& w) { *w.data_as<std::uint8_t>() = 3U; })));
+    ASSERT_TRUE(output.emit_tensors(std::move(*recovered), BatchTensorSchema{}));
+    for (std::size_t index = 0U; index < pool.size(); ++index) {
+      EXPECT_TRUE(pool[index].published);
+      EXPECT_FALSE(pool[index].live);
+      EXPECT_EQ(pool[index].storage.front(),
+                std::byte{static_cast<std::uint8_t>(requests[index].field.field_id)});
+      EXPECT_EQ(pool[index].allocations, 5U);
+      EXPECT_EQ(pool[index].retirements, 4U);
+    }
+  }
 }
 
 // REQ: OPERATOR-010

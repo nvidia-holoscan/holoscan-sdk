@@ -51,6 +51,22 @@ class PythonCallbackState {
   std::size_t owners_{};
 };
 
+// Non-callable Python object. All access requires the GIL; native copies borrow only.
+// Each carrier contributes one actual reference and visits exactly that edge for cyclic GC.
+class PythonObjectState {
+ public:
+  explicit PythonObjectState(nb::handle value) noexcept : value_(value.ptr()) {}
+  [[nodiscard]] nb::handle value() const;
+
+ private:
+  friend class PythonCallbackOwners;
+  void adopt() noexcept;
+  void release() noexcept;
+  int traverse(visitproc, void*) const noexcept;
+  PyObject* value_{};
+  std::size_t owners_{};
+};
+
 // Holds one reference to each adopted callback for the Python object that owns this set.
 class PythonCallbackOwners {
  public:
@@ -64,19 +80,28 @@ class PythonCallbackOwners {
   // committed Graph mutation and adopt afterwards without failing.
   void reserve(std::size_t additional);
   void adopt(const std::shared_ptr<PythonCallbackState>& state) noexcept;
+  void reserve_objects(std::size_t additional);
+  void adopt(const std::shared_ptr<PythonObjectState>& state) noexcept;
+  void reserve_all(const PythonCallbackOwners& other, std::size_t extra_objects = 0U);
+  void adopt_reserved(const PythonCallbackOwners& other) noexcept;
   void adopt_all(const PythonCallbackOwners& other);
   void clear() noexcept;
   int traverse(visitproc visit, void* arg) const noexcept;
 
-  [[nodiscard]] bool empty() const noexcept { return states_.empty(); }
+  [[nodiscard]] bool empty() const noexcept { return states_.empty() && objects_.empty(); }
 
  private:
   std::vector<std::shared_ptr<PythonCallbackState>> states_;
+  std::vector<std::shared_ptr<PythonObjectState>> objects_;
 };
 
 // Returns the GC-visible owner set stored on a Graph or Plan object, creating it when `create` is
 // true; returns nullptr when it is absent and `create` is false.
 PythonCallbackOwners* python_callback_owners(nb::handle front, bool create);
+
+// Matched optional bindings use the same actual GC-visible carrier, with independent roots.
+nb::object make_python_object_carrier(nb::handle source, nb::handle fixed);
+void adopt_python_object_carrier(nb::handle front, nb::handle carrier);
 
 // Registers the GC-tracked owner type; called before Graph and Plan bindings use it.
 void init_callback_ownership(nb::module_& module);

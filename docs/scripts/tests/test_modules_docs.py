@@ -5,6 +5,7 @@
 
 """Camera page assembly validates the contract without editing source trees."""
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -64,6 +65,35 @@ class CameraDocsTest(TestCase):
             self.assertEqual(page.read_bytes(), authored)
         self.assertFalse(assembled.exists())
 
+    def test_sdk_guide_links_follow_selected_navigation_without_rewriting_other_urls(self):
+        route = "/holoscan/sdk-user-guide/python/registered-operators"
+        canonical = "https://docs.nvidia.com" + route
+        index = self.docs / "fern/index.yml"
+        index.write_text(
+            index.read_text() + "  - page: Registered Operators\n"
+            "    path: ../registered.mdx\n    slug: python/registered-operators\n"
+        )
+        (self.docs / "registered.mdx").write_text("## Discovery\n")
+        unknown = "https://docs.nvidia.com/holoscan/sdk-user-guide/other-version"
+        external = "https://example.com" + route
+        page = self.camera / "docs/capture.mdx"
+        page.write_text(
+            f"[SDK]({canonical}?mode=compact#discovery)\n"
+            f"[Other SDK page]({unknown})\n[External]({external})\n"
+            f"`[Example]({canonical})`\n\n```text\n[Example]({canonical})\n```\n"
+        )
+        original = page.read_bytes()
+        with assembled_module_docs(
+            self.sdk, self.docs, {"camera": ModuleSource(self.camera)}
+        ) as assembled:
+            text = (assembled / "camera/capture.mdx").read_text()
+            self.assertIn(f"[SDK]({route}?mode=compact#discovery)", text)
+            self.assertIn(f"[Other SDK page]({unknown})", text)
+            self.assertIn(f"[External]({external})", text)
+            self.assertIn(f"`[Example]({canonical})`", text)
+            self.assertIn(f"```text\n[Example]({canonical})\n```", text)
+            self.assertEqual(page.read_bytes(), original)
+
     def test_source_links_use_module_target_while_pages_keep_fern_routes(self):
         (self.camera / "python").mkdir()
         (self.camera / "python/_camera.cpp").write_text("// module source\n")
@@ -90,6 +120,96 @@ class CameraDocsTest(TestCase):
                 self.assertIn("/holoscan/sdk-user-guide/modules/camera/capture#timing", text)
                 self.assertIn("holoscan-camera/blob/main/README.md", text)
                 self.assertEqual(page.read_bytes(), original)
+
+    def test_unselected_module_keeps_availability_notice_and_navigation(self):
+        notice = (
+            "{/* holoscan-module-availability:camera:begin */}\n"
+            "## Holoscan Camera\n\n<Note>Camera release is planned.</Note>\n"
+            "{/* holoscan-module-availability:camera:end */}\n"
+        )
+        overview = self.docs / "holoscan_modules.mdx"
+        overview.write_text(notice)
+        nav = self.docs / "fern/index.yml"
+        nav.write_text(
+            "navigation:\n  - section: Holoscan Modules\n    slug: modules\n"
+            "    contents:\n      - page: Overview\n"
+            "        path: ../holoscan_modules.mdx\n        slug: overview\n"
+        )
+        original = nav.read_bytes()
+        with assembled_module_docs(self.sdk, self.docs, {}) as assembled:
+            self.assertEqual((assembled / overview.name).read_text(), notice)
+            self.assertEqual((assembled / "fern/index.yml").read_bytes(), original)
+            self.assertFalse((assembled / "camera").exists())
+
+    def test_selected_module_removes_only_its_notice_from_release_content(self):
+        # A 5.0 content snapshot omits the unavailable Camera repository link.
+        nav = self.docs / "fern/index.yml"
+        nav.write_text(
+            "navigation:\n  - section: Holoscan Modules\n    slug: modules\n"
+            "    path: ../holoscan_modules.mdx\n    contents:\n"
+            "      - page: Core\n        path: ../core.mdx\n        slug: core\n"
+        )
+        (self.docs / "core.mdx").write_text("Core module documentation.\n")
+        camera_notice = (
+            "{/* holoscan-module-availability:camera:begin */}\n"
+            "## Holoscan Camera\n\n<Note>Camera release is planned.</Note>\n"
+            "{/* holoscan-module-availability:camera:end */}\n"
+        )
+        other_notice = camera_notice.replace("camera", "multimedia").replace("Camera", "Multimedia")
+        overview = self.docs / "holoscan_modules.mdx"
+        overview.write_text(
+            "Overview.\n\n" + camera_notice + "\n" + other_notice + "\n## Use a module\n"
+        )
+        original = overview.read_bytes()
+        original_nav = nav.read_bytes()
+        with assembled_module_docs(
+            self.sdk, self.docs, {"camera": ModuleSource(self.camera)}
+        ) as assembled:
+            text = (assembled / overview.name).read_text()
+            self.assertNotIn("Holoscan Camera", text)
+            self.assertNotIn("availability:camera", text)
+            self.assertIn(other_notice, text)
+            self.assertIn("Overview.", text)
+            self.assertIn("## Use a module", text)
+            assembled_nav = (assembled / "fern/index.yml").read_text()
+            self.assertIn('section: "Camera"', assembled_nav)
+            self.assertIn("page: Core", assembled_nav)
+            self.assertNotIn(MODULES["camera"].public_repository, assembled_nav)
+            self.assertEqual(overview.read_bytes(), original)
+            self.assertEqual(nav.read_bytes(), original_nav)
+        self.assertEqual(overview.read_bytes(), original)
+
+    def test_release_overview_without_notice_is_preserved(self):
+        overview = self.docs / "holoscan_modules.mdx"
+        overview.write_text("## Holoscan Camera\n\nExisting release content.\n")
+        original = overview.read_bytes()
+        with assembled_module_docs(
+            self.sdk, self.docs, {"camera": ModuleSource(self.camera)}
+        ) as assembled:
+            self.assertEqual((assembled / overview.name).read_bytes(), original)
+
+    def test_malformed_availability_markers_block_module_assembly(self):
+        begin = "{/* holoscan-module-availability:camera:begin */}\n"
+        end = "{/* holoscan-module-availability:camera:end */}\n"
+        for notice in (
+            begin + "Notice\n",
+            end,
+            end + "Notice\n" + begin,
+            begin + begin + "Notice\n" + end,
+            (begin + "Notice\n" + end) * 2,
+            begin.replace("begin", "start") + "Notice\n" + end,
+            "Inline " + begin + "Notice\n" + end,
+        ):
+            overview = self.docs / "holoscan_modules.mdx"
+            overview.write_text(notice)
+            with (
+                self.subTest(notice=notice),
+                self.assertRaisesRegex(ValueError, "availability"),
+                assembled_module_docs(self.sdk, self.docs, {"camera": ModuleSource(self.camera)}),
+            ):
+                self.fail("malformed availability notice must block assembly")
+            self.assertEqual(overview.read_text(), notice)
+            self.assertEqual(list(self.docs.parent.glob(".module-docs-*")), [])
 
     def test_fetched_source_links_use_resolved_commit_instead_of_requested_branch(self):
         (self.camera / "source.cpp").write_text("// source\n")
@@ -239,6 +359,60 @@ class CameraDocsTest(TestCase):
         end = "<!-- holoscan-module-internal:end -->\n"
         for text in (begin, end, begin + begin + end, "<!-- holoscan-module-internal:typo -->"):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, "internal"):
+                markdown_to_mdx(text)
+
+    def test_markdown_only_setup_is_omitted_from_guide_without_changing_source(self):
+        readme = self.camera / "README.md"
+        readme.write_text(
+            "# Camera\n\nPublic overview\n\n"
+            "<!-- holoscan-markdown-only:begin -->\n"
+            "## SDK Setup\n\n[Build SDK](not-imported.md)\n\n"
+            "<!-- holoscan-module-internal:begin -->\n"
+            "Private SDK setup\n<!-- holoscan-module-internal:end -->\n"
+            "<!-- holoscan-markdown-only:end -->\n\n"
+            "## Installation\n\nInstall Camera\n"
+        )
+        original = readme.read_bytes()
+        nav = self.camera / "docs/fern/index.yml"
+        nav.write_text(
+            nav.read_text() + "  - page: Overview\n    path: ../../README.md\n    slug: overview\n"
+        )
+        import_module(MODULES["camera"], self.camera, self.docs)
+        overview = (self.docs / "camera/overview.mdx").read_text()
+        self.assertIn("Public overview", overview)
+        self.assertIn("## Installation", overview)
+        self.assertNotIn("SDK Setup", overview)
+        self.assertNotIn("Build SDK", overview)
+        self.assertNotIn("markdown-only", overview)
+        self.assertEqual(readme.read_bytes(), original)
+
+    def test_markdown_only_blocks_also_apply_to_operator_benchmarks(self):
+        benchmark = self.camera / "operators/capture/benchmarks.md"
+        benchmark.parent.mkdir(parents=True)
+        benchmark.write_text(
+            "# Capture benchmarks\n\n## Results\n\nPublished measurements\n\n"
+            "<!-- holoscan-markdown-only:begin -->\n"
+            "## Standalone setup\n\n[SDK checkout](not-imported.md)\n"
+            "<!-- holoscan-markdown-only:end -->\n"
+        )
+        original = benchmark.read_bytes()
+        nav = self.camera / "docs/fern/index.yml"
+        nav.write_text(
+            nav.read_text() + "  - page: Capture benchmarks\n"
+            "    path: ../../operators/capture/benchmarks.md\n    slug: capture-benchmarks\n"
+        )
+        import_module(MODULES["camera"], self.camera, self.docs)
+        generated = (self.docs / "camera/benchmarks/capture_benchmarks.mdx").read_text()
+        self.assertIn("Published measurements", generated)
+        self.assertNotIn("Standalone setup", generated)
+        self.assertNotIn("SDK checkout", generated)
+        self.assertEqual(benchmark.read_bytes(), original)
+
+    def test_markdown_only_markers_must_be_balanced(self):
+        begin = "<!-- holoscan-markdown-only:begin -->\n"
+        end = "<!-- holoscan-markdown-only:end -->\n"
+        for text in (begin, end, begin + begin + end, "<!-- holoscan-markdown-only:typo -->"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "markdown-only"):
                 markdown_to_mdx(text)
 
     def test_root_readme_cannot_collide_with_authored_overview(self):
@@ -541,6 +715,63 @@ class CameraDocsTest(TestCase):
         self.assertEqual(
             run.call_args.args[0][-1], str(self.sdk / "public/cmake/external/Multimedia.cmake")
         )
+
+    def test_registered_multimedia_removes_only_multimedia_placeholder(self):
+        nav = self.docs / "fern/index.yml"
+        nav.write_text(
+            "navigation:\n  - section: Holoscan Modules\n    slug: modules\n"
+            "    path: ../holoscan_modules.mdx\n    contents:\n"
+            "      - page: Core\n        path: ../core.mdx\n        slug: core\n"
+        )
+        (self.docs / "core.mdx").write_text("Core.\n")
+        overview = self.docs / "holoscan_modules.mdx"
+        notices = "".join(
+            f"{{/* holoscan-module-availability:{name}:begin */}}\n"
+            f"## {name}\nPlaceholder.\n"
+            f"{{/* holoscan-module-availability:{name}:end */}}\n"
+            for name in ("camera", "multimedia")
+        )
+        overview.write_text(notices)
+        with assembled_module_docs(
+            self.sdk, self.docs, {"multimedia": ModuleSource(self.camera)}
+        ) as assembled:
+            text = (assembled / "holoscan_modules.mdx").read_text()
+            self.assertNotIn("availability:multimedia", text)
+            self.assertIn("availability:camera", text)
+            self.assertTrue((assembled / "multimedia/capture.mdx").is_file())
+        self.assertEqual(overview.read_text(), notices)
+
+    def test_multimedia_helper_fetches_exact_commit_without_configuring_module(self):
+        if shutil.which("cmake") is None:
+            self.skipTest("CMake is required for the fetch helper integration test")
+        version = subprocess.check_output(["cmake", "--version"], text=True).split()[2]
+        if int(version.split(".")[0]) < 4:
+            self.skipTest("The source fetch helper requires CMake 4")
+        repo = self.camera
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "commit.gpgsign=false", "-C", str(repo), *args], text=True
+            ).strip()
+
+        git("init", "--quiet")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+        (repo / "CMakeLists.txt").write_text('message(FATAL_ERROR "must not configure module")\n')
+        git("add", ".")
+        git("commit", "--quiet", "-m", "selected documentation")
+        selected = git("rev-parse", "HEAD")
+        (repo / "docs/capture.mdx").write_text("Later documentation.\n")
+        git("commit", "--quiet", "-am", "later documentation")
+        destination = self.root / "fetched"
+        destination.mkdir()
+        checkout = Path(__file__).resolve().parents[4]
+        fetched = fetch_module(MODULES["multimedia"], checkout, destination, selected, str(repo))
+        self.assertIn("## Timing", (fetched / "docs/capture.mdx").read_text())
+        actual = subprocess.check_output(
+            ["git", "-C", str(fetched), "rev-parse", "HEAD"], text=True
+        ).strip()
+        self.assertEqual(actual, selected)
 
     def test_unknown_module_fails_before_fetch_or_assembly(self):
         with (

@@ -23,7 +23,7 @@ class CameraSource(hs.Operator):
             hs.tensor.OutputSpec(
                 storage=hs.tensor.OutputStorage.RUNTIME_POOL,
                 memory_kind=hs.tensor.MemoryKind.HOST,
-                dtype=hs.tensor.DLDataType(1, 8, 1),
+                dtype="uint8",
                 rank=1,
                 bounds=hs.tensor.TensorBounds(max_byte_span=64),
             )
@@ -38,7 +38,7 @@ class CameraSource(hs.Operator):
     def compute(self, ctx):
         with self.frame.allocate_tensor(
             shape=(64,),
-            dtype=hs.tensor.DLDataType(1, 8, 1),
+            dtype="uint8",
             options=hs.EmitOptions(capture_time=ctx.activation_time),
         ) as loan:
             storage = (ctypes.c_uint8 * loan.tensor.nbytes).from_address(loan.tensor.data)
@@ -57,7 +57,7 @@ class WindowFusion(hs.Operator):
         spec.input(self.camera, queue_depth=4).expects_tensor(
             hs.tensor.InputSpec(
                 memory_kind=hs.tensor.MemoryKind.HOST,
-                dtype=hs.tensor.DLDataType(1, 8, 1),
+                dtype="uint8",
                 rank=1,
             )
         )

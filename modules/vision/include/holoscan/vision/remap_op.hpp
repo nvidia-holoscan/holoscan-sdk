@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include <holoscan/vision/holoscan_vision_export.h>
@@ -36,7 +37,7 @@ struct RemapOpParams {
   RemapMapSynchronizationMode map_synchronization{
       RemapMapSynchronizationMode::kLatest};  ///< Image-to-map synchronization policy.
   std::chrono::nanoseconds map_max_age{
-      std::chrono::nanoseconds::max()};  ///< Maximum age of a selected or reused map.
+      (std::chrono::nanoseconds::max)()};  ///< Maximum age of a selected or reused map.
 };
 
 HOLOSCAN_PARAM_SCHEMA(
@@ -90,7 +91,7 @@ HOLOSCAN_PARAM_SCHEMA(
                       holoscan::param_enum_value("exact", RemapMapSynchronizationMode::kExact)})
         .description("Image-to-map capture-time synchronization policy."),
     holoscan::field<&RemapOpParams::map_max_age>("map_max_age")
-        .range(std::chrono::nanoseconds{1}, std::chrono::nanoseconds::max())
+        .range(std::chrono::nanoseconds{1}, (std::chrono::nanoseconds::max)())
         .description("Maximum capture-time age of a map selected or reused for an image."));
 
 /// @brief Remap interleaved HWC or NHWC CUDA images with a coordinate tensor.
@@ -129,6 +130,10 @@ HOLOSCAN_PARAM_SCHEMA(
 /// schema::kUnknownImageSignificantBits.
 class HOLOSCAN_VISION_EXPORT RemapOp final : public Operator<RemapOpParams> {
  public:
+  /// @brief Return the provider-owned identity for this exact concrete Operator.
+  /// @return Process-lifetime token while the Vision provider remains loaded.
+  [[nodiscard]] static const void* graph_operator_type_token(std::type_identity<RemapOp>) noexcept;
+
   /// @brief Construct an operator whose output capacity is derived from its Parameters.
   RemapOp();
 

@@ -249,18 +249,16 @@ namespace holoscan::detail::physical_plan_test {
                              lifecycle_targets,
                              accepted_partitions,
                              tensor_device_bindings,
-                             options.force_holomq_process_local_inline,
-                             options.force_holomq_process_local_event_wake,
+                             options.delivery,
                              {},
                              options.resolved_queue_sizings,
                              options.queue_sizing_recipes,
                              options.cuda_compute_stream_policy,
-                             false,
-                             options.force_holomq_process_local_event_wake
-                                 ? ProcessLocalEmitAdmissionScope::kNone
-                                 : options.emit_admission,
-                             options.force_holomq_process_local_fanout,
-                             options.lifecycle_closures);
+                             options.lifecycle_closures,
+                             {},
+                             options.temporal_triggers,
+                             MissingEvidencePolicy::kReject,
+                             MissingEvidencePolicy::kReject);
 }
 
 [[nodiscard]] ExecutionPlanState published_physical_plan_state(

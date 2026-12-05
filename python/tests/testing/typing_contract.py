@@ -7,6 +7,7 @@ from typing import assert_type
 
 import holoscan as hs
 from holoscan.lifecycle import LifecycleAccessPolicy, LifecycleOperatorRef, LifecycleStage
+from holoscan.registry import OperatorType
 from holoscan.tensor import MemoryConversionPolicy
 from holoscan.testing import (
     OperatorTestHarness,
@@ -36,6 +37,10 @@ def contract() -> None:
         harness.set_lifecycle_options(TestLifecycleOptions(allow_external_restart=True))
         assert_type(harness.run(check=False), TestResult)
         assert_type(harness.run().values("out"), list[object])
+        samples = harness.run().samples("out")
+        assert_type(samples, list[hs.Sample[object]])
+        for sample in samples:
+            assert_type(sample.data, object)
         assert_type(harness.run_async(TestRunOptions(timeout_ms=1000)), RunningFixture)
         with harness.run_async() as running:
             target = running.operator_ref()
@@ -50,3 +55,7 @@ def failure_contract(error: BaseException) -> None:
     if result is not None:
         assert_type(result, TestResult)
         assert_type(result.values("out"), list[object])
+
+
+def native_operator_contract[HandleT](operator: OperatorType[HandleT]) -> None:
+    assert_type(OperatorTestHarness(operator), OperatorTestHarness)

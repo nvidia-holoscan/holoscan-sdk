@@ -75,7 +75,7 @@ for most often, on the camera + IMU running example.
 <Note title="You will learn">
 - How to declare a temporal contract by overriding `contract()`
 - The five core triggers: `OnAnyInput`, `OnEach`, `OnClock`, `OnAligned`, `OnWindow`
-- Continued support for `OnSpin` when a new readiness API becomes available
+- How `OnCondition` supports native readiness while `OnSpin` remains supported
 - Per-input selectors (`Exact`, `LatestWithin`, `DrainAll`) and missing-data
   policies (`Skip`, `SafeDefault`, `ReuseLast`)
 - How `max_start_delay()` and `on_violation()` bound how late compute may start
@@ -91,7 +91,8 @@ A contract lives beside `setup()` on the operator type: `setup()` declares
 structure, `contract()` declares time, `compute()` does the work. Override
 `Contract contract() const`, build the contract fluently, and return it. Every
 piece — triggers, selectors, missing-data policies — is a typed value object in
-the `holoscan::` namespace, written with designated initializers. Age and period
+the `holoscan::` namespace. Most descriptors use designated initializers;
+`OnCondition` requires a constructor argument for its firing mode. Age and period
 fields are `std::chrono` durations, so with
 `using namespace std::chrono_literals;` you can write `5ms`, `100us`, and so on.
 
@@ -128,10 +129,10 @@ class SensorFusion final : public holoscan::Operator<> {
 };
 ```
 
-If you do not override `contract()` (or you return an empty `Contract`), you get
-the default trigger `OnAnyInput`: the operator activates whenever any connected
-input accepts a sample. That default is fine for simple single-rate operators;
-author a contract when your operator has real timing intent to express.
+If you do not override `contract()` (or return an empty `Contract`), exactly one
+connected input resolves to synthesized `OnEach` for that input. Multiple
+connected inputs resolve to `OnAnyInput`; zero connected inputs remain inert.
+Author a contract when your operator has timing intent beyond those defaults.
 
 The builder is **cold and declarative**: each call copies port identities and
 policy values into the contract, and the compiler later lowers the returned
@@ -145,15 +146,135 @@ Prefer the typed `input(port, selector)` overload that takes your declared
 preserve the payload type, which later checks rely on.
 </Tip>
 
+## Native Boolean conditions
+
+`OnCondition` samples native state independently of input arrivals. Use
+`OnPredicate` when the decision is computed from selected input samples on an
+input update or clock tick. A real FD remains `OnReadable`; wrapping `poll()` in
+a Boolean method adds no benefit.
+
+The firing mode is mandatory in both languages:
+
+| Mode | Meaning |
+| --- | --- |
+| `ConditionFiring::kRisingEdge` | The first observed true and each later observed false-to-true transition may create one activation. Repeated true does not create more work. |
+| `ConditionFiring::kLevelTriggered` | True may create one activation. Recheck only after the activation fully retires and the next sample is due. |
+
+Both modes retain finite state. Rising mode keeps one pending edge under
+pressure, preserving its observation coordinate; further edges can coalesce.
+Short pulses between observations can be missed. Use counted notifications or
+doorbell accounting when every event must be retained.
+
+Bind an exact zero-argument native `noexcept` member returning `bool` or
+`expected<bool, Error>`. Runtime reconstructs a fresh operator and invokes its
+member on the same partition thread as compute. The cold binding retains no
+live receiver:
+
+```cpp
+holoscan::Contract contract() const override {
+  using namespace std::chrono_literals;
+  return holoscan::Contract{}.trigger(holoscan::OnCondition{
+      holoscan::condition("ready", &MyOperator::ready,
+          holoscan::ConditionOptions{.poll_period = 1ms, .invocation_budget = 50us}),
+      holoscan::ConditionFiring::kLevelTriggered});
+}
+
+bool ready() const noexcept { return work_available_; }
+```
+
+Sampling follows existing partition placement. Sleeping wait requires an
+explicit positive finite `poll_period`. Explicit busy placement permits omission
+or ignores a valid declared period; invalid values still reject. The immutable
+declaration can therefore be reused across these deployment choices. Sampling
+starts after the run's enable barrier. Sleeping deadlines follow a grid anchored
+at the first actual sample start of each source generation. After one due
+evaluation, choose the first grid point strictly after its end, coalescing
+missed slots without a catch-up burst. For example, a 10 ms period with a 2 ms
+evaluation schedules the next deadline 10 ms after the first start, rather than
+12 ms. This is a deadline policy, not a guarantee of sample or compute cadence.
+
+Both modes hide the timed wake while activation credit is held. Level also
+defers evaluation until full retirement; rising can still observe false and
+rearm on otherwise-occurring owner scans. Retirement preserves phase; source
+generation advance resets it. Stop interrupts a sleeping wait. The source
+timestamp clock and the monotonic sampling clock have separate roles. If the
+next grid point exceeds the clock range, its deadline saturates at the maximum
+steady-clock point; a successful evaluation ending there fails with
+`ResourceExhausted`, without another activation.
+
+`invocation_budget` must be positive and finite; `max_consecutive_overruns`
+defaults to three and must be positive. Elapsed wall time includes preemption
+and is checked after the method returns, so the budget cannot interrupt
+arbitrary native code. An in-budget call resets the overrun count. A threshold
+failure retains elapsed time, budget, count and limit with the Condition and
+owner in terminal diagnostics. A returned native error takes precedence over
+the budget check, and both take precedence over clock-range exhaustion. These
+failures do not manufacture another activation.
+
+Python uses the same native state machine. It never calls a Python readiness
+evaluator. A `ConditionFlag` shares native Boolean state through `get()` and
+`set(bool)`; retain it for application control and attach it before each run:
+
+```python
+import holoscan as hs
+
+class ReadyOnce(hs.Operator):
+    def contract(self):
+        binding = hs.condition_flag("ready", hs.ConditionOptions(
+            poll_period=hs.time.ms(1), invocation_budget=hs.time.ms(1)))
+        return hs.Contract().trigger(hs.OnCondition(
+            binding, firing=hs.ConditionFiring.RISING_EDGE))
+
+    def compute(self, ctx):
+        ctx.request_completion()
+
+graph = hs.Graph("native-flag")
+op = graph.op(ReadyOnce, "ready")
+graph.set_default_clock(graph.add_clock(hs.RealtimeClock, "clock"))
+selected = hs.select_condition(op, "ready")
+plan = hs.compile(graph)
+if not plan.ok:
+    raise RuntimeError(plan.summary())
+flag = hs.ConditionFlag(initial=True)
+with hs.RunBindings() as bindings:
+    hs.bind_condition_flag(bindings, selected, flag)
+    with hs.run_async(plan, bindings=bindings) as session:
+        session.wait()
+    if session.termination is hs.RunTermination.FAILED:
+        raise RuntimeError(session.summary())
+```
+
+Each later run uses fresh Operators and a fresh `RunBindings`; the Plan remains
+reusable. Closing an unconsumed staging set releases its retained state.
+Consuming it transfers ownership to the run. Repeated `set(True)` calls are
+status updates, not separate notifications.
+
+A registered native resource member uses the same closed binding route:
+`condition("ready", resource_slot, &Backend::ready, options)`.
+Its resource must resolve to the exact native type and remain exclusively
+leased through cleanup. A provider can expose a Python cold factory returning
+this Core `ConditionBinding`; arbitrary Python callables are not admitted.
+
+Spin uses source kind 3 and trigger record kind 6 (`spin`). Condition uses
+source kind 4 and trigger record kind 10, with explicit firing and options.
+See [OnSpin compatibility and native conditions](#onspin-compatibility-and-native-conditions)
+for the upgrade guarantees and Spin runtime requirements.
+
+The executable C++ and Python status/backlog comparisons in
+`examples/external_readiness/` cover both firing modes under sleeping and busy placement. They
+use native phase checkpoints instead of sleeps, print counts, and check the evaluation/compute
+thread identity. See [External readiness](/holoscan/sdk-user-guide/building-operators/external-readiness).
+
 ## Triggers: when the operator activates
 
 A contract has **exactly one** trigger, passed to `.trigger(...)`:
 
 | Trigger | Activates |
 |---|---|
-| `OnAnyInput{}` | Whenever any connected input accepts a sample (the default). |
+| `OnAnyInput{}` | Whenever any connected input accepts a sample (the multi-connected-input default). |
 | `OnEach{port}` | Once per accepted sample on one anchor input. |
 | `OnClock{.period = 20ms}` | On a periodic schedule. Omitting `.clock` uses the graph's default clock; optional `.start_at` sets an absolute phase. |
+| `OnSpin{.event = source}` (C++) | On an observed false-to-true transition of an admitted Spin source; the owner requires busy-poll placement. |
 | `OnAligned{.ports = ports(a, b), .window = 2ms}` | When a set of inputs (at least two, listed via `holoscan::ports(...)`) line up within an inclusive time window. |
 | `OnWindow{.anchor = a, .max_wait = 20ms, .max_pending_windows = 2U}` | The first anchor primes history. Later anchors open intervals between consecutive captures. `max_wait` controls timeout eligibility, not a compute deadline. |
 
@@ -181,49 +302,40 @@ For how clocks, timestamps, and the graph's default clock fit together, see
 [time and clocks](/holoscan/sdk-user-guide/getting-started/time-and-clocks).
 
 <Warning>
-The empty-contract default (`OnAnyInput`) is only valid for an operator that
-**has** inputs. A source operator with zero inputs must declare an explicit
-trigger — typically `OnClock` — or `compile()` rejects the plan.
+An empty contract with zero connected inputs is inert. A source that should run
+must declare an explicit trigger, typically `OnClock`. A partially authored
+contract, including a completion rule without a trigger, is rejected.
 </Warning>
 
-### OnSpin compatibility and future readiness APIs
+<Anchor id="onspin-compatibility-and-future-readiness-apis" />
 
-HSDK 5.0 exposes the C++ `holoscan::SpinSource` declaration,
-`holoscan::SpinSourceRef`, `OperatorSpec::spin_source()`, and the
-`Contract::trigger(OnSpin)` overload. `OnSpin{.event = spin_source}` fires when
-polling observes a change from false to true. Each source generation starts
-with an observed value of false, so the first true observation can fire.
-Further true observations do not fire again until polling observes false
-and then true.
+### OnSpin compatibility and native conditions
+
+Supported Holoscan SDK 5.0 C++ applications can continue using
+`holoscan::SpinSource`, `holoscan::SpinSourceRef`, `OperatorSpec::spin_source()`,
+and `Contract::trigger(OnSpin)` in Holoscan SDK 5.1. These applications can keep
+`OnSpin` when upgrading.
+
+Spin uses a capacity-one source and requires busy-poll placement for its
+owner. `OnSpin{.event = spin_source}` fires when polling observes a change from
+false to true. Each source generation starts with an observed value of false,
+so the first true observation can fire. Further true observations do not fire
+again until polling observes false and then true.
 
 Declaring a `SpinSource` describes logical readiness. It does not attach a
-predicate or start polling. HSDK 5.0 has no public API for attaching a predicate
-to `SpinSource`, and Python does not expose the Spin authoring API. The
-compatibility commitment below covers the supported public API, not private
-runtime bindings.
+predicate or start polling. A referenced Spin source needs an admitted backend
+before the run can reach lifecycle or compute callbacks. Python does not expose
+the Spin authoring API. The compatibility commitment covers the supported public
+API, not private runtime bindings or serialized plans.
 
-<Note title="Planned support in a future release">
-A future HSDK release is planned to introduce a new API for native Boolean
-readiness. The current proposal uses `OnCondition` with rising-edge and
-level-triggered firing. The release schedule, API name, and signatures are
-still subject to change. This API is not available in HSDK 5.0.
-
-Existing supported HSDK 5.0 applications using `OnSpin` will remain supported
-when the new API is introduced. The existing C++ Spin API and its supported
-behavior will be retained. Upgrading to that release will not require a
-migration to the new API.
-
-You can keep your existing HSDK 5.0 code as it is. Migration guidance will be
-provided when the new API is released. This notice does not deprecate `OnSpin`
-in 5.0 or add compiler deprecation warnings. No removal release has been
-announced.
-</Note>
-
-Under the current proposal, rising-edge firing preserves Spin's behavior of
-activating once for each observed transition from false to true. Level-triggered
-firing would allow a condition that stays true to make the operator eligible
-again after the previous activation fully retires. Adopting the proposed API
-would also require setting up a condition binding.
+`OnCondition` is available in Holoscan SDK 5.1 for native Boolean readiness.
+It has explicit rising-edge or level-triggered firing and sampling options.
+Rising-edge firing observes false-to-true transitions. Pending edges can coalesce.
+Level-triggered firing can make an operator eligible again while the condition
+stays true, after the previous activation fully retires. See
+[Native Boolean conditions](#native-boolean-conditions)
+and [External readiness](/holoscan/sdk-user-guide/building-operators/external-readiness)
+for condition bindings and sampling behavior.
 
 ## Operator-local compute-call completion
 
@@ -231,8 +343,8 @@ Use `complete_after(ComputeCalls{.limit = N})` to make one finite producer
 complete naturally after exactly `N` successful calls to its `compute()`
 method. The rule is accepted only for an operator with no inputs, at
 least one output, and exactly one explicit source trigger: `OnClock`,
-`OnReadable`, `OnNotified`, `OnDoorbell`, or `OnSpin`. The compiler rejects
-implicit `OnAnyInput`, explicit input triggers (`OnAnyInput`, `OnEach`,
+`OnReadable`, `OnNotified`, `OnDoorbell`, `OnSpin`, or `OnCondition`. The compiler rejects
+implicit connected-input defaults, explicit input triggers (`OnAnyInput`, `OnEach`,
 `OnAligned`, and `OnWindow`), predicate triggers, inputful transforms and
 sinks, and outputless operators. The rule is therefore a producer-local
 contract, not a whole-workflow iteration count. Different finite producers may
@@ -384,7 +496,8 @@ order: a false predicate does not fire, and a selector that has not been reached
 remains `kNotSelected`.
 
 This `holoscan.core` operator owns its fallback value. The surrounding graph
-must select a default clock for its periodic trigger.
+needs a resolved clock for its periodic trigger. An eligible Standard root can
+omit configuration; other scopes require explicit selection.
 
 ```cpp
 class OptionalSensor final : public holoscan::Operator<> {
@@ -503,7 +616,7 @@ The source coordinate follows the trigger contract:
 |---|---|
 | `OnEach`, `OnAnyInput` | The triggering sample's capture time. |
 | `OnClock` | The scheduled tick. |
-| `OnReadable`, `OnNotified`, `OnDoorbell`, `OnSpin` | The accepted normalized readiness witness. |
+| `OnReadable`, `OnNotified`, `OnDoorbell`, `OnCondition` | The accepted normalized readiness witness. |
 | `OnAligned` | The complete tuple's highest capture coordinate, or a comparable closure proof. |
 | `OnWindow` | The terminal window-close decision. |
 | Input-driven `OnPredicate` | The accepted predicate-driver sample's capture coordinate. |
@@ -576,7 +689,12 @@ derived-term enum values remain unchanged.
 
 Regenerate serialized artifacts with the updated SDK. The temporal-record
 schema `holoscan.temporal-records` is version 2, and compiled plans use
-`holoscan.execution_plan.private.v9`. The contract key `deadline_ns` becomes
+`holoscan.execution_plan.private.v14`. This integrated schema preserves the
+max-start-delay fields introduced in private v9 and combines external-readiness,
+Condition, Tensor lifecycle, root-clock and GPU-resident execution records with continuation owner
+and seed policy. Earlier private v10, v11, parent/GPU v12 and continuation v13 artifacts are incompatible and
+must be regenerated with the matching SDK.
+The contract key `deadline_ns` becomes
 `max_start_delay_ns`; the plan collection `deadlines` becomes `max_start_delays`.
 Witness identities are `holoscan.temporal.max-start-delay-violation.v1` and
 `holoscan.temporal.max-start-delay-source-coordinate.v1`. Old artifact formats
@@ -675,7 +793,7 @@ expect the fluent chain to throw on an invalid combination. Instead, `compile()`
 returns a rejected plan for mistakes such as:
 
 - an `OnAligned` trigger whose member inputs are not all selected with `Exact{}`
-- an empty contract (the `OnAnyInput` default) on a zero-input operator
+- a partially authored contract without its trigger
 - a `max_start_delay()` without an `on_violation()` policy, or vice versa
 - `ReuseLast` attached to a batch selector such as `DrainAll`
 
@@ -701,7 +819,7 @@ Most operators never need either. When you do, see
 
 - `contract()` declares what the runtime must satisfy before `compute()` runs;
   compute stays temporally oblivious.
-- One trigger per contract: `OnAnyInput` (default), `OnEach`, `OnClock`,
+- One trigger per contract: `OnAnyInput` (multi-input default), `OnEach` (single-input default), `OnClock`,
   `OnAligned`, or `OnWindow`.
 - Per input: one selector (`Exact`, `LatestWithin`, `DrainAll`) plus an optional
   missing-data policy (`Skip`, `SafeDefault`, `ReuseLast`) — both `max_age`

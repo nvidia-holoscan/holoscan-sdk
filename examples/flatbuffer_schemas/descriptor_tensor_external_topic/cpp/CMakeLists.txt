@@ -149,3 +149,5 @@ if(HOLOSCAN_BUILD_PYTHON_EXAMPLES
         COMPONENT holoscan-core-examples
     )
 endif()
+
+holoscan_require_example_contract_evidence()
