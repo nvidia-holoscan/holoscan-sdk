@@ -35,7 +35,8 @@ holoscan_generate_dependency_patch_command(_holoscan_sensor_bridge_patch_command
         "${_holoscan_sensor_bridge_patch_dir}/0003-serialize-hsb-emulator-suites.patch"
         "${_holoscan_sensor_bridge_patch_dir}/0004-export-compute-crc-nvcomp-dependency.patch"
         "${_holoscan_sensor_bridge_patch_dir}/0005-match-cpu-roce-errors-before-diagnostic-formatting.patch"
-        "${_holoscan_sensor_bridge_patch_dir}/0006-declare-fixed-rgba16-demosaic-output.patch")
+        "${_holoscan_sensor_bridge_patch_dir}/0006-declare-fixed-rgba16-demosaic-output.patch"
+        "${_holoscan_sensor_bridge_patch_dir}/0007-reuse-existing-fmt-target.patch")
 unset(_holoscan_sensor_bridge_patch_dir)
 
 if(_cmake_role STREQUAL "SCRIPT")

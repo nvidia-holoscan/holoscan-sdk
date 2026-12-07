@@ -1,0 +1,28 @@
+From 0191415fca1ddc8a018e7f62f40eaaa91279b2cb Mon Sep 17 00:00:00 2001
+From: Tom Birdsong <tbirdsong@nvidia.com>
+Date: Mon, 7 Dec 2026 08:50:58 -0500
+Subject: [PATCH] fix(cmake): reuse the parent fmt target
+
+Reuse fmt::fmt-header-only before package discovery. In an SDK source
+build, holoscan_FOUND is unset even though the targets already exist.
+The test launcher adds the build bin directory to PATH, which makes
+CMake discover the SDK build-tree rejection package on reconfiguration.
+
+Assisted-by: Codex
+Upstream-Status: Pending [public upstream submission not yet prepared]
+
+diff --git a/cmake/hololink_deps/fmt.cmake b/cmake/hololink_deps/fmt.cmake
+index 050b0c1a..0d09cf2a 100644
+--- a/cmake/hololink_deps/fmt.cmake
++++ b/cmake/hololink_deps/fmt.cmake
+@@ -8,6 +8,10 @@
+ 
+ include_guard(GLOBAL)
+ 
++if(TARGET fmt::fmt-header-only)
++  return()
++endif()
++
+ # in case the include is moved before finding HSDK, try to find it, but not required and no need to configure
+ if (NOT holoscan_FOUND)
+   find_package(holoscan 4.0 PATHS "/opt/nvidia/holoscan")
