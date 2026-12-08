@@ -141,24 +141,20 @@ in the current shell.
 A repository wrapper can provide a default SDK container version, and you can
 override it per command:
 
-{/*  holoscan-version-sync:begin  */}
-
 ```bash
-<repository-wrapper> build-container --base-img nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.0-cuda13 <project_name>
+<repository-wrapper> build-container --base-img nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.1-cuda13 <project_name>
 ```
 
 You can also configure the base repository and SDK version separately:
 
 ```bash
 export HOLOSCAN_CLI_BASE_IMAGE=nvcr.io/nvidia/clara-holoscan/holoscan
-export HOLOSCAN_CLI_BASE_SDK_VERSION=5.1.0
+export HOLOSCAN_CLI_BASE_SDK_VERSION=5.1.1
 <repository-wrapper> build-container <project_name>
 ```
 
 With the default CUDA selection, the second form derives a full base image tag
-such as `nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.0-cuda13`.
-
-{/*  holoscan-version-sync:end  */}
+such as `nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.1-cuda13`.
 
 If no base image tag or SDK version is configured, the CLI asks you to provide
 one instead of inferring it from the `holoscan-cli` package version.

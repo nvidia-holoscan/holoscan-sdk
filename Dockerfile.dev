@@ -69,6 +69,12 @@ ARG TARGETARCH
 ARG GPU_TYPE
 ARG CUDA_MAJOR
 
+# CVE-2026-109518
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=holoscan-sdk-apt-cache-$TARGETARCH-$GPU_TYPE \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked,id=holoscan-sdk-apt-lib-$TARGETARCH-$GPU_TYPE \
+    apt-get update -o Acquire::Retries=0 -o APT::Update::Error-Mode=any \
+    && apt-get install -o Acquire::Retries=0 --no-install-recommends --only-upgrade -y apt apt-utils
+
 ############################################################
 # NGC CLI
 ############################################################
